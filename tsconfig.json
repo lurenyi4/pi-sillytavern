@@ -1,0 +1,27 @@
+{
+	"extends": "./tsconfig.base.json",
+	"compilerOptions": {
+		"noEmit": true,
+		"lib": ["ES2024", "DOM", "DOM.Iterable"],
+		"paths": {
+			"@pi-sillytavern/core": ["./packages/core/src/index.ts"],
+			"@pi-sillytavern/prompt-engine": ["./packages/prompt-engine/src/index.ts"],
+			"@pi-sillytavern/ai-bridge": ["./packages/ai-bridge/src/index.ts"],
+			"@pi-sillytavern/risu-compat": ["./packages/risu-compat/src/index.ts"],
+			"@pi-sillytavern/plugin-compat": ["./packages/plugin-compat/src/index.ts"],
+			"@pi-sillytavern/server": ["./apps/server/src/index.ts"],
+			"@pi-sillytavern/cli": ["./apps/cli/src/index.ts"]
+		}
+	},
+	"include": [
+		"vitest.config.ts",
+		"packages/*/src/**/*.ts",
+		"packages/*/test/**/*.ts",
+		"apps/*/src/**/*.ts",
+		"apps/*/test/**/*.ts"
+	],
+	"exclude": [
+		"**/dist/**",
+		"**/node_modules/**"
+	]
+}

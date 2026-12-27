@@ -1,0 +1,753 @@
+import {
+	type CharacterCard,
+	createScopedVariables,
+	type EventBus,
+	type Lorebook,
+	type LorebookEntry,
+	type Preset,
+	type PromptBlock,
+	type ScopedVariables,
+	type VariableMap,
+	type VariableScope,
+} from "@pi-sillytavern/core";
+import {
+	type CompiledPrompt,
+	type DynamicInjection,
+	type PromptCompileInput,
+	PromptCompiler,
+	type PromptTier,
+} from "@pi-sillytavern/prompt-engine";
+import { parse as parseYaml } from "yaml";
+import {
+	applyInjectDirectives,
+	type InjectDirective,
+	type ParsedDecorators,
+	parseDecorators,
+	parseInjectDirectives,
+} from "./decorators.ts";
+import {
+	containsEjsTags,
+	type EjsEvalContext,
+	evaluateEjs,
+	evaluateTemplateExpression,
+	type TemplatePromptInjection,
+} from "./ejs-engine.ts";
+import { cloneDeep, isPlainObject } from "./lodash-lite.ts";
+import { expandVariableMacros } from "./variable-macros.ts";
+
+export type SpecialEntryKind =
+	| { kind: "initial_variables" }
+	| { kind: "generate_before" }
+	| { kind: "generate_after" }
+	| { kind: "generate_index"; index: number }
+	| { kind: "generate_regex" }
+	| { kind: "render_before" }
+	| { kind: "render_after" }
+	| { kind: "normal" };
+
+const INITIAL_VARS_RE = /^\[InitialVariables\]$/i;
+const GENERATE_BEFORE_RE = /^\[GENERATE:BEFORE\]$/i;
+const GENERATE_AFTER_RE = /^\[GENERATE:AFTER\]$/i;
+const GENERATE_REGEX_RE = /^\[GENERATE:REGEX\]$/i;
+const GENERATE_INDEX_RE = /^\[GENERATE:(-?\d+)\]$/i;
+const RENDER_BEFORE_RE = /^\[RENDER:BEFORE\]$/i;
+const RENDER_AFTER_RE = /^\[RENDER:AFTER\]$/i;
+
+/**
+ * Classifies special ST-Prompt-Template entry titles (`[InitialVariables]`, `[GENERATE:*]`, `[RENDER:*]`).
+ */
+export function classifySpecialEntryTitle(title: string): SpecialEntryKind {
+	const trimmed = title.trim();
+	if (INITIAL_VARS_RE.test(trimmed)) return { kind: "initial_variables" };
+	if (GENERATE_BEFORE_RE.test(trimmed)) return { kind: "generate_before" };
+	if (GENERATE_AFTER_RE.test(trimmed)) return { kind: "generate_after" };
+	if (GENERATE_REGEX_RE.test(trimmed)) return { kind: "generate_regex" };
+	const idxMatch = GENERATE_INDEX_RE.exec(trimmed);
+	if (idxMatch) return { kind: "generate_index", index: Number.parseInt(idxMatch[1], 10) };
+	if (RENDER_BEFORE_RE.test(trimmed)) return { kind: "render_before" };
+	if (RENDER_AFTER_RE.test(trimmed)) return { kind: "render_after" };
+	return { kind: "normal" };
+}
+
+/**
+ * Parses `[InitialVariables]` content in either JSON or YAML format.
+ */
+export function parseInitialVariablesContent(content: string): VariableMap {
+	const cleaned = parseDecorators(content).cleanContent.trim();
+	if (!cleaned) return {};
+
+	// Strip optional fenced ```json or ```yaml code blocks
+	const fenced = /^```(?:json|ya?ml)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(cleaned);
+	const body = fenced ? fenced[1].trim() : cleaned;
+	if (!body) return {};
+
+	let parsed: unknown;
+	if (body.startsWith("{")) {
+		try {
+			parsed = JSON.parse(body);
+		} catch {
+			parsed = parseYaml(body);
+		}
+	} else {
+		parsed = parseYaml(body);
+	}
+
+	if (!isPlainObject(parsed)) {
+		throw new Error("[InitialVariables] content must parse to a key-value object");
+	}
+	return parsed;
+}
+
+function mergeMissingDeep(target: VariableMap, source: VariableMap, overwrite: boolean): boolean {
+	let changed = false;
+	for (const [key, value] of Object.entries(source)) {
+		if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+		const existing = Object.hasOwn(target, key) ? target[key] : undefined;
+		if (existing === undefined || overwrite) {
+			target[key] = cloneDeep(value);
+			changed = true;
+		} else if (isPlainObject(existing) && isPlainObject(value)) {
+			if (mergeMissingDeep(existing, value, overwrite)) {
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
+
+export interface SeedInitialVariablesOptions {
+	scope?: VariableScope;
+	overwrite?: boolean;
+}
+
+/**
+ * Scans lorebooks and prompt blocks for `[InitialVariables]` entries and seeds missing keys
+ * into the target variable scope (default: `"chat"`).
+ */
+export function seedInitialVariables(
+	sources: { lorebooks?: Lorebook[]; promptBlocks?: PromptBlock[] },
+	variables: ScopedVariables,
+	options: SeedInitialVariablesOptions = {},
+): { seededKeys: string[]; changed: boolean } {
+	const scope: VariableScope = options.scope ?? "chat";
+	const overwrite = options.overwrite ?? false;
+	const targetBag = variables[scope];
+	const seededKeys: string[] = [];
+	let changed = false;
+
+	const applyRaw = (rawContent: string) => {
+		const parsed = parseInitialVariablesContent(rawContent);
+		for (const key of Object.keys(parsed)) {
+			if (!Object.hasOwn(targetBag, key) || overwrite) {
+				seededKeys.push(key);
+			}
+		}
+		if (mergeMissingDeep(targetBag, parsed, overwrite)) {
+			changed = true;
+		}
+	};
+
+	if (sources.lorebooks) {
+		for (const book of sources.lorebooks) {
+			for (const entry of book.entries) {
+				if (!entry.enabled) continue;
+				if (classifySpecialEntryTitle(entry.comment).kind === "initial_variables") {
+					applyRaw(entry.content);
+				}
+			}
+		}
+	}
+
+	if (sources.promptBlocks) {
+		for (const block of sources.promptBlocks) {
+			if (!block.enabled) continue;
+			if (classifySpecialEntryTitle(block.name).kind === "initial_variables") {
+				applyRaw(block.content);
+			}
+		}
+	}
+
+	return { seededKeys, changed };
+}
+
+export interface RenderMessageResult {
+	content: string;
+	isIframe: boolean;
+	iframeOptions?: string;
+	warnings: string[];
+}
+
+export interface PromptTemplatePluginOptions {
+	/** Reference to active character card (or getter). */
+	getCharacter?: () => CharacterCard | undefined;
+	/** Reference to active lorebooks (or getter). */
+	getLorebooks?: () => Lorebook[];
+	/** Reference to active preset (or getter). */
+	getPreset?: () => Preset | undefined;
+	/** User display name for template scope. */
+	userName?: string;
+	/** EJS sandbox execution timeout in milliseconds (default: 2000). */
+	timeoutMs?: number;
+}
+
+interface EvaluatedTemplateBlock {
+	content: string;
+	decorators: ParsedDecorators;
+	directives: InjectDirective[];
+	tier: PromptTier;
+	usedDynamicFeatures: boolean;
+	warnings: string[];
+}
+
+/**
+ * Evaluates a single entry/block's `@@` decorators, `@@if` conditions, EJS tags, and `@INJECT` directives
+ * while enforcing pi-sillytavern's cache-first Tier 0 / Tier 2 classification rules.
+ */
+async function evaluateEntryOrBlock(
+	label: string,
+	rawContent: string,
+	defaultTier: PromptTier,
+	evalCtx: EjsEvalContext,
+): Promise<{ active: boolean; evaluated?: EvaluatedTemplateBlock }> {
+	const decorators = parseDecorators(rawContent);
+	const warnings: string[] = [];
+
+	if (decorators.dontActivate) {
+		return { active: false };
+	}
+
+	let conditionUsedDynamic = false;
+	for (const cond of decorators.conditions) {
+		const condResult = await evaluateTemplateExpression(cond, evalCtx);
+		if (condResult.usedDynamicFeatures) {
+			conditionUsedDynamic = true;
+		}
+		if (!condResult.value) {
+			return { active: false };
+		}
+	}
+
+	const ejsResult = await evaluateEjs(decorators.cleanContent, evalCtx);
+	const varMacroResult = evalCtx.variables
+		? expandVariableMacros(ejsResult.output, evalCtx.variables)
+		: { text: ejsResult.output, accessedScopes: [], usedMutableScope: false };
+	const { directives, contentWithoutDirectives } = parseInjectDirectives(varMacroResult.text);
+
+	const usedDynamicFeatures =
+		ejsResult.usedDynamicFeatures || conditionUsedDynamic || directives.length > 0 || varMacroResult.usedMutableScope;
+
+	let tier: PromptTier = defaultTier;
+	if (decorators.cacheTier !== undefined) {
+		tier = decorators.cacheTier;
+		if (tier === 0 && usedDynamicFeatures) {
+			warnings.push(
+				`Cache warning: "${label}" forced into Tier 0 via @@cache_tier 0, but it uses dynamic EJS variables or prompt injections. This may break Gemini/DeepSeek KV prefix caching.`,
+			);
+		}
+	} else if (usedDynamicFeatures) {
+		tier = 2;
+	}
+
+	return {
+		active: true,
+		evaluated: {
+			content: contentWithoutDirectives,
+			decorators,
+			directives,
+			tier,
+			usedDynamicFeatures,
+			warnings,
+		},
+	};
+}
+
+/**
+ * Cache-first `ST-Prompt-Template` plugin integrating with `@pi-sillytavern/core`'s `EventBus`
+ * and `@pi-sillytavern/prompt-engine`'s `PromptCompiler`.
+ */
+export class PromptTemplatePlugin {
+	private readonly options: PromptTemplatePluginOptions;
+	private readonly compiler = new PromptCompiler();
+
+	constructor(options: PromptTemplatePluginOptions = {}) {
+		this.options = options;
+	}
+
+	/**
+	 * Registers lifecycle hooks (`BEFORE_PROMPT_BUILD`, `AFTER_PROMPT_BUILD`, `MESSAGE_RENDERED`)
+	 * onto `@pi-sillytavern/core`'s `EventBus`. Returns an `unregister()` callback.
+	 */
+	register(eventBus: EventBus): () => void {
+		const offBefore = eventBus.on("BEFORE_PROMPT_BUILD", async (payload) => {
+			const character = this.options.getCharacter?.();
+			const preset = this.options.getPreset?.();
+			const lorebooks = this.collectAllLorebooks(character, this.options.getLorebooks?.());
+
+			// 1. Seed [InitialVariables] if any keys are absent
+			seedInitialVariables({ lorebooks, promptBlocks: preset?.promptBlocks }, payload.variables);
+
+			// 2. Execute [GENERATE:BEFORE], [GENERATE:<index>], [GENERATE:AFTER], [GENERATE:REGEX]
+			const injections: TemplatePromptInjection[] = [];
+			const evalCtx: EjsEvalContext = {
+				variables: payload.variables,
+				character,
+				lorebooks,
+				userName: this.options.userName,
+				injections,
+				timeoutMs: this.options.timeoutMs,
+				globals: {
+					userInput: payload.userInput ?? "",
+				},
+			};
+
+			const hooks = this.collectGenerateHooks(lorebooks, preset?.promptBlocks);
+			for (const hook of hooks) {
+				const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, evalCtx);
+				if (!res.active || !res.evaluated) continue;
+				if (res.evaluated.content.trim()) {
+					payload.dynamicInjections.push({
+						role: hook.role,
+						content: res.evaluated.content,
+						source: `prompt-template.${hook.label}`,
+					});
+				}
+				for (const dir of res.evaluated.directives) {
+					if (dir.content.trim()) {
+						payload.dynamicInjections.push({
+							role: dir.role,
+							content: dir.content,
+							source: `prompt-template.inject.${hook.label}`,
+						});
+					}
+				}
+			}
+
+			// Push all injectPrompt() calls into Tier 2 dynamicInjections
+			for (const inj of injections) {
+				if (inj.content.trim()) {
+					payload.dynamicInjections.push({
+						role: inj.role,
+						content: inj.content,
+						source: `prompt-template.injectPrompt.${inj.id}`,
+					});
+				}
+			}
+		});
+
+		const offAfter = eventBus.on("AFTER_PROMPT_BUILD", async (_payload) => {
+			// Hook point available for telemetry / post-build inspection
+		});
+
+		const offRender = eventBus.on("MESSAGE_RENDERED", async (payload) => {
+			const character = this.options.getCharacter?.();
+			const preset = this.options.getPreset?.();
+			const lorebooks = this.collectAllLorebooks(character, this.options.getLorebooks?.());
+
+			const result = await this.renderMessage(payload.renderedContent, {
+				character,
+				lorebooks,
+				preset,
+			});
+			payload.renderedContent = result.content;
+		});
+
+		return () => {
+			offBefore();
+			offAfter();
+			offRender();
+		};
+	}
+
+	/**
+	 * Compiles a prompt through `PromptCompiler` with full ST-Prompt-Template processing:
+	 * - `[InitialVariables]` seeding (JSON/YAML)
+	 * - `[GENERATE:BEFORE]`, `[GENERATE:<index>]`, `[GENERATE:AFTER]`, `[GENERATE:REGEX]`
+	 * - `@@` decorators (`@@if`, `@@activate`, `@@dont_activate`, `@@cache_tier`, etc.)
+	 * - `@INJECT` directives
+	 * - Cache-tier safety: static blocks stay in Tier 0; dynamic EJS blocks move to Tier 2.
+	 */
+	async compileWithTemplates(input: PromptCompileInput): Promise<CompiledPrompt> {
+		const variables = input.variables ?? createScopedVariables();
+		const allLorebooks = this.collectAllLorebooks(input.character, input.lorebooks);
+		const injections: TemplatePromptInjection[] = [];
+		const allDirectives: InjectDirective[] = [];
+		const pluginWarnings: string[] = [];
+
+		// 1. Seed [InitialVariables]
+		seedInitialVariables({ lorebooks: allLorebooks, promptBlocks: input.preset?.promptBlocks }, variables);
+
+		const evalCtx: EjsEvalContext = {
+			variables,
+			character: input.character,
+			lorebooks: allLorebooks,
+			userName: this.options.userName,
+			messages: input.history,
+			injections,
+			timeoutMs: this.options.timeoutMs,
+			globals: {
+				userInput: input.userInput ?? "",
+			},
+		};
+
+		// 2. Run [GENERATE:BEFORE] hooks first so they can mutate variables before blocks render
+		const beforeHooks = this.collectGenerateHooksByPhase(allLorebooks, input.preset?.promptBlocks, "before");
+		const hookDynamicInjections: DynamicInjection[] = [...(input.dynamicInjections ?? [])];
+
+		for (const hook of beforeHooks) {
+			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, evalCtx);
+			if (!res.active || !res.evaluated) continue;
+			pluginWarnings.push(...res.evaluated.warnings);
+			allDirectives.push(...res.evaluated.directives);
+			if (res.evaluated.content.trim()) {
+				hookDynamicInjections.push({
+					role: hook.role,
+					content: res.evaluated.content,
+					source: `prompt-template.${hook.label}`,
+				});
+			}
+		}
+
+		// 3. Process preset prompt blocks (classify Tier 0 vs Tier 2 cleanly)
+		let processedPreset: Preset | undefined = input.preset;
+		if (input.preset) {
+			const processedBlocks: PromptBlock[] = [];
+			for (const block of input.preset.promptBlocks) {
+				if (!block.enabled) continue;
+				const special = classifySpecialEntryTitle(block.name);
+				if (special.kind !== "normal") continue;
+
+				const decorators = parseDecorators(block.content);
+				if (
+					decorators.generateBefore ||
+					decorators.generateAfter ||
+					decorators.renderBefore ||
+					decorators.renderAfter
+				) {
+					continue;
+				}
+
+				const defaultTier: PromptTier = block.tier === 2 ? 2 : 0;
+				const res = await evaluateEntryOrBlock(block.name || block.identifier, block.content, defaultTier, evalCtx);
+				if (!res.active || !res.evaluated) continue;
+
+				pluginWarnings.push(...res.evaluated.warnings);
+				allDirectives.push(...res.evaluated.directives);
+
+				if (res.evaluated.content.trim()) {
+					processedBlocks.push({
+						...block,
+						content: res.evaluated.content,
+						tier: res.evaluated.tier === 0 ? 0 : 2,
+					});
+				}
+			}
+			processedPreset = {
+				...input.preset,
+				promptBlocks: processedBlocks,
+			};
+		}
+
+		// 4. Process lorebooks (strip special entries, evaluate decorators & EJS, demote dynamic constant entries to non-constant Tier 2)
+		const processLorebook = async (book: Lorebook): Promise<Lorebook> => {
+			const processedEntries: LorebookEntry[] = [];
+			for (const entry of book.entries) {
+				const decorators = parseDecorators(entry.content);
+				const special = classifySpecialEntryTitle(entry.comment);
+				if (special.kind !== "normal") continue;
+				if (
+					decorators.generateBefore ||
+					decorators.generateAfter ||
+					decorators.renderBefore ||
+					decorators.renderAfter
+				) {
+					continue;
+				}
+				if (!entry.enabled && !decorators.alwaysEnabled && !decorators.activate) continue;
+
+				const defaultTier: PromptTier = entry.constant ? 0 : 2;
+				const res = await evaluateEntryOrBlock(entry.comment || entry.uid, entry.content, defaultTier, evalCtx);
+				if (!res.active || !res.evaluated) continue;
+
+				pluginWarnings.push(...res.evaluated.warnings);
+				allDirectives.push(...res.evaluated.directives);
+
+				// If a constant entry used dynamic EJS (and wasn't forced to Tier 0), route it to Tier 2
+				// via dynamicInjections so Tier 0 prefix hash stays 100% immutable!
+				if (res.evaluated.tier === 2 && (entry.constant || decorators.activate)) {
+					if (res.evaluated.content.trim()) {
+						hookDynamicInjections.push({
+							role: entry.role ?? "system",
+							content: res.evaluated.content,
+							source: `lorebook.dynamic-ejs.${entry.uid}`,
+						});
+					}
+					continue;
+				}
+
+				if (res.evaluated.content.trim()) {
+					processedEntries.push({
+						...entry,
+						enabled: true,
+						constant: res.evaluated.tier === 0 ? true : entry.constant,
+						content: res.evaluated.content,
+					});
+				}
+			}
+			return { ...book, entries: processedEntries };
+		};
+
+		const processedCharacter: CharacterCard = input.character.characterBook
+			? { ...input.character, characterBook: await processLorebook(input.character.characterBook) }
+			: input.character;
+
+		const processedLorebooks = input.lorebooks
+			? await Promise.all(input.lorebooks.map((book) => processLorebook(book)))
+			: undefined;
+
+		// 5. Run [GENERATE:<index>], [GENERATE:AFTER], [GENERATE:REGEX] hooks
+		const afterHooks = this.collectGenerateHooksByPhase(allLorebooks, input.preset?.promptBlocks, "after");
+		for (const hook of afterHooks) {
+			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, evalCtx);
+			if (!res.active || !res.evaluated) continue;
+			pluginWarnings.push(...res.evaluated.warnings);
+			allDirectives.push(...res.evaluated.directives);
+			if (res.evaluated.content.trim()) {
+				hookDynamicInjections.push({
+					role: hook.role,
+					content: res.evaluated.content,
+					source: `prompt-template.${hook.label}`,
+				});
+			}
+		}
+
+		// 6. Add injectPrompt() outputs (sorted by order)
+		const sortedInjections = [...injections].sort((a, b) => a.order - b.order);
+		for (const inj of sortedInjections) {
+			if (!inj.content.trim()) continue;
+			if (inj.tier === 0) {
+				pluginWarnings.push(
+					`Cache warning: injectPrompt("${inj.id}") requested tier 0; dynamic injections are kept in Tier 2 to preserve prefix cache.`,
+				);
+			}
+			hookDynamicInjections.push({
+				role: inj.role,
+				content: inj.content,
+				source: `injectPrompt.${inj.id}`,
+			});
+		}
+
+		// 7. Compile via PromptCompiler
+		const compiled = this.compiler.compile({
+			...input,
+			character: processedCharacter,
+			preset: processedPreset,
+			lorebooks: processedLorebooks,
+			variables,
+			dynamicInjections: hookDynamicInjections,
+		});
+
+		// 8. Apply @INJECT directives (post-compile)
+		if (allDirectives.length > 0) {
+			const applied = applyInjectDirectives(compiled.allMessages, allDirectives);
+			pluginWarnings.push(...applied.warnings);
+			if (applied.fallbackTier2Injections.length > 0) {
+				compiled.tier2.blocks.push(...applied.fallbackTier2Injections);
+			}
+			compiled.allMessages = [...applied.blocks, ...applied.fallbackTier2Injections];
+		}
+
+		compiled.warnings.push(...pluginWarnings);
+		return compiled;
+	}
+
+	/**
+	 * Runs `[RENDER:BEFORE]` and `[RENDER:AFTER]` hooks (and `@@iframe` / EJS in message display)
+	 * when rendering a message for UI display.
+	 */
+	async renderMessage(
+		content: string,
+		context: {
+			variables?: ScopedVariables;
+			character?: CharacterCard;
+			lorebooks?: Lorebook[];
+			preset?: Preset;
+		} = {},
+	): Promise<RenderMessageResult> {
+		const variables = context.variables ?? createScopedVariables();
+		const allLorebooks = this.collectAllLorebooks(context.character, context.lorebooks);
+		const warnings: string[] = [];
+
+		let current = content;
+		let isIframe = false;
+		let iframeOptions: string | undefined;
+
+		const messageDecorators = parseDecorators(current);
+		if (messageDecorators.iframe) {
+			isIframe = true;
+			iframeOptions = messageDecorators.iframeOptions;
+			current = messageDecorators.cleanContent;
+		}
+
+		const evalCtx: EjsEvalContext = {
+			variables,
+			character: context.character,
+			lorebooks: allLorebooks,
+			userName: this.options.userName,
+			timeoutMs: this.options.timeoutMs,
+			globals: {
+				message: current,
+			},
+		};
+
+		const renderBeforeHooks = this.collectRenderHooks(allLorebooks, context.preset?.promptBlocks, "before");
+		for (const hook of renderBeforeHooks) {
+			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, {
+				...evalCtx,
+				globals: { message: current },
+			});
+			if (!res.active || !res.evaluated) continue;
+			if (res.evaluated.decorators.iframe) {
+				isIframe = true;
+				iframeOptions = res.evaluated.decorators.iframeOptions ?? iframeOptions;
+			}
+			if (res.evaluated.content.trim()) {
+				current = `${res.evaluated.content}\n${current}`;
+			}
+		}
+
+		// Evaluate EJS and MVU variable macros inside the message itself if present
+		if (containsEjsTags(current)) {
+			const res = await evaluateEjs(current, { ...evalCtx, globals: { message: current } });
+			current = res.output;
+		}
+		current = expandVariableMacros(current, variables).text;
+
+		const renderAfterHooks = this.collectRenderHooks(allLorebooks, context.preset?.promptBlocks, "after");
+		for (const hook of renderAfterHooks) {
+			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, {
+				...evalCtx,
+				globals: { message: current },
+			});
+			if (!res.active || !res.evaluated) continue;
+			if (res.evaluated.decorators.iframe) {
+				isIframe = true;
+				iframeOptions = res.evaluated.decorators.iframeOptions ?? iframeOptions;
+			}
+			if (res.evaluated.content.trim()) {
+				current = `${current}\n${res.evaluated.content}`;
+			}
+		}
+
+		return {
+			content: current,
+			isIframe,
+			...(iframeOptions ? { iframeOptions } : {}),
+			warnings,
+		};
+	}
+
+	private collectAllLorebooks(character?: CharacterCard, external?: Lorebook[]): Lorebook[] {
+		const list: Lorebook[] = [];
+		const seenRefs = new Set<Lorebook>();
+		const seenIds = new Set<string>();
+		const add = (book: Lorebook) => {
+			if (seenRefs.has(book)) return;
+			if (book.id && seenIds.has(book.id)) return;
+			seenRefs.add(book);
+			if (book.id) seenIds.add(book.id);
+			list.push(book);
+		};
+		if (character?.characterBook) {
+			add(character.characterBook);
+		}
+		if (external) {
+			for (const book of external) {
+				add(book);
+			}
+		}
+		return list;
+	}
+
+	private collectGenerateHooks(
+		lorebooks: Lorebook[],
+		promptBlocks?: PromptBlock[],
+	): Array<{ label: string; content: string; role: "system" | "user" | "assistant"; order: number }> {
+		return [
+			...this.collectGenerateHooksByPhase(lorebooks, promptBlocks, "before"),
+			...this.collectGenerateHooksByPhase(lorebooks, promptBlocks, "after"),
+		];
+	}
+
+	private collectGenerateHooksByPhase(
+		lorebooks: Lorebook[],
+		promptBlocks: PromptBlock[] | undefined,
+		phase: "before" | "after",
+	): Array<{ label: string; content: string; role: "system" | "user" | "assistant"; order: number }> {
+		const hooks: Array<{ label: string; content: string; role: "system" | "user" | "assistant"; order: number }> = [];
+
+		const consider = (label: string, content: string, role: "system" | "user" | "assistant", enabled: boolean) => {
+			const dec = parseDecorators(content);
+			if (!enabled && !dec.alwaysEnabled && !dec.activate) return;
+			const special = classifySpecialEntryTitle(label);
+
+			if (phase === "before") {
+				if (special.kind === "generate_before" || dec.generateBefore) {
+					hooks.push({ label, content, role, order: -1000 });
+				}
+			} else {
+				if (special.kind === "generate_index") {
+					hooks.push({ label, content, role, order: special.index });
+				} else if (special.kind === "generate_after" || dec.generateAfter) {
+					hooks.push({ label, content, role, order: 1000 });
+				} else if (special.kind === "generate_regex") {
+					hooks.push({ label, content, role, order: 2000 });
+				}
+			}
+		};
+
+		for (const book of lorebooks) {
+			for (const entry of book.entries) {
+				consider(entry.comment || entry.uid, entry.content, entry.role ?? "system", entry.enabled);
+			}
+		}
+		if (promptBlocks) {
+			for (const block of promptBlocks) {
+				consider(block.name || block.identifier, block.content, block.role, block.enabled);
+			}
+		}
+
+		hooks.sort((a, b) => a.order - b.order);
+		return hooks;
+	}
+
+	private collectRenderHooks(
+		lorebooks: Lorebook[],
+		promptBlocks: PromptBlock[] | undefined,
+		phase: "before" | "after",
+	): Array<{ label: string; content: string }> {
+		const hooks: Array<{ label: string; content: string }> = [];
+
+		const consider = (label: string, content: string, enabled: boolean) => {
+			const dec = parseDecorators(content);
+			if (!enabled && !dec.alwaysEnabled && !dec.activate) return;
+			const special = classifySpecialEntryTitle(label);
+			if (phase === "before" && (special.kind === "render_before" || dec.renderBefore)) {
+				hooks.push({ label, content });
+			} else if (phase === "after" && (special.kind === "render_after" || dec.renderAfter)) {
+				hooks.push({ label, content });
+			}
+		};
+
+		for (const book of lorebooks) {
+			for (const entry of book.entries) {
+				consider(entry.comment || entry.uid, entry.content, entry.enabled);
+			}
+		}
+		if (promptBlocks) {
+			for (const block of promptBlocks) {
+				consider(block.name || block.identifier, block.content, block.enabled);
+			}
+		}
+		return hooks;
+	}
+}

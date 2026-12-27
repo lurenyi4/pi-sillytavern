@@ -1,0 +1,28 @@
+{
+	"name": "@pi-sillytavern/core",
+	"version": "0.1.0",
+	"description": "Minimalist domain models, durable JSONL storage, and typed EventBus for pi-sillytavern",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
+		}
+	},
+	"sideEffects": false,
+	"files": ["dist"],
+	"scripts": {
+		"clean": "rm -rf dist",
+		"build": "tsc -p tsconfig.build.json"
+	},
+	"dependencies": {
+		"yaml": "^2.7.0"
+	},
+	"engines": {
+		"node": ">=22.0.0"
+	}
+}

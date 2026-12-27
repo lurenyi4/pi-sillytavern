@@ -1,0 +1,142 @@
+#!/usr/bin/env node
+import { createServer } from "@pi-sillytavern/server";
+import { runBenchCache } from "./bench-cache.ts";
+import { runReplChat } from "./chat.ts";
+import { inspectFile } from "./inspect.ts";
+
+const HELP_TEXT = `pi-st — pi-sillytavern CLI
+
+Usage:
+  pi-st serve [--port 8080] [--host 127.0.0.1] [--data ./data]
+  pi-st inspect <file>
+  pi-st bench-cache --card <file> [--preset <file>] [--turns 5] [--provider faux|gemini|deepseek]
+  pi-st chat [--card <file>] [--provider faux|gemini|deepseek] [--model <name>]
+  pi-st --help
+`;
+
+function parseFlags(args: string[]): { positional: string[]; flags: Record<string, string> } {
+	const positional: string[] = [];
+	const flags: Record<string, string> = {};
+
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i];
+		if (arg.startsWith("--")) {
+			const eq = arg.indexOf("=");
+			if (eq !== -1) {
+				flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+			} else {
+				const key = arg.slice(2);
+				const next = args[i + 1];
+				if (next !== undefined && !next.startsWith("--")) {
+					flags[key] = next;
+					i++;
+				} else {
+					flags[key] = "true";
+				}
+			}
+		} else {
+			positional.push(arg);
+		}
+	}
+
+	return { positional, flags };
+}
+
+export async function runCli(
+	argv: string[],
+	io: { write: (text: string) => void; error: (text: string) => void } = {
+		write: (t) => process.stdout.write(`${t}\n`),
+		error: (t) => process.stderr.write(`${t}\n`),
+	},
+): Promise<number> {
+	const [command, ...rest] = argv;
+
+	if (!command || command === "--help" || command === "-h" || command === "help") {
+		io.write(HELP_TEXT);
+		return 0;
+	}
+
+	const { positional, flags } = parseFlags(rest);
+
+	if (command === "serve") {
+		const port = flags.port ? Number(flags.port) : 8080;
+		const host = flags.host ?? "127.0.0.1";
+		const dataDir = flags.data ?? "./data";
+		const server = createServer({ port, host, dataDir });
+		const info = await server.start();
+		io.write(`pi-sillytavern running at ${info.url} (data: ${server.store.dataDir})`);
+
+		await new Promise<void>((resolve) => {
+			const shutdown = async () => {
+				await server.stop();
+				resolve();
+			};
+			process.once("SIGINT", () => void shutdown());
+			process.once("SIGTERM", () => void shutdown());
+		});
+		return 0;
+	}
+
+	if (command === "inspect") {
+		const targetFile = positional[0] ?? flags.file;
+		if (!targetFile) {
+			io.error("Usage: pi-st inspect <file>");
+			return 1;
+		}
+		const summary = await inspectFile(targetFile);
+		io.write(summary.report);
+		return 0;
+	}
+
+	if (command === "bench-cache") {
+		const cardPath = flags.card ?? positional[0];
+		if (!cardPath) {
+			io.error(
+				"Usage: pi-st bench-cache --card <file> [--preset <file>] [--turns 5] [--provider faux|gemini|deepseek]",
+			);
+			return 1;
+		}
+		const provider = (flags.provider as "faux" | "gemini" | "deepseek" | undefined) ?? "faux";
+		const turns = flags.turns ? Number.parseInt(flags.turns, 10) : 5;
+		const result = await runBenchCache({
+			cardPath,
+			presetPath: flags.preset,
+			turns,
+			provider,
+			model: flags.model,
+		});
+		io.write(result.report);
+		return 0;
+	}
+
+	if (command === "chat") {
+		const provider = (flags.provider as "faux" | "gemini" | "deepseek" | undefined) ?? "faux";
+		await runReplChat({
+			cardPath: flags.card ?? positional[0],
+			provider,
+			model: flags.model,
+		});
+		return 0;
+	}
+
+	io.error(`Unknown command: "${command}"\n\n${HELP_TEXT}`);
+	return 1;
+}
+
+const isMain =
+	process.argv[1] &&
+	(process.argv[1].endsWith("/cli.js") ||
+		process.argv[1].endsWith("/cli.ts") ||
+		process.argv[1].endsWith("\\cli.js") ||
+		process.argv[1].endsWith("\\cli.ts"));
+
+if (isMain) {
+	runCli(process.argv.slice(2))
+		.then((code) => {
+			if (code !== 0) process.exit(code);
+		})
+		.catch((err) => {
+			process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+			process.exit(1);
+		});
+}

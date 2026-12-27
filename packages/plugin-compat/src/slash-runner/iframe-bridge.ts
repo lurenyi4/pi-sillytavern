@@ -1,0 +1,845 @@
+import { parseDecorators } from "../prompt-template/decorators.ts";
+import type { TavernHelper } from "./tavern-helper.ts";
+
+export interface IframeRpcRequest {
+	__piStRpc: true;
+	kind?: "request";
+	id: string;
+	method: string;
+	args?: unknown[];
+}
+
+export interface IframeRpcResponse {
+	__piStRpc: true;
+	kind: "response";
+	id: string;
+	result?: unknown;
+	error?: { message: string; code?: string };
+}
+
+export interface IframeRpcEventPush {
+	__piStRpc: true;
+	kind: "event";
+	event: string;
+	args: unknown[];
+}
+
+export type IframeRpcMessage = IframeRpcRequest | IframeRpcResponse | IframeRpcEventPush;
+
+export interface PostMessageTarget {
+	postMessage(message: unknown, targetOrigin?: string): void;
+}
+
+/**
+ * Explicit default allowlist of `TavernHelper` methods callable from sandboxed iframes.
+ * Any method not present in this set is rejected by `IframeRpcHost`.
+ */
+export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
+	// Chat messages
+	"getChatMessages",
+	"setChatMessages",
+	"createChatMessages",
+	"deleteChatMessages",
+	"rotateChatMessages",
+	"getLastMessageId",
+	"getCurrentMessageId",
+	"formatAsTavernRegexedString",
+	// Regexes & Script buttons
+	"getTavernRegexes",
+	"replaceTavernRegexes",
+	"isCharacterTavernRegexesEnabled",
+	"getScriptButtons",
+	"replaceScriptButtons",
+	// Variables
+	"getVariables",
+	"getAllVariables",
+	"replaceVariables",
+	"insertOrAssignVariables",
+	"insertVariables",
+	"deleteVariable",
+	// Worldbook / Lorebook
+	"getWorldbookNames",
+	"getWorldbook",
+	"createWorldbook",
+	"deleteWorldbook",
+	"replaceWorldbook",
+	"createOrReplaceWorldbook",
+	"createWorldbookEntries",
+	"deleteWorldbookEntries",
+	"getLorebookEntries",
+	"setLorebookEntries",
+	"createLorebookEntries",
+	"deleteLorebookEntries",
+	"getCharWorldbookNames",
+	// Character & Preset
+	"getCharacter",
+	"getPreset",
+	"getPresetNames",
+	// Prompt injection
+	"injectPrompts",
+	"uninjectPrompts",
+	"getInjectedPrompts",
+	// Events
+	"eventEmit",
+	"__subscribeEvent",
+	"__unsubscribeEvent",
+	// Macros, EJS & Slash commands
+	"substitudeMacros",
+	"substituteMacros",
+	"triggerSlash",
+	"triggerSlashWithResult",
+	"__evalEjsTemplate",
+	// Generation
+	"generate",
+	"generateRaw",
+]);
+
+/** Backwards-compatible alias for `IFRAME_RPC_ALLOWED_METHODS`. */
+export const DEFAULT_ALLOWED_RPC_METHODS: readonly string[] = IFRAME_RPC_ALLOWED_METHODS;
+
+export interface IframeRpcHostOptions {
+	/** Custom allowlist of callable methods. Defaults to `DEFAULT_ALLOWED_RPC_METHODS`. */
+	allowedMethods?: Iterable<string>;
+	/** Optional list of allowed `postMessage` origins (e.g. `["null"]` for sandboxed iframes). */
+	allowedOrigins?: string[];
+	/** Target origin passed to `target.postMessage(msg, targetOrigin)`. Default: `"*"`. */
+	postMessageTargetOrigin?: string;
+}
+
+function isRpcRequest(data: unknown): data is IframeRpcRequest {
+	if (typeof data !== "object" || data === null) return false;
+	const obj = data as Record<string, unknown>;
+	return (
+		obj.__piStRpc === true &&
+		typeof obj.id === "string" &&
+		typeof obj.method === "string" &&
+		(obj.kind === undefined || obj.kind === "request")
+	);
+}
+
+/**
+ * Host-side JSON-RPC router for sandboxed `<iframe sandbox="allow-scripts">` widgets.
+ * Enforces an explicit method allowlist and bridges `TavernHelper` events to connected iframes.
+ */
+export class IframeRpcHost {
+	private readonly helper: TavernHelper;
+	private readonly allowedMethods: Set<string>;
+	private readonly allowedOrigins?: Set<string>;
+	private readonly targetOrigin: string;
+	private readonly targets = new Map<string, PostMessageTarget>();
+	private readonly targetSubscriptions = new Map<string, Map<string, () => void>>();
+
+	constructor(helper: TavernHelper, options: IframeRpcHostOptions = {}) {
+		this.helper = helper;
+		this.allowedMethods = new Set(options.allowedMethods ?? DEFAULT_ALLOWED_RPC_METHODS);
+		this.allowedOrigins = options.allowedOrigins ? new Set(options.allowedOrigins) : undefined;
+		this.targetOrigin = options.postMessageTargetOrigin ?? "*";
+	}
+
+	registerTarget(targetId: string, target: PostMessageTarget): () => void {
+		this.targets.set(targetId, target);
+		return () => this.unregisterTarget(targetId);
+	}
+
+	unregisterTarget(targetId: string): void {
+		this.targets.delete(targetId);
+		const subs = this.targetSubscriptions.get(targetId);
+		if (subs) {
+			for (const unsub of subs.values()) {
+				unsub();
+			}
+			this.targetSubscriptions.delete(targetId);
+		}
+	}
+
+	dispose(): void {
+		for (const targetId of Array.from(this.targets.keys())) {
+			this.unregisterTarget(targetId);
+		}
+	}
+
+	/**
+	 * Handles a single incoming `postMessage` payload from an iframe target.
+	 * Returns the response object (in addition to posting it back to `sourceTarget`).
+	 */
+	async handleMessage(
+		data: unknown,
+		sourceTarget: PostMessageTarget,
+		options?: { targetId?: string; origin?: string },
+	): Promise<IframeRpcResponse | null> {
+		if (!isRpcRequest(data)) {
+			return null;
+		}
+
+		const sendResponse = (response: IframeRpcResponse): IframeRpcResponse => {
+			sourceTarget.postMessage(response, this.targetOrigin);
+			return response;
+		};
+
+		if (this.allowedOrigins && options?.origin !== undefined && !this.allowedOrigins.has(options.origin)) {
+			return sendResponse({
+				__piStRpc: true,
+				kind: "response",
+				id: data.id,
+				error: { message: `Origin "${options.origin}" is not allowed`, code: "ORIGIN_DENIED" },
+			});
+		}
+
+		if (!this.allowedMethods.has(data.method)) {
+			return sendResponse({
+				__piStRpc: true,
+				kind: "response",
+				id: data.id,
+				error: { message: `RPC method "${data.method}" is not allowed`, code: "METHOD_NOT_ALLOWED" },
+			});
+		}
+
+		const args = Array.isArray(data.args) ? data.args : [];
+
+		try {
+			if (data.method === "__subscribeEvent") {
+				const eventName = String(args[0] ?? "");
+				const targetId = options?.targetId ?? this.findOrAssignTargetId(sourceTarget);
+				this.subscribeTargetToEvent(targetId, sourceTarget, eventName);
+				return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
+			}
+
+			if (data.method === "__unsubscribeEvent") {
+				const eventName = String(args[0] ?? "");
+				const targetId = options?.targetId ?? this.findOrAssignTargetId(sourceTarget);
+				this.unsubscribeTargetFromEvent(targetId, eventName);
+				return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
+			}
+
+			if (data.method === "__evalEjsTemplate") {
+				const template = String(args[0] ?? "");
+				const extraGlobals =
+					typeof args[1] === "object" && args[1] !== null && !Array.isArray(args[1])
+						? (args[1] as Record<string, unknown>)
+						: undefined;
+				const rendered = await this.helper.evalEjsTemplate(template, extraGlobals);
+				return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: rendered });
+			}
+
+			const fn = (this.helper as unknown as Record<string, unknown>)[data.method];
+			if (typeof fn !== "function") {
+				return sendResponse({
+					__piStRpc: true,
+					kind: "response",
+					id: data.id,
+					error: { message: `RPC method "${data.method}" is not implemented`, code: "METHOD_NOT_FOUND" },
+				});
+			}
+
+			const result = await (fn as (...callArgs: unknown[]) => unknown).apply(this.helper, args);
+			return sendResponse({
+				__piStRpc: true,
+				kind: "response",
+				id: data.id,
+				result,
+			});
+		} catch (err) {
+			const message = err instanceof Error ? err.message : String(err);
+			return sendResponse({
+				__piStRpc: true,
+				kind: "response",
+				id: data.id,
+				error: { message, code: "EXECUTION_ERROR" },
+			});
+		}
+	}
+
+	private findOrAssignTargetId(target: PostMessageTarget): string {
+		for (const [id, existing] of this.targets.entries()) {
+			if (existing === target) return id;
+		}
+		const generated = `iframe-${this.targets.size + 1}`;
+		this.targets.set(generated, target);
+		return generated;
+	}
+
+	private subscribeTargetToEvent(targetId: string, target: PostMessageTarget, eventName: string): void {
+		if (!eventName) return;
+		let subs = this.targetSubscriptions.get(targetId);
+		if (!subs) {
+			subs = new Map();
+			this.targetSubscriptions.set(targetId, subs);
+		}
+		if (subs.has(eventName)) return;
+
+		const unsub = this.helper.eventOn(eventName, (...eventArgs: unknown[]) => {
+			const push: IframeRpcEventPush = {
+				__piStRpc: true,
+				kind: "event",
+				event: eventName,
+				args: eventArgs,
+			};
+			target.postMessage(push, this.targetOrigin);
+		});
+		subs.set(eventName, unsub);
+	}
+
+	private unsubscribeTargetFromEvent(targetId: string, eventName: string): void {
+		const subs = this.targetSubscriptions.get(targetId);
+		if (!subs) return;
+		const unsub = subs.get(eventName);
+		if (unsub) {
+			unsub();
+			subs.delete(eventName);
+		}
+	}
+}
+
+export interface IframeClientShimOptions {
+	/** Timeout in ms for pending RPC requests inside the iframe. Default: 10000. */
+	timeoutMs?: number;
+	/** Target origin used for `window.parent.postMessage`. Default: `"*"`. */
+	targetOrigin?: string;
+}
+
+/**
+ * Generates a lightweight, zero-dependency inline JS shim to inject into sandboxed iframe HTML.
+ * Exposes `window.TavernHelper` and global JS-Slash-Runner aliases backed by `window.parent.postMessage` Promises.
+ */
+export function generateIframeClientShim(options: IframeClientShimOptions = {}): string {
+	const timeoutMs = options.timeoutMs ?? 10000;
+	const targetOrigin = JSON.stringify(options.targetOrigin ?? "*");
+	const rpcMethods = JSON.stringify(DEFAULT_ALLOWED_RPC_METHODS.filter((m) => !m.startsWith("__")));
+
+	return `(function () {
+	if (window.__piStShimInstalled) return;
+	window.__piStShimInstalled = true;
+	var pending = new Map();
+	var listeners = new Map();
+	var reqCounter = 0;
+	var TARGET_ORIGIN = ${targetOrigin};
+	var TIMEOUT_MS = ${timeoutMs};
+
+	function callRpc(method, args) {
+		return new Promise(function (resolve, reject) {
+			var id = "rpc-" + (++reqCounter) + "-" + Date.now();
+			var timer = setTimeout(function () {
+				pending.delete(id);
+				reject(new Error("TavernHelper RPC timeout for " + method));
+			}, TIMEOUT_MS);
+			pending.set(id, { resolve: resolve, reject: reject, timer: timer });
+			window.parent.postMessage({ __piStRpc: true, kind: "request", id: id, method: method, args: args || [] }, TARGET_ORIGIN);
+		});
+	}
+
+	window.addEventListener("message", function (event) {
+		var data = event && event.data;
+		if (!data || data.__piStRpc !== true) return;
+		if (data.kind === "response" && pending.has(data.id)) {
+			var entry = pending.get(data.id);
+			pending.delete(data.id);
+			clearTimeout(entry.timer);
+			if (data.error) {
+				entry.reject(new Error(data.error.message || "RPC error"));
+			} else {
+				entry.resolve(data.result);
+			}
+			return;
+		}
+		if (data.kind === "event" && listeners.has(data.event)) {
+			var list = listeners.get(data.event).slice();
+			var eventArgs = Array.isArray(data.args) ? data.args : [];
+			for (var i = 0; i < list.length; i++) {
+				var item = list[i];
+				if (item.once) {
+					removeListener(data.event, item.fn);
+				}
+				try {
+					item.fn.apply(null, eventArgs);
+				} catch (_e) {}
+			}
+		}
+	});
+
+	function addListener(event, fn, once) {
+		var list = listeners.get(event);
+		if (!list) {
+			list = [];
+			listeners.set(event, list);
+			callRpc("__subscribeEvent", [event]).catch(function () {});
+		}
+		list.push({ fn: fn, once: !!once });
+		return function () { removeListener(event, fn); };
+	}
+
+	function removeListener(event, fn) {
+		var list = listeners.get(event);
+		if (!list) return;
+		var next = list.filter(function (item) { return item.fn !== fn; });
+		if (next.length === 0) {
+			listeners.delete(event);
+			callRpc("__unsubscribeEvent", [event]).catch(function () {});
+		} else {
+			listeners.set(event, next);
+		}
+	}
+
+	var helper = {
+		eventOn: function (event, fn) { return addListener(event, fn, false); },
+		eventOnce: function (event, fn) { return addListener(event, fn, true); },
+		eventRemoveListener: function (event, fn) { removeListener(event, fn); },
+		eventClearEvent: function (event) {
+			listeners.delete(event);
+			callRpc("__unsubscribeEvent", [event]).catch(function () {});
+		},
+		eventClearAll: function () {
+			var keys = Array.from(listeners.keys());
+			listeners.clear();
+			for (var i = 0; i < keys.length; i++) {
+				callRpc("__unsubscribeEvent", [keys[i]]).catch(function () {});
+			}
+		}
+	};
+
+	var methods = ${rpcMethods};
+	for (var i = 0; i < methods.length; i++) {
+		(function (methodName) {
+			helper[methodName] = function () {
+				return callRpc(methodName, Array.prototype.slice.call(arguments));
+			};
+		})(methods[i]);
+	}
+
+	// ==================== initializeGlobal / waitGlobalInitialized ====================
+	var initializedGlobals = new Map();
+	var globalWaiters = new Map();
+
+	function initializeGlobal(name, value) {
+		var key = String(name);
+		initializedGlobals.set(key, value);
+		try { window[key] = value; } catch (_e) {}
+		var waiters = globalWaiters.get(key);
+		if (waiters) {
+			globalWaiters.delete(key);
+			for (var w = 0; w < waiters.length; w++) {
+				if (waiters[w].timer) clearTimeout(waiters[w].timer);
+				waiters[w].resolve(value);
+			}
+		}
+		return value;
+	}
+
+	function waitGlobalInitialized(name, timeoutMs) {
+		var key = String(name);
+		if (initializedGlobals.has(key)) {
+			return Promise.resolve(initializedGlobals.get(key));
+		}
+		return new Promise(function (resolve, reject) {
+			var list = globalWaiters.get(key);
+			if (!list) {
+				list = [];
+				globalWaiters.set(key, list);
+			}
+			var waiter = { resolve: resolve, reject: reject, timer: null };
+			if (typeof timeoutMs === "number" && timeoutMs > 0) {
+				waiter.timer = setTimeout(function () {
+					var cur = globalWaiters.get(key);
+					if (cur) {
+						var filtered = cur.filter(function (item) { return item !== waiter; });
+						if (filtered.length === 0) globalWaiters.delete(key);
+						else globalWaiters.set(key, filtered);
+					}
+					reject(new Error("waitGlobalInitialized timeout for " + key));
+				}, timeoutMs);
+			}
+			list.push(waiter);
+		});
+	}
+
+	helper.initializeGlobal = initializeGlobal;
+	helper.waitGlobalInitialized = waitGlobalInitialized;
+	window.initializeGlobal = initializeGlobal;
+	window.waitGlobalInitialized = waitGlobalInitialized;
+
+	// ==================== window._ (lodash-lite subset) ====================
+	if (!window._) {
+		var FORBIDDEN = { __proto__: 1, constructor: 1, prototype: 1 };
+		function splitPath(path) {
+			if (Array.isArray(path)) return path.map(String);
+			return String(path || "").replace(/\\[(\\d+|['"][^'"]+['"])\\]/g, function (_m, inner) {
+				return "." + inner.replace(/^['"]|['"]$/g, "");
+			}).split(".").filter(Boolean);
+		}
+		function isPlain(v) {
+			return v !== null && typeof v === "object" && !Array.isArray(v);
+		}
+		function cloneDeep(v) {
+			if (v === null || typeof v !== "object") return v;
+			if (Array.isArray(v)) return v.map(cloneDeep);
+			var out = {};
+			var keys = Object.keys(v);
+			for (var k = 0; k < keys.length; k++) {
+				if (FORBIDDEN[keys[k]]) continue;
+				out[keys[k]] = cloneDeep(v[keys[k]]);
+			}
+			return out;
+		}
+		function lodashGet(obj, path, def) {
+			var segs = splitPath(path);
+			var cur = obj;
+			for (var s = 0; s < segs.length; s++) {
+				if (cur == null || typeof cur !== "object" || FORBIDDEN[segs[s]] || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return def;
+				cur = cur[segs[s]];
+			}
+			return cur === undefined ? def : cur;
+		}
+		function lodashHas(obj, path) {
+			var segs = splitPath(path);
+			if (segs.length === 0) return false;
+			var cur = obj;
+			for (var s = 0; s < segs.length; s++) {
+				if (cur == null || typeof cur !== "object" || FORBIDDEN[segs[s]] || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return false;
+				cur = cur[segs[s]];
+			}
+			return true;
+		}
+		function lodashSet(obj, path, val) {
+			if (obj == null || typeof obj !== "object") return obj;
+			var segs = splitPath(path);
+			var cur = obj;
+			for (var s = 0; s < segs.length - 1; s++) {
+				var seg = segs[s];
+				if (FORBIDDEN[seg]) return obj;
+				if (cur[seg] == null || typeof cur[seg] !== "object") {
+					cur[seg] = /^\\d+$/.test(segs[s + 1]) ? [] : {};
+				}
+				cur = cur[seg];
+			}
+			var last = segs[segs.length - 1];
+			if (last && !FORBIDDEN[last]) cur[last] = val;
+			return obj;
+		}
+		function lodashMerge(target) {
+			for (var a = 1; a < arguments.length; a++) {
+				var src = arguments[a];
+				if (!isPlain(src)) continue;
+				var keys = Object.keys(src);
+				for (var k = 0; k < keys.length; k++) {
+					var key = keys[k];
+					if (FORBIDDEN[key] || src[key] === undefined) continue;
+					if (isPlain(src[key]) && isPlain(target[key])) {
+						lodashMerge(target[key], src[key]);
+					} else {
+						target[key] = cloneDeep(src[key]);
+					}
+				}
+			}
+			return target;
+		}
+		function lodashIsEmpty(v) {
+			if (v == null) return true;
+			if (typeof v === "string" || Array.isArray(v)) return v.length === 0;
+			if (typeof v === "object") return Object.keys(v).length === 0;
+			return true;
+		}
+		function lodashClamp(n, lo, hi) {
+			var num = Number(n);
+			if (hi === undefined) return Math.min(num, Number(lo));
+			return Math.min(Math.max(num, Number(lo)), Number(hi));
+		}
+		function lodashUniq(arr) {
+			return Array.isArray(arr) ? Array.from(new Set(arr)) : [];
+		}
+		function lodashIsEqual(a, b) {
+			if (a === b) return true;
+			if (a !== a && b !== b) return true;
+			if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+			if (Array.isArray(a) !== Array.isArray(b)) return false;
+			if (Array.isArray(a)) {
+				if (a.length !== b.length) return false;
+				for (var idx = 0; idx < a.length; idx++) if (!lodashIsEqual(a[idx], b[idx])) return false;
+				return true;
+			}
+			var ka = Object.keys(a), kb = Object.keys(b);
+			if (ka.length !== kb.length) return false;
+			for (var idx2 = 0; idx2 < ka.length; idx2++) {
+				var kk = ka[idx2];
+				if (!Object.prototype.hasOwnProperty.call(b, kk) || !lodashIsEqual(a[kk], b[kk])) return false;
+			}
+			return true;
+		}
+		window._ = {
+			get: lodashGet, set: lodashSet, has: lodashHas, merge: lodashMerge,
+			cloneDeep: cloneDeep, isEmpty: lodashIsEmpty, clamp: lodashClamp, uniq: lodashUniq, isEqual: lodashIsEqual
+		};
+	}
+
+	// ==================== window.YAML (lightweight parse/stringify) ====================
+	if (!window.YAML) {
+		function yamlStringify(val, indent) {
+			var pad = "";
+			for (var p = 0; p < (indent || 0); p++) pad += "  ";
+			if (val === null || val === undefined) return "null";
+			if (typeof val === "boolean" || typeof val === "number") return String(val);
+			if (typeof val === "string") {
+				return /[\\n:#{}\\[\\],&*!|>'"%@\`]/.test(val) || val === "" ? JSON.stringify(val) : val;
+			}
+			if (Array.isArray(val)) {
+				if (val.length === 0) return "[]";
+				return val.map(function (item) {
+					if (item !== null && typeof item === "object") {
+						return pad + "-\\n" + yamlStringify(item, (indent || 0) + 1);
+					}
+					return pad + "- " + yamlStringify(item, (indent || 0) + 1);
+				}).join("\\n");
+			}
+			var keys = Object.keys(val);
+			if (keys.length === 0) return "{}";
+			return keys.map(function (k) {
+				var v = val[k];
+				if (v !== null && typeof v === "object") {
+					return pad + k + ":\\n" + yamlStringify(v, (indent || 0) + 1);
+				}
+				return pad + k + ": " + yamlStringify(v, (indent || 0) + 1);
+			}).join("\\n");
+		}
+		function parseYamlScalar(raw) {
+			var s = raw.trim();
+			if (s === "null" || s === "~" || s === "") return null;
+			if (s === "true") return true;
+			if (s === "false") return false;
+			if (/^-?\\d+(?:\\.\\d+)?$/.test(s)) return Number(s);
+			if ((s[0] === '"' && s[s.length - 1] === '"') || (s[0] === "'" && s[s.length - 1] === "'")) {
+				return s.slice(1, -1);
+			}
+			return s;
+		}
+		function yamlParse(text) {
+			var trimmed = String(text || "").trim();
+			if (!trimmed) return null;
+			if (trimmed[0] === "{" || trimmed[0] === "[") {
+				try { return JSON.parse(trimmed); } catch (_e) {}
+			}
+			var lines = trimmed.split(/\\r?\\n/);
+			var root = {};
+			var stack = [{ indent: -1, container: root }];
+			for (var li = 0; li < lines.length; li++) {
+				var line = lines[li];
+				if (!line.trim() || line.trim()[0] === "#") continue;
+				var ind = line.search(/\\S/);
+				var content = line.trim();
+				while (stack.length > 1 && ind <= stack[stack.length - 1].indent) stack.pop();
+				var parent = stack[stack.length - 1].container;
+				if (content.indexOf("- ") === 0) {
+					if (Array.isArray(parent)) parent.push(parseYamlScalar(content.slice(2)));
+					continue;
+				}
+				var colon = content.indexOf(":");
+				if (colon > 0) {
+					var key = content.slice(0, colon).trim();
+					var rest = content.slice(colon + 1).trim();
+					if (rest === "") {
+						var nextLine = lines[li + 1] || "";
+						var nextContainer = nextLine.trim().indexOf("- ") === 0 ? [] : {};
+						parent[key] = nextContainer;
+						stack.push({ indent: ind, container: nextContainer });
+					} else {
+						parent[key] = parseYamlScalar(rest);
+					}
+				}
+			}
+			return root;
+		}
+		window.YAML = { parse: yamlParse, stringify: function (v) { return yamlStringify(v, 0); } };
+	}
+
+	// ==================== window.toastr ====================
+	if (!window.toastr) {
+		window.toastr = {
+			info: function (msg) { if (typeof console !== "undefined" && console.info) console.info("[toastr:info]", msg); },
+			success: function (msg) { if (typeof console !== "undefined" && console.log) console.log("[toastr:success]", msg); },
+			warning: function (msg) { if (typeof console !== "undefined" && console.warn) console.warn("[toastr:warning]", msg); },
+			error: function (msg) { if (typeof console !== "undefined" && console.error) console.error("[toastr:error]", msg); }
+		};
+	}
+
+	// ==================== window.EjsTemplate (RPC-backed) ====================
+	if (!window.EjsTemplate) {
+		function parseJsonSafe(str, fallback) {
+			if (typeof str !== "string") return str === undefined ? fallback : str;
+			try { return JSON.parse(str.trim()); } catch (_e) { return fallback; }
+		}
+		function applyJsonPatchLocal(target, ops) {
+			var doc = window._.cloneDeep(target);
+			if (!Array.isArray(ops)) return doc;
+			for (var o = 0; o < ops.length; o++) {
+				var op = ops[o];
+				var segs = String(op.path || "").replace(/^\\//, "").split("/").filter(Boolean).map(function (p) { return p.replace(/~1/g, "/").replace(/~0/g, "~"); });
+				if (op.op === "add" || op.op === "replace") {
+					if (segs.length === 0) doc = window._.cloneDeep(op.value);
+					else window._.set(doc, segs, window._.cloneDeep(op.value));
+				} else if (op.op === "remove" && segs.length > 0) {
+					var parent = segs.length === 1 ? doc : window._.get(doc, segs.slice(0, -1));
+					var last = segs[segs.length - 1];
+					if (Array.isArray(parent)) parent.splice(Number(last), 1);
+					else if (parent && typeof parent === "object") delete parent[last];
+				} else if (op.op === "copy" && typeof op.from === "string") {
+					var fromSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean);
+					window._.set(doc, segs, window._.cloneDeep(window._.get(doc, fromSegs)));
+				} else if (op.op === "move" && typeof op.from === "string") {
+					var fSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean);
+					var val = window._.get(doc, fSegs);
+					var fParent = fSegs.length === 1 ? doc : window._.get(doc, fSegs.slice(0, -1));
+					if (fParent && typeof fParent === "object") delete fParent[fSegs[fSegs.length - 1]];
+					window._.set(doc, segs, val);
+				} else if (op.op === "test") {
+					var actual = segs.length === 0 ? doc : window._.get(doc, segs);
+					if (!window._.isEqual(actual, op.value)) throw new Error("JSON Patch test failed at " + op.path);
+				}
+			}
+			return doc;
+		}
+		window.EjsTemplate = {
+			evalTemplate: function (template, extraGlobals) {
+				return callRpc("__evalEjsTemplate", [template, extraGlobals]);
+			},
+			allVariables: function (option) {
+				return callRpc("getAllVariables", option ? [option] : []);
+			},
+			parseJSON: parseJsonSafe,
+			jsonPatch: applyJsonPatchLocal
+		};
+	}
+
+	// ==================== window.Mvu (minimal MVU shim) ====================
+	if (!window.Mvu) {
+		var mvuShim = {
+			events: {
+				VARIABLE_INITIALIZED: "mag_variable_initialized",
+				VARIABLE_UPDATE_STARTED: "mag_variable_update_started",
+				VARIABLE_UPDATE_ENDED: "mag_variable_update_ended",
+				SINGLE_VARIABLE_UPDATED: "mag_single_variable_updated"
+			},
+			getMvuData: function (option) {
+				return callRpc("getAllVariables", option ? [option] : []);
+			},
+			replaceMvuData: function (data, option) {
+				return callRpc("replaceVariables", [data, option || { type: "chat" }]);
+			},
+			getMvuVariable: function (mvuData, path, defaultValue) {
+				return window._.get(mvuData, path, defaultValue);
+			},
+			setMvuVariable: function (mvuData, path, value) {
+				window._.set(mvuData, path, value);
+				return callRpc("insertOrAssignVariables", [mvuData, { type: "chat" }]);
+			}
+		};
+		initializeGlobal("Mvu", mvuShim);
+	}
+
+	window.TavernHelper = helper;
+	var globalAliases = [
+		"getVariables", "getAllVariables", "replaceVariables", "insertOrAssignVariables", "insertVariables", "deleteVariable",
+		"eventOn", "eventOnce", "eventEmit", "eventRemoveListener", "eventClearEvent", "eventClearAll",
+		"triggerSlash", "triggerSlashWithResult", "substitudeMacros", "substituteMacros",
+		"getChatMessages", "setChatMessages", "createChatMessages", "deleteChatMessages", "rotateChatMessages", "getLastMessageId", "getCurrentMessageId",
+		"getTavernRegexes", "replaceTavernRegexes", "isCharacterTavernRegexesEnabled",
+		"getScriptButtons", "replaceScriptButtons",
+		"injectPrompts", "uninjectPrompts",
+		"getWorldbookNames", "getWorldbook", "createWorldbook", "deleteWorldbook", "replaceWorldbook", "createWorldbookEntries", "deleteWorldbookEntries", "getLorebookEntries",
+		"getCharacter", "getPreset",
+		"generate", "generateRaw"
+	];
+	for (var j = 0; j < globalAliases.length; j++) {
+		var alias = globalAliases[j];
+		if (typeof helper[alias] === "function") {
+			window[alias] = helper[alias];
+		}
+	}
+})();`;
+}
+
+/**
+ * Wraps an HTML document/fragment with the inline `TavernHelper` client shim `<script>`
+ * so it can be safely rendered inside `<iframe sandbox="allow-scripts" srcdoc="...">`.
+ */
+export function wrapIframeHtml(html: string, options: IframeClientShimOptions = {}): string {
+	const scriptTag = `<script>${generateIframeClientShim(options)}</script>`;
+	if (/<head[^>]*>/i.test(html)) {
+		return html.replace(/<head([^>]*)>/i, `<head$1>\n${scriptTag}`);
+	}
+	if (/<html[^>]*>/i.test(html)) {
+		return html.replace(/<html([^>]*)>/i, `<html$1><head>${scriptTag}</head>`);
+	}
+	return `<!DOCTYPE html><html><head><meta charset="utf-8">${scriptTag}</head><body>${html}</body></html>`;
+}
+
+export interface ExtractedIframeBlock {
+	id: string;
+	source: "fenced_html" | "raw_html" | "decorator_iframe";
+	html: string;
+	iframeOptions?: string;
+}
+
+export interface ExtractIframeBlocksResult {
+	blocks: ExtractedIframeBlock[];
+	textWithPlaceholders: string;
+}
+
+const FENCED_HTML_RE = /```(?:html|htm)\s*\r?\n([\s\S]*?)```/gi;
+const RAW_HTML_DOC_RE = /(?:<!DOCTYPE\s+html[^>]*>\s*)?<html\b[^>]*>[\s\S]*?<\/html>/gi;
+const INTERACTIVE_HTML_HINT_RE = /<(?:!doctype|html|head|body|script|style|canvas|svg|iframe)\b/i;
+
+/**
+ * Detects JS-Slash-Runner `<html>...</html>`, fenced `` ```html ... ``` ``, and `@@iframe`
+ * frontend blocks in assistant messages so the web UI can render them in isolated iframes.
+ */
+export function extractIframeBlocks(content: string): ExtractIframeBlocksResult {
+	const blocks: ExtractedIframeBlock[] = [];
+	let counter = 0;
+
+	// 1. Check if entire block is marked with @@iframe decorator
+	const dec = parseDecorators(content);
+	if (dec.iframe) {
+		counter++;
+		const id = `iframe-block-${counter}`;
+		blocks.push({
+			id,
+			source: "decorator_iframe",
+			html: dec.cleanContent.trim(),
+			...(dec.iframeOptions ? { iframeOptions: dec.iframeOptions } : {}),
+		});
+		return {
+			blocks,
+			textWithPlaceholders: `<!--PI_ST_IFRAME:${id}-->`,
+		};
+	}
+
+	// 2. Extract fenced ```html ... ``` blocks containing interactive/document HTML
+	let working = content.replace(FENCED_HTML_RE, (fullMatch, inner: string) => {
+		const trimmed = inner.trim();
+		if (!INTERACTIVE_HTML_HINT_RE.test(trimmed)) {
+			return fullMatch;
+		}
+		counter++;
+		const id = `iframe-block-${counter}`;
+		blocks.push({
+			id,
+			source: "fenced_html",
+			html: trimmed,
+		});
+		return `<!--PI_ST_IFRAME:${id}-->`;
+	});
+
+	// 3. Extract raw <!DOCTYPE html>...</html> or <html>...</html> blocks
+	working = working.replace(RAW_HTML_DOC_RE, (fullMatch) => {
+		counter++;
+		const id = `iframe-block-${counter}`;
+		blocks.push({
+			id,
+			source: "raw_html",
+			html: fullMatch.trim(),
+		});
+		return `<!--PI_ST_IFRAME:${id}-->`;
+	});
+
+	return {
+		blocks,
+		textWithPlaceholders: working,
+	};
+}

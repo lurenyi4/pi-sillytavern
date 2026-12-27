@@ -1,0 +1,145 @@
+import { evaluateCbs } from "@pi-sillytavern/risu-compat";
+import { describe, expect, it } from "vitest";
+
+describe("CBS (Curly Braced Syntax) Macro Engine", () => {
+	it("evaluates identity, card macros, comments, and formatting utilities", () => {
+		const res = evaluateCbs(
+			"{{// hidden comment}}Hello {{user}}, I am {{char}} ({{persona}}).{{br}}Scenario: {{scenario}}   {{trim}}   !",
+			{
+				char: "Lyra",
+				user: "Traveler",
+				persona: "Bard",
+				scenario: "Starlit Inn",
+			},
+		);
+
+		expect(res.text).toBe("Hello Traveler, I am Lyra (Bard).\nScenario: Starlit Inn!");
+		expect(res.isCacheSafe).toBe(true);
+		expect(res.usedVolatileMacros).toEqual([]);
+	});
+
+	it("evaluates nested conditionals (#if, #if_pure, else) and logic operators with short-circuiting", () => {
+		const template = [
+			"{{setvar::hp::15}}",
+			"{{setvar::state::alive}}",
+			"{{#if {{and::{{greater::{{getvar::hp}}::10}}::{{not_equal::{{getvar::state}}::dead}}}}}}",
+			"  Healthy {{char}}!",
+			"{{:else}}",
+			"  {{setvar::hp::0}}Fallen",
+			"{{/if}}",
+			"|{{#if_pure {{equal::1::1}}}}  spaced  {{/if}}",
+		].join("");
+
+		const res = evaluateCbs(template, { char: "Aria" });
+		expect(res.text).toBe("Healthy Aria!|  spaced  ");
+		// False branch's {{setvar::hp::0}} must NOT have executed
+		expect(res.variables.hp).toBe("15");
+		expect(res.usedVolatileMacros).toContain("setvar");
+		expect(res.usedVolatileMacros).toContain("getvar");
+	});
+
+	it("handles variables (setvar, getvar, addvar, getglobalvar, settempvar, tempvar)", () => {
+		const res = evaluateCbs(
+			"{{setvar::gold::100}}{{addvar::gold::25}}{{settempvar::tmp::ok}}Gold={{getvar::gold}}, Global={{getglobalvar::world}}, Temp={{tempvar::tmp}}",
+			{
+				globalVariables: { world: "Aethel" },
+			},
+		);
+		expect(res.text).toBe("Gold=125, Global=Aethel, Temp=ok");
+		expect(res.variables.gold).toBe("125");
+		expect(res.tempVariables.tmp).toBe("ok");
+	});
+
+	it("evaluates deterministic {{pick}} stably without marking volatile", () => {
+		const a = evaluateCbs("{{pick::red::green::blue}}", { seed: "session-42" });
+		const b = evaluateCbs("{{pick::red::green::blue}}", { seed: "session-42" });
+		expect(a.text).toBe(b.text);
+		expect(["red", "green", "blue"]).toContain(a.text);
+		expect(a.isCacheSafe).toBe(true);
+		expect(a.usedVolatileMacros).toEqual([]);
+	});
+
+	it("flags volatile macros and stabilizes output in deterministicMode", () => {
+		const template = "Date={{isodate}} Time={{time}} Rand={{random::a::b::c}} Roll={{roll::2d6+1}}";
+		const run1 = evaluateCbs(template, {
+			deterministicMode: true,
+			seed: "cache-tier-0",
+		});
+		const run2 = evaluateCbs(template, {
+			deterministicMode: true,
+			seed: "cache-tier-0",
+		});
+
+		expect(run1.text).toBe(run2.text);
+		expect(run1.isCacheSafe).toBe(false);
+		expect(run1.usedVolatileMacros).toEqual(["isodate", "time", "random", "roll"]);
+		expect(run1.text).toContain("Date=1970-01-01 Time=00:00:00");
+	});
+
+	it("evaluates #each loops with {{slot}} and itemVar, plus #when conditionals", () => {
+		const tpl = [
+			"{{#each {{array::apple::banana::cherry}} fruit}}[{{slot}}/{{tempvar::fruit}}]{{/each}}",
+			"|",
+			"{{#when::{{getvar::mood}}::is::happy}}Smiling{{:else}}Stoic{{/when}}",
+			"|",
+			"{{#when::5::>::3}}FiveGtThree{{/when}}",
+		].join("");
+		const res = evaluateCbs(tpl, { variables: { mood: "happy" } });
+		expect(res.text).toBe("[apple/apple][banana/banana][cherry/cherry]|Smiling|FiveGtThree");
+	});
+
+	it("evaluates safe math expressions via {{calc::...}} and {{? ...}} without eval()", () => {
+		const res = evaluateCbs(
+			"A={{calc::2 + 3 * 4}}, B={{? (10 - 4) ^ 2 / 4}}, C={{? hp + bonus * 2}}, D={{calc::10 % 3}}, E={{? 5 > 3 && 2 <= 2}}",
+			{ variables: { hp: 20, bonus: 5 } },
+		);
+		expect(res.text).toBe("A=14, B=9, C=30, D=1, E=1");
+		expect(res.usedVolatileMacros).toContain("getvar");
+	});
+
+	it("evaluates array, dict, and string macros", () => {
+		const res = evaluateCbs(
+			[
+				"arr={{array_element::{{array_push::{{makearray::a::b}}::c}}::2}}",
+				"len={{array_length::{{array::x::y::z}}}}",
+				"dict={{dict_element::{{makedict::hp=100::mp=50}}::mp}}",
+				"sw={{startswith::hello world::hello}}",
+				"ew={{endswith::hello world::world}}",
+				"ct={{contains::hello world::lo wo}}",
+				"rp={{replace::foo-bar-foo::foo::baz}}",
+				"sj={{join::{{split::a,b,c::,}}::|}}",
+				"lu={{lower::AbC}}/{{upper::aBc}}/{{length::hello}}",
+			].join("; "),
+		);
+		expect(res.text).toBe("arr=c; len=3; dict=50; sw=1; ew=1; ct=1; rp=baz-bar-baz; sj=a|b|c; lu=abc/ABC/5");
+		expect(res.isCacheSafe).toBe(true);
+	});
+
+	it("evaluates context/index macros, media macros, and deterministic interactive button macros", () => {
+		const res = evaluateCbs(
+			'idx={{chat_index}}/{{first_msg_index}} pos={{position::hud}} raw={{raw::hero}} asset={{asset::missing}} img={{img::hero}} btn={{button::Attack "Now"::atk_1}}',
+			{
+				chatIndex: 7,
+				firstMsgIndex: 1,
+				positions: { hud: "TOP" },
+				resolveAsset: (name) => (name === "hero" ? "/assets/hero.png" : undefined),
+			},
+		);
+		expect(res.text).toContain("idx=7/1 pos=TOP");
+		expect(res.text).toContain("raw=/assets/hero.png");
+		expect(res.text).toContain("asset=[asset:missing]");
+		expect(res.text).toContain('<img src="/assets/hero.png" alt="hero" class="risu-asset-img" />');
+		expect(res.text).toContain(
+			'<button type="button" class="risu-trigger-btn" data-risu-trigger="atk_1">Attack &quot;Now&quot;</button>',
+		);
+		expect(res.usedVolatileMacros).toEqual(["chat_index", "first_msg_index"]);
+
+		// Media & button macros alone must remain Tier 0 cache-safe
+		const staticMedia = evaluateCbs("{{img::hero}}{{button::Go::go_1}}", {
+			deterministicMode: true,
+			resolveAsset: () => "/assets/hero.png",
+		});
+		expect(staticMedia.isCacheSafe).toBe(true);
+		expect(staticMedia.usedVolatileMacros).toEqual([]);
+	});
+});

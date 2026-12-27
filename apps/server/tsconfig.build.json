@@ -1,0 +1,16 @@
+{
+	"extends": "../../tsconfig.base.json",
+	"compilerOptions": {
+		"rootDir": "src",
+		"outDir": "dist",
+		"composite": true
+	},
+	"references": [
+		{ "path": "../../packages/core/tsconfig.build.json" },
+		{ "path": "../../packages/prompt-engine/tsconfig.build.json" },
+		{ "path": "../../packages/ai-bridge/tsconfig.build.json" },
+		{ "path": "../../packages/risu-compat/tsconfig.build.json" },
+		{ "path": "../../packages/plugin-compat/tsconfig.build.json" }
+	],
+	"include": ["src/**/*.ts"]
+}

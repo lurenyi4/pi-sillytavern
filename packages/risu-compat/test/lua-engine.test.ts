@@ -1,0 +1,240 @@
+import { describe, expect, it } from "vitest";
+import { InMemoryTriggerHost, RisuLuaEngine } from "../src/index.ts";
+
+describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
+	it("executes onStart, onInput, onOutput, and onButtonClick with variables, state, and chat APIs", async () => {
+		const host = new InMemoryTriggerHost({
+			name: "Lyra",
+			description: "Chief Archivist",
+			personaName: "Traveler",
+			personaDescription: "Curious explorer",
+			chat: [
+				{ role: "char", data: "Welcome to the archive." },
+				{ role: "user", data: "Tell me about the stars." },
+			],
+			lorebooks: [
+				{
+					key: "stars, nebula",
+					comment: "Star Atlas",
+					content: "The Star Atlas catalogs 10,000 worlds.",
+					insertorder: 10,
+					alwaysActive: false,
+					selective: false,
+				},
+			],
+		});
+
+		const engine = new RisuLuaEngine({ timeoutMs: 2000, triggerId: "test-lua" });
+		try {
+			await engine.loadScript(
+				`
+				function onStart(id)
+					setChatVar(id, "turns", "0")
+					setState(id, "stats", { hp = 100, inventory = { "lantern", "map" } })
+					setGlobalVar(id, "world_seed", "alpha-7")
+				end
+
+				function onInput(id)
+					local lastUser = getUserLastMessage(id)
+					setChatVar(id, "last_user_seen", lastUser)
+					local lastMsg = getChat(id, -1)
+					setChatVar(id, "last_role", lastMsg.role)
+				end
+
+				function onOutput(id)
+					local count = tonumber(getChatVar(id, "turns")) or 0
+					setChatVar(id, "turns", tostring(count + 1))
+
+					local stats = getState(id, "stats")
+					stats.hp = stats.hp - 15
+					setState(id, "stats", stats)
+
+					local greeting = cbs("{{char}} greets {{user}} with turns={{getvar::turns}}")
+					setChatVar(id, "cbs_out", greeting)
+
+					local books = getLoreBooks(id, "stars")
+					setChatVar(id, "lore_count", tostring(#books))
+					upsertLocalLoreBook(id, "Dynamic Note", "Discovered secret corridor.", { key = "corridor", alwaysActive = true })
+
+					log("onOutput completed", count + 1)
+				end
+
+				function onButtonClick(id, data)
+					addChat(id, "char", "Manual button triggered: " .. tostring(data))
+					alertNormal(id, "Triggered " .. tostring(data))
+				end
+				`,
+				host,
+			);
+
+			await engine.callLifecycle("onStart", host);
+			expect(host.getChatVar("turns")).toBe("0");
+			expect(host.getState("stats")).toEqual({ hp: 100, inventory: ["lantern", "map"] });
+			expect(host.getGlobalVar("world_seed")).toBe("alpha-7");
+
+			await engine.callLifecycle("onInput", host);
+			expect(host.getChatVar("last_user_seen")).toBe("Tell me about the stars.");
+			expect(host.getChatVar("last_role")).toBe("user");
+
+			await engine.callLifecycle("onOutput", host);
+			expect(host.getChatVar("turns")).toBe("1");
+			expect(host.getState("stats")).toEqual({ hp: 85, inventory: ["lantern", "map"] });
+			expect(host.getChatVar("cbs_out")).toBe("Lyra greets Traveler with turns=1");
+			expect(host.getChatVar("lore_count")).toBe("1");
+			expect(host.getLoreBooks("Dynamic Note")).toHaveLength(1);
+			expect(engine.getLogs()).toContain("onOutput completed 1");
+
+			await engine.callLifecycle("onButtonClick", host, "inspect-panel");
+			expect(host.getChat(-1)?.data).toBe("Manual button triggered: inspect-panel");
+			expect(host.alerts).toContainEqual({ type: "normal", message: "Triggered inspect-panel" });
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("supports chat mutation APIs (setChat, setChatRole, insertChat, removeChat, cutChat, getFullChat, setFullChat)", async () => {
+		const host = new InMemoryTriggerHost({
+			chat: [
+				{ role: "char", data: "msg0" },
+				{ role: "user", data: "msg1" },
+				{ role: "char", data: "msg2" },
+			],
+		});
+
+		const engine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			await engine.loadScript(
+				`
+				function onOutput(id)
+					setChat(id, 1, "msg1-edited")
+					setChatRole(id, 1, "char")
+					insertChat(id, 0, "system", "prelude")
+					local full = getFullChat(id)
+					setChatVar(id, "len_after_insert", tostring(#full))
+					removeChat(id, 0)
+					cutChat(id, 0, 2)
+					setChatVar(id, "final_len", tostring(getChatLength(id)))
+				end
+				`,
+				host,
+			);
+
+			await engine.callLifecycle("onOutput", host);
+			expect(host.getChatVar("len_after_insert")).toBe("4");
+			expect(host.getChatVar("final_len")).toBe("2");
+			expect(host.getFullChat().map((m) => `${m.role}:${m.data}`)).toEqual(["char:msg0", "char:msg1-edited"]);
+
+			// Test setFullChat
+			await engine.eval(
+				`setFullChat("t", { { role = "user", data = "fresh-1" }, { role = "char", data = "fresh-2" } })`,
+				host,
+			);
+			expect(host.getFullChat().map((m) => `${m.role}:${m.data}`)).toEqual(["user:fresh-1", "char:fresh-2"]);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("supports listenEdit hooks (editDisplay, editInput, editOutput, editRequest) and async/await", async () => {
+		const host = new InMemoryTriggerHost({
+			name: "Aria",
+			chatVars: { badge: "VIP" },
+			onAlertInput: async (prompt) => `answered:${prompt}`,
+		});
+
+		const engine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			await engine.loadScript(
+				`
+				listenEdit("editDisplay", function(id, text)
+					return "[" .. getChatVar(id, "badge") .. "] " .. text
+				end)
+
+				listenEdit("editInput", function(id, text)
+					return text .. " (checked)"
+				end)
+
+				listenEdit("editOutput", function(id, text)
+					return string.gsub(text, "foo", "bar")
+				end)
+
+				onButtonClick = async(function(id, data)
+					local reply = await(alertInput(id, data))
+					setChatVar(id, "async_reply", reply)
+				end)
+				`,
+				host,
+			);
+
+			expect(await engine.runEditHooks("editDisplay", "Hello world", host)).toBe("[VIP] Hello world");
+			expect(await engine.runEditHooks("editInput", "Hi there", host)).toBe("Hi there (checked)");
+			expect(await engine.runEditHooks("editOutput", "say foo now", host)).toBe("say bar now");
+
+			await engine.callLifecycle("onButtonClick", host, "ask-name");
+			expect(host.getChatVar("async_reply")).toBe("answered:ask-name");
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("blocks dangerous Lua globals in the sandbox while preserving safe stdlib", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			await engine.init(host);
+			const audit = (await engine.eval(
+				`
+				return {
+					io_nil = (io == nil),
+					package_nil = (package == nil),
+					require_nil = (require == nil),
+					dofile_nil = (dofile == nil),
+					loadfile_nil = (loadfile == nil),
+					debug_nil = (debug == nil),
+					os_execute_nil = (os.execute == nil),
+					os_remove_nil = (os.remove == nil),
+					os_rename_nil = (os.rename == nil),
+					os_exit_nil = (os.exit == nil),
+					os_getenv_nil = (os.getenv == nil),
+					os_tmpname_nil = (os.tmpname == nil),
+					safe_time = (type(os.time()) == "number"),
+					safe_math = (math.floor(3.9) == 3),
+					safe_string = (string.upper("ok") == "OK"),
+					safe_json = (json.decode(json.encode({ a = 42 })).a == 42),
+				}
+				`,
+				host,
+			)) as Record<string, boolean>;
+
+			expect(audit.io_nil).toBe(true);
+			expect(audit.package_nil).toBe(true);
+			expect(audit.require_nil).toBe(true);
+			expect(audit.dofile_nil).toBe(true);
+			expect(audit.loadfile_nil).toBe(true);
+			expect(audit.debug_nil).toBe(true);
+			expect(audit.os_execute_nil).toBe(true);
+			expect(audit.os_remove_nil).toBe(true);
+			expect(audit.os_rename_nil).toBe(true);
+			expect(audit.os_exit_nil).toBe(true);
+			expect(audit.os_getenv_nil).toBe(true);
+			expect(audit.os_tmpname_nil).toBe(true);
+			expect(audit.safe_time).toBe(true);
+			expect(audit.safe_math).toBe(true);
+			expect(audit.safe_string).toBe(true);
+			expect(audit.safe_json).toBe(true);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("aborts infinite loops via timeout protection without hanging or leaking", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 120 });
+		try {
+			await expect(engine.loadScript("while true do end", host)).rejects.toThrow(/timed out/i);
+		} finally {
+			engine.dispose();
+		}
+		expect(engine.isDisposed).toBe(true);
+	});
+});

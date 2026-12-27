@@ -1,0 +1,339 @@
+import { type CharacterCard, createScopedVariables, EventBus, type Lorebook, type Preset } from "@pi-sillytavern/core";
+import { describe, expect, it } from "vitest";
+import {
+	expandVariableMacros,
+	PromptTemplatePlugin,
+	parseInitialVariablesContent,
+	seedInitialVariables,
+	stripDollarMetaKeys,
+} from "../src/index.ts";
+
+function createTestCharacter(characterBook?: Lorebook): CharacterCard {
+	return {
+		id: "char-pipeline",
+		spec: "chara_card_v3",
+		specVersion: "3.0",
+		name: "Lyra",
+		description: "Archivist of the Starlight Library.",
+		personality: "Analytical and warm.",
+		scenario: "Late evening in the archive.",
+		firstMes: "Welcome back.",
+		mesExample: "",
+		creatorNotes: "",
+		systemPrompt: "Always stay in character.",
+		postHistoryInstructions: "",
+		alternateGreetings: [],
+		tags: [],
+		creator: "tester",
+		characterVersion: "1.0",
+		characterBook,
+		extensions: {},
+	};
+}
+
+describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () => {
+	it("parses [InitialVariables] in both JSON and YAML and seeds only missing keys", () => {
+		const yamlVars = parseInitialVariablesContent("hp: 100\nmana: 40\ninventory:\n  - Lantern\n");
+		expect(yamlVars).toEqual({ hp: 100, mana: 40, inventory: ["Lantern"] });
+
+		const jsonVars = parseInitialVariablesContent('{"gold": 25, "hp": 999}');
+		expect(jsonVars).toEqual({ gold: 25, hp: 999 });
+
+		const scoped = createScopedVariables({ chat: { hp: 75 } });
+		const book: Lorebook = {
+			id: "lb-init",
+			name: "InitBook",
+			entries: [
+				{
+					uid: "init-1",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[InitialVariables]",
+					content: "hp: 100\nmana: 50\nlocation: Archive",
+					constant: true,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+			],
+		};
+
+		const result = seedInitialVariables({ lorebooks: [book] }, scoped);
+		expect(result.changed).toBe(true);
+		// Existing key `hp` must NOT be overwritten
+		expect(scoped.chat.hp).toBe(75);
+		expect(scoped.chat.mana).toBe(50);
+		expect(scoped.chat.location).toBe("Archive");
+	});
+
+	it("keeps Tier 0 prefixHash byte-identical across turns while dynamic EJS variables update in Tier 2", async () => {
+		const lorebook: Lorebook = {
+			id: "lb-cache",
+			name: "CacheTestBook",
+			entries: [
+				{
+					uid: "init",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[InitialVariables]",
+					content: "turn: 1\nhp: 100",
+					constant: true,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+				{
+					uid: "static-lore",
+					keys: [],
+					secondaryKeys: [],
+					comment: "Static World Rules",
+					content: "@@cache_tier 0\nThe Archive exists outside linear time for <%= getchar('name') %>.",
+					constant: true,
+					selective: false,
+					insertionOrder: 10,
+					enabled: true,
+				},
+				{
+					uid: "dynamic-hud",
+					keys: [],
+					secondaryKeys: [],
+					comment: "Dynamic HUD",
+					content: "Current Turn: <%= getvar('turn') %>, HP: <%= getvar('hp') %>",
+					constant: true,
+					selective: false,
+					insertionOrder: 20,
+					enabled: true,
+				},
+				{
+					uid: "gen-before",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[GENERATE:BEFORE]",
+					content: "<% setvar('computedStatus', getvar('hp') > 50 ? 'Healthy' : 'Wounded'); %>",
+					constant: false,
+					selective: false,
+					insertionOrder: 5,
+					enabled: true,
+				},
+				{
+					uid: "gen-after",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[GENERATE:AFTER]",
+					content: "Status Summary: <%= getvar('computedStatus') %>",
+					constant: false,
+					selective: false,
+					insertionOrder: 30,
+					enabled: true,
+				},
+				{
+					uid: "cond-wounded",
+					keys: [],
+					secondaryKeys: [],
+					comment: "Wounded Reminder",
+					content: "@@activate\n@@if getvar('hp') <= 50\nCharacter is wounded!",
+					constant: false,
+					selective: false,
+					insertionOrder: 40,
+					enabled: true,
+				},
+			],
+		};
+
+		const character = createTestCharacter(lorebook);
+		const plugin = new PromptTemplatePlugin();
+		const variables = createScopedVariables();
+
+		// Turn 1: hp = 100, turn = 1
+		const turn1 = await plugin.compileWithTemplates({
+			character,
+			history: [],
+			userInput: "Hello Lyra",
+			variables,
+		});
+
+		// Turn 2: hp drops to 30, turn advances to 2
+		variables.chat.turn = 2;
+		variables.chat.hp = 30;
+		const turn2 = await plugin.compileWithTemplates({
+			character,
+			history: [],
+			userInput: "Check my wounds",
+			variables,
+		});
+
+		// CRITICAL CACHE-FIRST INVARIANT: Tier 0 prefixHash MUST be identical!
+		expect(turn1.tier0.prefixHash).toBe(turn2.tier0.prefixHash);
+		expect(turn1.warnings).toHaveLength(0);
+		expect(turn2.warnings).toHaveLength(0);
+
+		// Static EJS block stayed in Tier 0
+		expect(turn1.tier0.canonicalText).toContain("The Archive exists outside linear time for Lyra.");
+		// Dynamic EJS HUD was routed into Tier 2 and updated between turns
+		expect(turn1.tier2.blocks.some((b) => b.content.includes("Current Turn: 1, HP: 100"))).toBe(true);
+		expect(turn2.tier2.blocks.some((b) => b.content.includes("Current Turn: 2, HP: 30"))).toBe(true);
+		// [GENERATE:BEFORE] + [GENERATE:AFTER] computed status accurately
+		expect(turn1.tier2.blocks.some((b) => b.content.includes("Status Summary: Healthy"))).toBe(true);
+		expect(turn2.tier2.blocks.some((b) => b.content.includes("Status Summary: Wounded"))).toBe(true);
+		// @@if conditional entry only activated on Turn 2
+		expect(turn1.tier2.blocks.some((b) => b.content.includes("Character is wounded!"))).toBe(false);
+		expect(turn2.tier2.blocks.some((b) => b.content.includes("Character is wounded!"))).toBe(true);
+	});
+
+	it("emits a cache warning when a dynamic EJS block is forced into Tier 0 via @@cache_tier 0", async () => {
+		const preset: Preset = {
+			id: "preset-1",
+			name: "WarnPreset",
+			promptBlocks: [
+				{
+					identifier: "bad-tier0",
+					name: "Forced Static Dynamic Block",
+					role: "system",
+					content: "@@cache_tier 0\nHP is <%= getvar('hp') %>",
+					enabled: true,
+					tier: 0,
+				},
+			],
+		};
+
+		const plugin = new PromptTemplatePlugin();
+		const compiled = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset,
+			history: [],
+			variables: createScopedVariables({ chat: { hp: 42 } }),
+		});
+
+		expect(compiled.tier0.canonicalText).toContain("HP is 42");
+		expect(compiled.warnings.some((w) => w.includes("Cache warning"))).toBe(true);
+	});
+
+	it("runs [RENDER:BEFORE] and [RENDER:AFTER] hooks and integrates with EventBus", async () => {
+		const lorebook: Lorebook = {
+			id: "lb-render",
+			name: "RenderBook",
+			entries: [
+				{
+					uid: "r-before",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[RENDER:BEFORE]",
+					content: "<header>Start</header>",
+					constant: false,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+				{
+					uid: "r-after",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[RENDER:AFTER]",
+					content: "@@iframe height=120\n<footer>End</footer>",
+					constant: false,
+					selective: false,
+					insertionOrder: 2,
+					enabled: true,
+				},
+			],
+		};
+
+		const character = createTestCharacter(lorebook);
+		const eventBus = new EventBus();
+		const plugin = new PromptTemplatePlugin({
+			getCharacter: () => character,
+		});
+		const unregister = plugin.register(eventBus);
+
+		const renderedPayload = await eventBus.emit("MESSAGE_RENDERED", {
+			sessionId: "s-1",
+			messageId: "m-1",
+			renderedContent: "Hello <%= getchar('name') %>",
+		});
+
+		expect(renderedPayload.renderedContent).toBe("<header>Start</header>\nHello Lyra\n<footer>End</footer>");
+
+		const directRender = await plugin.renderMessage("Body", { character });
+		expect(directRender.isIframe).toBe(true);
+		expect(directRender.iframeOptions).toBe("height=120");
+
+		unregister();
+		expect(eventBus.listenerCount()).toBe(0);
+	});
+
+	it("expands MVU variable macros, strips $-prefixed meta keys, and demotes dynamic macros out of Tier 0", async () => {
+		const vars = createScopedVariables({
+			global: { theme: "noir" },
+			chat: {
+				stats: {
+					hp: 100,
+					$meta: { extensible: true },
+					nested: { $internal: 1, armor: "plate" },
+				},
+			},
+			message: { 0: { mood: "calm" } },
+		});
+
+		expect(stripDollarMetaKeys(vars.chat.stats)).toEqual({
+			hp: 100,
+			nested: { armor: "plate" },
+		});
+
+		const expanded = expandVariableMacros(
+			[
+				"Theme={{get_global_variable::theme}}",
+				"HP={{get_chat_variable::stats.hp}}",
+				"Mood={{get_message_variable::mood}}",
+				"Quoted={{format_chat_variable_quoted::stats.nested.armor}}",
+				"Yaml={{format_chat_variable::stats}}",
+			].join("\n"),
+			vars,
+			{ messageVariables: { mood: "calm" } },
+		);
+		expect(expanded.usedMutableScope).toBe(true);
+		expect(expanded.text).toContain("Theme=noir");
+		expect(expanded.text).toContain("HP=100");
+		expect(expanded.text).toContain("Mood=calm");
+		expect(expanded.text).toContain('Quoted="plate"');
+		expect(expanded.text).toContain("hp: 100");
+		expect(expanded.text).toContain("armor: plate");
+		expect(expanded.text).not.toContain("$meta");
+		expect(expanded.text).not.toContain("$internal");
+
+		// Integration with PromptTemplatePlugin: dynamic variable macros are demoted to Tier 2
+		const preset: Preset = {
+			id: "preset-mvu",
+			name: "MVU Preset",
+			promptBlocks: [
+				{
+					identifier: "mvu-block",
+					name: "MVU Status",
+					role: "system",
+					content: "HP={{get_chat_variable::stats.hp}}",
+					enabled: true,
+					tier: 0,
+				},
+			],
+		};
+
+		const plugin = new PromptTemplatePlugin();
+		const turn1 = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset,
+			history: [],
+			variables: vars,
+		});
+		(vars.chat.stats as Record<string, unknown>).hp = 45;
+		const turn2 = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset,
+			history: [],
+			variables: vars,
+		});
+
+		// Tier 0 prefixHash stays identical across turns!
+		expect(turn1.tier0.prefixHash).toBe(turn2.tier0.prefixHash);
+		expect(turn1.tier2.blocks.some((b) => b.content.includes("HP=100"))).toBe(true);
+		expect(turn2.tier2.blocks.some((b) => b.content.includes("HP=45"))).toBe(true);
+	});
+});

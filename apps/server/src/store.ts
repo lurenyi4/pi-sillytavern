@@ -1,0 +1,380 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, normalize, resolve } from "node:path";
+import {
+	type CharacterCard,
+	type ChatSession,
+	JsonlChatStore,
+	type Lorebook,
+	type Preset,
+	type RegexScript,
+	type TriggerScript,
+	type VariableMap,
+} from "@pi-sillytavern/core";
+
+export interface StoredModule {
+	id: string;
+	name: string;
+	description: string;
+	namespace?: string;
+	lorebookId?: string;
+	regexScripts: RegexScript[];
+	triggerScripts?: TriggerScript[];
+	backgroundEmbedding?: string;
+	assetKeys: string[];
+	createdAt: number;
+}
+
+export interface ServerSettings {
+	provider: "faux" | "gemini" | "deepseek";
+	model: string;
+	apiKey?: string;
+	baseURL?: string;
+	geminiExplicitCache: boolean;
+}
+
+const DEFAULT_SETTINGS: ServerSettings = {
+	provider: "faux",
+	model: "faux-demo",
+	geminiExplicitCache: true,
+};
+
+const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
+
+export function sanitizeId(raw: string, fallbackPrefix = "item"): string {
+	const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
+	if (!cleaned || cleaned.includes("..")) {
+		return `${fallbackPrefix}-${randomUUID().slice(0, 8)}`;
+	}
+	return cleaned.slice(0, 96);
+}
+
+function assertSafeId(id: string): void {
+	if (!id || !SAFE_ID_RE.test(id) || id.includes("..")) {
+		throw new Error(`Invalid resource id: "${id}"`);
+	}
+}
+
+async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+	await mkdir(dirname(filePath), { recursive: true });
+	const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+	try {
+		await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+		await rename(tmp, filePath);
+	} catch (error) {
+		await unlink(tmp).catch(() => {});
+		throw error;
+	}
+}
+
+async function readJsonFile<T>(filePath: string): Promise<T | null> {
+	try {
+		const raw = await readFile(filePath, "utf8");
+		return JSON.parse(raw) as T;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return null;
+		}
+		throw error;
+	}
+}
+
+async function listJsonCollection<T>(dir: string): Promise<T[]> {
+	try {
+		const entries = await readdir(dir);
+		const results: T[] = [];
+		for (const name of entries.sort()) {
+			if (!name.endsWith(".json")) continue;
+			const parsed = await readJsonFile<T>(join(dir, name));
+			if (parsed !== null) results.push(parsed);
+		}
+		return results;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+			return [];
+		}
+		throw error;
+	}
+}
+
+/**
+ * File-backed Data Store persisting characters, presets, lorebooks, modules,
+ * regex scripts, binary assets, settings, and append-only JSONL chats under `dataDir`.
+ */
+export class FileDataStore {
+	readonly dataDir: string;
+	readonly chatStore: JsonlChatStore;
+
+	private readonly charactersDir: string;
+	private readonly presetsDir: string;
+	private readonly lorebooksDir: string;
+	private readonly modulesDir: string;
+	private readonly regexDir: string;
+	private readonly triggersDir: string;
+	private readonly assetsDir: string;
+	private readonly variablesDir: string;
+	private readonly settingsPath: string;
+
+	constructor(dataDir = "./data") {
+		this.dataDir = resolve(dataDir);
+		this.charactersDir = join(this.dataDir, "characters");
+		this.presetsDir = join(this.dataDir, "presets");
+		this.lorebooksDir = join(this.dataDir, "lorebooks");
+		this.modulesDir = join(this.dataDir, "modules");
+		this.regexDir = join(this.dataDir, "regex");
+		this.triggersDir = join(this.dataDir, "triggers");
+		this.assetsDir = join(this.dataDir, "assets");
+		this.variablesDir = join(this.dataDir, "variables");
+		this.settingsPath = join(this.dataDir, "settings.json");
+		this.chatStore = new JsonlChatStore({ directory: join(this.dataDir, "chats") });
+	}
+
+	async init(): Promise<void> {
+		await Promise.all([
+			mkdir(this.charactersDir, { recursive: true }),
+			mkdir(this.presetsDir, { recursive: true }),
+			mkdir(this.lorebooksDir, { recursive: true }),
+			mkdir(this.modulesDir, { recursive: true }),
+			mkdir(this.regexDir, { recursive: true }),
+			mkdir(this.triggersDir, { recursive: true }),
+			mkdir(this.assetsDir, { recursive: true }),
+			mkdir(this.variablesDir, { recursive: true }),
+			mkdir(this.chatStore.directory, { recursive: true }),
+		]);
+	}
+
+	// ---- Settings ----
+
+	async getSettings(): Promise<ServerSettings> {
+		const saved = await readJsonFile<Partial<ServerSettings>>(this.settingsPath);
+		return {
+			...DEFAULT_SETTINGS,
+			...(saved ?? {}),
+		};
+	}
+
+	async saveSettings(patch: Partial<ServerSettings>): Promise<ServerSettings> {
+		const current = await this.getSettings();
+		const next: ServerSettings = {
+			...current,
+			...patch,
+		};
+		await atomicWriteJson(this.settingsPath, next);
+		return next;
+	}
+
+	// ---- Characters ----
+
+	async listCharacters(): Promise<CharacterCard[]> {
+		return listJsonCollection<CharacterCard>(this.charactersDir);
+	}
+
+	async getCharacter(id: string): Promise<CharacterCard | null> {
+		assertSafeId(id);
+		return readJsonFile<CharacterCard>(join(this.charactersDir, `${id}.json`));
+	}
+
+	async saveCharacter(card: CharacterCard): Promise<CharacterCard> {
+		const id = sanitizeId(card.id || card.name || "character", "char");
+		const normalized: CharacterCard = { ...card, id };
+		await atomicWriteJson(join(this.charactersDir, `${id}.json`), normalized);
+		return normalized;
+	}
+
+	async deleteCharacter(id: string): Promise<boolean> {
+		assertSafeId(id);
+		try {
+			await unlink(join(this.charactersDir, `${id}.json`));
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
+	}
+
+	// ---- Presets ----
+
+	async listPresets(): Promise<Preset[]> {
+		return listJsonCollection<Preset>(this.presetsDir);
+	}
+
+	async getPreset(id: string): Promise<Preset | null> {
+		assertSafeId(id);
+		return readJsonFile<Preset>(join(this.presetsDir, `${id}.json`));
+	}
+
+	async savePreset(preset: Preset): Promise<Preset> {
+		const id = sanitizeId(preset.id || preset.name || "preset", "preset");
+		const normalized: Preset = { ...preset, id };
+		await atomicWriteJson(join(this.presetsDir, `${id}.json`), normalized);
+		return normalized;
+	}
+
+	async deletePreset(id: string): Promise<boolean> {
+		assertSafeId(id);
+		try {
+			await unlink(join(this.presetsDir, `${id}.json`));
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
+	}
+
+	// ---- Lorebooks ----
+
+	async listLorebooks(): Promise<Lorebook[]> {
+		return listJsonCollection<Lorebook>(this.lorebooksDir);
+	}
+
+	async getLorebook(id: string): Promise<Lorebook | null> {
+		assertSafeId(id);
+		return readJsonFile<Lorebook>(join(this.lorebooksDir, `${id}.json`));
+	}
+
+	async saveLorebook(lorebook: Lorebook): Promise<Lorebook> {
+		const id = sanitizeId(lorebook.id || lorebook.name || "lorebook", "lore");
+		const normalized: Lorebook = { ...lorebook, id };
+		await atomicWriteJson(join(this.lorebooksDir, `${id}.json`), normalized);
+		return normalized;
+	}
+
+	async deleteLorebook(id: string): Promise<boolean> {
+		assertSafeId(id);
+		try {
+			await unlink(join(this.lorebooksDir, `${id}.json`));
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
+	}
+
+	// ---- Modules ----
+
+	async listModules(): Promise<StoredModule[]> {
+		return listJsonCollection<StoredModule>(this.modulesDir);
+	}
+
+	async saveModule(mod: StoredModule): Promise<StoredModule> {
+		const id = sanitizeId(mod.id || mod.name || "module", "mod");
+		const normalized: StoredModule = { ...mod, id };
+		await atomicWriteJson(join(this.modulesDir, `${id}.json`), normalized);
+		return normalized;
+	}
+
+	// ---- Regex Scripts ----
+
+	async listRegexScripts(ownerId?: string): Promise<RegexScript[]> {
+		if (ownerId) {
+			assertSafeId(ownerId);
+			const saved = await readJsonFile<RegexScript[]>(join(this.regexDir, `${ownerId}.json`));
+			return saved ?? [];
+		}
+		const allLists = await listJsonCollection<RegexScript[]>(this.regexDir);
+		return allLists.flat();
+	}
+
+	async saveRegexScripts(ownerId: string, scripts: RegexScript[]): Promise<void> {
+		const safeOwner = sanitizeId(ownerId, "regex");
+		await atomicWriteJson(join(this.regexDir, `${safeOwner}.json`), scripts);
+	}
+
+	// ---- Trigger Scripts ----
+
+	async listTriggerScripts(ownerId?: string): Promise<TriggerScript[]> {
+		if (ownerId) {
+			assertSafeId(ownerId);
+			const saved = await readJsonFile<TriggerScript[]>(join(this.triggersDir, `${ownerId}.json`));
+			return saved ?? [];
+		}
+		const allLists = await listJsonCollection<TriggerScript[]>(this.triggersDir);
+		return allLists.flat();
+	}
+
+	async saveTriggerScripts(ownerId: string, scripts: TriggerScript[]): Promise<void> {
+		const safeOwner = sanitizeId(ownerId, "trigger");
+		await atomicWriteJson(join(this.triggersDir, `${safeOwner}.json`), scripts);
+	}
+
+	// ---- Binary Assets (.charx / .risum / avatar) ----
+
+	private resolveAssetPath(ownerId: string, assetPath: string): string {
+		assertSafeId(ownerId);
+		const ownerRoot = resolve(this.assetsDir, ownerId);
+		const normalizedAsset = normalize(assetPath).replace(/^(\.\.(\/|\\|$))+/, "");
+		const fullPath = resolve(ownerRoot, normalizedAsset);
+		if (!fullPath.startsWith(`${ownerRoot}/`) && fullPath !== ownerRoot) {
+			throw new Error(`Invalid asset path: "${assetPath}"`);
+		}
+		return fullPath;
+	}
+
+	async saveAsset(ownerId: string, assetPath: string, bytes: Uint8Array): Promise<void> {
+		const safeOwner = sanitizeId(ownerId, "asset");
+		const target = this.resolveAssetPath(safeOwner, assetPath);
+		await mkdir(dirname(target), { recursive: true });
+		await writeFile(target, bytes);
+	}
+
+	async readAsset(ownerId: string, assetPath: string): Promise<Uint8Array | null> {
+		const target = this.resolveAssetPath(ownerId, assetPath);
+		try {
+			const buf = await readFile(target);
+			return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+			throw error;
+		}
+	}
+
+	// ---- Scoped Variables (global / character / preset) ----
+
+	async getGlobalVariables(): Promise<VariableMap> {
+		const saved = await readJsonFile<VariableMap>(join(this.variablesDir, "global.json"));
+		return saved ?? {};
+	}
+
+	async saveGlobalVariables(variables: VariableMap): Promise<void> {
+		await atomicWriteJson(join(this.variablesDir, "global.json"), variables);
+	}
+
+	async getScopedVariables(scope: "character" | "preset", ownerId: string): Promise<VariableMap> {
+		assertSafeId(ownerId);
+		const saved = await readJsonFile<VariableMap>(join(this.variablesDir, `${scope}-${ownerId}.json`));
+		return saved ?? {};
+	}
+
+	async saveScopedVariables(scope: "character" | "preset", ownerId: string, variables: VariableMap): Promise<void> {
+		const safeOwner = sanitizeId(ownerId, scope);
+		await atomicWriteJson(join(this.variablesDir, `${scope}-${safeOwner}.json`), variables);
+	}
+
+	// ---- Chats (via JsonlChatStore) ----
+
+	async listChats(): Promise<ChatSession[]> {
+		const ids = await this.chatStore.listSessions();
+		const sessions: ChatSession[] = [];
+		for (const id of ids) {
+			try {
+				sessions.push(await this.chatStore.loadSession(id));
+			} catch {
+				// Skip corrupt session files cleanly
+			}
+		}
+		return sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+	}
+
+	async getChat(id: string): Promise<ChatSession | null> {
+		try {
+			return await this.chatStore.loadSession(id);
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+			throw error;
+		}
+	}
+
+	async deleteChat(id: string): Promise<void> {
+		await this.chatStore.deleteSession(id);
+	}
+}

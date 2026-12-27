@@ -1,0 +1,272 @@
+import type { CharacterCard, Lorebook, Preset, RegexScript } from "@pi-sillytavern/core";
+import {
+	hasZipEocd,
+	isPngBuffer,
+	isRisumBuffer,
+	isZipBuffer,
+	type ParsedRisumModule,
+	parseCharacterCard,
+	parseLorebook,
+	parsePreset,
+	parseRisumOrModuleJson,
+} from "@pi-sillytavern/risu-compat";
+import { type FileDataStore, type StoredModule, sanitizeId } from "./store.ts";
+
+export interface ImportResult {
+	kind: "character" | "preset" | "lorebook" | "module";
+	format: string;
+	id: string;
+	name: string;
+	character?: CharacterCard;
+	preset?: Preset;
+	lorebooks?: Lorebook[];
+	module?: StoredModule;
+	regexScriptsCount: number;
+	triggerScriptsCount: number;
+	assetsCount: number;
+}
+
+function getExtension(filename: string): string {
+	const idx = filename.lastIndexOf(".");
+	return idx >= 0 ? filename.slice(idx).toLowerCase() : "";
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+	if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+		return value as Record<string, unknown>;
+	}
+	return undefined;
+}
+
+function looksLikeRisuModuleJson(obj: Record<string, unknown>): boolean {
+	return obj.type === "risuModule" || obj.type === "risu";
+}
+
+function looksLikePresetJson(obj: Record<string, unknown>): boolean {
+	return (
+		Array.isArray(obj.prompts) ||
+		Array.isArray(obj.prompt_order) ||
+		Array.isArray(obj.promptTemplate) ||
+		Array.isArray(obj.promptBlocks) ||
+		typeof obj.openai_max_tokens === "number" ||
+		typeof obj.max_context === "number"
+	);
+}
+
+function looksLikeLorebookJson(obj: Record<string, unknown>): boolean {
+	if (obj.spec === "chara_card_v2" || obj.spec === "chara_card_v3") return false;
+	return (typeof obj.entries === "object" && obj.entries !== null) || Array.isArray(obj.lorebook);
+}
+
+async function saveParsedRisumModule(
+	store: FileDataStore,
+	parsed: ParsedRisumModule,
+	format: string,
+): Promise<ImportResult> {
+	const modId = sanitizeId(parsed.id || parsed.name || "risum-module", "mod");
+
+	let lorebook: Lorebook | undefined;
+	if (parsed.lorebookEntries.length > 0) {
+		lorebook = await store.saveLorebook({
+			id: sanitizeId(`${modId}-lorebook`, "lore"),
+			name: `${parsed.name} Lorebook`,
+			entries: parsed.lorebookEntries,
+		});
+	}
+
+	if (parsed.regexScripts.length > 0) {
+		await store.saveRegexScripts(modId, parsed.regexScripts);
+	}
+	if (parsed.triggerScripts.length > 0) {
+		await store.saveTriggerScripts(modId, parsed.triggerScripts);
+	}
+
+	const assetKeys: string[] = [];
+	for (const [assetName, assetBytes] of parsed.assets.entries()) {
+		await store.saveAsset(modId, assetName, assetBytes);
+		assetKeys.push(assetName);
+	}
+
+	const savedModule = await store.saveModule({
+		id: modId,
+		name: parsed.name,
+		description: parsed.description,
+		namespace: parsed.namespace,
+		lorebookId: lorebook?.id,
+		regexScripts: parsed.regexScripts,
+		triggerScripts: parsed.triggerScripts,
+		backgroundEmbedding: parsed.backgroundEmbedding,
+		assetKeys,
+		createdAt: Date.now(),
+	});
+
+	return {
+		kind: "module",
+		format,
+		id: savedModule.id,
+		name: savedModule.name,
+		module: savedModule,
+		lorebooks: lorebook ? [lorebook] : [],
+		regexScriptsCount: parsed.regexScripts.length,
+		triggerScriptsCount: parsed.triggerScripts.length,
+		assetsCount: assetKeys.length,
+	};
+}
+
+/**
+ * Unified auto-detecting importer accepting `.png`, `.charx`, `.risum`, `.risup`,
+ * `.risupreset`, and SillyTavern/RisuAI `.json` cards, presets, modules, and lorebooks.
+ */
+export async function importArtifact(
+	store: FileDataStore,
+	data: Uint8Array | string | Record<string, unknown>,
+	filename = "",
+): Promise<ImportResult> {
+	const ext = getExtension(filename);
+
+	// Normalize input to bytes when binary or JSON text
+	const bytes =
+		data instanceof Uint8Array
+			? data
+			: typeof data === "string"
+				? new TextEncoder().encode(data)
+				: new TextEncoder().encode(JSON.stringify(data));
+
+	// 1. `.risum` binary (or plaintext JSON) module
+	if (ext === ".risum" || isRisumBuffer(bytes)) {
+		const parsed = parseRisumOrModuleJson(bytes);
+		return saveParsedRisumModule(store, parsed, isRisumBuffer(bytes) ? "risum" : "risum-json");
+	}
+
+	// 2. `.risup` / `.risupreset` encrypted/compressed preset
+	if (ext === ".risup" || ext === ".risupreset") {
+		const parsed = parsePreset(bytes, filename || undefined);
+		const saved = await store.savePreset(parsed.preset);
+		return {
+			kind: "preset",
+			format: parsed.format,
+			id: saved.id,
+			name: saved.name,
+			preset: saved,
+			regexScriptsCount: 0,
+			triggerScriptsCount: 0,
+			assetsCount: 0,
+		};
+	}
+
+	// 3. `.png` or `.charx` (ZIP / JPEG polyglot) character cards
+	if (ext === ".png" || ext === ".charx" || isPngBuffer(bytes) || isZipBuffer(bytes) || hasZipEocd(bytes)) {
+		const bundle = parseCharacterCard(bytes, filename || undefined);
+		const savedCard = await store.saveCharacter(bundle.card);
+
+		const savedLorebooks: Lorebook[] = [];
+		for (const book of bundle.lorebooks) {
+			savedLorebooks.push(await store.saveLorebook(book));
+		}
+
+		const allRegex: RegexScript[] = [...bundle.regexScripts];
+		for (const mod of bundle.modules) {
+			allRegex.push(...mod.regexScripts);
+		}
+		if (allRegex.length > 0) {
+			await store.saveRegexScripts(savedCard.id, allRegex);
+		}
+		if (bundle.triggerScripts.length > 0) {
+			await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
+		}
+
+		let assetsCount = 0;
+		for (const [assetPath, assetBytes] of bundle.assets.entries()) {
+			await store.saveAsset(savedCard.id, assetPath, assetBytes);
+			assetsCount++;
+		}
+		if (bundle.avatar) {
+			await store.saveAsset(savedCard.id, "avatar.png", bundle.avatar);
+			assetsCount++;
+		}
+
+		return {
+			kind: "character",
+			format: bundle.format,
+			id: savedCard.id,
+			name: savedCard.name,
+			character: savedCard,
+			lorebooks: savedLorebooks,
+			regexScriptsCount: allRegex.length,
+			triggerScriptsCount: bundle.triggerScripts.length,
+			assetsCount,
+		};
+	}
+
+	// 4. JSON payload (auto-detect RisuAI module vs preset vs lorebook vs card)
+	const jsonObj =
+		typeof data === "object" && !(data instanceof Uint8Array)
+			? data
+			: (JSON.parse(new TextDecoder("utf-8").decode(bytes)) as unknown);
+	const record = asRecord(jsonObj);
+	if (!record) {
+		throw new Error("Unsupported import payload: expected binary card/module/preset or JSON object");
+	}
+
+	if (looksLikeRisuModuleJson(record)) {
+		const parsed = parseRisumOrModuleJson(record);
+		return saveParsedRisumModule(store, parsed, "risum-json");
+	}
+
+	if (looksLikePresetJson(record)) {
+		const parsed = parsePreset(bytes, filename || undefined);
+		const saved = await store.savePreset(parsed.preset);
+		return {
+			kind: "preset",
+			format: parsed.format,
+			id: saved.id,
+			name: saved.name,
+			preset: saved,
+			regexScriptsCount: 0,
+			triggerScriptsCount: 0,
+			assetsCount: 0,
+		};
+	}
+
+	if (looksLikeLorebookJson(record)) {
+		const parsed = parseLorebook(record, {
+			name: filename ? filename.replace(/\.json$/i, "") : undefined,
+		});
+		const saved = await store.saveLorebook(parsed);
+		return {
+			kind: "lorebook",
+			format: "json-lorebook",
+			id: saved.id,
+			name: saved.name,
+			lorebooks: [saved],
+			regexScriptsCount: 0,
+			triggerScriptsCount: 0,
+			assetsCount: 0,
+		};
+	}
+
+	// Default JSON fallback: Character Card V1/V2/V3
+	const bundle = parseCharacterCard(bytes, filename || undefined);
+	const savedCard = await store.saveCharacter(bundle.card);
+	const savedLorebooks: Lorebook[] = [];
+	for (const book of bundle.lorebooks) {
+		savedLorebooks.push(await store.saveLorebook(book));
+	}
+	if (bundle.regexScripts.length > 0) {
+		await store.saveRegexScripts(savedCard.id, bundle.regexScripts);
+	}
+	if (bundle.triggerScripts.length > 0) {
+		await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
+	}
+	return {
+		kind: "character",
+		format: bundle.format,
+		id: savedCard.id,
+		name: savedCard.name,
+		character: savedCard,
+		lorebooks: savedLorebooks,
+		regexScriptsCount: bundle.regexScripts.length,
+		triggerScriptsCount: bundle.triggerScripts.length,
+		assetsCount: 0,
+	};
+}

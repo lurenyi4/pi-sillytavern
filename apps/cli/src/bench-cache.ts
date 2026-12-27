@@ -1,0 +1,208 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { DeepSeekProvider, FauxProvider, GeminiProvider, type LLMProvider } from "@pi-sillytavern/ai-bridge";
+import type { CharacterCard, ChatMessage, Lorebook, Preset } from "@pi-sillytavern/core";
+import { type CompiledPrompt, PromptCacheAnalyzer, PromptCompiler } from "@pi-sillytavern/prompt-engine";
+import { parseCharacterCard, parsePreset } from "@pi-sillytavern/risu-compat";
+
+export interface BenchCacheOptions {
+	cardPath: string;
+	presetPath?: string;
+	turns?: number;
+	provider?: "faux" | "gemini" | "deepseek";
+	model?: string;
+	maxContextTokens?: number;
+}
+
+export interface BenchTurnRow {
+	turn: number;
+	prefixHash: string;
+	tier0Tokens: number;
+	tier1Tokens: number;
+	tier2Tokens: number;
+	totalTokens: number;
+	cacheReadTokens: number;
+	providerHitRate: number;
+	expectedHitRate: number;
+	tier0Preserved: boolean;
+	tier1Preserved: boolean;
+	checkpointIndex: number;
+	warnings: string[];
+}
+
+export interface BenchCacheResult {
+	cardName: string;
+	presetName?: string;
+	provider: string;
+	model: string;
+	turns: BenchTurnRow[];
+	averageTurn2PlusHitRate: number;
+	report: string;
+}
+
+const SAMPLE_PROMPTS = [
+	"Tell me about the history of this place and what makes it unique.",
+	"Interesting! What secrets are hidden beneath the main archive?",
+	"Let's walk toward the eastern wing and inspect the glowing terminals.",
+	"Can you summarize what we've discovered so far in two sentences?",
+	"What should our next move be before nightfall arrives?",
+	"Let's check our inventory and prepare for the journey ahead.",
+];
+
+async function loadCardFromFile(cardPath: string): Promise<{ card: CharacterCard; lorebooks: Lorebook[] }> {
+	const raw = await readFile(cardPath);
+	const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+	const bundle = parseCharacterCard(bytes);
+	return { card: bundle.card, lorebooks: bundle.lorebooks };
+}
+
+async function loadPresetFromFile(presetPath: string): Promise<Preset> {
+	const raw = await readFile(presetPath);
+	const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+	return parsePreset(bytes).preset;
+}
+
+/**
+ * Simulates a multi-turn conversation using `PromptCompiler` + `PromptCacheAnalyzer`
+ * + `FauxProvider` (or live Gemini/DeepSeek if API key env var is set) and returns
+ * a turn-by-turn prefix cache hit-rate report.
+ */
+export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCacheResult> {
+	const { card, lorebooks } = await loadCardFromFile(options.cardPath);
+	const preset = options.presetPath ? await loadPresetFromFile(options.presetPath) : undefined;
+	const turnCount = Math.max(1, options.turns ?? 5);
+	const requestedProvider = options.provider ?? "faux";
+
+	let llmProvider: LLMProvider;
+	let actualProviderName: string;
+	let model: string;
+
+	if (requestedProvider === "gemini" && process.env.GEMINI_API_KEY) {
+		llmProvider = new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY });
+		actualProviderName = "gemini";
+		model = options.model ?? "gemini-2.5-flash";
+	} else if (requestedProvider === "deepseek" && process.env.DEEPSEEK_API_KEY) {
+		llmProvider = new DeepSeekProvider({ apiKey: process.env.DEEPSEEK_API_KEY });
+		actualProviderName = "deepseek";
+		model = options.model ?? "deepseek-chat";
+	} else {
+		llmProvider = new FauxProvider({
+			responses: [
+				(_req, idx) => ({
+					content: `Simulated assistant response for benchmark turn ${idx + 1}. Staying consistent in character as ${card.name}.`,
+				}),
+			],
+		});
+		actualProviderName = requestedProvider === "faux" ? "faux" : `${requestedProvider} (faux-simulated)`;
+		model =
+			options.model ??
+			(requestedProvider === "gemini"
+				? "gemini-2.5-flash"
+				: requestedProvider === "deepseek"
+					? "deepseek-chat"
+					: "faux-bench");
+	}
+
+	const compiler = new PromptCompiler();
+	const analyzer = new PromptCacheAnalyzer();
+	const history: ChatMessage[] = [];
+	const rows: BenchTurnRow[] = [];
+	let prevCompiled: CompiledPrompt | undefined;
+	let previousCheckpointIndex = 0;
+
+	for (let t = 0; t < turnCount; t++) {
+		const userInput = SAMPLE_PROMPTS[t % SAMPLE_PROMPTS.length];
+		const compiled = compiler.compile({
+			character: card,
+			preset,
+			lorebooks,
+			history,
+			userInput,
+			options: {
+				previousCheckpointIndex,
+				...(options.maxContextTokens !== undefined ? { maxContextTokens: options.maxContextTokens } : {}),
+			},
+		});
+		previousCheckpointIndex = compiled.tier1.checkpointIndex;
+
+		const comparison = prevCompiled ? analyzer.compare(prevCompiled, compiled) : undefined;
+		const res = await llmProvider.complete({
+			compiledPrompt: compiled,
+			model,
+		});
+
+		rows.push({
+			turn: t + 1,
+			prefixHash: compiled.tier0.prefixHash.slice(0, 12),
+			tier0Tokens: compiled.tier0.estimatedTokens,
+			tier1Tokens: compiled.tier1.estimatedTokens,
+			tier2Tokens: compiled.tier2.estimatedTokens,
+			totalTokens: res.usage.inputTokens,
+			cacheReadTokens: res.usage.cacheReadTokens,
+			providerHitRate: res.usage.cacheHitRate,
+			expectedHitRate: comparison?.expectedPrefixHitRatio ?? 0,
+			tier0Preserved: comparison?.tier0Preserved ?? true,
+			tier1Preserved: comparison?.tier1PrefixPreserved ?? true,
+			checkpointIndex: compiled.tier1.checkpointIndex,
+			warnings: comparison?.warnings ?? compiled.warnings,
+		});
+
+		const now = Date.now();
+		history.push(
+			{
+				id: randomUUID(),
+				role: "user",
+				name: "User",
+				content: userInput,
+				swipes: [{ id: randomUUID(), content: userInput, createdAt: now }],
+				swipeId: 0,
+				createdAt: now,
+			},
+			{
+				id: randomUUID(),
+				role: "assistant",
+				name: card.name,
+				content: res.content,
+				swipes: [{ id: randomUUID(), content: res.content, createdAt: now }],
+				swipeId: 0,
+				createdAt: now,
+			},
+		);
+
+		prevCompiled = compiled;
+	}
+
+	const turn2Plus = rows.slice(1);
+	const averageTurn2PlusHitRate =
+		turn2Plus.length > 0
+			? turn2Plus.reduce((sum, r) => sum + Math.max(r.providerHitRate, r.expectedHitRate), 0) / turn2Plus.length
+			: 0;
+
+	const headerLines = [
+		`pi-sillytavern Cache Benchmark`,
+		`Card: ${card.name}${preset ? ` | Preset: ${preset.name}` : ""}`,
+		`Provider: ${actualProviderName} | Model: ${model} | Turns: ${turnCount}`,
+		``,
+		`Turn | Tier0 Hash   | T0   | T1   | T2   | Total | Cached | Provider Hit | Expected Hit | Stable`,
+		`-----+--------------+------+------+------+-------+--------+--------------+--------------+-------`,
+	];
+
+	const rowLines = rows.map((r) => {
+		const pHit = `${(r.providerHitRate * 100).toFixed(1)}%`.padStart(12);
+		const eHit = `${(r.expectedHitRate * 100).toFixed(1)}%`.padStart(12);
+		const stable = r.turn === 1 ? "base" : r.tier0Preserved && r.tier1Preserved ? "YES" : "NO";
+		return `${String(r.turn).padStart(4)} | ${r.prefixHash} | ${String(r.tier0Tokens).padStart(4)} | ${String(r.tier1Tokens).padStart(4)} | ${String(r.tier2Tokens).padStart(4)} | ${String(r.totalTokens).padStart(5)} | ${String(r.cacheReadTokens).padStart(6)} | ${pHit} | ${eHit} | ${stable}`;
+	});
+
+	const footerLines = [``, `Avg Turn 2+ Prefix Hit Rate: ${(averageTurn2PlusHitRate * 100).toFixed(1)}%`];
+
+	return {
+		cardName: card.name,
+		presetName: preset?.name,
+		provider: actualProviderName,
+		model,
+		turns: rows,
+		averageTurn2PlusHitRate,
+		report: [...headerLines, ...rowLines, ...footerLines].join("\n"),
+	};
+}

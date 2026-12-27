@@ -1,0 +1,137 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { type ChatMessage, JsonlChatStore } from "../src/index.ts";
+
+function makeMessage(id: string, role: ChatMessage["role"], content: string, createdAt = 1000): ChatMessage {
+	return {
+		id,
+		role,
+		content,
+		swipes: [{ id: `${id}-s0`, content, createdAt }],
+		swipeId: 0,
+		createdAt,
+	};
+}
+
+describe("JsonlChatStore", () => {
+	let dir: string;
+	let store: JsonlChatStore;
+
+	beforeEach(async () => {
+		dir = await mkdtemp(join(tmpdir(), "pi-st-jsonl-"));
+		store = new JsonlChatStore({ directory: dir });
+	});
+
+	afterEach(async () => {
+		await rm(dir, { recursive: true, force: true });
+	});
+
+	it("persists sessions, appends messages, updates swipes/variables, and replays cleanly", async () => {
+		const created = await store.createSession({
+			id: "chat-001",
+			characterId: "char-alice",
+			presetId: "preset-default",
+			title: "Tavern Intro",
+			createdAt: 100,
+		});
+		expect(created.id).toBe("chat-001");
+
+		await store.appendMessage("chat-001", makeMessage("m1", "assistant", "Welcome to the tavern!", 101), 101);
+		await store.appendMessage("chat-001", makeMessage("m2", "user", "Hello Alice! 你好 🍺", 102), 102);
+		await store.updateMessage(
+			"chat-001",
+			"m1",
+			{
+				content: "Welcome back to the Golden Griffon!",
+				swipeId: 1,
+				swipes: [
+					{ id: "m1-s0", content: "Welcome to the tavern!", createdAt: 101 },
+					{ id: "m1-s1", content: "Welcome back to the Golden Griffon!", createdAt: 103 },
+				],
+			},
+			103,
+		);
+		await store.patchVariables("chat-001", { gold: 50, location: "tavern" }, "chat", 104);
+		await store.updateSessionMeta("chat-001", { title: "Golden Griffon" }, 105);
+
+		const loaded = await store.loadSession("chat-001");
+		expect(loaded.title).toBe("Golden Griffon");
+		expect(loaded.messages).toHaveLength(2);
+		expect(loaded.messages[0].content).toBe("Welcome back to the Golden Griffon!");
+		expect(loaded.messages[0].swipeId).toBe(1);
+		expect(loaded.messages[1].content).toBe("Hello Alice! 你好 🍺");
+		expect(loaded.variables).toEqual({ gold: 50, location: "tavern" });
+		expect(loaded.updatedAt).toBe(105);
+	});
+
+	it("supports fast incremental byte-offset reads including multi-byte UTF-8", async () => {
+		await store.createSession({ id: "inc-1", characterId: "char-1", createdAt: 10 });
+		const firstRead = await store.readIncremental("inc-1", 0);
+		expect(firstRead.records).toHaveLength(1);
+		expect(firstRead.records[0].type).toBe("session_header");
+
+		// No new data yet
+		const emptyRead = await store.readIncremental("inc-1", firstRead.nextOffset);
+		expect(emptyRead.records).toHaveLength(0);
+		expect(emptyRead.nextOffset).toBe(firstRead.nextOffset);
+
+		// Append UTF-8 messages and read only delta
+		await store.appendMessage("inc-1", makeMessage("m1", "user", "星河滚烫，你是人间理想 ✨", 20), 20);
+		await store.appendMessage("inc-1", makeMessage("m2", "assistant", "Thank you!", 21), 21);
+
+		const deltaRead = await store.readIncremental("inc-1", firstRead.nextOffset);
+		expect(deltaRead.records).toHaveLength(2);
+		expect(deltaRead.records[0].type).toBe("message_append");
+		expect(deltaRead.records[1].type).toBe("message_append");
+		expect(deltaRead.nextOffset).toBe(deltaRead.fileSize);
+	});
+
+	it("compacts session atomically while preserving materialized state", async () => {
+		await store.createSession({ id: "compact-1", characterId: "char-1", createdAt: 10 });
+		await store.appendMessage("compact-1", makeMessage("m1", "user", "First", 11), 11);
+		await store.appendMessage("compact-1", makeMessage("m2", "assistant", "Temp", 12), 12);
+		await store.deleteMessage("compact-1", "m2", 13);
+		await store.appendMessage("compact-1", makeMessage("m3", "assistant", "Final", 14), 14);
+		await store.patchVariables("compact-1", { hp: 100 }, "chat", 15);
+		await store.patchVariables("compact-1", { hp: 85 }, "chat", 16);
+
+		const beforeRaw = await readFile(join(dir, "compact-1.jsonl"), "utf8");
+		expect(beforeRaw.trim().split("\n")).toHaveLength(7);
+
+		await store.compactSession("compact-1");
+
+		const afterRaw = await readFile(join(dir, "compact-1.jsonl"), "utf8");
+		// header + 2 surviving messages + 1 consolidated variables_patch
+		expect(afterRaw.trim().split("\n")).toHaveLength(4);
+
+		const reloaded = await store.loadSession("compact-1");
+		expect(reloaded.messages.map((m) => m.id)).toEqual(["m1", "m3"]);
+		expect(reloaded.variables).toEqual({ hp: 85 });
+	});
+
+	it("serializes concurrent appends without corrupting JSONL lines", async () => {
+		await store.createSession({ id: "concurrent-1", characterId: "char-1", createdAt: 1 });
+		await Promise.all(
+			Array.from({ length: 20 }, (_, i) =>
+				store.appendMessage(
+					"concurrent-1",
+					makeMessage(`m-${i}`, i % 2 === 0 ? "user" : "assistant", `msg ${i}`, i),
+					i,
+				),
+			),
+		);
+
+		const session = await store.loadSession("concurrent-1");
+		expect(session.messages).toHaveLength(20);
+		expect(await store.listSessions()).toEqual(["concurrent-1"]);
+
+		await store.deleteSession("concurrent-1");
+		expect(await store.listSessions()).toEqual([]);
+	});
+
+	it("rejects path traversal session IDs", async () => {
+		await expect(store.createSession({ id: "../evil", characterId: "char-1" })).rejects.toThrow(/Invalid sessionId/);
+	});
+});

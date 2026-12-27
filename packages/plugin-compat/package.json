@@ -1,0 +1,31 @@
+{
+	"name": "@pi-sillytavern/plugin-compat",
+	"version": "0.1.0",
+	"description": "Cache-first compatibility layer for ST-Prompt-Template (EJS, @@ decorators, @INJECT, lifecycle hooks) and JS-Slash-Runner (TavernHelper, slash commands, sandboxed iframe RPC bridge)",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
+		}
+	},
+	"sideEffects": false,
+	"files": ["dist"],
+	"scripts": {
+		"clean": "rm -rf dist",
+		"build": "tsc -p tsconfig.build.json"
+	},
+	"dependencies": {
+		"@pi-sillytavern/core": "0.1.0",
+		"@pi-sillytavern/prompt-engine": "0.1.0",
+		"@pi-sillytavern/risu-compat": "0.1.0",
+		"yaml": "^2.8.0"
+	},
+	"engines": {
+		"node": ">=22.0.0"
+	}
+}

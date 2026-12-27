@@ -1,0 +1,152 @@
+import {
+	applyRegexScripts,
+	applyRegexScriptsWithMetadata,
+	normalizeRegexScripts,
+	normalizeRisuScript,
+	normalizeSillyTavernRegexScript,
+} from "@pi-sillytavern/risu-compat";
+import { describe, expect, it } from "vitest";
+
+describe("Regex / Edit Script Engine", () => {
+	it("executes RisuAI customscripts across editinput, editoutput, editprocess, and editdisplay stages", () => {
+		const scripts = normalizeRegexScripts([
+			{
+				comment: "Input alias",
+				in: "\\bhi\\b",
+				out: "Greetings, {{char}}",
+				type: "editinput",
+				flag: "gi",
+				ableFlag: true,
+			},
+			{ comment: "Output cleanup", in: "\\s+\\.", out: ".", type: "editoutput", flag: "g", ableFlag: true },
+			{ comment: "Prompt strip", in: "<ooc>.*?</ooc>", out: "", type: "editprocess", flag: "gs", ableFlag: true },
+			{
+				comment: "Display wrap",
+				in: "\\*(.*?)\\*",
+				out: "<em>$1</em>",
+				type: "editdisplay",
+				flag: "g",
+				ableFlag: true,
+			},
+		]);
+
+		const cbsContext = { char: "Seraphina", user: "Hero" };
+
+		expect(applyRegexScripts("hi there", scripts, { stage: "editinput", cbsContext })).toBe(
+			"Greetings, Seraphina there",
+		);
+		expect(applyRegexScripts("Hello   .", scripts, { stage: "editoutput", cbsContext })).toBe("Hello.");
+		expect(applyRegexScripts("Action <ooc>note</ooc> done", scripts, { stage: "editprocess", cbsContext })).toBe(
+			"Action  done",
+		);
+		expect(applyRegexScripts("She *smiles* softly.", scripts, { stage: "editdisplay", cbsContext })).toBe(
+			"She <em>smiles</em> softly.",
+		);
+		// Display-only script must NOT run during editoutput
+		expect(applyRegexScripts("She *smiles* softly.", scripts, { stage: "editoutput", cbsContext })).toBe(
+			"She *smiles* softly.",
+		);
+	});
+
+	it("supports SillyTavern Regex scripts with depth filtering, trimStrings, {{match}}, and substituteRegex", () => {
+		const stScript = normalizeSillyTavernRegexScript({
+			id: "st-1",
+			scriptName: "Highlight Char Name",
+			findRegex: "/{{char}}/g",
+			replaceString: "[{{match}}]",
+			trimStrings: ["!"],
+			placement: [2], // ai_output
+			disabled: false,
+			markdownOnly: false,
+			promptOnly: false,
+			runOnEdit: true,
+			substituteRegex: 2, // escaped CBS substitution
+			minDepth: 0,
+			maxDepth: 3,
+		});
+
+		const cbsContext = { char: "A.I." };
+
+		// Within depth range [0..3], dot in "A.I." is escaped so "AXIX" does not match
+		expect(applyRegexScripts("Hello A.I. and AXIX", [stScript], { stage: "editoutput", depth: 2, cbsContext })).toBe(
+			"Hello [A.I.] and AXIX",
+		);
+
+		// Outside depth range (> maxDepth) -> untouched
+		expect(applyRegexScripts("Hello A.I.", [stScript], { stage: "editoutput", depth: 5, cbsContext })).toBe(
+			"Hello A.I.",
+		);
+	});
+
+	it("gracefully skips malformed regex patterns without throwing", () => {
+		const bad = normalizeRisuScript({
+			comment: "Broken regex",
+			in: "[unclosed(",
+			out: "replaced",
+			type: "editoutput",
+			flag: "g",
+			ableFlag: true,
+		});
+		expect(applyRegexScripts("safe text", [bad], { stage: "editoutput" })).toBe("safe text");
+	});
+
+	it("supports edittrans stage and RisuAI directives (<cbs>, <no_end_nl>, @@move_top, @@move_bottom, @@emo, @@inject)", () => {
+		const scripts = normalizeRegexScripts([
+			{
+				comment: "Translation stage",
+				in: "hello",
+				out: "hola",
+				type: "edittrans",
+				flag: "gi",
+				ableFlag: true,
+			},
+			{
+				comment: "CBS and no_end_nl",
+				in: "GREET",
+				out: "<cbs><no_end_nl>Hi {{char}}\n\n",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{
+				comment: "Move top",
+				in: "\\[TOP:(.*?)\\]",
+				out: "@@move_top[HEADER:$1]",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{
+				comment: "Move bottom",
+				in: "\\[BOT:(.*?)\\]",
+				out: "@@move_bottom[FOOTER:$1]",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{
+				comment: "Emotion and inject",
+				in: "\\[MOOD:(\\w+)\\]",
+				out: "@@emo $1\n@@inject Keep tone $1\n",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+		]);
+
+		// edittrans only runs on translation stage
+		expect(applyRegexScripts("Hello world", scripts, { stage: "edittrans" })).toBe("hola world");
+		expect(applyRegexScripts("Hello world", scripts, { stage: "editoutput" })).toBe("Hello world");
+
+		// Directives + side effects
+		const res = applyRegexScriptsWithMetadata("GREET middle [TOP:Title] [BOT:End] [MOOD:happy]", scripts, {
+			stage: "editoutput",
+			cbsContext: { char: "Lyra" },
+		});
+		expect(res.text.startsWith("[HEADER:Title]")).toBe(true);
+		expect(res.text).toContain("Hi Lyra");
+		expect(res.text.trimEnd().endsWith("[FOOTER:End]")).toBe(true);
+		expect(res.emotions).toEqual(["happy"]);
+		expect(res.injections).toEqual(["Keep tone happy"]);
+	});
+});

@@ -1,0 +1,32 @@
+{
+	"name": "pi-sillytavern",
+	"version": "0.1.0",
+	"private": true,
+	"type": "module",
+	"description": "Lightweight, fast, cache-first LLM roleplay/chat engine inspired by pi",
+	"workspaces": [
+		"packages/*",
+		"apps/*"
+	],
+	"engines": {
+		"node": ">=22.0.0"
+	},
+	"scripts": {
+		"clean": "npm run clean --workspaces --if-present",
+		"build": "npm run build --workspace=@pi-sillytavern/core && npm run build --workspace=@pi-sillytavern/prompt-engine && npm run build --workspace=@pi-sillytavern/ai-bridge && npm run build --workspace=@pi-sillytavern/risu-compat && npm run build --workspace=@pi-sillytavern/plugin-compat && npm run build --workspace=@pi-sillytavern/web && npm run build --workspace=@pi-sillytavern/server && npm run build --workspace=@pi-sillytavern/cli",
+		"dev": "npm run build --workspace=@pi-sillytavern/web && node --experimental-strip-types apps/server/src/main.ts",
+		"start": "npm run start --workspace=@pi-sillytavern/server",
+		"typecheck": "tsc --noEmit",
+		"lint": "biome check .",
+		"format": "biome format --write .",
+		"check": "npm run typecheck && npm run lint",
+		"test": "vitest run",
+		"test:watch": "vitest"
+	},
+	"devDependencies": {
+		"@biomejs/biome": "^2.3.5",
+		"@types/node": "^22.15.0",
+		"typescript": "^5.8.3",
+		"vitest": "^3.2.4"
+	}
+}
