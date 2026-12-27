@@ -1,0 +1,30 @@
+{
+	"name": "@pi-sillytavern/ai-bridge",
+	"version": "0.1.0",
+	"description": "Unified streaming LLM client (Gemini, DeepSeek, OpenAI-compatible, Faux) with cache metrics for pi-sillytavern",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
+		}
+	},
+	"sideEffects": false,
+	"files": ["dist"],
+	"scripts": {
+		"clean": "rm -rf dist",
+		"build": "tsc -p tsconfig.build.json"
+	},
+	"dependencies": {
+		"@google/genai": "^1.0.0",
+		"@pi-sillytavern/prompt-engine": "0.1.0",
+		"openai": "^4.96.0"
+	},
+	"engines": {
+		"node": ">=22.0.0"
+	}
+}

@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8" />
+	<meta name="viewport" content="width=device-width, initial-scale=1" />
+	<title>pi-sillytavern — Cache-First Roleplay Engine</title>
+	<link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+	<div id="app" class="app-shell">
+		<!-- Top Header Bar -->
+		<header class="topbar">
+			<div class="topbar-left">
+				<button id="toggle-sidebar-btn" class="icon-btn" title="Toggle Sidebar" aria-label="Toggle Sidebar">☰</button>
+				<div class="brand">
+					<span class="brand-mark">π</span>
+					<span class="brand-name">pi-sillytavern</span>
+				</div>
+				<span id="active-chat-title" class="active-chat-title">No active chat</span>
+			</div>
+			<div class="topbar-right">
+				<div id="hud-compact" class="hud-compact" title="Live Prompt Cache Hit Rate">
+					<span id="hud-provider-pill" class="pill pill-provider">faux</span>
+					<span id="hud-hit-badge" class="pill pill-cache">Cache: --</span>
+				</div>
+				<button id="toggle-hud-btn" class="icon-btn" title="Toggle Cache HUD" aria-label="Toggle Cache HUD">⚡</button>
+				<button id="open-settings-btn" class="icon-btn" title="Provider Settings" aria-label="Provider Settings">⚙</button>
+			</div>
+		</header>
+
+		<!-- Main 3-Pane Workspace -->
+		<div class="workspace">
+			<!-- Left Sidebar -->
+			<aside id="sidebar" class="sidebar">
+				<section class="dropzone" id="import-dropzone">
+					<div class="dropzone-icon">⬇</div>
+					<div class="dropzone-title">Drop files to import</div>
+					<div class="dropzone-sub">.png · .charx · .risum · .risup · .json</div>
+					<input id="import-file-input" type="file" multiple hidden accept=".png,.charx,.risum,.risup,.risupreset,.json" />
+					<button id="import-browse-btn" class="btn btn-sm btn-secondary" type="button">Browse Files</button>
+					<div id="import-status" class="import-status"></div>
+				</section>
+
+				<section class="sidebar-section">
+					<div class="section-header">
+						<h3>Characters</h3>
+						<button id="new-chat-btn" class="btn btn-xs btn-primary" type="button">+ New Chat</button>
+					</div>
+					<ul id="character-list" class="item-list"></ul>
+				</section>
+
+				<section class="sidebar-section">
+					<div class="section-header">
+						<h3>Chats</h3>
+					</div>
+					<ul id="chat-list" class="item-list"></ul>
+				</section>
+
+				<section class="sidebar-section">
+					<div class="section-header">
+						<h3>Presets</h3>
+					</div>
+					<select id="preset-select" class="select-input">
+						<option value="">Default Preset</option>
+					</select>
+				</section>
+
+				<section class="sidebar-section">
+					<div class="section-header">
+						<h3>Lorebooks</h3>
+					</div>
+					<ul id="lorebook-list" class="item-list compact-list"></ul>
+				</section>
+			</aside>
+
+			<!-- Center Chat Pane -->
+			<main class="chat-pane">
+				<div id="messages-container" class="messages-container">
+					<div class="empty-state">
+						<h2>Welcome to pi-sillytavern</h2>
+						<p>Drop a Character Card (<code>.png</code>, <code>.charx</code>, <code>.json</code>), RisuAI module (<code>.risum</code>), or Preset (<code>.risup</code>, <code>.json</code>) in the sidebar — or click <strong>+ New Chat</strong> to start immediately in offline demo mode.</p>
+					</div>
+				</div>
+
+				<form id="composer-form" class="composer">
+					<textarea
+						id="composer-input"
+						class="composer-input"
+						rows="2"
+						placeholder="Type a message or slash command (/setvar key value, /echo text, /sys note)..."
+					></textarea>
+					<div class="composer-actions">
+						<button id="stop-btn" class="btn btn-danger hidden" type="button">Stop</button>
+						<button id="send-btn" class="btn btn-primary" type="submit">Send</button>
+					</div>
+				</form>
+			</main>
+
+			<!-- Right Live Cache Hit-Rate HUD -->
+			<aside id="cache-hud" class="cache-hud">
+				<div class="hud-header">
+					<h3>Live Cache HUD</h3>
+					<span id="hud-status-dot" class="status-dot status-idle"></span>
+				</div>
+
+				<div class="hud-metric-card">
+					<div class="hud-metric-label">Cache Hit Rate</div>
+					<div id="hud-hit-rate" class="hud-metric-value">--%</div>
+					<div id="hud-cached-tokens" class="hud-metric-sub">0 / 0 prompt tokens cached</div>
+				</div>
+
+				<div class="hud-grid">
+					<div class="hud-kv">
+						<span class="hud-k">Provider</span>
+						<span id="hud-provider" class="hud-v">faux</span>
+					</div>
+					<div class="hud-kv">
+						<span class="hud-k">Model</span>
+						<span id="hud-model" class="hud-v">faux-demo</span>
+					</div>
+					<div class="hud-kv">
+						<span class="hud-k">Tier 0 Hash</span>
+						<code id="hud-prefix-hash" class="hud-v mono">--------</code>
+					</div>
+					<div class="hud-kv">
+						<span class="hud-k">Prefix Stable</span>
+						<span id="hud-prefix-stable" class="hud-v">--</span>
+					</div>
+				</div>
+
+				<div class="hud-section">
+					<div class="hud-section-title">3-Tier Token Breakdown</div>
+					<div class="tier-bar" id="tier-bar">
+						<div id="tier0-bar" class="tier-seg tier0" style="width: 60%"></div>
+						<div id="tier1-bar" class="tier-seg tier1" style="width: 25%"></div>
+						<div id="tier2-bar" class="tier-seg tier2" style="width: 15%"></div>
+					</div>
+					<div class="tier-legend">
+						<span class="legend-item"><i class="dot tier0"></i>T0 Static: <strong id="tier0-tokens">0</strong></span>
+						<span class="legend-item"><i class="dot tier1"></i>T1 History: <strong id="tier1-tokens">0</strong></span>
+						<span class="legend-item"><i class="dot tier2"></i>T2 Volatile: <strong id="tier2-tokens">0</strong></span>
+					</div>
+				</div>
+
+				<div class="hud-section">
+					<div class="hud-section-title">Prefix Leak Warnings</div>
+					<ul id="hud-warnings" class="warnings-list">
+						<li class="warning-ok">No cache leaks detected</li>
+					</ul>
+				</div>
+
+				<div class="hud-section">
+					<div class="hud-section-title">Turn History</div>
+					<ul id="hud-history" class="history-list"></ul>
+				</div>
+			</aside>
+		</div>
+	</div>
+
+	<!-- Settings Modal -->
+	<div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+		<div class="modal-backdrop" id="settings-backdrop"></div>
+		<div class="modal-panel">
+			<div class="modal-header">
+				<h2 id="settings-title">Provider &amp; Cache Settings</h2>
+				<button id="close-settings-btn" class="icon-btn" type="button" aria-label="Close">✕</button>
+			</div>
+			<form id="settings-form" class="modal-body">
+				<label class="field">
+					<span>Active Provider</span>
+					<select id="setting-provider" class="select-input">
+						<option value="faux">Faux (Offline Demo / Cache Simulator)</option>
+						<option value="gemini">Google Gemini (Explicit &amp; Implicit Caching)</option>
+						<option value="deepseek">DeepSeek / OpenAI-Compatible (KV Prefix Cache)</option>
+					</select>
+				</label>
+
+				<label class="field">
+					<span>Model</span>
+					<input id="setting-model" class="text-input" type="text" placeholder="e.g. gemini-2.5-flash, deepseek-chat, faux-demo" />
+				</label>
+
+				<label class="field">
+					<span>API Key (leave blank to use env var)</span>
+					<input id="setting-api-key" class="text-input" type="password" autocomplete="off" placeholder="GEMINI_API_KEY / DEEPSEEK_API_KEY" />
+				</label>
+
+				<label class="field">
+					<span>Base URL (DeepSeek / OpenAI-compatible)</span>
+					<input id="setting-base-url" class="text-input" type="url" placeholder="https://api.deepseek.com" />
+				</label>
+
+				<label class="field checkbox-field">
+					<input id="setting-gemini-explicit" type="checkbox" checked />
+					<span>Enable Gemini Explicit Context Caching (<code>cachedContents</code>)</span>
+				</label>
+
+				<div class="modal-footer">
+					<button id="cancel-settings-btn" class="btn btn-secondary" type="button">Cancel</button>
+					<button class="btn btn-primary" type="submit">Save Settings</button>
+				</div>
+			</form>
+		</div>
+	</div>
+
+	<script type="module" src="/app.js"></script>
+</body>
+</html>

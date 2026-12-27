@@ -1,0 +1,31 @@
+{
+	"name": "@pi-sillytavern/risu-compat",
+	"version": "0.1.0",
+	"description": "Spec-accurate RisuAI and SillyTavern compatibility layer (RPack, PNG/charx cards, .risum modules, .risup/ST presets, lorebooks, CBS macros, regex scripts)",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
+		}
+	},
+	"sideEffects": false,
+	"files": [
+		"dist"
+	],
+	"scripts": {
+		"clean": "rm -rf dist",
+		"build": "tsc -p tsconfig.build.json"
+	},
+	"dependencies": {
+		"@pi-sillytavern/core": "0.1.0",
+		"wasmoon": "^1.16.0"
+	},
+	"engines": {
+		"node": ">=22.0.0"
+	}
+}

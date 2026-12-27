@@ -1,0 +1,94 @@
+import type { CharacterCard, ChatMessage, Lorebook, MessageRole, Preset, ScopedVariables } from "@pi-sillytavern/core";
+
+export type PromptTier = 0 | 1 | 2;
+
+export interface PromptMessage {
+	role: MessageRole;
+	content: string;
+	name?: string;
+	tier: PromptTier;
+	source?: string;
+	messageId?: string;
+}
+
+export interface DynamicInjection {
+	role?: MessageRole;
+	content: string;
+	source?: string;
+}
+
+export type TokenEstimator = (text: string) => number;
+
+export interface PromptCompileOptions {
+	/** Maximum context window token budget before prefix-preserving compaction triggers. */
+	maxContextTokens?: number;
+	/** Target ratio of maxContextTokens to keep after checkpoint compaction (default: 0.75). */
+	compactToRatio?: number;
+	/** Minimum number of recent history turns to preserve during compaction (default: 4). */
+	minPreservedTurns?: number;
+	/** Previous sticky compaction checkpoint index to preserve across turns until the active window exceeds maxContextTokens again. */
+	previousCheckpointIndex?: number;
+	/** Custom deterministic token estimator. Defaults to a fast char/CJK heuristic. */
+	tokenEstimator?: TokenEstimator;
+	/** Include character example dialogue (`mesExample`) in Tier 0 (default: true). */
+	includeExampleDialogue?: boolean;
+	/** How to serialize live variable snapshots in Tier 2 (default: 'kv'). */
+	variableSnapshotMode?: "kv" | "json" | "none";
+	/** Strip `<think>...</think>` blocks from assistant history in Tier 1 (default: true). */
+	stripReasoningTagsFromHistory?: boolean;
+}
+
+export interface PromptCompileInput {
+	character: CharacterCard;
+	preset?: Preset;
+	lorebooks?: Lorebook[];
+	history: ChatMessage[];
+	userInput?: string;
+	variables?: ScopedVariables;
+	authorsNote?: string;
+	postHistoryInstructions?: string;
+	dynamicInjections?: DynamicInjection[];
+	options?: PromptCompileOptions;
+}
+
+export interface Tier0StaticPrefix {
+	blocks: PromptMessage[];
+	canonicalText: string;
+	prefixHash: string;
+	estimatedTokens: number;
+}
+
+export interface Tier1StableHistory {
+	messages: PromptMessage[];
+	canonicalText: string;
+	historyHash: string;
+	/** SHA-256 over Tier 0 + Tier 1 canonical prefix. */
+	combinedPrefixHash: string;
+	/** Number of leading history messages dropped by checkpoint compaction (0 if uncompacted). */
+	checkpointIndex: number;
+	compacted: boolean;
+	estimatedTokens: number;
+}
+
+export interface Tier2VolatileTail {
+	blocks: PromptMessage[];
+	triggeredLorebookIds: string[];
+	estimatedTokens: number;
+}
+
+export interface CompiledPrompt {
+	tier0: Tier0StaticPrefix;
+	tier1: Tier1StableHistory;
+	tier2: Tier2VolatileTail;
+	/** Ordered messages: [...tier0.blocks, ...tier1.messages, ...tier2.blocks]. */
+	allMessages: PromptMessage[];
+	/** Canonical deterministic string of Tier 0 + Tier 1 (the cacheable stable prefix). */
+	stablePrefixCanonical: string;
+	/** SHA-256 of `stablePrefixCanonical`. */
+	stablePrefixHash: string;
+	/** Canonical deterministic string of the entire compiled prompt (Tier 0 + 1 + 2). */
+	fullCanonical: string;
+	cacheablePrefixTokens: number;
+	totalEstimatedTokens: number;
+	warnings: string[];
+}

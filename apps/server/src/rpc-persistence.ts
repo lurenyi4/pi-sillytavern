@@ -1,0 +1,226 @@
+import type { CharacterCard, ChatMessage, ChatSession, Lorebook } from "@pi-sillytavern/core";
+import type { InMemoryTavernHost } from "@pi-sillytavern/plugin-compat";
+import type { FileDataStore } from "./store.ts";
+
+interface MessageFullSnapshot {
+	id: string;
+	content: string;
+	name?: string;
+	role: ChatMessage["role"];
+	swipeId: number;
+	swipesJson: string;
+	variablesJson: string;
+	reasoning?: string;
+	isHidden?: boolean;
+}
+
+export interface RuntimeMutationSnapshot {
+	messageOrder: string[];
+	messagesById: Map<string, MessageFullSnapshot>;
+	chatVarsJson: string;
+	globalVarsJson: string;
+	characterVarsJson: string;
+	presetVarsJson: string;
+	externalLorebooksById: Map<string, { name: string; json: string }>;
+	characterBookName?: string;
+	characterBookId?: string;
+	characterBookJson?: string;
+	regexScriptsJson: string;
+}
+
+function snapshotMessageFull(msg: ChatMessage): MessageFullSnapshot {
+	return {
+		id: msg.id,
+		content: msg.content,
+		name: msg.name,
+		role: msg.role,
+		swipeId: msg.swipeId,
+		swipesJson: JSON.stringify(msg.swipes),
+		variablesJson: JSON.stringify(msg.variables ?? {}),
+		reasoning: msg.reasoning,
+		isHidden: msg.isHidden,
+	};
+}
+
+/**
+ * Captures a complete pre-execution snapshot of messages, variables, lorebooks,
+ * and regex scripts before running an iframe RPC or slash command.
+ */
+export function captureRuntimeSnapshot(
+	session: ChatSession,
+	host: InMemoryTavernHost,
+	character: CharacterCard,
+	externalLorebooks: readonly Lorebook[],
+): RuntimeMutationSnapshot {
+	const messagesById = new Map<string, MessageFullSnapshot>();
+	const messageOrder: string[] = [];
+	for (const msg of session.messages) {
+		messageOrder.push(msg.id);
+		messagesById.set(msg.id, snapshotMessageFull(msg));
+	}
+
+	const vars = host.getVariables();
+	const externalLorebooksById = new Map<string, { name: string; json: string }>();
+	for (const book of externalLorebooks) {
+		externalLorebooksById.set(book.id, { name: book.name, json: JSON.stringify(book) });
+	}
+
+	return {
+		messageOrder,
+		messagesById,
+		chatVarsJson: JSON.stringify(vars.chat),
+		globalVarsJson: JSON.stringify(vars.global),
+		characterVarsJson: JSON.stringify(vars.character),
+		presetVarsJson: JSON.stringify(vars.preset),
+		externalLorebooksById,
+		characterBookName: character.characterBook?.name,
+		characterBookId: character.characterBook?.id,
+		characterBookJson: character.characterBook ? JSON.stringify(character.characterBook) : undefined,
+		regexScriptsJson: JSON.stringify(host.getRegexScripts()),
+	};
+}
+
+function isOrderPreservedWithTailAppends(
+	prevOrder: readonly string[],
+	currentMessages: readonly ChatMessage[],
+): boolean {
+	const currentIds = new Set(currentMessages.map((m) => m.id));
+	const survivingPrev = prevOrder.filter((id) => currentIds.has(id));
+	if (survivingPrev.length === 0) return true;
+
+	// All surviving previous IDs must appear at the front of currentMessages in identical order
+	for (let i = 0; i < survivingPrev.length; i++) {
+		if (currentMessages[i]?.id !== survivingPrev[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+/**
+ * Persists all mutations made through `TavernHelper` / `IframeRpcHost` / slash commands
+ * back into `FileDataStore` and `JsonlChatStore`.
+ */
+export async function persistRuntimeMutations(
+	store: FileDataStore,
+	chatId: string,
+	session: ChatSession,
+	host: InMemoryTavernHost,
+	character: CharacterCard,
+	presetId: string | undefined,
+	snapshot: RuntimeMutationSnapshot,
+): Promise<void> {
+	// 1. Variables (chat, global, character, preset)
+	const nextVars = host.getVariables();
+	if (JSON.stringify(nextVars.chat) !== snapshot.chatVarsJson) {
+		session.variables = { ...nextVars.chat };
+		await store.chatStore.patchVariables(chatId, nextVars.chat, "chat");
+	}
+	if (JSON.stringify(nextVars.global) !== snapshot.globalVarsJson) {
+		await store.saveGlobalVariables(nextVars.global);
+	}
+	if (JSON.stringify(nextVars.character) !== snapshot.characterVarsJson) {
+		await store.saveScopedVariables("character", character.id, nextVars.character);
+	}
+	if (presetId && JSON.stringify(nextVars.preset) !== snapshot.presetVarsJson) {
+		await store.saveScopedVariables("preset", presetId, nextVars.preset);
+	}
+
+	// 2. Messages (add, edit, delete, reorder/rotate)
+	// First normalize swipe variables if message-level variables changed
+	for (const msg of session.messages) {
+		const prev = snapshot.messagesById.get(msg.id);
+		if (prev && JSON.stringify(msg.variables ?? {}) !== prev.variablesJson) {
+			const clonedMsgVars = structuredClone(msg.variables ?? {});
+			msg.swipes = msg.swipes.map((s, i) => (i === msg.swipeId ? { ...s, variables: clonedMsgVars } : s));
+		}
+	}
+
+	if (!isOrderPreservedWithTailAppends(snapshot.messageOrder, session.messages)) {
+		// Reordered (e.g. rotateChatMessages or insert_before): rewrite sequence cleanly via delete + append
+		for (const prevId of snapshot.messageOrder) {
+			await store.chatStore.deleteMessage(chatId, prevId);
+		}
+		for (const msg of session.messages) {
+			await store.chatStore.appendMessage(chatId, msg, msg.createdAt);
+		}
+	} else {
+		const currentIds = new Set(session.messages.map((m) => m.id));
+		for (const prevId of snapshot.messageOrder) {
+			if (!currentIds.has(prevId)) {
+				await store.chatStore.deleteMessage(chatId, prevId);
+			}
+		}
+
+		for (const msg of session.messages) {
+			const prev = snapshot.messagesById.get(msg.id);
+			if (!prev) {
+				await store.chatStore.appendMessage(chatId, msg, msg.createdAt);
+				continue;
+			}
+			const nextSwipesJson = JSON.stringify(msg.swipes);
+			const nextVarsJson = JSON.stringify(msg.variables ?? {});
+			if (
+				prev.content !== msg.content ||
+				prev.name !== msg.name ||
+				prev.role !== msg.role ||
+				prev.swipeId !== msg.swipeId ||
+				prev.swipesJson !== nextSwipesJson ||
+				prev.variablesJson !== nextVarsJson ||
+				prev.reasoning !== msg.reasoning ||
+				prev.isHidden !== msg.isHidden
+			) {
+				await store.chatStore.updateMessage(chatId, msg.id, {
+					content: msg.content,
+					name: msg.name,
+					role: msg.role,
+					swipeId: msg.swipeId,
+					swipes: msg.swipes,
+					variables: msg.variables ? structuredClone(msg.variables) : {},
+					reasoning: msg.reasoning,
+					isHidden: msg.isHidden,
+				});
+			}
+		}
+	}
+
+	// 3. Lorebooks / Worldbooks (create, update, delete)
+	const currentLorebooks = host.getLorebooks();
+	const currentById = new Map<string, Lorebook>();
+	const currentByName = new Map<string, Lorebook>();
+	for (const book of currentLorebooks) {
+		currentById.set(book.id, book);
+		currentByName.set(book.name, book);
+	}
+
+	for (const book of currentLorebooks) {
+		const isCharBook =
+			snapshot.characterBookName !== undefined &&
+			!snapshot.externalLorebooksById.has(book.id) &&
+			(book.id === snapshot.characterBookId || book.name === snapshot.characterBookName);
+
+		if (isCharBook) {
+			if (JSON.stringify(book) !== snapshot.characterBookJson) {
+				await store.saveCharacter({ ...character, characterBook: book });
+			}
+			continue;
+		}
+
+		const prevExternal = snapshot.externalLorebooksById.get(book.id);
+		if (!prevExternal || prevExternal.json !== JSON.stringify(book)) {
+			await store.saveLorebook(book);
+		}
+	}
+
+	for (const [prevId, prevInfo] of snapshot.externalLorebooksById.entries()) {
+		if (!currentById.has(prevId) && !currentByName.has(prevInfo.name)) {
+			await store.deleteLorebook(prevId);
+		}
+	}
+
+	// 4. Regex scripts (`replaceTavernRegexes`)
+	const nextRegexScripts = host.getRegexScripts();
+	if (JSON.stringify(nextRegexScripts) !== snapshot.regexScriptsJson) {
+		await store.saveRegexScripts(character.id, nextRegexScripts);
+	}
+}

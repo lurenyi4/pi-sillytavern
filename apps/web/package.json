@@ -1,0 +1,14 @@
+{
+	"name": "@pi-sillytavern/web",
+	"version": "0.1.0",
+	"description": "Minimalist, zero-bundler dark-mode web UI for pi-sillytavern",
+	"type": "module",
+	"private": true,
+	"scripts": {
+		"clean": "rm -rf dist",
+		"build": "tsc -p tsconfig.build.json"
+	},
+	"engines": {
+		"node": ">=22.0.0"
+	}
+}

@@ -1,0 +1,33 @@
+{
+	"name": "@pi-sillytavern/server",
+	"version": "0.1.0",
+	"description": "Lightweight, zero-Express Node 22 HTTP + SSE server for pi-sillytavern",
+	"type": "module",
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"source": "./src/index.ts",
+			"types": "./dist/index.d.ts",
+			"import": "./dist/index.js",
+			"default": "./dist/index.js"
+		}
+	},
+	"sideEffects": false,
+	"files": ["dist"],
+	"scripts": {
+		"clean": "rm -rf dist",
+		"build": "tsc -p tsconfig.build.json",
+		"start": "node ./dist/main.js"
+	},
+	"dependencies": {
+		"@pi-sillytavern/ai-bridge": "0.1.0",
+		"@pi-sillytavern/core": "0.1.0",
+		"@pi-sillytavern/plugin-compat": "0.1.0",
+		"@pi-sillytavern/prompt-engine": "0.1.0",
+		"@pi-sillytavern/risu-compat": "0.1.0"
+	},
+	"engines": {
+		"node": ">=22.0.0"
+	}
+}
