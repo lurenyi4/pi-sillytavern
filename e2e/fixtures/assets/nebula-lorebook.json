@@ -1,0 +1,27 @@
+{
+	"name": "Nebula Lorebook",
+	"entries": {
+		"0": {
+			"uid": 0,
+			"key": ["nebula", "veil"],
+			"keysecondary": [],
+			"comment": "Nebula Keyword Entry",
+			"content": "NEBULA_KEYWORD_LORE_MARKER: The Veil Nebula refracts starlight into luminous crystalline ribbons.",
+			"constant": false,
+			"selective": false,
+			"order": 10,
+			"disable": false
+		},
+		"1": {
+			"uid": 1,
+			"key": [],
+			"keysecondary": [],
+			"comment": "Nebula Always Active Entry",
+			"content": "NEBULA_ALWAYS_ACTIVE_LORE: Every vessel entering the Veil broadcasts a harmonic archive beacon.",
+			"constant": true,
+			"selective": false,
+			"order": 20,
+			"disable": false
+		}
+	}
+}
