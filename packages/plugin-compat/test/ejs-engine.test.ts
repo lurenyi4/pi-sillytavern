@@ -226,4 +226,38 @@ describe("ST-Prompt-Template EJS Engine", () => {
 		expect(EjsTemplate.allVariables(scoped)).toEqual({ g: 1, c: 2 });
 		expect(await EjsTemplate.evalTemplate("Val=<%= getvar('c') %>", ctx)).toBe("Val=2");
 	});
+
+	it("isolates VM-realm built-ins from host prototypes and blocks host Function constructor escapes", async () => {
+		const variables = createScopedVariables({ chat: { hp: 100 } });
+
+		// Attempting to pollute Object.prototype / Array.prototype inside VM must NOT affect host or subsequent runs
+		await evaluateEjs("<% Object.prototype.stPolluted = 'yes'; Array.prototype.stArrPolluted = 'yes'; %>", {
+			variables,
+		});
+		expect((Object.prototype as Record<string, unknown>).stPolluted).toBeUndefined();
+		expect((Array.prototype as unknown as Record<string, unknown>).stArrPolluted).toBeUndefined();
+
+		const secondRun = await evaluateEjs("<%= ({}).stPolluted ?? 'clean' %>|<%= ([]).stArrPolluted ?? 'clean' %>", {
+			variables,
+		});
+		expect(secondRun.output).toBe("clean|clean");
+
+		// Attempting to reach host Function via exposed host functions/objects must be blocked
+		const escapeChecks = await evaluateEjs(
+			[
+				"fnCtor=<%= typeof getvar.constructor %>",
+				"lodashCtor=<%= typeof _.clamp.constructor %>",
+				"stCtor=<%= typeof SillyTavern.getContext.constructor %>",
+				"stCtxCtor=<%= typeof SillyTavern.getContext().constructor %>",
+				"varsCtor=<%= typeof variables.constructor %>",
+			].join("|"),
+			{ variables, character: sampleCharacter },
+		);
+		expect(escapeChecks.output).toBe(
+			"fnCtor=undefined|lodashCtor=undefined|stCtor=undefined|stCtxCtor=undefined|varsCtor=undefined",
+		);
+
+		// VM-realm code generation via Function constructor is also disabled (`codeGeneration: { strings: false }`)
+		await expect(evaluateEjs("<%= ({}).constructor.constructor('return 1')() %>")).rejects.toThrow();
+	});
 });

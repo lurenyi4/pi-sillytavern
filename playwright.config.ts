@@ -24,6 +24,9 @@ export default defineConfig({
 			use: {
 				...devices["Desktop Chrome"],
 				viewport: { width: 1280, height: 800 },
+				...(process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH
+					? { launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } }
+					: {}),
 			},
 		},
 	],

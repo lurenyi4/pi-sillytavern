@@ -100,6 +100,51 @@ interface ProviderSettings {
 	geminiExplicitCache: boolean;
 	hasApiKey?: boolean;
 	keySource?: KeySource;
+	savedScopes?: string[];
+	envProviders?: {
+		gemini: boolean;
+		deepseek: boolean;
+	};
+}
+
+const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
+const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+
+function normalizeClientEndpointOrigin(provider: ProviderKind, baseURL?: string): string {
+	if (provider === "faux") return "default";
+	const defaultUrl = provider === "gemini" ? DEFAULT_GEMINI_BASE_URL : DEFAULT_DEEPSEEK_BASE_URL;
+	const raw = provider === "deepseek" ? baseURL?.trim() || defaultUrl : defaultUrl;
+	try {
+		return new URL(raw).origin.toLowerCase();
+	} catch {
+		return raw.replace(/\/+$/, "").toLowerCase();
+	}
+}
+
+function isCustomClientEndpoint(provider: ProviderKind, baseURL?: string): boolean {
+	if (provider === "faux") return false;
+	return normalizeClientEndpointOrigin(provider, baseURL) !== normalizeClientEndpointOrigin(provider, undefined);
+}
+
+function resolveClientKeySource(provider: ProviderKind, baseURL?: string): KeySource {
+	if (provider === "faux") return "none";
+	const scopeKey = `${provider}::${normalizeClientEndpointOrigin(provider, baseURL)}`;
+	if (state.settings.savedScopes?.includes(scopeKey)) {
+		return "settings";
+	}
+	if (!isCustomClientEndpoint(provider, baseURL) && state.settings.envProviders?.[provider]) {
+		return "env";
+	}
+	// Backwards-compatible fallback when server response lacks savedScopes
+	if (
+		!state.settings.savedScopes &&
+		provider === state.settings.provider &&
+		normalizeClientEndpointOrigin(provider, baseURL) ===
+			normalizeClientEndpointOrigin(state.settings.provider, state.settings.baseURL)
+	) {
+		return state.settings.keySource ?? (state.settings.hasApiKey ? "settings" : "none");
+	}
+	return "none";
 }
 
 interface SettingsTestResponse {
@@ -366,6 +411,87 @@ const MESSAGE_MUTATING_RPC_METHODS = new Set([
 	"deleteChatMessages",
 	"rotateChatMessages",
 ]);
+
+const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
+	"getChatMessages",
+	"setChatMessages",
+	"createChatMessages",
+	"deleteChatMessages",
+	"rotateChatMessages",
+	"getLastMessageId",
+	"getCurrentMessageId",
+	"formatAsTavernRegexedString",
+	"getTavernRegexes",
+	"replaceTavernRegexes",
+	"isCharacterTavernRegexesEnabled",
+	"getScriptButtons",
+	"replaceScriptButtons",
+	"getVariables",
+	"getAllVariables",
+	"replaceVariables",
+	"insertOrAssignVariables",
+	"insertVariables",
+	"deleteVariable",
+	"getWorldbookNames",
+	"getWorldbook",
+	"createWorldbook",
+	"deleteWorldbook",
+	"replaceWorldbook",
+	"createOrReplaceWorldbook",
+	"createWorldbookEntries",
+	"deleteWorldbookEntries",
+	"getLorebookEntries",
+	"setLorebookEntries",
+	"createLorebookEntries",
+	"deleteLorebookEntries",
+	"getCharWorldbookNames",
+	"getCharacter",
+	"getPreset",
+	"getPresetNames",
+	"injectPrompts",
+	"uninjectPrompts",
+	"getInjectedPrompts",
+	"eventEmit",
+	"__subscribeEvent",
+	"__unsubscribeEvent",
+	"substitudeMacros",
+	"substituteMacros",
+	"triggerSlash",
+	"triggerSlashWithResult",
+	"__evalEjsTemplate",
+	"generate",
+	"generateRaw",
+]);
+
+interface PluginIframeBinding {
+	chatId: string;
+	messageId: string;
+	blockId: string;
+	iframe: HTMLIFrameElement;
+	allowedMethods: ReadonlySet<string>;
+}
+
+const iframeBindings = new Map<Window, PluginIframeBinding>();
+
+function revokeIframeBindings(): void {
+	iframeBindings.clear();
+}
+
+function registerMessageIframes(card: HTMLElement, chatId: string, messageId: string): void {
+	const iframes = card.querySelectorAll<HTMLIFrameElement>("iframe.iframe-widget");
+	for (const iframe of iframes) {
+		const win = iframe.contentWindow;
+		if (!win) continue;
+		const blockId = iframe.dataset.blockId ?? iframe.title;
+		iframeBindings.set(win, {
+			chatId,
+			messageId,
+			blockId,
+			iframe,
+			allowedMethods: PLUGIN_IFRAME_ALLOWED_METHODS,
+		});
+	}
+}
 
 function unescapeBasicEntities(text: string): string {
 	return text
@@ -1064,6 +1190,8 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 			const iframe = document.createElement("iframe");
 			iframe.className = "iframe-widget";
 			iframe.setAttribute("sandbox", "allow-scripts");
+			iframe.dataset.blockId = block.id;
+			iframe.dataset.messageId = msg.id;
 			iframe.srcdoc = block.wrappedHtml;
 			iframe.title = `Widget ${block.id}`;
 			card.appendChild(iframe);
@@ -1150,10 +1278,14 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 	const container = el<HTMLDivElement>("messages-container");
 	const prevScroll = container.scrollTop;
 
+	// Revoke all previously mounted plugin iframe bindings before clearing/re-rendering DOM
+	revokeIframeBindings();
+
 	if (!state.activeChat) {
 		titleEl.textContent = "No active chat";
 		container.innerHTML = "";
 		container.appendChild(buildWelcomeElement());
+		resetCacheHud();
 		return;
 	}
 
@@ -1168,14 +1300,37 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 		}
 	}
 
+	const activeChatId = state.activeChat.id;
 	for (let i = 0; i < state.activeChat.messages.length; i++) {
 		const msg = state.activeChat.messages[i];
-		container.appendChild(buildMessageElement(msg, { isLastAssistant: i === lastAssistantIndex }));
+		const card = buildMessageElement(msg, { isLastAssistant: i === lastAssistantIndex });
+		container.appendChild(card);
+		registerMessageIframes(card, activeChatId, msg.id);
 	}
 	container.scrollTop = options.preserveScroll ? prevScroll : container.scrollHeight;
 }
 
 // ---- Cache HUD ----
+
+function resetCacheHud(): void {
+	syncProviderIndicators();
+	el("hud-hit-rate").textContent = "--%";
+	el("hud-hit-badge").textContent = "Cache: --";
+	el("hud-cached-tokens").textContent = "0 / 0 prompt tokens cached";
+	el("hud-prefix-hash").textContent = "--------";
+	const stableEl = el("hud-prefix-stable");
+	stableEl.textContent = "--";
+	stableEl.style.color = "";
+	el<HTMLDivElement>("tier0-bar").style.width = "0%";
+	el<HTMLDivElement>("tier1-bar").style.width = "0%";
+	el<HTMLDivElement>("tier2-bar").style.width = "0%";
+	el("tier0-tokens").textContent = "0";
+	el("tier1-tokens").textContent = "0";
+	el("tier2-tokens").textContent = "0";
+	const warnList = el<HTMLUListElement>("hud-warnings");
+	warnList.innerHTML = '<li class="warning-ok">No cache leaks detected</li>';
+	el<HTMLUListElement>("hud-history").innerHTML = "";
+}
 
 function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload): void {
 	el("hud-provider").textContent = meta.provider;
@@ -1267,13 +1422,35 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 					cacheHitRate: latest.cacheHitRate,
 				},
 			);
+		} else {
+			resetCacheHud();
 		}
 	} catch {
-		// Ignore diagnostics fetch failure on empty chats
+		resetCacheHud();
 	}
 }
 
 // ---- Data Loading & Chat Operations ----
+
+function syncActiveChatSummary(): void {
+	if (!state.activeChat) return;
+	const existing = state.chats.find((c) => c.id === state.activeChat?.id);
+	if (existing) {
+		existing.messageCount = state.activeChat.messages.length;
+		existing.updatedAt = Date.now();
+		renderSidebar();
+	}
+}
+
+async function refreshChatsList(): Promise<void> {
+	try {
+		const chats = await apiJson<{ chats: ChatSummary[] }>("/api/chats");
+		state.chats = chats.chats;
+		renderSidebar();
+	} catch {
+		// Keep local state if refresh fails transiently
+	}
+}
 
 async function openChat(chatId: string): Promise<void> {
 	try {
@@ -1283,6 +1460,10 @@ async function openChat(chatId: string): Promise<void> {
 		state.editingMessageId = null;
 		if (detail.presetId && state.presets.some((p) => p.id === detail.presetId)) {
 			state.activePresetId = detail.presetId;
+		}
+		const summary = state.chats.find((c) => c.id === detail.id);
+		if (summary) {
+			summary.messageCount = detail.messages.length;
 		}
 		renderSidebar();
 		renderChat();
@@ -1362,6 +1543,7 @@ async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
 			},
 		);
 		state.activeChat = updated;
+		syncActiveChatSummary();
 		renderChat();
 	} catch (error) {
 		showErrorBanner({ message: `Message action failed: ${(error as Error).message}` });
@@ -1384,6 +1566,7 @@ async function runManualTrigger(triggerData: string, buttonEl?: HTMLButtonElemen
 			}),
 		});
 		state.activeChat = res.chat;
+		syncActiveChatSummary();
 		renderChat();
 		await refreshDiagnostics(chatId);
 	} catch (error) {
@@ -1512,6 +1695,7 @@ async function streamGeneration(
 		announceStreamStatus(hadError ? "Generation failed." : "Response complete.");
 
 		await openChat(chatId);
+		await refreshChatsList();
 
 		if (hadError) {
 			const composerInput = el<HTMLTextAreaElement>("composer-input");
@@ -1585,6 +1769,7 @@ async function sendPrompt(inputText: string): Promise<void> {
 			);
 			composerInput.value = "";
 			state.activeChat = updated;
+			syncActiveChatSummary();
 			renderChat();
 		} catch (error) {
 			showErrorBanner({
@@ -1689,6 +1874,8 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 	const apiKeyField = el("field-api-key");
 	const baseUrlField = el("field-base-url");
 	const geminiExplicitField = el("field-gemini-explicit");
+	const apiKeyInput = el<HTMLInputElement>("setting-api-key");
+	const baseUrlInput = el<HTMLInputElement>("setting-base-url");
 
 	apiKeyField.classList.toggle("hidden", provider === "faux");
 	baseUrlField.classList.toggle("hidden", provider !== "deepseek");
@@ -1696,7 +1883,13 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 
 	const keyStatus = el("setting-key-status");
 	const clearKeyBtn = el("settings-clear-key-btn");
-	const keySource = state.settings.keySource ?? (state.settings.hasApiKey ? "settings" : "none");
+	const currentBaseUrl = provider === "deepseek" ? baseUrlInput.value.trim() : "";
+	const keySource = resolveClientKeySource(provider, currentBaseUrl);
+	const customEndpoint = isCustomClientEndpoint(provider, currentBaseUrl);
+
+	apiKeyInput.placeholder = customEndpoint
+		? "Enter API key for this custom endpoint"
+		: "Enter API key (or leave blank to keep current / use env)";
 
 	if (keySource === "settings") {
 		keyStatus.textContent = "Saved in settings";
@@ -1758,33 +1951,68 @@ function setupIframeRpcRelay(): void {
 			return;
 		}
 		const source = event.source as Window | null;
-		if (!source || !state.activeChat) return;
+		if (!source) return;
 
-		try {
-			const activeChatId = state.activeChat.id;
-			const response = await apiJson<Record<string, unknown>>(`/api/chats/${encodeURIComponent(activeChatId)}/rpc`, {
-				method: "POST",
-				body: JSON.stringify(data),
-			});
-			source.postMessage(response, "*");
-			if (
-				!response.error &&
-				typeof data.method === "string" &&
-				MESSAGE_MUTATING_RPC_METHODS.has(data.method) &&
-				state.activeChat?.id === activeChatId
-			) {
-				await openChat(activeChatId);
+		const binding = iframeBindings.get(source);
+		if (!binding?.iframe.isConnected || binding.iframe.contentWindow !== source) {
+			if (binding) {
+				iframeBindings.delete(source);
 			}
-		} catch (error) {
 			source.postMessage(
 				{
 					__piStRpc: true,
 					kind: "response",
 					id: data.id,
-					error: { message: (error as Error).message },
+					error: { message: "Unauthorized iframe RPC source", code: "UNAUTHORIZED_SOURCE" },
 				},
 				"*",
 			);
+			return;
+		}
+
+		const method = typeof data.method === "string" ? data.method : "";
+		if (!method || !binding.allowedMethods.has(method)) {
+			source.postMessage(
+				{
+					__piStRpc: true,
+					kind: "response",
+					id: data.id,
+					error: { message: `RPC method "${method}" is not allowed`, code: "METHOD_NOT_ALLOWED" },
+				},
+				"*",
+			);
+			return;
+		}
+
+		try {
+			const boundChatId = binding.chatId;
+			const response = await apiJson<Record<string, unknown>>(`/api/chats/${encodeURIComponent(boundChatId)}/rpc`, {
+				method: "POST",
+				body: JSON.stringify(data),
+			});
+			if (iframeBindings.get(source) === binding && binding.iframe.isConnected) {
+				source.postMessage(response, "*");
+			}
+			if (
+				!response.error &&
+				MESSAGE_MUTATING_RPC_METHODS.has(method) &&
+				state.activeChat?.id === boundChatId &&
+				iframeBindings.get(source) === binding
+			) {
+				await openChat(boundChatId);
+			}
+		} catch (error) {
+			if (iframeBindings.get(source) === binding && binding.iframe.isConnected) {
+				source.postMessage(
+					{
+						__piStRpc: true,
+						kind: "response",
+						id: data.id,
+						error: { message: (error as Error).message },
+					},
+					"*",
+				);
+			}
 		}
 	});
 }
@@ -1933,13 +2161,23 @@ function setupEvents(): void {
 
 	const providerSelect = el<HTMLSelectElement>("setting-provider");
 	const modelInput = el<HTMLInputElement>("setting-model");
+	const baseUrlInput = el<HTMLInputElement>("setting-base-url");
 
 	providerSelect.addEventListener("change", () => {
 		const nextProvider = providerSelect.value as ProviderKind;
 		const defaultModel = PROVIDER_MODELS[nextProvider][0];
 		modelInput.value = defaultModel;
+		el<HTMLInputElement>("setting-api-key").value = "";
+		if (nextProvider === "deepseek") {
+			baseUrlInput.value = state.settings.provider === "deepseek" ? (state.settings.baseURL ?? "") : "";
+		}
 		renderModelPresets(nextProvider, defaultModel);
 		updateSettingsFieldVisibility(nextProvider);
+		showTestResult(null);
+	});
+
+	baseUrlInput.addEventListener("input", () => {
+		updateSettingsFieldVisibility(providerSelect.value as ProviderKind);
 		showTestResult(null);
 	});
 
@@ -1949,12 +2187,18 @@ function setupEvents(): void {
 
 	el("settings-clear-key-btn").addEventListener("click", async () => {
 		try {
+			const provider = providerSelect.value as ProviderKind;
+			const baseURL = baseUrlInput.value.trim();
 			state.settings = await apiJson<ProviderSettings>("/api/settings", {
 				method: "PUT",
-				body: JSON.stringify({ clearApiKey: true }),
+				body: JSON.stringify({
+					provider,
+					...(provider === "deepseek" ? { baseURL } : {}),
+					clearApiKey: true,
+				}),
 			});
 			el<HTMLInputElement>("setting-api-key").value = "";
-			updateSettingsFieldVisibility(providerSelect.value as ProviderKind);
+			updateSettingsFieldVisibility(provider);
 			showTestResult({ ok: true, message: "Saved API key cleared." });
 			showToast("Saved API key cleared", "info");
 		} catch (error) {
@@ -1971,14 +2215,14 @@ function setupEvents(): void {
 			const provider = providerSelect.value as ProviderKind;
 			const model = modelInput.value.trim() || PROVIDER_MODELS[provider][0];
 			const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
-			const baseURL = el<HTMLInputElement>("setting-base-url").value.trim();
+			const baseURL = baseUrlInput.value.trim();
 			const result = await apiJson<SettingsTestResponse>("/api/settings/test", {
 				method: "POST",
 				body: JSON.stringify({
 					provider,
 					model,
 					...(apiKey ? { apiKey } : {}),
-					...(baseURL ? { baseURL } : {}),
+					...(provider === "deepseek" ? { baseURL } : {}),
 				}),
 			});
 			showTestResult({ ok: result.ok, message: result.message });

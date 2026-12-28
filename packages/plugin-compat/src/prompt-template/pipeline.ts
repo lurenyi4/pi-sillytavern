@@ -561,8 +561,11 @@ export class PromptTemplatePlugin {
 	}
 
 	/**
-	 * Runs `[RENDER:BEFORE]` and `[RENDER:AFTER]` hooks (and `@@iframe` / EJS in message display)
-	 * when rendering a message for UI display.
+	 * Runs `[RENDER:BEFORE]` and `[RENDER:AFTER]` hooks when rendering a message for UI display.
+	 *
+	 * Ordinary user/assistant chat message bodies are treated as untrusted data by default:
+	 * server-side EJS tags, MVU variable macros, and `@@iframe` decorators inside message bodies
+	 * are NOT executed unless `context.trustMessageTemplates === true`.
 	 */
 	async renderMessage(
 		content: string,
@@ -571,21 +574,26 @@ export class PromptTemplatePlugin {
 			character?: CharacterCard;
 			lorebooks?: Lorebook[];
 			preset?: Preset;
+			/** Opt-in flag for explicitly trusted template bodies. Defaults to false. */
+			trustMessageTemplates?: boolean;
 		} = {},
 	): Promise<RenderMessageResult> {
 		const variables = context.variables ?? createScopedVariables();
 		const allLorebooks = this.collectAllLorebooks(context.character, context.lorebooks);
 		const warnings: string[] = [];
+		const trustMessageTemplates = context.trustMessageTemplates === true;
 
 		let current = content;
 		let isIframe = false;
 		let iframeOptions: string | undefined;
 
-		const messageDecorators = parseDecorators(current);
-		if (messageDecorators.iframe) {
-			isIframe = true;
-			iframeOptions = messageDecorators.iframeOptions;
-			current = messageDecorators.cleanContent;
+		if (trustMessageTemplates) {
+			const messageDecorators = parseDecorators(current);
+			if (messageDecorators.iframe) {
+				isIframe = true;
+				iframeOptions = messageDecorators.iframeOptions;
+				current = messageDecorators.cleanContent;
+			}
 		}
 
 		const evalCtx: EjsEvalContext = {
@@ -615,12 +623,14 @@ export class PromptTemplatePlugin {
 			}
 		}
 
-		// Evaluate EJS and MVU variable macros inside the message itself if present
-		if (containsEjsTags(current)) {
-			const res = await evaluateEjs(current, { ...evalCtx, globals: { message: current } });
-			current = res.output;
+		// Never execute EJS or MVU macros embedded in untrusted chat/model message bodies by default.
+		if (trustMessageTemplates) {
+			if (containsEjsTags(current)) {
+				const res = await evaluateEjs(current, { ...evalCtx, globals: { message: current } });
+				current = res.output;
+			}
+			current = expandVariableMacros(current, variables).text;
 		}
-		current = expandVariableMacros(current, variables).text;
 
 		const renderAfterHooks = this.collectRenderHooks(allLorebooks, context.preset?.promptBlocks, "after");
 		for (const hook of renderAfterHooks) {

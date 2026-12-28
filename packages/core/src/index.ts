@@ -25,6 +25,7 @@ export {
 	type SessionHeaderRecord,
 	type SessionMetaRecord,
 	type VariablesPatchRecord,
+	type VariablesReplaceRecord,
 } from "./storage/jsonl-store.ts";
 export type {
 	CharacterAsset,

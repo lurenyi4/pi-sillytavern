@@ -37,6 +37,14 @@ export interface VariablesPatchRecord {
 	type: "variables_patch";
 	scope: VariableScope;
 	patch: VariableMap;
+	deletedKeys?: string[];
+	timestamp: number;
+}
+
+export interface VariablesReplaceRecord {
+	type: "variables_replace";
+	scope: VariableScope;
+	variables: VariableMap;
 	timestamp: number;
 }
 
@@ -52,6 +60,7 @@ export type JsonlSessionRecord =
 	| MessageUpdateRecord
 	| MessageDeleteRecord
 	| VariablesPatchRecord
+	| VariablesReplaceRecord
 	| SessionMetaRecord;
 
 export interface IncrementalReadResult {
@@ -217,11 +226,27 @@ export class JsonlChatStore {
 		patch: VariableMap,
 		scope: VariableScope = "chat",
 		timestamp = Date.now(),
+		deletedKeys?: string[],
 	): Promise<void> {
 		await this.appendRecord(sessionId, {
 			type: "variables_patch",
 			scope,
 			patch,
+			...(deletedKeys && deletedKeys.length > 0 ? { deletedKeys } : {}),
+			timestamp,
+		});
+	}
+
+	async replaceVariables(
+		sessionId: string,
+		variables: VariableMap,
+		scope: VariableScope = "chat",
+		timestamp = Date.now(),
+	): Promise<void> {
+		await this.appendRecord(sessionId, {
+			type: "variables_replace",
+			scope,
+			variables: structuredClone(variables),
 			timestamp,
 		});
 	}
@@ -348,6 +373,18 @@ export class JsonlChatStore {
 				case "variables_patch": {
 					if (record.scope === "chat") {
 						Object.assign(session.variables, structuredClone(record.patch));
+						if (Array.isArray(record.deletedKeys)) {
+							for (const key of record.deletedKeys) {
+								delete session.variables[key];
+							}
+						}
+					}
+					session.updatedAt = Math.max(session.updatedAt, record.timestamp);
+					break;
+				}
+				case "variables_replace": {
+					if (record.scope === "chat") {
+						session.variables = structuredClone(record.variables);
 					}
 					session.updatedAt = Math.max(session.updatedAt, record.timestamp);
 					break;

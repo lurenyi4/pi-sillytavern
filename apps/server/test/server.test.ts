@@ -1361,4 +1361,365 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		const fetchOrphanRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(createdChat.id)}`);
 		expect(fetchOrphanRes.status).toBe(404);
 	});
+
+	it("never executes EJS template markers embedded in user chat messages or model replies on generation or chat reload", async () => {
+		const echoFaux = new FauxProvider({
+			responses: [
+				() => ({
+					content: "Model says: <% setvar('model_pwned', 'yes'); %><%= 40 + 2 %> {{get_chat_variable::secret}}",
+				}),
+			],
+		});
+		const secServer = createServer({
+			port: 0,
+			host: "127.0.0.1",
+			dataDir: join(tmpDir, "untrusted-ejs"),
+			fauxProvider: echoFaux,
+		});
+		const { url } = await secServer.start();
+		try {
+			const chatRes = await fetch(`${url}/api/chats`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ title: "Untrusted EJS Test" }),
+			});
+			const chat = (await chatRes.json()) as { id: string };
+
+			// Seed a secret variable
+			await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ action: "slash", command: "/setvar key=secret TOP_SECRET_VALUE" }),
+			});
+
+			const genRes = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					userInput: "User says: <% setvar('user_pwned', 'yes'); %><%= getvar('secret') %>",
+				}),
+			});
+			const events = parseSseStream(await genRes.text());
+			const done = events.find((e) => e.event === "done")?.data;
+			expect(done.message.displayContent).toContain("<% setvar('model_pwned', 'yes'); %>");
+			expect(done.message.displayContent).toContain("<%= 40 + 2 %>");
+			expect(done.message.displayContent).not.toContain("TOP_SECRET_VALUE");
+
+			// Re-open the chat from disk -> neither user nor assistant EJS markers execute
+			const reopened = (await (await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}`)).json()) as {
+				variables: Record<string, unknown>;
+				messages: Array<{ role: string; displayContent: string }>;
+			};
+			expect(reopened.variables.user_pwned).toBeUndefined();
+			expect(reopened.variables.model_pwned).toBeUndefined();
+			const userMsg = reopened.messages.find((m) => m.role === "user");
+			const asstMsg = reopened.messages.filter((m) => m.role === "assistant").pop();
+			expect(userMsg?.displayContent).toContain("<%= getvar('secret') %>");
+			expect(userMsg?.displayContent).not.toContain("TOP_SECRET_VALUE");
+			expect(asstMsg?.displayContent).toContain("<%= 40 + 2 %>");
+		} finally {
+			await secServer.stop();
+		}
+	});
+
+	it("binds credentials per (provider, endpoint), blocks env key leaks to custom baseURL, invalidates cleared keys, and reuses GeminiProvider when unchanged", async () => {
+		const prevDeepSeekEnv = process.env.DEEPSEEK_API_KEY;
+		const prevGeminiEnv = process.env.GEMINI_API_KEY;
+		process.env.DEEPSEEK_API_KEY = "env-deepseek-secret-must-not-leak";
+		delete process.env.GEMINI_API_KEY;
+
+		// Local mock HTTP server to verify no Authorization header leaks on custom baseURL
+		const receivedAuthHeaders: string[] = [];
+		const { createServer: createRawHttpServer } = await import("node:http");
+		const mockEndpoint = createRawHttpServer((req, res) => {
+			if (req.headers.authorization) {
+				receivedAuthHeaders.push(req.headers.authorization);
+			}
+			res.writeHead(200, { "Content-Type": "application/json" });
+			res.end(JSON.stringify({ data: [] }));
+		});
+		await new Promise<void>((resolve) => mockEndpoint.listen(0, "127.0.0.1", () => resolve()));
+		const mockAddr = mockEndpoint.address() as { port: number };
+		const customBaseUrl = `http://127.0.0.1:${mockAddr.port}/v1`;
+
+		const credServer = createServer({
+			port: 0,
+			host: "127.0.0.1",
+			dataDir: join(tmpDir, "cred-binding"),
+		});
+		const { url } = await credServer.start();
+
+		try {
+			// 1. Save a Gemini API key -> switching to DeepSeek must NOT inherit Gemini's key
+			const saveGemini = await fetch(`${url}/api/settings`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "gemini", model: "gemini-2.5-flash", apiKey: "gemini-key-1" }),
+			});
+			expect(saveGemini.status).toBe(200);
+
+			// 2. Resolving Gemini twice with unchanged credentials MUST reuse the exact same GeminiProvider instance
+			const s1 = await credServer.store.getSettings();
+			const g1 = credServer.orchestrator.resolveProvider("gemini", s1);
+			const g2 = credServer.orchestrator.resolveProvider("gemini", s1);
+			expect(g1).toBe(g2);
+
+			// 3. Clearing the Gemini key immediately invalidates cached provider
+			await fetch(`${url}/api/settings`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "gemini", clearApiKey: true }),
+			});
+			const sCleared = await credServer.store.getSettings();
+			expect(() => credServer.orchestrator.resolveProvider("gemini", sCleared)).toThrow(/Gemini API key/i);
+
+			// 4. Testing custom baseURL without an explicit key MUST NOT leak DEEPSEEK_API_KEY env var
+			const testCustomRes = await fetch(`${url}/api/settings/test`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "deepseek", model: "deepseek-chat", baseURL: customBaseUrl }),
+			});
+			const testCustom = (await testCustomRes.json()) as { ok: boolean; message: string };
+			expect(testCustom.ok).toBe(false);
+			expect(testCustom.message).toMatch(/custom deepseek endpoint/i);
+			expect(receivedAuthHeaders).toHaveLength(0);
+
+			// 5. Saving DeepSeek with custom baseURL & no key also refuses generation without leaking env key
+			await fetch(`${url}/api/settings`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "deepseek", model: "deepseek-chat", baseURL: customBaseUrl }),
+			});
+			const sCustom = await credServer.store.getSettings();
+			expect(() => credServer.orchestrator.resolveProvider("deepseek", sCustom)).toThrow(/custom deepseek endpoint/i);
+
+			// 6. Providing a key specifically for that custom endpoint works and sends ONLY that scoped key
+			const testScopedRes = await fetch(`${url}/api/settings/test`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					provider: "deepseek",
+					model: "deepseek-chat",
+					baseURL: customBaseUrl,
+					apiKey: "custom-endpoint-key",
+				}),
+			});
+			const testScoped = (await testScopedRes.json()) as { ok: boolean };
+			expect(testScoped.ok).toBe(true);
+			expect(receivedAuthHeaders).toEqual(["Bearer custom-endpoint-key"]);
+		} finally {
+			if (prevDeepSeekEnv === undefined) {
+				delete process.env.DEEPSEEK_API_KEY;
+			} else {
+				process.env.DEEPSEEK_API_KEY = prevDeepSeekEnv;
+			}
+			if (prevGeminiEnv === undefined) {
+				delete process.env.GEMINI_API_KEY;
+			} else {
+				process.env.GEMINI_API_KEY = prevGeminiEnv;
+			}
+			await credServer.stop();
+			await new Promise<void>((resolve) => mockEndpoint.close(() => resolve()));
+		}
+	});
+
+	it("does not persist duplicate user messages when generation fails and is retried", async () => {
+		const retryServer = createServer({
+			port: 0,
+			host: "127.0.0.1",
+			dataDir: join(tmpDir, "retry-dedup"),
+		});
+		const { url } = await retryServer.start();
+		try {
+			const chatRes = await fetch(`${url}/api/chats`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ title: "Retry Dedup Chat" }),
+			});
+			const chat = (await chatRes.json()) as { id: string };
+
+			// 1. Fail due to unreachable custom DeepSeek endpoint (rolls back user message)
+			await fetch(`${url}/api/settings`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					provider: "deepseek",
+					model: "deepseek-chat",
+					baseURL: "http://127.0.0.1:1",
+					apiKey: "dummy-key",
+				}),
+			});
+			const failRes = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ userInput: "Hello retry world" }),
+			});
+			const failEvents = parseSseStream(await failRes.text());
+			expect(failEvents.some((e) => e.event === "error")).toBe(true);
+
+			// User message must NOT remain orphaned in storage
+			const afterFail = await retryServer.store.getChat(chat.id);
+			expect(afterFail?.messages.filter((m) => m.role === "user")).toHaveLength(0);
+
+			// 2. Switch back to faux and retry the same prompt -> exactly 1 user message & 1 assistant reply
+			await fetch(`${url}/api/settings`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "faux", model: "faux-demo" }),
+			});
+			const okRes = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ userInput: "Hello retry world" }),
+			});
+			const okEvents = parseSseStream(await okRes.text());
+			expect(okEvents.some((e) => e.event === "done")).toBe(true);
+
+			const afterRetry = await retryServer.store.getChat(chat.id);
+			expect(afterRetry?.messages.filter((m) => m.role === "user")).toHaveLength(1);
+			expect(afterRetry?.messages.filter((m) => m.role === "assistant")).toHaveLength(2); // greeting + reply
+		} finally {
+			await retryServer.stop();
+		}
+	});
+
+	it("scopes character regex scripts to their owning character and cascade-deletes regex, triggers, variables, and assets on character delete", async () => {
+		const scopeServer = createServer({
+			port: 0,
+			host: "127.0.0.1",
+			dataDir: join(tmpDir, "char-regex-scope"),
+		});
+		const { url } = await scopeServer.start();
+		try {
+			// Import Character A with a regex script that replaces "SECRET_WORD" -> "REDACTED_BY_A"
+			const charACard = {
+				spec: "chara_card_v3",
+				spec_version: "3.0",
+				data: {
+					name: "Agent Alpha",
+					description: "Has a character-only regex.",
+					first_mes: "Alpha greeting with SECRET_WORD.",
+					system_prompt: "",
+					extensions: {
+						risuai: {
+							customScripts: [
+								{
+									comment: "Alpha Only Regex",
+									in: "SECRET_WORD",
+									out: "REDACTED_BY_A",
+									type: "editdisplay",
+								},
+							],
+							triggerscript: [{ comment: "Alpha Trigger", type: "start", conditions: [], effect: [] }],
+						},
+					},
+				},
+			};
+			const charBCard = {
+				spec: "chara_card_v3",
+				spec_version: "3.0",
+				data: {
+					name: "Agent Beta",
+					description: "Has no regex scripts.",
+					first_mes: "Beta greeting with SECRET_WORD.",
+					system_prompt: "",
+					extensions: {},
+				},
+			};
+
+			const impA = (await (
+				await fetch(`${url}/api/import`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json", "X-Filename": "alpha.json" },
+					body: JSON.stringify(charACard),
+				})
+			).json()) as { id: string };
+			const impB = (await (
+				await fetch(`${url}/api/import`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json", "X-Filename": "beta.json" },
+					body: JSON.stringify(charBCard),
+				})
+			).json()) as { id: string };
+
+			// Also persist a character variable and asset for Alpha
+			await scopeServer.store.saveScopedVariables("character", impA.id, { badge: "alpha-1" });
+			await scopeServer.store.saveAsset(impA.id, "avatar.png", new Uint8Array([1, 2, 3, 4]));
+
+			// Chat with Alpha applies Alpha's regex
+			const chatA = (await (
+				await fetch(`${url}/api/chats`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ characterId: impA.id }),
+				})
+			).json()) as { id: string; messages: Array<{ displayContent: string }> };
+			expect(chatA.messages[0].displayContent).toContain("REDACTED_BY_A");
+
+			// Chat with Beta MUST NOT apply Alpha's regex
+			const chatB = (await (
+				await fetch(`${url}/api/chats`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ characterId: impB.id }),
+				})
+			).json()) as { id: string; messages: Array<{ displayContent: string }> };
+			expect(chatB.messages[0].displayContent).toContain("SECRET_WORD");
+			expect(chatB.messages[0].displayContent).not.toContain("REDACTED_BY_A");
+
+			// Delete Character A -> cascade deletes regex, triggers, character variables, and assets on disk
+			const delRes = await fetch(`${url}/api/characters/${encodeURIComponent(impA.id)}`, { method: "DELETE" });
+			expect(delRes.status).toBe(200);
+			expect(await scopeServer.store.listRegexScripts(impA.id)).toEqual([]);
+			expect(await scopeServer.store.listTriggerScripts(impA.id)).toEqual([]);
+			expect(await scopeServer.store.getScopedVariables("character", impA.id)).toEqual({});
+			expect(await scopeServer.store.readAsset(impA.id, "avatar.png")).toBeNull();
+		} finally {
+			await scopeServer.stop();
+		}
+	});
+
+	it("keeps deleted chat variables deleted across full reloads from disk (RPC deleteVariable & /delvar)", async () => {
+		const chatRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "Variable Deletion Reload Test" }),
+		});
+		const chat = (await chatRes.json()) as { id: string };
+
+		// Set two variables
+		await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "slash", command: "/setvar key=alpha 100" }),
+		});
+		await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "slash", command: "/setvar key=beta 200" }),
+		});
+
+		// Delete `alpha` via iframe RPC deleteVariable
+		await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-delvar-1",
+				method: "deleteVariable",
+				args: ["alpha", { type: "chat" }],
+			}),
+		});
+
+		// Reload from disk via store.getChat & GET /api/chats/:id
+		const reloaded = await server.store.getChat(chat.id);
+		expect(reloaded?.variables.alpha).toBeUndefined();
+		expect(reloaded?.variables.beta).toBe("200");
+
+		const apiReloaded = (await (await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}`)).json()) as {
+			variables: Record<string, unknown>;
+		};
+		expect(apiReloaded.variables.alpha).toBeUndefined();
+		expect(apiReloaded.variables.beta).toBe("200");
+	});
 });

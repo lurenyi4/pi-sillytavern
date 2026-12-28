@@ -114,7 +114,7 @@ export async function persistRuntimeMutations(
 	const nextVars = host.getVariables();
 	if (JSON.stringify(nextVars.chat) !== snapshot.chatVarsJson) {
 		session.variables = { ...nextVars.chat };
-		await store.chatStore.patchVariables(chatId, nextVars.chat, "chat");
+		await store.chatStore.replaceVariables(chatId, nextVars.chat, "chat");
 	}
 	if (JSON.stringify(nextVars.global) !== snapshot.globalVarsJson) {
 		await store.saveGlobalVariables(nextVars.global);

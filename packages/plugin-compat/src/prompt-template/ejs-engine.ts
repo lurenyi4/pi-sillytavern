@@ -941,14 +941,142 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 	const chatId = context.chatId ?? "";
 	const characterId = context.character?.id ?? "";
 
-	// Read-only filtered SillyTavern proxy (never exposes $/jQuery or allows writes)
+	const SANDBOX_BLOCKED_PROPS = new Set<PropertyKey>([
+		"constructor",
+		"__proto__",
+		"prototype",
+		"caller",
+		"callee",
+		"arguments",
+		"__defineGetter__",
+		"__defineSetter__",
+		"__lookupGetter__",
+		"__lookupSetter__",
+	]);
+
+	const SANDBOX_FORBIDDEN_DEFINE_KEYS = new Set([
+		...FORBIDDEN_PATCH_KEYS,
+		"globalThis",
+		"global",
+		"Function",
+		"Object",
+		"Array",
+		"Promise",
+		"eval",
+	]);
+
+	// Wrap host functions and host objects so VM code cannot reach host Function via `.constructor`
+	// or mutate host prototypes while preserving normal call/read/write behavior on variables/helpers.
+	const wrapCache = new WeakMap<object, unknown>();
+	const wrapForSandbox = <T>(value: T): T => {
+		if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+			return value;
+		}
+		const obj = value as unknown as object;
+		const cached = wrapCache.get(obj);
+		if (cached !== undefined) return cached as T;
+
+		if (typeof value === "function") {
+			const fnTarget = (...callArgs: unknown[]) => {
+				const result = (value as (...a: unknown[]) => unknown)(...callArgs);
+				if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+					return Promise.resolve(result).then((resolved) => wrapForSandbox(resolved));
+				}
+				return wrapForSandbox(result);
+			};
+			const fnProxy = new Proxy(fnTarget, {
+				get(target, prop) {
+					if (SANDBOX_BLOCKED_PROPS.has(prop)) {
+						return undefined;
+					}
+					return Reflect.get(target, prop, target);
+				},
+				set() {
+					return false;
+				},
+				defineProperty() {
+					return false;
+				},
+				setPrototypeOf() {
+					return false;
+				},
+				getPrototypeOf() {
+					return null;
+				},
+			});
+			wrapCache.set(obj, fnProxy);
+			return fnProxy as unknown as T;
+		}
+
+		// Frozen objects (e.g. `lodashLite`) cannot have non-configurable properties wrapped by Proxy directly.
+		// Materialize a shallow null-prototype copy with wrapped values instead.
+		if (Object.isFrozen(obj) && !Array.isArray(obj)) {
+			const copy = Object.create(null) as Record<string, unknown>;
+			for (const [k, v] of Object.entries(obj)) {
+				if (!SANDBOX_BLOCKED_PROPS.has(k)) {
+					copy[k] = wrapForSandbox(v);
+				}
+			}
+			Object.freeze(copy);
+			wrapCache.set(obj, copy);
+			return copy as unknown as T;
+		}
+
+		const proxy = new Proxy(obj, {
+			get(target, prop) {
+				if (SANDBOX_BLOCKED_PROPS.has(prop)) {
+					return undefined;
+				}
+				const val = Reflect.get(target, prop, target);
+				if (typeof val === "function") {
+					return wrapForSandbox((...callArgs: unknown[]) =>
+						(val as (...a: unknown[]) => unknown).apply(target, callArgs),
+					);
+				}
+				return wrapForSandbox(val);
+			},
+			set(target, prop, nextVal) {
+				if (SANDBOX_BLOCKED_PROPS.has(prop)) {
+					return false;
+				}
+				return Reflect.set(target, prop, nextVal, target);
+			},
+			defineProperty(target, prop, descriptor) {
+				if (SANDBOX_BLOCKED_PROPS.has(prop)) {
+					return false;
+				}
+				return Reflect.defineProperty(target, prop, descriptor);
+			},
+			setPrototypeOf() {
+				return false;
+			},
+			getPrototypeOf() {
+				return null;
+			},
+		});
+		wrapCache.set(obj, proxy);
+		return proxy as unknown as T;
+	};
+
+	// Read-only filtered SillyTavern proxy (never exposes $/jQuery, constructor escapes, or allows writes)
 	const createReadOnlyProxy = <T extends object>(obj: T): T =>
 		new Proxy(obj, {
 			get(target, prop, receiver) {
-				if (prop === "$" || prop === "jQuery" || prop === "window" || prop === "document") {
+				if (
+					prop === "$" ||
+					prop === "jQuery" ||
+					prop === "window" ||
+					prop === "document" ||
+					SANDBOX_BLOCKED_PROPS.has(prop)
+				) {
 					return undefined;
 				}
 				const val = Reflect.get(target, prop, receiver);
+				if (typeof val === "function") {
+					return wrapForSandbox((...callArgs: unknown[]) =>
+						createReadOnlyProxy((val as (...a: unknown[]) => unknown).apply(target, callArgs) as object),
+					);
+				}
 				if (val !== null && typeof val === "object") {
 					return createReadOnlyProxy(val as object);
 				}
@@ -962,6 +1090,12 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 			},
 			defineProperty() {
 				return false;
+			},
+			setPrototypeOf() {
+				return false;
+			},
+			getPrototypeOf() {
+				return null;
 			},
 		});
 
@@ -985,7 +1119,7 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 
 	const define = (name: string, value: unknown): unknown => {
 		const key = String(name ?? "").trim();
-		if (key && !FORBIDDEN_PATCH_KEYS.has(key) && vmContextRef) {
+		if (key && !SANDBOX_FORBIDDEN_DEFINE_KEYS.has(key) && vmContextRef) {
 			(vmContextRef as Record<string, unknown>)[key] = value;
 		}
 		return value;
@@ -1006,50 +1140,52 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 		return res.output;
 	};
 
-	const sandboxGlobals: Record<string, unknown> = {
-		__escape: escapeHtml,
-		__raw: rawOutput,
-		getvar,
-		setvar,
-		incvar,
-		decvar,
-		delvar,
-		insvar,
-		patchVariables,
-		jsonPatch,
-		parseJSON,
-		getLocalVar,
-		setLocalVar,
-		incLocalVar,
-		decLocalVar,
-		delLocalVar,
-		insLocalVar,
-		getGlobalVar,
-		setGlobalVar,
-		incGlobalVar,
-		decGlobalVar,
-		delGlobalVar,
-		insGlobalVar,
-		getMessageVar,
-		setMessageVar,
-		incMessageVar,
-		decMessageVar,
-		delMessageVar,
-		insMessageVar,
-		variables: variablesProxy,
-		getwi,
-		activewi: activateWorldInfo,
-		activateWorldInfo,
-		getchar,
-		getChatMessage,
-		getChatMessages,
-		injectPrompt,
-		getPromptsInjected,
-		hasPromptsInjected,
-		define,
-		evalTemplate,
-		matchKeys,
-		_: lodashLite,
+	// Use a null-prototype sandbox object and omit host JS built-ins (Object, Array, Math, Promise, etc.)
+	// so `vm.createContext` provides isolated VM-realm built-ins that cannot pollute or escape to host realm.
+	const sandboxGlobals: Record<string, unknown> = Object.assign(Object.create(null) as Record<string, unknown>, {
+		__escape: wrapForSandbox(escapeHtml),
+		__raw: wrapForSandbox(rawOutput),
+		getvar: wrapForSandbox(getvar),
+		setvar: wrapForSandbox(setvar),
+		incvar: wrapForSandbox(incvar),
+		decvar: wrapForSandbox(decvar),
+		delvar: wrapForSandbox(delvar),
+		insvar: wrapForSandbox(insvar),
+		patchVariables: wrapForSandbox(patchVariables),
+		jsonPatch: wrapForSandbox(jsonPatch),
+		parseJSON: wrapForSandbox(parseJSON),
+		getLocalVar: wrapForSandbox(getLocalVar),
+		setLocalVar: wrapForSandbox(setLocalVar),
+		incLocalVar: wrapForSandbox(incLocalVar),
+		decLocalVar: wrapForSandbox(decLocalVar),
+		delLocalVar: wrapForSandbox(delLocalVar),
+		insLocalVar: wrapForSandbox(insLocalVar),
+		getGlobalVar: wrapForSandbox(getGlobalVar),
+		setGlobalVar: wrapForSandbox(setGlobalVar),
+		incGlobalVar: wrapForSandbox(incGlobalVar),
+		decGlobalVar: wrapForSandbox(decGlobalVar),
+		delGlobalVar: wrapForSandbox(delGlobalVar),
+		insGlobalVar: wrapForSandbox(insGlobalVar),
+		getMessageVar: wrapForSandbox(getMessageVar),
+		setMessageVar: wrapForSandbox(setMessageVar),
+		incMessageVar: wrapForSandbox(incMessageVar),
+		decMessageVar: wrapForSandbox(decMessageVar),
+		delMessageVar: wrapForSandbox(delMessageVar),
+		insMessageVar: wrapForSandbox(insMessageVar),
+		variables: wrapForSandbox(variablesProxy),
+		getwi: wrapForSandbox(getwi),
+		activewi: wrapForSandbox(activateWorldInfo),
+		activateWorldInfo: wrapForSandbox(activateWorldInfo),
+		getchar: wrapForSandbox(getchar),
+		getChatMessage: wrapForSandbox(getChatMessage),
+		getChatMessages: wrapForSandbox(getChatMessages),
+		injectPrompt: wrapForSandbox(injectPrompt),
+		getPromptsInjected: wrapForSandbox(getPromptsInjected),
+		hasPromptsInjected: wrapForSandbox(hasPromptsInjected),
+		define: wrapForSandbox(define),
+		evalTemplate: wrapForSandbox(evalTemplate),
+		matchKeys: wrapForSandbox(matchKeys),
+		_: wrapForSandbox(lodashLite),
 		user: userName,
 		userName,
 		char: charName,
@@ -1063,30 +1199,15 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 		lastCharMessageId,
 		lastMessageId,
 		SillyTavern: sillyTavernProxy,
-		// Safe standard JS globals
-		Math,
-		Date,
-		JSON,
-		Array,
-		Object,
-		String,
-		Number,
-		Boolean,
-		RegExp,
-		Map,
-		Set,
-		Promise,
-		parseInt,
-		parseFloat,
-		isNaN,
-		isFinite,
-		encodeURIComponent,
-		decodeURIComponent,
-		Error,
-		TypeError,
-		RangeError,
-		...(context.globals ?? {}),
-	};
+	});
+
+	if (context.globals) {
+		for (const [k, v] of Object.entries(context.globals)) {
+			if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+				sandboxGlobals[k] = wrapForSandbox(v);
+			}
+		}
+	}
 
 	const vmContext = vm.createContext(sandboxGlobals, {
 		codeGeneration: { strings: false, wasm: false },
