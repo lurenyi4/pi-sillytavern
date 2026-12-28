@@ -16,6 +16,7 @@ export interface StoredModule {
 	id: string;
 	name: string;
 	description: string;
+	enabled?: boolean;
 	namespace?: string;
 	lorebookId?: string;
 	regexScripts: RegexScript[];
@@ -153,12 +154,16 @@ export class FileDataStore {
 		};
 	}
 
-	async saveSettings(patch: Partial<ServerSettings>): Promise<ServerSettings> {
+	async saveSettings(patch: Partial<ServerSettings> & { clearApiKey?: boolean }): Promise<ServerSettings> {
 		const current = await this.getSettings();
+		const { clearApiKey, ...rest } = patch;
 		const next: ServerSettings = {
 			...current,
-			...patch,
+			...rest,
 		};
+		if (clearApiKey) {
+			delete next.apiKey;
+		}
 		await atomicWriteJson(this.settingsPath, next);
 		return next;
 	}
@@ -234,9 +239,25 @@ export class FileDataStore {
 
 	async saveLorebook(lorebook: Lorebook): Promise<Lorebook> {
 		const id = sanitizeId(lorebook.id || lorebook.name || "lorebook", "lore");
-		const normalized: Lorebook = { ...lorebook, id };
+		const normalized: Lorebook = { ...lorebook, id, enabled: lorebook.enabled ?? true };
 		await atomicWriteJson(join(this.lorebooksDir, `${id}.json`), normalized);
 		return normalized;
+	}
+
+	async updateLorebook(
+		id: string,
+		patch: Partial<Pick<Lorebook, "enabled" | "name" | "description">>,
+	): Promise<Lorebook | null> {
+		assertSafeId(id);
+		const existing = await this.getLorebook(id);
+		if (!existing) return null;
+		const updated: Lorebook = {
+			...existing,
+			...patch,
+			id: existing.id,
+		};
+		await atomicWriteJson(join(this.lorebooksDir, `${id}.json`), updated);
+		return updated;
 	}
 
 	async deleteLorebook(id: string): Promise<boolean> {
@@ -253,31 +274,100 @@ export class FileDataStore {
 	// ---- Modules ----
 
 	async listModules(): Promise<StoredModule[]> {
-		return listJsonCollection<StoredModule>(this.modulesDir);
+		const modules = await listJsonCollection<StoredModule>(this.modulesDir);
+		return modules.map((mod) => ({ ...mod, enabled: mod.enabled !== false }));
+	}
+
+	async getModule(id: string): Promise<StoredModule | null> {
+		assertSafeId(id);
+		const mod = await readJsonFile<StoredModule>(join(this.modulesDir, `${id}.json`));
+		return mod ? { ...mod, enabled: mod.enabled !== false } : null;
 	}
 
 	async saveModule(mod: StoredModule): Promise<StoredModule> {
 		const id = sanitizeId(mod.id || mod.name || "module", "mod");
-		const normalized: StoredModule = { ...mod, id };
+		const normalized: StoredModule = { ...mod, id, enabled: mod.enabled ?? true };
 		await atomicWriteJson(join(this.modulesDir, `${id}.json`), normalized);
 		return normalized;
 	}
 
+	async updateModule(
+		id: string,
+		patch: Partial<Pick<StoredModule, "enabled" | "name" | "description">>,
+	): Promise<StoredModule | null> {
+		assertSafeId(id);
+		const existing = await this.getModule(id);
+		if (!existing) return null;
+		const updated: StoredModule = {
+			...existing,
+			...patch,
+			id: existing.id,
+		};
+		await atomicWriteJson(join(this.modulesDir, `${id}.json`), updated);
+		return updated;
+	}
+
+	async deleteModule(id: string): Promise<boolean> {
+		assertSafeId(id);
+		const existing = await this.getModule(id);
+		if (!existing) return false;
+		try {
+			await unlink(join(this.modulesDir, `${id}.json`));
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		await this.deleteRegexScripts(id);
+		await this.deleteTriggerScripts(id);
+		if (existing.lorebookId) {
+			await this.deleteLorebook(existing.lorebookId).catch(() => {});
+		}
+		return true;
+	}
+
 	// ---- Regex Scripts ----
 
-	async listRegexScripts(ownerId?: string): Promise<RegexScript[]> {
+	async listRegexScripts(ownerId?: string, excludeOwnerIds?: ReadonlySet<string>): Promise<RegexScript[]> {
 		if (ownerId) {
 			assertSafeId(ownerId);
+			if (excludeOwnerIds?.has(ownerId)) return [];
 			const saved = await readJsonFile<RegexScript[]>(join(this.regexDir, `${ownerId}.json`));
 			return saved ?? [];
 		}
-		const allLists = await listJsonCollection<RegexScript[]>(this.regexDir);
-		return allLists.flat();
+		if (!excludeOwnerIds || excludeOwnerIds.size === 0) {
+			const allLists = await listJsonCollection<RegexScript[]>(this.regexDir);
+			return allLists.flat();
+		}
+		try {
+			const entries = await readdir(this.regexDir);
+			const results: RegexScript[] = [];
+			for (const name of entries.sort()) {
+				if (!name.endsWith(".json")) continue;
+				const fileOwnerId = name.slice(0, -".json".length);
+				if (excludeOwnerIds.has(fileOwnerId)) continue;
+				const parsed = await readJsonFile<RegexScript[]>(join(this.regexDir, name));
+				if (parsed) results.push(...parsed);
+			}
+			return results;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw error;
+		}
 	}
 
 	async saveRegexScripts(ownerId: string, scripts: RegexScript[]): Promise<void> {
 		const safeOwner = sanitizeId(ownerId, "regex");
 		await atomicWriteJson(join(this.regexDir, `${safeOwner}.json`), scripts);
+	}
+
+	async deleteRegexScripts(ownerId: string): Promise<boolean> {
+		assertSafeId(ownerId);
+		try {
+			await unlink(join(this.regexDir, `${ownerId}.json`));
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
 	}
 
 	// ---- Trigger Scripts ----
@@ -295,6 +385,17 @@ export class FileDataStore {
 	async saveTriggerScripts(ownerId: string, scripts: TriggerScript[]): Promise<void> {
 		const safeOwner = sanitizeId(ownerId, "trigger");
 		await atomicWriteJson(join(this.triggersDir, `${safeOwner}.json`), scripts);
+	}
+
+	async deleteTriggerScripts(ownerId: string): Promise<boolean> {
+		assertSafeId(ownerId);
+		try {
+			await unlink(join(this.triggersDir, `${ownerId}.json`));
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
 	}
 
 	// ---- Binary Assets (.charx / .risum / avatar) ----

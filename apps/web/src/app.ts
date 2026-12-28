@@ -13,7 +13,18 @@ interface PresetSummary {
 interface LorebookSummary {
 	id: string;
 	name: string;
+	enabled?: boolean;
 	entryCount?: number;
+}
+
+interface ModuleSummary {
+	id: string;
+	name: string;
+	description?: string;
+	enabled?: boolean;
+	lorebookId?: string;
+	regexCount?: number;
+	triggerCount?: number;
 }
 
 interface ChatSummary {
@@ -78,12 +89,24 @@ interface UsagePayload {
 	cacheHitRate: number;
 }
 
+type ProviderKind = "faux" | "gemini" | "deepseek";
+type KeySource = "settings" | "env" | "none";
+type SidebarTab = "chats" | "characters" | "assets";
+
 interface ProviderSettings {
-	provider: "faux" | "gemini" | "deepseek";
+	provider: ProviderKind;
 	model: string;
-	apiKey?: string;
 	baseURL?: string;
 	geminiExplicitCache: boolean;
+	hasApiKey?: boolean;
+	keySource?: KeySource;
+}
+
+interface SettingsTestResponse {
+	ok: boolean;
+	provider: ProviderKind;
+	model: string;
+	message: string;
 }
 
 interface CacheDiagnosticsResponse {
@@ -103,30 +126,50 @@ interface CacheDiagnosticsResponse {
 	}>;
 }
 
+const PROVIDER_MODELS: Record<ProviderKind, string[]> = {
+	faux: ["faux-demo"],
+	gemini: ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
+	deepseek: ["deepseek-chat", "deepseek-reasoner"],
+};
+
 const state: {
 	characters: CharacterSummary[];
 	presets: PresetSummary[];
 	lorebooks: LorebookSummary[];
+	modules: ModuleSummary[];
 	chats: ChatSummary[];
 	activeCharacterId: string | null;
 	activePresetId: string;
 	activeChat: ChatDetail | null;
+	activeTab: SidebarTab;
+	searchQuery: string;
 	settings: ProviderSettings;
 	abortController: AbortController | null;
+	editingMessageId: string | null;
+	retryAction: (() => Promise<void>) | null;
+	lastFocusedBeforeModal: HTMLElement | null;
 } = {
 	characters: [],
 	presets: [],
 	lorebooks: [],
+	modules: [],
 	chats: [],
 	activeCharacterId: null,
 	activePresetId: "",
 	activeChat: null,
+	activeTab: "chats",
+	searchQuery: "",
 	settings: {
 		provider: "faux",
 		model: "faux-demo",
 		geminiExplicitCache: true,
+		hasApiKey: false,
+		keySource: "none",
 	},
 	abortController: null,
+	editingMessageId: null,
+	retryAction: null,
+	lastFocusedBeforeModal: null,
 };
 
 function el<T extends HTMLElement>(id: string): T {
@@ -135,6 +178,28 @@ function el<T extends HTMLElement>(id: string): T {
 		throw new Error(`Missing required element #${id}`);
 	}
 	return found as T;
+}
+
+function isMobileViewport(): boolean {
+	return window.matchMedia("(max-width: 960px)").matches;
+}
+
+async function extractErrorMessage(res: Response): Promise<string> {
+	const text = await res.text();
+	if (text) {
+		try {
+			const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
+			if (typeof parsed.error === "string" && parsed.error.trim()) {
+				return parsed.error.trim();
+			}
+			if (typeof parsed.message === "string" && parsed.message.trim()) {
+				return parsed.message.trim();
+			}
+		} catch {
+			return text.trim();
+		}
+	}
+	return res.statusText ? `HTTP ${res.status} (${res.statusText})` : `HTTP ${res.status}`;
 }
 
 async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -146,11 +211,142 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 		},
 	});
 	if (!res.ok) {
-		const text = await res.text();
-		throw new Error(text || `HTTP ${res.status}`);
+		throw new Error(await extractErrorMessage(res));
 	}
 	return (await res.json()) as T;
 }
+
+function showToast(message: string, variant: "info" | "success" | "error" = "info"): void {
+	const region = el<HTMLDivElement>("toast-region");
+	const toast = document.createElement("div");
+	toast.className = `toast toast-${variant}`;
+	toast.setAttribute("data-testid", "toast-item");
+
+	const span = document.createElement("span");
+	span.textContent = message;
+	toast.appendChild(span);
+
+	region.appendChild(toast);
+	window.setTimeout(() => {
+		toast.remove();
+	}, 4000);
+}
+
+function isAuthOrProviderError(message: string): boolean {
+	const lower = message.toLowerCase();
+	return (
+		lower.includes("api key") ||
+		lower.includes("not configured") ||
+		lower.includes("unauthorized") ||
+		lower.includes("401") ||
+		lower.includes("403") ||
+		lower.includes("gemini") ||
+		lower.includes("deepseek") ||
+		lower.includes("provider") ||
+		lower.includes("quota")
+	);
+}
+
+function showErrorBanner(options: { message: string; retryAction?: () => Promise<void> }): void {
+	const banner = el<HTMLDivElement>("error-banner");
+	const msgEl = el<HTMLSpanElement>("error-banner-message");
+	const retryBtn = el<HTMLButtonElement>("error-retry-btn");
+	const settingsBtn = el<HTMLButtonElement>("error-settings-btn");
+
+	msgEl.textContent = options.message;
+	state.retryAction = options.retryAction ?? null;
+
+	retryBtn.classList.toggle("hidden", !options.retryAction);
+	settingsBtn.classList.toggle("hidden", !isAuthOrProviderError(options.message));
+	banner.classList.remove("hidden");
+}
+
+function clearErrorBanner(): void {
+	state.retryAction = null;
+	el("error-banner").classList.add("hidden");
+	el("error-banner-message").textContent = "";
+}
+
+function announceStreamStatus(text: string): void {
+	el("stream-status").textContent = text;
+}
+
+// ---- Accessible Confirmation Modal ----
+
+let pendingConfirmResolve: ((confirmed: boolean) => void) | null = null;
+
+function confirmAction(options: { title: string; description: string; confirmLabel?: string }): Promise<boolean> {
+	const modal = el<HTMLDivElement>("confirm-modal");
+	const titleEl = el<HTMLHeadingElement>("confirm-title");
+	const descEl = el<HTMLParagraphElement>("confirm-description");
+	const confirmBtn = el<HTMLButtonElement>("confirm-modal-confirm");
+	const cancelBtn = el<HTMLButtonElement>("confirm-modal-cancel");
+
+	state.lastFocusedBeforeModal = document.activeElement as HTMLElement | null;
+	titleEl.textContent = options.title;
+	descEl.textContent = options.description;
+	confirmBtn.textContent = options.confirmLabel ?? "Delete";
+	modal.classList.remove("hidden");
+	cancelBtn.focus();
+
+	return new Promise<boolean>((resolve) => {
+		pendingConfirmResolve = resolve;
+	});
+}
+
+function resolveConfirmModal(confirmed: boolean): void {
+	const modal = el<HTMLDivElement>("confirm-modal");
+	modal.classList.add("hidden");
+	const resolver = pendingConfirmResolve;
+	pendingConfirmResolve = null;
+	state.lastFocusedBeforeModal?.focus();
+	state.lastFocusedBeforeModal = null;
+	resolver?.(confirmed);
+}
+
+// ---- Responsive Drawer Management ----
+
+function syncDrawerBackdrop(): void {
+	const sidebarOpen = !el("sidebar").classList.contains("collapsed");
+	const hudOpen = !el("cache-hud").classList.contains("collapsed");
+	const mobile = isMobileViewport();
+
+	el("toggle-sidebar-btn").setAttribute("aria-expanded", String(sidebarOpen));
+	el("toggle-hud-btn").setAttribute("aria-expanded", String(hudOpen));
+
+	const backdrop = el("drawer-backdrop");
+	if (mobile && (sidebarOpen || hudOpen)) {
+		backdrop.classList.remove("hidden");
+	} else {
+		backdrop.classList.add("hidden");
+	}
+}
+
+function closeAllMobileDrawers(): void {
+	if (!isMobileViewport()) return;
+	el("sidebar").classList.add("collapsed");
+	el("cache-hud").classList.add("collapsed");
+	syncDrawerBackdrop();
+}
+
+function initResponsiveDrawers(): void {
+	if (isMobileViewport()) {
+		el("sidebar").classList.add("collapsed");
+		el("cache-hud").classList.add("collapsed");
+	}
+	syncDrawerBackdrop();
+
+	const mq = window.matchMedia("(max-width: 960px)");
+	mq.addEventListener("change", (ev) => {
+		if (ev.matches) {
+			el("sidebar").classList.add("collapsed");
+			el("cache-hud").classList.add("collapsed");
+		}
+		syncDrawerBackdrop();
+	});
+}
+
+// ---- Markdown & Safe HTML Rendering ----
 
 function escapeHtml(text: string): string {
 	return text
@@ -212,51 +408,228 @@ function renderBasicMarkdown(text: string): string {
 	return html;
 }
 
-function renderSidebar(): void {
-	const charList = el<HTMLUListElement>("character-list");
-	charList.innerHTML = "";
-	for (const char of state.characters) {
-		const li = document.createElement("li");
-		li.className = `item-row${char.id === state.activeCharacterId ? " active" : ""}`;
-		li.innerHTML = `<span class="item-name">${escapeHtml(char.name)}</span><button class="item-delete" title="Delete">✕</button>`;
-		li.addEventListener("click", (ev) => {
-			if ((ev.target as HTMLElement).classList.contains("item-delete")) return;
-			state.activeCharacterId = char.id;
-			renderSidebar();
-		});
-		const delBtn = li.querySelector(".item-delete") as HTMLButtonElement;
-		delBtn.addEventListener("click", async (ev) => {
-			ev.stopPropagation();
-			await fetch(`/api/characters/${encodeURIComponent(char.id)}`, { method: "DELETE" });
-			await refreshAll();
-		});
-		charList.appendChild(li);
-	}
+// ---- Provider Topbar & HUD Sync ----
 
+function syncProviderIndicators(): void {
+	el("hud-provider").textContent = state.settings.provider;
+	el("hud-provider-pill").textContent = state.settings.provider;
+	el("topbar-model-name").textContent = state.settings.model;
+	el("hud-model").textContent = state.settings.model;
+}
+
+// ---- Tabbed Library Sidebar ----
+
+function setActiveTab(tab: SidebarTab): void {
+	state.activeTab = tab;
+	const tabs: Array<{ id: SidebarTab; btnId: string; panelId: string }> = [
+		{ id: "chats", btnId: "tab-chats", panelId: "panel-chats" },
+		{ id: "characters", btnId: "tab-characters", panelId: "panel-characters" },
+		{ id: "assets", btnId: "tab-assets", panelId: "panel-assets" },
+	];
+	for (const entry of tabs) {
+		const isSelected = entry.id === tab;
+		const btn = el(entry.btnId);
+		const panel = el(entry.panelId);
+		btn.classList.toggle("active", isSelected);
+		btn.setAttribute("aria-selected", String(isSelected));
+		panel.classList.toggle("hidden", !isSelected);
+	}
+}
+
+function matchesFilter(text: string): boolean {
+	const q = state.searchQuery.trim().toLowerCase();
+	if (!q) return true;
+	return text.toLowerCase().includes(q);
+}
+
+function createToggleSwitch(
+	checked: boolean,
+	ariaLabel: string,
+	testId: string,
+	onChange: (next: boolean) => void,
+): HTMLLabelElement {
+	const label = document.createElement("label");
+	label.className = "toggle-switch";
+	const input = document.createElement("input");
+	input.type = "checkbox";
+	input.checked = checked;
+	input.setAttribute("aria-label", ariaLabel);
+	input.setAttribute("data-testid", testId);
+	input.addEventListener("change", () => onChange(input.checked));
+
+	const track = document.createElement("span");
+	track.className = "toggle-track";
+	track.setAttribute("aria-hidden", "true");
+
+	label.append(input, track);
+	return label;
+}
+
+function renderSidebar(): void {
+	el("tab-count-chats").textContent = String(state.chats.length);
+	el("tab-count-characters").textContent = String(state.characters.length);
+	el("tab-count-assets").textContent = String(state.presets.length + state.lorebooks.length + state.modules.length);
+
+	// 1. Chats
 	const chatList = el<HTMLUListElement>("chat-list");
 	chatList.innerHTML = "";
-	for (const chat of state.chats) {
-		const li = document.createElement("li");
-		li.className = `item-row${state.activeChat?.id === chat.id ? " active" : ""}`;
-		const label = chat.title || `Chat ${chat.id.slice(0, 8)}`;
-		li.innerHTML = `<span class="item-name">${escapeHtml(label)}</span><button class="item-delete" title="Delete">✕</button>`;
-		li.addEventListener("click", async (ev) => {
-			if ((ev.target as HTMLElement).classList.contains("item-delete")) return;
-			await openChat(chat.id);
-		});
-		const delBtn = li.querySelector(".item-delete") as HTMLButtonElement;
-		delBtn.addEventListener("click", async (ev) => {
-			ev.stopPropagation();
-			await fetch(`/api/chats/${encodeURIComponent(chat.id)}`, { method: "DELETE" });
-			if (state.activeChat?.id === chat.id) {
-				state.activeChat = null;
+	const filteredChats = state.chats.filter((c) => matchesFilter(c.title || c.id));
+	if (filteredChats.length === 0) {
+		const empty = document.createElement("li");
+		empty.className = "item-empty";
+		empty.textContent = state.chats.length === 0 ? "No chats yet. Click + New Chat to begin." : "No matching chats.";
+		chatList.appendChild(empty);
+	} else {
+		for (const chat of filteredChats) {
+			const li = document.createElement("li");
+			li.className = `item-row clickable${state.activeChat?.id === chat.id ? " active" : ""}`;
+			li.setAttribute("data-testid", `chat-item-${chat.id}`);
+
+			const main = document.createElement("div");
+			main.className = "item-main";
+			const nameBtn = document.createElement("button");
+			nameBtn.type = "button";
+			nameBtn.className = "item-name-btn";
+			nameBtn.textContent = chat.title || `Chat ${chat.id.slice(0, 8)}`;
+			nameBtn.addEventListener("click", async () => {
+				clearErrorBanner();
+				await openChat(chat.id);
+				closeAllMobileDrawers();
+			});
+			main.appendChild(nameBtn);
+
+			if (typeof chat.messageCount === "number") {
+				const badges = document.createElement("div");
+				badges.className = "item-badges";
+				const countBadge = document.createElement("span");
+				countBadge.className = "badge";
+				countBadge.textContent = `${chat.messageCount} msg`;
+				badges.appendChild(countBadge);
+				main.appendChild(badges);
 			}
-			await refreshAll();
-		});
-		chatList.appendChild(li);
+
+			const delBtn = document.createElement("button");
+			delBtn.type = "button";
+			delBtn.className = "item-delete";
+			delBtn.textContent = "✕";
+			delBtn.setAttribute("aria-label", `Delete chat ${chat.title || chat.id}`);
+			delBtn.setAttribute("data-testid", `delete-chat-${chat.id}`);
+			delBtn.addEventListener("click", async (ev) => {
+				ev.stopPropagation();
+				const confirmed = await confirmAction({
+					title: "Delete Chat",
+					description: `Delete "${chat.title || chat.id}"? This cannot be undone.`,
+					confirmLabel: "Delete Chat",
+				});
+				if (!confirmed) return;
+				try {
+					await apiJson(`/api/chats/${encodeURIComponent(chat.id)}`, { method: "DELETE" });
+					if (state.activeChat?.id === chat.id) {
+						state.activeChat = null;
+					}
+					showToast("Chat deleted", "info");
+					await refreshAll();
+				} catch (error) {
+					showToast(`Failed to delete chat: ${(error as Error).message}`, "error");
+				}
+			});
+
+			li.append(main, delBtn);
+			chatList.appendChild(li);
+		}
 	}
 
+	// 2. Characters
+	const charList = el<HTMLUListElement>("character-list");
+	charList.innerHTML = "";
+	const filteredChars = state.characters.filter((c) => matchesFilter(c.name));
+	if (filteredChars.length === 0) {
+		const empty = document.createElement("li");
+		empty.className = "item-empty";
+		empty.textContent =
+			state.characters.length === 0
+				? "No characters yet. Import a card or start a demo chat."
+				: "No matching characters.";
+		charList.appendChild(empty);
+	} else {
+		for (const char of filteredChars) {
+			const li = document.createElement("li");
+			li.className = `item-row clickable${char.id === state.activeCharacterId ? " active" : ""}`;
+			li.setAttribute("data-testid", `character-item-${char.id}`);
+
+			const main = document.createElement("div");
+			main.className = "item-main";
+			const nameBtn = document.createElement("button");
+			nameBtn.type = "button";
+			nameBtn.className = "item-name-btn";
+			nameBtn.textContent = char.name;
+			nameBtn.addEventListener("click", () => {
+				state.activeCharacterId = char.id;
+				renderSidebar();
+			});
+			main.appendChild(nameBtn);
+
+			const controls = document.createElement("div");
+			controls.className = "item-controls";
+
+			const startBtn = document.createElement("button");
+			startBtn.type = "button";
+			startBtn.className = "btn btn-xs btn-secondary";
+			startBtn.textContent = "Chat";
+			startBtn.setAttribute("aria-label", `Start new chat with ${char.name}`);
+			startBtn.addEventListener("click", async (ev) => {
+				ev.stopPropagation();
+				state.activeCharacterId = char.id;
+				await createNewChat(char.id);
+				closeAllMobileDrawers();
+			});
+
+			const delBtn = document.createElement("button");
+			delBtn.type = "button";
+			delBtn.className = "item-delete";
+			delBtn.textContent = "✕";
+			delBtn.setAttribute("aria-label", `Delete character ${char.name}`);
+			delBtn.setAttribute("data-testid", `delete-character-${char.id}`);
+			delBtn.addEventListener("click", async (ev) => {
+				ev.stopPropagation();
+				const confirmed = await confirmAction({
+					title: "Delete Character",
+					description: `Delete "${char.name}" and any chats associated with this character?`,
+					confirmLabel: "Delete Character",
+				});
+				if (!confirmed) return;
+				try {
+					const res = await apiJson<{ deleted: boolean; deletedChatIds?: string[] }>(
+						`/api/characters/${encodeURIComponent(char.id)}`,
+						{ method: "DELETE" },
+					);
+					if (state.activeCharacterId === char.id) {
+						state.activeCharacterId = null;
+					}
+					if (
+						state.activeChat &&
+						(state.activeChat.characterId === char.id || res.deletedChatIds?.includes(state.activeChat.id))
+					) {
+						state.activeChat = null;
+					}
+					showToast(`Deleted character "${char.name}"`, "info");
+					await refreshAll();
+				} catch (error) {
+					showToast(`Failed to delete character: ${(error as Error).message}`, "error");
+				}
+			});
+
+			controls.append(startBtn, delBtn);
+			li.append(main, controls);
+			charList.appendChild(li);
+		}
+	}
+
+	// 3. Assets: Presets
 	const presetSelect = el<HTMLSelectElement>("preset-select");
+	if (state.activePresetId && !state.presets.some((p) => p.id === state.activePresetId)) {
+		state.activePresetId = "";
+	}
 	presetSelect.innerHTML = '<option value="">Default Preset</option>';
 	for (const preset of state.presets) {
 		const opt = document.createElement("option");
@@ -266,21 +639,251 @@ function renderSidebar(): void {
 		presetSelect.appendChild(opt);
 	}
 
+	const presetList = el<HTMLUListElement>("preset-list");
+	presetList.innerHTML = "";
+	const filteredPresets = state.presets.filter((p) => matchesFilter(p.name));
+	if (filteredPresets.length === 0) {
+		const empty = document.createElement("li");
+		empty.className = "item-empty";
+		empty.textContent = state.presets.length === 0 ? "No custom presets imported." : "No matching presets.";
+		presetList.appendChild(empty);
+	} else {
+		for (const preset of filteredPresets) {
+			const li = document.createElement("li");
+			li.className = `item-row${preset.id === state.activePresetId ? " active" : ""}`;
+			li.setAttribute("data-testid", `preset-item-${preset.id}`);
+
+			const main = document.createElement("div");
+			main.className = "item-main";
+			const nameBtn = document.createElement("button");
+			nameBtn.type = "button";
+			nameBtn.className = "item-name-btn";
+			nameBtn.textContent = preset.name;
+			nameBtn.addEventListener("click", () => {
+				state.activePresetId = preset.id;
+				renderSidebar();
+				showToast(`Active preset: ${preset.name}`, "info");
+			});
+			main.appendChild(nameBtn);
+
+			const delBtn = document.createElement("button");
+			delBtn.type = "button";
+			delBtn.className = "item-delete";
+			delBtn.textContent = "✕";
+			delBtn.setAttribute("aria-label", `Delete preset ${preset.name}`);
+			delBtn.setAttribute("data-testid", `delete-preset-${preset.id}`);
+			delBtn.addEventListener("click", async () => {
+				const confirmed = await confirmAction({
+					title: "Delete Preset",
+					description: `Delete preset "${preset.name}"?`,
+					confirmLabel: "Delete Preset",
+				});
+				if (!confirmed) return;
+				try {
+					await apiJson(`/api/presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
+					if (state.activePresetId === preset.id) {
+						state.activePresetId = "";
+					}
+					showToast(`Deleted preset "${preset.name}"`, "info");
+					await refreshAll();
+				} catch (error) {
+					showToast(`Failed to delete preset: ${(error as Error).message}`, "error");
+				}
+			});
+
+			li.append(main, delBtn);
+			presetList.appendChild(li);
+		}
+	}
+
+	// 4. Assets: Lorebooks
 	const loreList = el<HTMLUListElement>("lorebook-list");
 	loreList.innerHTML = "";
-	for (const book of state.lorebooks) {
-		const li = document.createElement("li");
-		li.className = "item-row";
-		const count = book.entryCount ?? 0;
-		li.innerHTML = `<span class="item-name">${escapeHtml(book.name)}</span><span class="item-meta">${count}</span>`;
-		loreList.appendChild(li);
+	const filteredLorebooks = state.lorebooks.filter((b) => matchesFilter(b.name));
+	if (filteredLorebooks.length === 0) {
+		const empty = document.createElement("li");
+		empty.className = "item-empty";
+		empty.textContent = state.lorebooks.length === 0 ? "No lorebooks imported." : "No matching lorebooks.";
+		loreList.appendChild(empty);
+	} else {
+		for (const book of filteredLorebooks) {
+			const enabled = book.enabled !== false;
+			const li = document.createElement("li");
+			li.className = `item-row${enabled ? "" : " disabled-asset"}`;
+			li.setAttribute("data-testid", `lorebook-item-${book.id}`);
+
+			const main = document.createElement("div");
+			main.className = "item-main";
+			const name = document.createElement("span");
+			name.className = "item-name";
+			name.textContent = book.name;
+			const badges = document.createElement("div");
+			badges.className = "item-badges";
+			const countBadge = document.createElement("span");
+			countBadge.className = "badge";
+			countBadge.textContent = `${book.entryCount ?? 0} entries`;
+			badges.appendChild(countBadge);
+			main.append(name, badges);
+
+			const controls = document.createElement("div");
+			controls.className = "item-controls";
+
+			const toggle = createToggleSwitch(
+				enabled,
+				`Toggle lorebook ${book.name}`,
+				`toggle-lorebook-${book.id}`,
+				async (nextEnabled) => {
+					try {
+						await apiJson(`/api/lorebooks/${encodeURIComponent(book.id)}`, {
+							method: "PATCH",
+							body: JSON.stringify({ enabled: nextEnabled }),
+						});
+						book.enabled = nextEnabled;
+						renderSidebar();
+						showToast(`${book.name} ${nextEnabled ? "enabled" : "disabled"}`, "info");
+					} catch (error) {
+						showToast(`Failed to update lorebook: ${(error as Error).message}`, "error");
+						await refreshAll();
+					}
+				},
+			);
+
+			const delBtn = document.createElement("button");
+			delBtn.type = "button";
+			delBtn.className = "item-delete";
+			delBtn.textContent = "✕";
+			delBtn.setAttribute("aria-label", `Delete lorebook ${book.name}`);
+			delBtn.setAttribute("data-testid", `delete-lorebook-${book.id}`);
+			delBtn.addEventListener("click", async () => {
+				const confirmed = await confirmAction({
+					title: "Delete Lorebook",
+					description: `Delete lorebook "${book.name}"?`,
+					confirmLabel: "Delete Lorebook",
+				});
+				if (!confirmed) return;
+				try {
+					await apiJson(`/api/lorebooks/${encodeURIComponent(book.id)}`, { method: "DELETE" });
+					showToast(`Deleted lorebook "${book.name}"`, "info");
+					await refreshAll();
+				} catch (error) {
+					showToast(`Failed to delete lorebook: ${(error as Error).message}`, "error");
+				}
+			});
+
+			controls.append(toggle, delBtn);
+			li.append(main, controls);
+			loreList.appendChild(li);
+		}
+	}
+
+	// 5. Assets: Modules
+	const modList = el<HTMLUListElement>("module-list");
+	modList.innerHTML = "";
+	const filteredModules = state.modules.filter((m) => matchesFilter(m.name));
+	if (filteredModules.length === 0) {
+		const empty = document.createElement("li");
+		empty.className = "item-empty";
+		empty.textContent = state.modules.length === 0 ? "No RisuAI modules imported." : "No matching modules.";
+		modList.appendChild(empty);
+	} else {
+		for (const mod of filteredModules) {
+			const enabled = mod.enabled !== false;
+			const li = document.createElement("li");
+			li.className = `item-row${enabled ? "" : " disabled-asset"}`;
+			li.setAttribute("data-testid", `module-item-${mod.id}`);
+
+			const main = document.createElement("div");
+			main.className = "item-main";
+			const name = document.createElement("span");
+			name.className = "item-name";
+			name.textContent = mod.name;
+			const badges = document.createElement("div");
+			badges.className = "item-badges";
+			if ((mod.regexCount ?? 0) > 0) {
+				const b = document.createElement("span");
+				b.className = "badge";
+				b.textContent = `${mod.regexCount} regex`;
+				badges.appendChild(b);
+			}
+			if ((mod.triggerCount ?? 0) > 0) {
+				const b = document.createElement("span");
+				b.className = "badge";
+				b.textContent = `${mod.triggerCount} trigger`;
+				badges.appendChild(b);
+			}
+			if (mod.lorebookId) {
+				const b = document.createElement("span");
+				b.className = "badge";
+				b.textContent = "lorebook";
+				badges.appendChild(b);
+			}
+			if (badges.childElementCount === 0) {
+				const b = document.createElement("span");
+				b.className = "badge";
+				b.textContent = "module";
+				badges.appendChild(b);
+			}
+			main.append(name, badges);
+
+			const controls = document.createElement("div");
+			controls.className = "item-controls";
+
+			const toggle = createToggleSwitch(
+				enabled,
+				`Toggle module ${mod.name}`,
+				`toggle-module-${mod.id}`,
+				async (nextEnabled) => {
+					try {
+						await apiJson(`/api/modules/${encodeURIComponent(mod.id)}`, {
+							method: "PATCH",
+							body: JSON.stringify({ enabled: nextEnabled }),
+						});
+						mod.enabled = nextEnabled;
+						renderSidebar();
+						showToast(`Module "${mod.name}" ${nextEnabled ? "enabled" : "disabled"}`, "info");
+					} catch (error) {
+						showToast(`Failed to update module: ${(error as Error).message}`, "error");
+						await refreshAll();
+					}
+				},
+			);
+
+			const delBtn = document.createElement("button");
+			delBtn.type = "button";
+			delBtn.className = "item-delete";
+			delBtn.textContent = "✕";
+			delBtn.setAttribute("aria-label", `Delete module ${mod.name}`);
+			delBtn.setAttribute("data-testid", `delete-module-${mod.id}`);
+			delBtn.addEventListener("click", async () => {
+				const confirmed = await confirmAction({
+					title: "Delete Module",
+					description: `Delete module "${mod.name}" and its associated scripts?`,
+					confirmLabel: "Delete Module",
+				});
+				if (!confirmed) return;
+				try {
+					await apiJson(`/api/modules/${encodeURIComponent(mod.id)}`, { method: "DELETE" });
+					showToast(`Deleted module "${mod.name}"`, "info");
+					await refreshAll();
+				} catch (error) {
+					showToast(`Failed to delete module: ${(error as Error).message}`, "error");
+				}
+			});
+
+			controls.append(toggle, delBtn);
+			li.append(main, controls);
+			modList.appendChild(li);
+		}
 	}
 }
+
+// ---- Message Rendering & Inline Multi-Line Editor ----
 
 function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: boolean } = {}): HTMLDivElement {
 	const card = document.createElement("div");
 	card.className = `message role-${msg.role}`;
 	card.dataset.messageId = msg.id;
+	card.setAttribute("data-testid", "message-item");
 
 	const header = document.createElement("div");
 	header.className = "message-header";
@@ -295,53 +898,80 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 
 	if (msg.swipes && msg.swipes.length > 1) {
 		const prevSwipe = document.createElement("button");
+		prevSwipe.type = "button";
 		prevSwipe.className = "msg-btn";
 		prevSwipe.textContent = "◀";
-		prevSwipe.title = "Previous swipe";
-		prevSwipe.addEventListener("click", () => mutateMessage({ action: "swipe", messageId: msg.id, direction: -1 }));
+		prevSwipe.setAttribute("aria-label", "Previous swipe");
+		prevSwipe.setAttribute("data-testid", "msg-swipe-prev-btn");
+		prevSwipe.addEventListener(
+			"click",
+			() => void mutateMessage({ action: "swipe", messageId: msg.id, direction: -1 }),
+		);
 
 		const swipeLabel = document.createElement("span");
-		swipeLabel.className = "item-meta";
+		swipeLabel.className = "swipe-counter";
+		swipeLabel.setAttribute("data-testid", "msg-swipe-count");
 		swipeLabel.textContent = `${msg.swipeId + 1}/${msg.swipes.length}`;
 
 		const nextSwipe = document.createElement("button");
+		nextSwipe.type = "button";
 		nextSwipe.className = "msg-btn";
 		nextSwipe.textContent = "▶";
-		nextSwipe.title = "Next swipe";
-		nextSwipe.addEventListener("click", () => mutateMessage({ action: "swipe", messageId: msg.id, direction: 1 }));
+		nextSwipe.setAttribute("aria-label", "Next swipe");
+		nextSwipe.setAttribute("data-testid", "msg-swipe-next-btn");
+		nextSwipe.addEventListener("click", () => void mutateMessage({ action: "swipe", messageId: msg.id, direction: 1 }));
 
 		actions.append(prevSwipe, swipeLabel, nextSwipe);
 	}
 
 	if (options.isLastAssistant) {
 		const regenBtn = document.createElement("button");
+		regenBtn.type = "button";
 		regenBtn.className = "msg-btn regen-btn";
 		regenBtn.textContent = "↻ Regenerate";
 		regenBtn.title = "Generate a new swipe";
+		regenBtn.setAttribute("data-testid", "msg-regen-btn");
 		regenBtn.addEventListener("click", () => {
 			void regenerateLastAssistant(msg.id);
 		});
 		actions.appendChild(regenBtn);
 	}
 
-	const editBtn = document.createElement("button");
-	editBtn.className = "msg-btn";
-	editBtn.textContent = "Edit";
-	editBtn.addEventListener("click", async () => {
-		const next = window.prompt("Edit message content:", msg.content);
-		if (next !== null && next !== msg.content) {
-			await mutateMessage({ action: "edit", messageId: msg.id, content: next });
-		}
-	});
+	const isEditing = state.editingMessageId === msg.id;
 
-	const delBtn = document.createElement("button");
-	delBtn.className = "msg-btn";
-	delBtn.textContent = "Delete";
-	delBtn.addEventListener("click", async () => {
-		await mutateMessage({ action: "delete", messageId: msg.id });
-	});
+	if (!isEditing) {
+		const editBtn = document.createElement("button");
+		editBtn.type = "button";
+		editBtn.className = "msg-btn";
+		editBtn.textContent = "Edit";
+		editBtn.setAttribute("data-testid", "msg-edit-btn");
+		editBtn.addEventListener("click", () => {
+			state.editingMessageId = msg.id;
+			renderChat({ preserveScroll: true });
+			const textarea = document.querySelector<HTMLTextAreaElement>(
+				`.message[data-message-id="${CSS.escape(msg.id)}"] [data-testid="msg-edit-textarea"]`,
+			);
+			textarea?.focus();
+		});
 
-	actions.append(editBtn, delBtn);
+		const delBtn = document.createElement("button");
+		delBtn.type = "button";
+		delBtn.className = "msg-btn msg-btn-danger";
+		delBtn.textContent = "Delete";
+		delBtn.setAttribute("data-testid", "msg-delete-btn");
+		delBtn.addEventListener("click", async () => {
+			const confirmed = await confirmAction({
+				title: "Delete Message",
+				description: "Delete this message from the conversation?",
+				confirmLabel: "Delete Message",
+			});
+			if (!confirmed) return;
+			await mutateMessage({ action: "delete", messageId: msg.id });
+		});
+
+		actions.append(editBtn, delBtn);
+	}
+
 	header.appendChild(actions);
 	card.appendChild(header);
 
@@ -357,13 +987,79 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		card.appendChild(details);
 	}
 
-	const body = document.createElement("div");
-	body.className = "message-body";
-	const displayText = (msg.displayContent ?? msg.content).replace(/<!--PI_ST_IFRAME:[^>]+-->/g, "").trim();
-	body.innerHTML = renderBasicMarkdown(displayText);
-	card.appendChild(body);
+	if (isEditing) {
+		const editor = document.createElement("div");
+		editor.className = "inline-editor";
 
-	if (msg.iframeBlocks && msg.iframeBlocks.length > 0) {
+		const textarea = document.createElement("textarea");
+		textarea.className = "inline-editor-textarea";
+		textarea.value = msg.content;
+		textarea.setAttribute("aria-label", "Edit message content");
+		textarea.setAttribute("data-testid", "msg-edit-textarea");
+
+		const saveEdit = async () => {
+			const next = textarea.value;
+			state.editingMessageId = null;
+			if (next !== msg.content) {
+				await mutateMessage({ action: "edit", messageId: msg.id, content: next });
+			} else {
+				renderChat({ preserveScroll: true });
+			}
+		};
+
+		const cancelEdit = () => {
+			state.editingMessageId = null;
+			renderChat({ preserveScroll: true });
+		};
+
+		textarea.addEventListener("keydown", (ev) => {
+			if (ev.key === "Escape") {
+				ev.preventDefault();
+				ev.stopPropagation();
+				cancelEdit();
+			} else if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) {
+				ev.preventDefault();
+				void saveEdit();
+			}
+		});
+
+		const editorFooter = document.createElement("div");
+		editorFooter.className = "inline-editor-actions";
+
+		const hint = document.createElement("span");
+		hint.className = "inline-editor-hint";
+		hint.textContent = "Ctrl/Cmd+Enter to save · Esc to cancel";
+
+		const buttons = document.createElement("div");
+		buttons.className = "inline-editor-buttons";
+
+		const cancelBtn = document.createElement("button");
+		cancelBtn.type = "button";
+		cancelBtn.className = "btn btn-xs btn-secondary";
+		cancelBtn.textContent = "Cancel";
+		cancelBtn.setAttribute("data-testid", "msg-edit-cancel-btn");
+		cancelBtn.addEventListener("click", cancelEdit);
+
+		const saveBtn = document.createElement("button");
+		saveBtn.type = "button";
+		saveBtn.className = "btn btn-xs btn-primary";
+		saveBtn.textContent = "Save";
+		saveBtn.setAttribute("data-testid", "msg-edit-save-btn");
+		saveBtn.addEventListener("click", () => void saveEdit());
+
+		buttons.append(cancelBtn, saveBtn);
+		editorFooter.append(hint, buttons);
+		editor.append(textarea, editorFooter);
+		card.appendChild(editor);
+	} else {
+		const body = document.createElement("div");
+		body.className = "message-body";
+		const displayText = (msg.displayContent ?? msg.content).replace(/<!--PI_ST_IFRAME:[^>]+-->/g, "").trim();
+		body.innerHTML = renderBasicMarkdown(displayText);
+		card.appendChild(body);
+	}
+
+	if (!isEditing && msg.iframeBlocks && msg.iframeBlocks.length > 0) {
 		for (const block of msg.iframeBlocks) {
 			const iframe = document.createElement("iframe");
 			iframe.className = "iframe-widget";
@@ -377,17 +1073,87 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 	return card;
 }
 
-function renderChat(): void {
+function buildWelcomeElement(): HTMLDivElement {
+	const wrap = document.createElement("div");
+	wrap.className = "welcome-state";
+	wrap.setAttribute("data-testid", "welcome-state");
+
+	const header = document.createElement("div");
+	header.className = "welcome-header";
+	header.innerHTML = `
+		<h2>Welcome to pi-sillytavern</h2>
+		<p>Fast, cache-first roleplay engine. Start an offline demo chat, import your SillyTavern/RisuAI cards &amp; modules, or configure an AI provider.</p>
+	`;
+	wrap.appendChild(header);
+
+	const actions = document.createElement("div");
+	actions.className = "welcome-actions";
+
+	const startBtn = document.createElement("button");
+	startBtn.type = "button";
+	startBtn.className = "welcome-card-btn primary";
+	startBtn.setAttribute("data-testid", "welcome-new-chat-btn");
+	startBtn.innerHTML = `
+		<span class="welcome-card-title">+ Start New Chat</span>
+		<span class="welcome-card-desc">Launch immediately with ${escapeHtml(state.characters[0]?.name ?? "Aria (Demo)")}</span>
+	`;
+	startBtn.addEventListener("click", () => void createNewChat());
+
+	const importBtn = document.createElement("button");
+	importBtn.type = "button";
+	importBtn.className = "welcome-card-btn";
+	importBtn.setAttribute("data-testid", "welcome-import-btn");
+	importBtn.innerHTML = `
+		<span class="welcome-card-title">Import Card or Asset</span>
+		<span class="welcome-card-desc">.png · .charx · .risum · .risup · .json</span>
+	`;
+	importBtn.addEventListener("click", () => el<HTMLInputElement>("import-file-input").click());
+
+	const settingsBtn = document.createElement("button");
+	settingsBtn.type = "button";
+	settingsBtn.className = "welcome-card-btn";
+	settingsBtn.setAttribute("data-testid", "welcome-settings-btn");
+	settingsBtn.innerHTML = `
+		<span class="welcome-card-title">Configure AI Provider</span>
+		<span class="welcome-card-desc">Current: ${escapeHtml(state.settings.provider)} (${escapeHtml(state.settings.model)})</span>
+	`;
+	settingsBtn.addEventListener("click", openSettingsModal);
+
+	actions.append(startBtn, importBtn, settingsBtn);
+	wrap.appendChild(actions);
+
+	if (state.characters.length > 0) {
+		const charsWrap = document.createElement("div");
+		charsWrap.className = "welcome-chars";
+		const label = document.createElement("div");
+		label.className = "welcome-chars-label";
+		label.textContent = "Quick-start with character";
+		const pills = document.createElement("div");
+		pills.className = "welcome-char-pills";
+		for (const char of state.characters.slice(0, 6)) {
+			const pill = document.createElement("button");
+			pill.type = "button";
+			pill.className = "btn btn-xs btn-secondary";
+			pill.textContent = char.name;
+			pill.addEventListener("click", () => void createNewChat(char.id));
+			pills.appendChild(pill);
+		}
+		charsWrap.append(label, pills);
+		wrap.appendChild(charsWrap);
+	}
+
+	return wrap;
+}
+
+function renderChat(options: { preserveScroll?: boolean } = {}): void {
 	const titleEl = el<HTMLSpanElement>("active-chat-title");
 	const container = el<HTMLDivElement>("messages-container");
+	const prevScroll = container.scrollTop;
 
 	if (!state.activeChat) {
 		titleEl.textContent = "No active chat";
-		container.innerHTML = `
-			<div class="empty-state">
-				<h2>Welcome to pi-sillytavern</h2>
-				<p>Drop a Character Card (<code>.png</code>, <code>.charx</code>, <code>.json</code>), RisuAI module (<code>.risum</code>), or Preset (<code>.risup</code>, <code>.json</code>) in the sidebar — or click <strong>+ New Chat</strong> to start immediately in offline demo mode.</p>
-			</div>`;
+		container.innerHTML = "";
+		container.appendChild(buildWelcomeElement());
 		return;
 	}
 
@@ -406,12 +1172,15 @@ function renderChat(): void {
 		const msg = state.activeChat.messages[i];
 		container.appendChild(buildMessageElement(msg, { isLastAssistant: i === lastAssistantIndex }));
 	}
-	container.scrollTop = container.scrollHeight;
+	container.scrollTop = options.preserveScroll ? prevScroll : container.scrollHeight;
 }
+
+// ---- Cache HUD ----
 
 function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload): void {
 	el("hud-provider").textContent = meta.provider;
 	el("hud-provider-pill").textContent = meta.provider;
+	el("topbar-model-name").textContent = meta.model;
 	el("hud-model").textContent = meta.model;
 	el("hud-prefix-hash").textContent = meta.prefixHash.slice(0, 12);
 
@@ -504,80 +1273,99 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 	}
 }
 
+// ---- Data Loading & Chat Operations ----
+
 async function openChat(chatId: string): Promise<void> {
-	const detail = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`);
-	state.activeChat = detail;
-	state.activeCharacterId = detail.characterId;
-	if (detail.presetId) {
-		state.activePresetId = detail.presetId;
+	try {
+		const detail = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`);
+		state.activeChat = detail;
+		state.activeCharacterId = detail.characterId;
+		state.editingMessageId = null;
+		if (detail.presetId && state.presets.some((p) => p.id === detail.presetId)) {
+			state.activePresetId = detail.presetId;
+		}
+		renderSidebar();
+		renderChat();
+		await refreshDiagnostics(chatId);
+	} catch (error) {
+		showErrorBanner({ message: `Failed to load chat: ${(error as Error).message}` });
 	}
-	renderSidebar();
-	renderChat();
-	await refreshDiagnostics(chatId);
 }
 
 async function refreshAll(): Promise<void> {
-	const [chars, presets, lorebooks, chats, settings] = await Promise.all([
-		apiJson<{ characters: CharacterSummary[] }>("/api/characters"),
-		apiJson<{ presets: PresetSummary[] }>("/api/presets"),
-		apiJson<{ lorebooks: LorebookSummary[] }>("/api/lorebooks"),
-		apiJson<{ chats: ChatSummary[] }>("/api/chats"),
-		apiJson<ProviderSettings>("/api/settings"),
-	]);
-	state.characters = chars.characters;
-	state.presets = presets.presets;
-	state.lorebooks = lorebooks.lorebooks;
-	state.chats = chats.chats;
-	state.settings = settings;
+	try {
+		const [chars, presets, lorebooks, modules, chats, settings] = await Promise.all([
+			apiJson<{ characters: CharacterSummary[] }>("/api/characters"),
+			apiJson<{ presets: PresetSummary[] }>("/api/presets"),
+			apiJson<{ lorebooks: LorebookSummary[] }>("/api/lorebooks"),
+			apiJson<{ modules: ModuleSummary[] }>("/api/modules"),
+			apiJson<{ chats: ChatSummary[] }>("/api/chats"),
+			apiJson<ProviderSettings>("/api/settings"),
+		]);
+		state.characters = chars.characters;
+		state.presets = presets.presets;
+		state.lorebooks = lorebooks.lorebooks;
+		state.modules = modules.modules;
+		state.chats = chats.chats;
+		state.settings = settings;
 
-	if (!state.activeCharacterId && state.characters.length > 0) {
-		state.activeCharacterId = state.characters[0].id;
-	}
+		if (!state.activeCharacterId || !state.characters.some((c) => c.id === state.activeCharacterId)) {
+			state.activeCharacterId = state.characters[0]?.id ?? null;
+		}
 
-	el("hud-provider").textContent = settings.provider;
-	el("hud-provider-pill").textContent = settings.provider;
-	el("hud-model").textContent = settings.model;
+		syncProviderIndicators();
+		renderSidebar();
 
-	renderSidebar();
-	if (state.activeChat) {
-		const exists = state.chats.some((c) => c.id === state.activeChat?.id);
-		if (exists) {
-			await openChat(state.activeChat.id);
+		if (state.activeChat) {
+			const exists = state.chats.some((c) => c.id === state.activeChat?.id);
+			if (exists) {
+				await openChat(state.activeChat.id);
+			} else {
+				state.activeChat = null;
+				renderChat();
+			}
 		} else {
-			state.activeChat = null;
 			renderChat();
 		}
-	} else if (state.chats.length > 0) {
-		await openChat(state.chats[0].id);
-	} else {
-		renderChat();
+	} catch (error) {
+		showErrorBanner({ message: `Failed to load workspace: ${(error as Error).message}` });
 	}
 }
 
-async function createNewChat(): Promise<void> {
-	const res = await apiJson<ChatDetail>("/api/chats", {
-		method: "POST",
-		body: JSON.stringify({
-			characterId: state.activeCharacterId ?? undefined,
-			presetId: state.activePresetId || undefined,
-		}),
-	});
-	state.activeChat = res;
-	await refreshAll();
-	await openChat(res.id);
+async function createNewChat(characterIdOverride?: string): Promise<void> {
+	try {
+		clearErrorBanner();
+		const res = await apiJson<ChatDetail>("/api/chats", {
+			method: "POST",
+			body: JSON.stringify({
+				characterId: characterIdOverride ?? state.activeCharacterId ?? undefined,
+				presetId: state.activePresetId || undefined,
+			}),
+		});
+		state.activeChat = res;
+		await refreshAll();
+		await openChat(res.id);
+		el<HTMLTextAreaElement>("composer-input").focus();
+	} catch (error) {
+		showErrorBanner({ message: `Failed to create chat: ${(error as Error).message}` });
+	}
 }
 
 async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
 	if (!state.activeChat) return;
-	const updated = await apiJson<ChatDetail & { slashResult?: string }>(
-		`/api/chats/${encodeURIComponent(state.activeChat.id)}/messages`,
-		{
-			method: "POST",
-			body: JSON.stringify(payload),
-		},
-	);
-	state.activeChat = updated;
-	renderChat();
+	try {
+		const updated = await apiJson<ChatDetail & { slashResult?: string }>(
+			`/api/chats/${encodeURIComponent(state.activeChat.id)}/messages`,
+			{
+				method: "POST",
+				body: JSON.stringify(payload),
+			},
+		);
+		state.activeChat = updated;
+		renderChat();
+	} catch (error) {
+		showErrorBanner({ message: `Message action failed: ${(error as Error).message}` });
+	}
 }
 
 async function runManualTrigger(triggerData: string, buttonEl?: HTMLButtonElement): Promise<void> {
@@ -599,7 +1387,7 @@ async function runManualTrigger(triggerData: string, buttonEl?: HTMLButtonElemen
 		renderChat();
 		await refreshDiagnostics(chatId);
 	} catch (error) {
-		console.error("Manual trigger failed:", error);
+		showErrorBanner({ message: `Trigger failed: ${(error as Error).message}` });
 	} finally {
 		if (buttonEl) {
 			buttonEl.disabled = false;
@@ -607,11 +1395,14 @@ async function runManualTrigger(triggerData: string, buttonEl?: HTMLButtonElemen
 	}
 }
 
+// ---- Streaming & Error Resilience ----
+
 async function streamGeneration(
 	chatId: string,
 	payload: Record<string, unknown>,
 	targetCard: HTMLDivElement,
-): Promise<void> {
+	options: { onAccepted?: () => void; draftToRestore?: string; retryAction?: () => Promise<void> } = {},
+): Promise<boolean> {
 	const container = el<HTMLDivElement>("messages-container");
 	let reasoningDetails = targetCard.querySelector(".reasoning-block") as HTMLDetailsElement | null;
 	if (!reasoningDetails) {
@@ -633,9 +1424,12 @@ async function streamGeneration(
 	el("stop-btn").classList.remove("hidden");
 	el("send-btn").setAttribute("disabled", "true");
 	el("hud-status-dot").className = "status-dot status-streaming";
+	announceStreamStatus("Generating response...");
 
 	let streamedText = "";
 	let streamedReasoning = "";
+	let hadError = false;
+	let errorMessage = "";
 	textBody.innerHTML = "";
 	reasoningBody.textContent = "";
 	reasoningDetails.classList.add("hidden");
@@ -649,8 +1443,11 @@ async function streamGeneration(
 		});
 
 		if (!response.ok || !response.body) {
-			throw new Error(`Generation failed: HTTP ${response.status}`);
+			throw new Error(await extractErrorMessage(response));
 		}
+
+		// Request accepted — safe to clear composer draft now
+		options.onAccepted?.();
 
 		const reader = response.body.getReader();
 		const decoder = new TextDecoder();
@@ -693,25 +1490,47 @@ async function streamGeneration(
 				} else if (eventType === "usage") {
 					updateHudUsage(parsed as UsagePayload);
 				} else if (eventType === "error") {
-					textBody.textContent = `Error: ${String(parsed.message ?? "Unknown error")}`;
+					hadError = true;
+					errorMessage = String(parsed.message ?? "Generation failed");
 				}
 			}
 		}
 	} catch (error) {
-		if ((error as Error).name !== "AbortError") {
-			textBody.textContent = `Error: ${(error as Error).message}`;
+		const err = error as Error;
+		if (err.name === "AbortError") {
+			showToast("Generation stopped", "info");
+			announceStreamStatus("Generation stopped.");
+		} else {
+			hadError = true;
+			errorMessage = err.message || "Network error during generation";
 		}
 	} finally {
 		state.abortController = null;
 		el("stop-btn").classList.add("hidden");
 		el("send-btn").removeAttribute("disabled");
 		el("hud-status-dot").className = "status-dot status-idle";
+		announceStreamStatus(hadError ? "Generation failed." : "Response complete.");
+
 		await openChat(chatId);
+
+		if (hadError) {
+			const composerInput = el<HTMLTextAreaElement>("composer-input");
+			if (options.draftToRestore && !composerInput.value.trim()) {
+				composerInput.value = options.draftToRestore;
+			}
+			showErrorBanner({
+				message: errorMessage,
+				retryAction: options.retryAction,
+			});
+		}
 	}
+
+	return !hadError;
 }
 
 async function regenerateLastAssistant(messageId: string): Promise<void> {
 	if (!state.activeChat || state.abortController) return;
+	clearErrorBanner();
 	const chatId = state.activeChat.id;
 	const container = el<HTMLDivElement>("messages-container");
 	let targetCard = container.querySelector(
@@ -720,6 +1539,7 @@ async function regenerateLastAssistant(messageId: string): Promise<void> {
 	if (!targetCard) {
 		targetCard = document.createElement("div");
 		targetCard.className = "message role-assistant";
+		targetCard.setAttribute("data-testid", "message-item");
 		targetCard.innerHTML = `
 			<div class="message-header"><span class="message-author">Assistant</span></div>
 			<details class="reasoning-block hidden"><summary>Thought Process</summary><div class="reasoning-content"></div></details>
@@ -735,12 +1555,18 @@ async function regenerateLastAssistant(messageId: string): Promise<void> {
 			presetId: state.activePresetId || undefined,
 		},
 		targetCard,
+		{
+			retryAction: () => regenerateLastAssistant(messageId),
+		},
 	);
 }
 
 async function sendPrompt(inputText: string): Promise<void> {
 	const trimmed = inputText.trim();
-	if (!trimmed) return;
+	if (!trimmed || state.abortController) return;
+
+	const composerInput = el<HTMLTextAreaElement>("composer-input");
+	clearErrorBanner();
 
 	if (!state.activeChat) {
 		await createNewChat();
@@ -749,14 +1575,29 @@ async function sendPrompt(inputText: string): Promise<void> {
 
 	// Slash command path
 	if (trimmed.startsWith("/")) {
-		await mutateMessage({ action: "slash", command: trimmed });
+		try {
+			const updated = await apiJson<ChatDetail & { slashResult?: string }>(
+				`/api/chats/${encodeURIComponent(state.activeChat.id)}/messages`,
+				{
+					method: "POST",
+					body: JSON.stringify({ action: "slash", command: trimmed }),
+				},
+			);
+			composerInput.value = "";
+			state.activeChat = updated;
+			renderChat();
+		} catch (error) {
+			showErrorBanner({
+				message: `Slash command failed: ${(error as Error).message}`,
+				retryAction: () => sendPrompt(trimmed),
+			});
+		}
 		return;
 	}
 
 	const chatId = state.activeChat.id;
 	const container = el<HTMLDivElement>("messages-container");
 
-	// Optimistically append user message & streaming assistant placeholder
 	const optimisticUser: RenderedMessage = {
 		id: `pending-user-${Date.now()}`,
 		role: "user",
@@ -769,6 +1610,7 @@ async function sendPrompt(inputText: string): Promise<void> {
 
 	const assistantCard = document.createElement("div");
 	assistantCard.className = "message role-assistant";
+	assistantCard.setAttribute("data-testid", "message-item");
 	assistantCard.innerHTML = `
 		<div class="message-header"><span class="message-author">Assistant</span></div>
 		<details class="reasoning-block hidden"><summary>Thought Process</summary><div class="reasoning-content"></div></details>
@@ -784,14 +1626,21 @@ async function sendPrompt(inputText: string): Promise<void> {
 			presetId: state.activePresetId || undefined,
 		},
 		assistantCard,
+		{
+			onAccepted: () => {
+				if (composerInput.value.trim() === trimmed) {
+					composerInput.value = "";
+				}
+			},
+			draftToRestore: trimmed,
+			retryAction: () => sendPrompt(trimmed),
+		},
 	);
 }
 
-async function importFiles(files: FileList | File[]): Promise<void> {
-	const statusEl = el("import-status");
-	statusEl.className = "import-status";
-	statusEl.textContent = "Importing...";
+// ---- Unified File Importer ----
 
+async function importFiles(files: FileList | File[]): Promise<void> {
 	const imported: string[] = [];
 	try {
 		for (const file of Array.from(files)) {
@@ -805,18 +1654,102 @@ async function importFiles(files: FileList | File[]): Promise<void> {
 				body: buf,
 			});
 			if (!res.ok) {
-				throw new Error(await res.text());
+				throw new Error(await extractErrorMessage(res));
 			}
 			const result = (await res.json()) as { kind: string; name?: string };
 			imported.push(`${result.kind}: ${result.name ?? file.name}`);
 		}
-		statusEl.textContent = `Imported ${imported.join(", ")}`;
+		showToast(`Imported ${imported.join(", ")}`, "success");
 		await refreshAll();
 	} catch (error) {
-		statusEl.className = "import-status error";
-		statusEl.textContent = `Import failed: ${(error as Error).message}`;
+		showToast(`Import failed: ${(error as Error).message}`, "error");
 	}
 }
+
+// ---- Settings Modal Logic ----
+
+function renderModelPresets(provider: ProviderKind, currentModel: string): void {
+	const container = el<HTMLDivElement>("model-presets");
+	const modelInput = el<HTMLInputElement>("setting-model");
+	container.innerHTML = "";
+	for (const presetModel of PROVIDER_MODELS[provider]) {
+		const chip = document.createElement("button");
+		chip.type = "button";
+		chip.className = `preset-chip${presetModel === currentModel ? " active" : ""}`;
+		chip.textContent = presetModel;
+		chip.addEventListener("click", () => {
+			modelInput.value = presetModel;
+			renderModelPresets(provider, presetModel);
+		});
+		container.appendChild(chip);
+	}
+}
+
+function updateSettingsFieldVisibility(provider: ProviderKind): void {
+	const apiKeyField = el("field-api-key");
+	const baseUrlField = el("field-base-url");
+	const geminiExplicitField = el("field-gemini-explicit");
+
+	apiKeyField.classList.toggle("hidden", provider === "faux");
+	baseUrlField.classList.toggle("hidden", provider !== "deepseek");
+	geminiExplicitField.classList.toggle("hidden", provider !== "gemini");
+
+	const keyStatus = el("setting-key-status");
+	const clearKeyBtn = el("settings-clear-key-btn");
+	const keySource = state.settings.keySource ?? (state.settings.hasApiKey ? "settings" : "none");
+
+	if (keySource === "settings") {
+		keyStatus.textContent = "Saved in settings";
+		keyStatus.className = "key-status-badge configured";
+		clearKeyBtn.classList.remove("hidden");
+	} else if (keySource === "env") {
+		keyStatus.textContent = "Using env var";
+		keyStatus.className = "key-status-badge configured";
+		clearKeyBtn.classList.add("hidden");
+	} else {
+		keyStatus.textContent = "Not configured";
+		keyStatus.className = "key-status-badge";
+		clearKeyBtn.classList.add("hidden");
+	}
+}
+
+function showTestResult(result: { ok: boolean; message: string } | null): void {
+	const box = el<HTMLDivElement>("settings-test-result");
+	if (!result) {
+		box.className = "test-result hidden";
+		box.textContent = "";
+		return;
+	}
+	box.className = `test-result ${result.ok ? "ok" : "error"}`;
+	box.textContent = result.message;
+}
+
+function openSettingsModal(): void {
+	state.lastFocusedBeforeModal = document.activeElement as HTMLElement | null;
+	const providerSelect = el<HTMLSelectElement>("setting-provider");
+	const modelInput = el<HTMLInputElement>("setting-model");
+
+	providerSelect.value = state.settings.provider;
+	modelInput.value = state.settings.model;
+	el<HTMLInputElement>("setting-api-key").value = "";
+	el<HTMLInputElement>("setting-base-url").value = state.settings.baseURL ?? "";
+	el<HTMLInputElement>("setting-gemini-explicit").checked = state.settings.geminiExplicitCache;
+
+	renderModelPresets(state.settings.provider, state.settings.model);
+	updateSettingsFieldVisibility(state.settings.provider);
+	showTestResult(null);
+
+	el("settings-modal").classList.remove("hidden");
+	providerSelect.focus();
+}
+
+function closeSettingsModal(): void {
+	el("settings-modal").classList.add("hidden");
+	state.lastFocusedBeforeModal?.focus();
+	state.lastFocusedBeforeModal = null;
+}
+
+// ---- Iframe RPC Relay ----
 
 function setupIframeRpcRelay(): void {
 	window.addEventListener("message", async (event: MessageEvent) => {
@@ -856,25 +1789,70 @@ function setupIframeRpcRelay(): void {
 	});
 }
 
+// ---- Event Wiring ----
+
 function setupEvents(): void {
+	// Drawers
 	el("toggle-sidebar-btn").addEventListener("click", () => {
-		el("sidebar").classList.toggle("collapsed");
+		const sidebar = el("sidebar");
+		const willOpen = sidebar.classList.contains("collapsed");
+		if (willOpen && isMobileViewport()) {
+			el("cache-hud").classList.add("collapsed");
+		}
+		sidebar.classList.toggle("collapsed");
+		syncDrawerBackdrop();
 	});
 	el("toggle-hud-btn").addEventListener("click", () => {
-		el("cache-hud").classList.toggle("collapsed");
+		const hud = el("cache-hud");
+		const willOpen = hud.classList.contains("collapsed");
+		if (willOpen && isMobileViewport()) {
+			el("sidebar").classList.add("collapsed");
+		}
+		hud.classList.toggle("collapsed");
+		syncDrawerBackdrop();
 	});
+	el("close-sidebar-btn").addEventListener("click", closeAllMobileDrawers);
+	el("close-hud-btn").addEventListener("click", closeAllMobileDrawers);
+	el("drawer-backdrop").addEventListener("click", closeAllMobileDrawers);
+
+	// Sidebar tabs & search
+	el("tab-chats").addEventListener("click", () => setActiveTab("chats"));
+	el("tab-characters").addEventListener("click", () => setActiveTab("characters"));
+	el("tab-assets").addEventListener("click", () => setActiveTab("assets"));
+	el<HTMLInputElement>("sidebar-search").addEventListener("input", (ev) => {
+		state.searchQuery = (ev.target as HTMLInputElement).value;
+		renderSidebar();
+	});
+
 	el("new-chat-btn").addEventListener("click", () => {
 		void createNewChat();
+		closeAllMobileDrawers();
 	});
+
 	el("messages-container").addEventListener("click", (ev) => {
 		const target = (ev.target as HTMLElement | null)?.closest(".risu-trigger-btn") as HTMLButtonElement | null;
 		if (!target || !state.activeChat) return;
 		const triggerData = target.dataset.risuTrigger ?? "";
 		void runManualTrigger(triggerData, target);
 	});
+
 	el<HTMLSelectElement>("preset-select").addEventListener("change", (ev) => {
 		state.activePresetId = (ev.target as HTMLSelectElement).value;
+		renderSidebar();
 	});
+
+	// Error banner actions
+	el("error-retry-btn").addEventListener("click", () => {
+		const action = state.retryAction;
+		clearErrorBanner();
+		if (action) {
+			void action();
+		}
+	});
+	el("error-settings-btn").addEventListener("click", () => {
+		openSettingsModal();
+	});
+	el("error-dismiss-btn").addEventListener("click", clearErrorBanner);
 
 	// Drag-and-drop importer
 	const dropzone = el("import-dropzone");
@@ -905,67 +1883,146 @@ function setupEvents(): void {
 	const composerInput = el<HTMLTextAreaElement>("composer-input");
 	el<HTMLFormElement>("composer-form").addEventListener("submit", (ev) => {
 		ev.preventDefault();
-		const text = composerInput.value;
-		composerInput.value = "";
-		void sendPrompt(text);
+		void sendPrompt(composerInput.value);
 	});
 	composerInput.addEventListener("keydown", (ev) => {
 		if (ev.key === "Enter" && !ev.shiftKey) {
 			ev.preventDefault();
-			const text = composerInput.value;
-			composerInput.value = "";
-			void sendPrompt(text);
+			void sendPrompt(composerInput.value);
 		}
 	});
 	el("stop-btn").addEventListener("click", () => {
 		state.abortController?.abort();
 	});
 
-	// Settings modal
-	const modal = el("settings-modal");
-	const openSettings = () => {
-		el<HTMLSelectElement>("setting-provider").value = state.settings.provider;
-		el<HTMLInputElement>("setting-model").value = state.settings.model;
-		el<HTMLInputElement>("setting-api-key").value = "";
-		el<HTMLInputElement>("setting-base-url").value = state.settings.baseURL ?? "";
-		el<HTMLInputElement>("setting-gemini-explicit").checked = state.settings.geminiExplicitCache;
-		modal.classList.remove("hidden");
-	};
-	const closeSettings = () => modal.classList.add("hidden");
+	// Global Escape key handler (Modals > Streaming > Mobile Drawers)
+	document.addEventListener("keydown", (ev) => {
+		if (ev.key !== "Escape") return;
+		if (!el("confirm-modal").classList.contains("hidden")) {
+			ev.preventDefault();
+			resolveConfirmModal(false);
+			return;
+		}
+		if (!el("settings-modal").classList.contains("hidden")) {
+			ev.preventDefault();
+			closeSettingsModal();
+			return;
+		}
+		if (state.abortController) {
+			ev.preventDefault();
+			state.abortController.abort();
+			return;
+		}
+		if (isMobileViewport() && !el("drawer-backdrop").classList.contains("hidden")) {
+			ev.preventDefault();
+			closeAllMobileDrawers();
+		}
+	});
 
-	el("open-settings-btn").addEventListener("click", openSettings);
-	el("close-settings-btn").addEventListener("click", closeSettings);
-	el("cancel-settings-btn").addEventListener("click", closeSettings);
-	el("settings-backdrop").addEventListener("click", closeSettings);
+	// Confirm modal buttons
+	el("confirm-modal-cancel").addEventListener("click", () => resolveConfirmModal(false));
+	el("confirm-close-btn").addEventListener("click", () => resolveConfirmModal(false));
+	el("confirm-backdrop").addEventListener("click", () => resolveConfirmModal(false));
+	el("confirm-modal-confirm").addEventListener("click", () => resolveConfirmModal(true));
+
+	// Settings modal
+	el("open-settings-btn").addEventListener("click", openSettingsModal);
+	el("close-settings-btn").addEventListener("click", closeSettingsModal);
+	el("cancel-settings-btn").addEventListener("click", closeSettingsModal);
+	el("settings-backdrop").addEventListener("click", closeSettingsModal);
+
+	const providerSelect = el<HTMLSelectElement>("setting-provider");
+	const modelInput = el<HTMLInputElement>("setting-model");
+
+	providerSelect.addEventListener("change", () => {
+		const nextProvider = providerSelect.value as ProviderKind;
+		const defaultModel = PROVIDER_MODELS[nextProvider][0];
+		modelInput.value = defaultModel;
+		renderModelPresets(nextProvider, defaultModel);
+		updateSettingsFieldVisibility(nextProvider);
+		showTestResult(null);
+	});
+
+	modelInput.addEventListener("input", () => {
+		renderModelPresets(providerSelect.value as ProviderKind, modelInput.value.trim());
+	});
+
+	el("settings-clear-key-btn").addEventListener("click", async () => {
+		try {
+			state.settings = await apiJson<ProviderSettings>("/api/settings", {
+				method: "PUT",
+				body: JSON.stringify({ clearApiKey: true }),
+			});
+			el<HTMLInputElement>("setting-api-key").value = "";
+			updateSettingsFieldVisibility(providerSelect.value as ProviderKind);
+			showTestResult({ ok: true, message: "Saved API key cleared." });
+			showToast("Saved API key cleared", "info");
+		} catch (error) {
+			showTestResult({ ok: false, message: (error as Error).message });
+		}
+	});
+
+	el("settings-test-btn").addEventListener("click", async () => {
+		const testBtn = el<HTMLButtonElement>("settings-test-btn");
+		testBtn.disabled = true;
+		testBtn.textContent = "Testing...";
+		showTestResult(null);
+		try {
+			const provider = providerSelect.value as ProviderKind;
+			const model = modelInput.value.trim() || PROVIDER_MODELS[provider][0];
+			const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
+			const baseURL = el<HTMLInputElement>("setting-base-url").value.trim();
+			const result = await apiJson<SettingsTestResponse>("/api/settings/test", {
+				method: "POST",
+				body: JSON.stringify({
+					provider,
+					model,
+					...(apiKey ? { apiKey } : {}),
+					...(baseURL ? { baseURL } : {}),
+				}),
+			});
+			showTestResult({ ok: result.ok, message: result.message });
+		} catch (error) {
+			showTestResult({ ok: false, message: (error as Error).message });
+		} finally {
+			testBtn.disabled = false;
+			testBtn.textContent = "Test Connection";
+		}
+	});
 
 	el<HTMLFormElement>("settings-form").addEventListener("submit", async (ev) => {
 		ev.preventDefault();
-		const provider = el<HTMLSelectElement>("setting-provider").value as ProviderSettings["provider"];
-		const model = el<HTMLInputElement>("setting-model").value.trim();
+		const provider = providerSelect.value as ProviderKind;
+		const model = modelInput.value.trim() || PROVIDER_MODELS[provider][0];
 		const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
 		const baseURL = el<HTMLInputElement>("setting-base-url").value.trim();
 		const geminiExplicitCache = el<HTMLInputElement>("setting-gemini-explicit").checked;
 
 		const payload: Record<string, unknown> = {
 			provider,
-			model:
-				model || (provider === "gemini" ? "gemini-2.5-flash" : provider === "deepseek" ? "deepseek-chat" : "faux-demo"),
+			model,
 			geminiExplicitCache,
 		};
 		if (apiKey) payload.apiKey = apiKey;
-		if (baseURL) payload.baseURL = baseURL;
+		if (provider === "deepseek") {
+			payload.baseURL = baseURL || "";
+		}
 
-		state.settings = await apiJson<ProviderSettings>("/api/settings", {
-			method: "POST",
-			body: JSON.stringify(payload),
-		});
-		el("hud-provider").textContent = state.settings.provider;
-		el("hud-provider-pill").textContent = state.settings.provider;
-		el("hud-model").textContent = state.settings.model;
-		closeSettings();
+		try {
+			state.settings = await apiJson<ProviderSettings>("/api/settings", {
+				method: "PUT",
+				body: JSON.stringify(payload),
+			});
+			syncProviderIndicators();
+			showToast(`Settings saved (${state.settings.provider} · ${state.settings.model})`, "success");
+			closeSettingsModal();
+		} catch (error) {
+			showTestResult({ ok: false, message: (error as Error).message });
+		}
 	});
 }
 
+initResponsiveDrawers();
 setupEvents();
 setupIframeRpcRelay();
 void refreshAll();

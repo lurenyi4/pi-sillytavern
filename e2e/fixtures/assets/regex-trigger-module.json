@@ -1,0 +1,39 @@
+{
+	"type": "risuModule",
+	"module": {
+		"id": "starlight-script-module",
+		"name": "Starlight Script Module",
+		"description": "Persisted E2E RisuAI module with editdisplay regex, input trigger, and linked lorebook.",
+		"lorebook": [
+			{
+				"key": "starlight",
+				"comment": "Module Linked Lore",
+				"content": "MODULE_LINKED_LORE_MARKER: Starlight resonance amplifies every arcane conduit.",
+				"alwaysActive": true
+			}
+		],
+		"regex": [
+			{
+				"comment": "Transform Magic Token",
+				"in": "MAGIC_TOKEN",
+				"out": "TRANSFORMED_STARLIGHT",
+				"type": "editdisplay"
+			}
+		],
+		"trigger": [
+			{
+				"comment": "Record Input Trigger",
+				"type": "input",
+				"conditions": [],
+				"effect": [
+					{
+						"type": "setvar",
+						"operator": "=",
+						"var": "module_trigger_ran",
+						"value": "yes"
+					}
+				]
+			}
+		]
+	}
+}

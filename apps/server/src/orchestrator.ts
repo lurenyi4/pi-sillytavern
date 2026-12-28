@@ -309,6 +309,24 @@ export class ChatOrchestrator {
 		return this.store.saveCharacter(createDefaultDemoCharacter());
 	}
 
+	private async getDisabledModuleFilters(): Promise<{
+		disabledModuleIds: Set<string>;
+		disabledLorebookIds: Set<string>;
+	}> {
+		const modules = await this.store.listModules();
+		const disabledModuleIds = new Set<string>();
+		const disabledLorebookIds = new Set<string>();
+		for (const mod of modules) {
+			if (mod.enabled === false) {
+				disabledModuleIds.add(mod.id);
+				if (mod.lorebookId) {
+					disabledLorebookIds.add(mod.lorebookId);
+				}
+			}
+		}
+		return { disabledModuleIds, disabledLorebookIds };
+	}
+
 	private async collectTriggerScripts(character: CharacterCard): Promise<TriggerScript[]> {
 		const scripts: TriggerScript[] = [];
 		const storedCharTriggers = await this.store.listTriggerScripts(character.id);
@@ -329,6 +347,7 @@ export class ChatOrchestrator {
 
 		const modules = await this.store.listModules();
 		for (const mod of modules) {
+			if (mod.enabled === false) continue;
 			if (Array.isArray(mod.triggerScripts) && mod.triggerScripts.length > 0) {
 				scripts.push(...mod.triggerScripts);
 			}
@@ -638,8 +657,10 @@ export class ChatOrchestrator {
 
 		const activePresetId = presetIdOverride ?? session.presetId;
 		const preset = activePresetId ? ((await this.store.getPreset(activePresetId)) ?? undefined) : undefined;
-		const lorebooks = await this.store.listLorebooks();
-		const regexScripts = await this.store.listRegexScripts();
+		const { disabledModuleIds, disabledLorebookIds } = await this.getDisabledModuleFilters();
+		const allStoredLorebooks = await this.store.listLorebooks();
+		const lorebooks = allStoredLorebooks.filter((b) => b.enabled !== false && !disabledLorebookIds.has(b.id));
+		const regexScripts = await this.store.listRegexScripts(undefined, disabledModuleIds);
 		const triggerScripts = await this.collectTriggerScripts(character);
 		const [globalVars, characterVars, presetVars] = await Promise.all([
 			this.store.getGlobalVariables(),
@@ -750,7 +771,9 @@ export class ChatOrchestrator {
 		}
 
 		const preset = input.presetId ? ((await this.store.getPreset(input.presetId)) ?? undefined) : undefined;
-		const lorebooks = await this.store.listLorebooks();
+		const { disabledModuleIds, disabledLorebookIds } = await this.getDisabledModuleFilters();
+		const allStoredLorebooks = await this.store.listLorebooks();
+		const lorebooks = allStoredLorebooks.filter((b) => b.enabled !== false && !disabledLorebookIds.has(b.id));
 
 		const session = await this.store.chatStore.createSession({
 			characterId: character.id,
@@ -802,7 +825,7 @@ export class ChatOrchestrator {
 
 		// Execute RisuAI `start` triggers on new chat creation
 		const triggerScripts = await this.collectTriggerScripts(character);
-		const regexScripts = await this.store.listRegexScripts();
+		const regexScripts = await this.store.listRegexScripts(undefined, disabledModuleIds);
 		const chatState = this.getChatState(session.id);
 		if (triggerScripts.length > 0) {
 			const prevVarsJson = JSON.stringify(variables.chat);

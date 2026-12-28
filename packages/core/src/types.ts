@@ -116,6 +116,7 @@ export interface Lorebook {
 	id: string;
 	name: string;
 	description?: string;
+	enabled?: boolean;
 	scanDepth?: number;
 	tokenBudget?: number;
 	recursiveScanning?: boolean;

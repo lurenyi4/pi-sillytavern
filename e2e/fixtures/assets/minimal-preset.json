@@ -1,0 +1,29 @@
+{
+	"name": "Minimal E2E Preset",
+	"temperature": 0.7,
+	"openai_max_tokens": 512,
+	"prompts": [
+		{
+			"identifier": "main",
+			"name": "Main System",
+			"role": "system",
+			"content": "Follow the roleplay scene faithfully. Keep static Tier 0 directives stable across turns for maximum prompt cache efficiency.",
+			"enabled": true
+		},
+		{
+			"identifier": "chatHistory",
+			"name": "Chat History",
+			"marker": true,
+			"enabled": true
+		}
+	],
+	"prompt_order": [
+		{
+			"character_id": 100000,
+			"order": [
+				{ "identifier": "main", "enabled": true },
+				{ "identifier": "chatHistory", "enabled": true }
+			]
+		}
+	]
+}

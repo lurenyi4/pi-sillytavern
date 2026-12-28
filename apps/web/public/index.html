@@ -11,96 +11,221 @@
 		<!-- Top Header Bar -->
 		<header class="topbar">
 			<div class="topbar-left">
-				<button id="toggle-sidebar-btn" class="icon-btn" title="Toggle Sidebar" aria-label="Toggle Sidebar">☰</button>
+				<button
+					id="toggle-sidebar-btn"
+					data-testid="toggle-sidebar-btn"
+					class="icon-btn"
+					type="button"
+					title="Toggle Library"
+					aria-label="Toggle Library"
+					aria-controls="sidebar"
+					aria-expanded="true"
+				>☰</button>
 				<div class="brand">
-					<span class="brand-mark">π</span>
+					<span class="brand-mark" aria-hidden="true">π</span>
 					<span class="brand-name">pi-sillytavern</span>
 				</div>
-				<span id="active-chat-title" class="active-chat-title">No active chat</span>
+				<span id="active-chat-title" data-testid="active-chat-title" class="active-chat-title">No active chat</span>
 			</div>
 			<div class="topbar-right">
-				<div id="hud-compact" class="hud-compact" title="Live Prompt Cache Hit Rate">
-					<span id="hud-provider-pill" class="pill pill-provider">faux</span>
-					<span id="hud-hit-badge" class="pill pill-cache">Cache: --</span>
-				</div>
-				<button id="toggle-hud-btn" class="icon-btn" title="Toggle Cache HUD" aria-label="Toggle Cache HUD">⚡</button>
-				<button id="open-settings-btn" class="icon-btn" title="Provider Settings" aria-label="Provider Settings">⚙</button>
+				<button
+					id="open-settings-btn"
+					data-testid="settings-btn"
+					class="pill pill-provider-btn"
+					type="button"
+					title="Provider &amp; Cache Settings"
+					aria-label="Open Provider Settings"
+				>
+					<span id="hud-provider-pill" class="provider-name">faux</span>
+					<span class="provider-sep" aria-hidden="true">·</span>
+					<span id="topbar-model-name" class="provider-model">faux-demo</span>
+				</button>
+				<span id="hud-hit-badge" data-testid="hud-hit-badge" class="pill pill-cache" title="Live Prompt Cache Hit Rate">Cache: --</span>
+				<button
+					id="toggle-hud-btn"
+					data-testid="toggle-hud-btn"
+					class="icon-btn"
+					type="button"
+					title="Toggle Live Cache HUD"
+					aria-label="Toggle Live Cache HUD"
+					aria-controls="cache-hud"
+					aria-expanded="true"
+				>⚡</button>
 			</div>
 		</header>
 
 		<!-- Main 3-Pane Workspace -->
 		<div class="workspace">
-			<!-- Left Sidebar -->
-			<aside id="sidebar" class="sidebar">
-				<section class="dropzone" id="import-dropzone">
-					<div class="dropzone-icon">⬇</div>
-					<div class="dropzone-title">Drop files to import</div>
-					<div class="dropzone-sub">.png · .charx · .risum · .risup · .json</div>
-					<input id="import-file-input" type="file" multiple hidden accept=".png,.charx,.risum,.risup,.risupreset,.json" />
-					<button id="import-browse-btn" class="btn btn-sm btn-secondary" type="button">Browse Files</button>
-					<div id="import-status" class="import-status"></div>
-				</section>
+			<!-- Responsive Drawer Backdrop -->
+			<div id="drawer-backdrop" data-testid="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
 
-				<section class="sidebar-section">
-					<div class="section-header">
-						<h3>Characters</h3>
-						<button id="new-chat-btn" class="btn btn-xs btn-primary" type="button">+ New Chat</button>
+			<!-- Left Library Sidebar -->
+			<aside id="sidebar" data-testid="sidebar" class="sidebar" aria-label="Library">
+				<div class="sidebar-top">
+					<div class="sidebar-title-row">
+						<h2 class="sidebar-heading">Library</h2>
+						<div class="sidebar-top-actions">
+							<button id="new-chat-btn" data-testid="new-chat-btn" class="btn btn-xs btn-primary" type="button">+ New Chat</button>
+							<button id="close-sidebar-btn" class="icon-btn icon-btn-sm drawer-close-btn" type="button" aria-label="Close Library">✕</button>
+						</div>
 					</div>
-					<ul id="character-list" class="item-list"></ul>
-				</section>
 
-				<section class="sidebar-section">
-					<div class="section-header">
-						<h3>Chats</h3>
-					</div>
-					<ul id="chat-list" class="item-list"></ul>
-				</section>
+					<nav class="sidebar-tabs" role="tablist" aria-label="Library sections">
+						<button
+							id="tab-chats"
+							data-testid="sidebar-tab-chats"
+							class="sidebar-tab active"
+							type="button"
+							role="tab"
+							aria-selected="true"
+							aria-controls="panel-chats"
+						>
+							Chats <span id="tab-count-chats" class="tab-count">0</span>
+						</button>
+						<button
+							id="tab-characters"
+							data-testid="sidebar-tab-characters"
+							class="sidebar-tab"
+							type="button"
+							role="tab"
+							aria-selected="false"
+							aria-controls="panel-characters"
+						>
+							Characters <span id="tab-count-characters" class="tab-count">0</span>
+						</button>
+						<button
+							id="tab-assets"
+							data-testid="sidebar-tab-assets"
+							class="sidebar-tab"
+							type="button"
+							role="tab"
+							aria-selected="false"
+							aria-controls="panel-assets"
+						>
+							Assets <span id="tab-count-assets" class="tab-count">0</span>
+						</button>
+					</nav>
 
-				<section class="sidebar-section">
-					<div class="section-header">
-						<h3>Presets</h3>
+					<div class="sidebar-search-wrap">
+						<label for="sidebar-search" class="sr-only">Filter library items</label>
+						<input
+							id="sidebar-search"
+							data-testid="sidebar-search"
+							class="text-input search-input"
+							type="search"
+							placeholder="Filter library..."
+							autocomplete="off"
+						/>
 					</div>
-					<select id="preset-select" class="select-input">
-						<option value="">Default Preset</option>
-					</select>
-				</section>
+				</div>
 
-				<section class="sidebar-section">
-					<div class="section-header">
-						<h3>Lorebooks</h3>
+				<div class="sidebar-body">
+					<!-- Chats Panel -->
+					<section id="panel-chats" class="tab-panel" role="tabpanel" aria-labelledby="tab-chats">
+						<ul id="chat-list" data-testid="chat-list" class="item-list"></ul>
+					</section>
+
+					<!-- Characters Panel -->
+					<section id="panel-characters" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-characters">
+						<ul id="character-list" data-testid="character-list" class="item-list"></ul>
+					</section>
+
+					<!-- Assets Panel (Presets, Lorebooks, Modules) -->
+					<section id="panel-assets" data-testid="asset-list" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-assets">
+						<div class="asset-group">
+							<div class="section-header">
+								<h3>Active Preset</h3>
+							</div>
+							<label for="preset-select" class="sr-only">Select active preset</label>
+							<select id="preset-select" data-testid="preset-select" class="select-input">
+								<option value="">Default Preset</option>
+							</select>
+							<ul id="preset-list" data-testid="preset-list" class="item-list compact-list"></ul>
+						</div>
+
+						<div class="asset-group">
+							<div class="section-header">
+								<h3>Lorebooks</h3>
+							</div>
+							<ul id="lorebook-list" data-testid="lorebook-list" class="item-list compact-list"></ul>
+						</div>
+
+						<div class="asset-group">
+							<div class="section-header">
+								<h3>Modules</h3>
+							</div>
+							<ul id="module-list" data-testid="module-list" class="item-list compact-list"></ul>
+						</div>
+					</section>
+				</div>
+
+				<!-- Compact Dropzone Footer -->
+				<section class="dropzone" id="import-dropzone" data-testid="import-dropzone" aria-label="Import cards, presets, lorebooks, or modules">
+					<div class="dropzone-row">
+						<div class="dropzone-text">
+							<span class="dropzone-title">Drop files to import</span>
+							<span class="dropzone-sub">.png · .charx · .risum · .risup · .json</span>
+						</div>
+						<input
+							id="import-file-input"
+							data-testid="import-file-input"
+							type="file"
+							multiple
+							class="sr-only"
+							accept=".png,.charx,.risum,.risup,.risupreset,.json"
+							aria-label="Choose files to import"
+						/>
+						<button id="import-browse-btn" data-testid="import-browse-btn" class="btn btn-xs btn-secondary" type="button">Browse</button>
 					</div>
-					<ul id="lorebook-list" class="item-list compact-list"></ul>
 				</section>
 			</aside>
 
 			<!-- Center Chat Pane -->
-			<main class="chat-pane">
-				<div id="messages-container" class="messages-container">
-					<div class="empty-state">
-						<h2>Welcome to pi-sillytavern</h2>
-						<p>Drop a Character Card (<code>.png</code>, <code>.charx</code>, <code>.json</code>), RisuAI module (<code>.risum</code>), or Preset (<code>.risup</code>, <code>.json</code>) in the sidebar — or click <strong>+ New Chat</strong> to start immediately in offline demo mode.</p>
+			<main id="chat-pane" class="chat-pane">
+				<!-- Persistent Inline Error Banner -->
+				<div id="error-banner" data-testid="error-banner" class="error-banner hidden" role="alert">
+					<div class="error-banner-body">
+						<span class="error-banner-icon" aria-hidden="true">!</span>
+						<span id="error-banner-message" class="error-banner-message"></span>
+					</div>
+					<div class="error-banner-actions">
+						<button id="error-retry-btn" data-testid="error-retry-btn" class="btn btn-xs btn-secondary hidden" type="button">Retry</button>
+						<button id="error-settings-btn" data-testid="error-settings-btn" class="btn btn-xs btn-primary hidden" type="button">Open Settings</button>
+						<button id="error-dismiss-btn" data-testid="error-dismiss-btn" class="btn btn-xs btn-ghost" type="button" aria-label="Dismiss error">Dismiss</button>
 					</div>
 				</div>
 
+				<div id="messages-container" data-testid="messages-container" class="messages-container"></div>
+
+				<div id="stream-status" class="sr-only" role="status" aria-live="polite"></div>
+
 				<form id="composer-form" class="composer">
-					<textarea
-						id="composer-input"
-						class="composer-input"
-						rows="2"
-						placeholder="Type a message or slash command (/setvar key value, /echo text, /sys note)..."
-					></textarea>
+					<label for="composer-input" class="sr-only">Message composer</label>
+					<div class="composer-input-wrap">
+						<textarea
+							id="composer-input"
+							data-testid="composer-input"
+							class="composer-input"
+							rows="2"
+							placeholder="Type a message or slash command (/setvar, /echo, /sys)..."
+						></textarea>
+						<div class="composer-hint">Enter to send · Shift+Enter for newline · Esc to stop</div>
+					</div>
 					<div class="composer-actions">
-						<button id="stop-btn" class="btn btn-danger hidden" type="button">Stop</button>
-						<button id="send-btn" class="btn btn-primary" type="submit">Send</button>
+						<button id="stop-btn" data-testid="stop-btn" class="btn btn-danger hidden" type="button">Stop</button>
+						<button id="send-btn" data-testid="send-btn" class="btn btn-primary" type="submit">Send</button>
 					</div>
 				</form>
 			</main>
 
 			<!-- Right Live Cache Hit-Rate HUD -->
-			<aside id="cache-hud" class="cache-hud">
+			<aside id="cache-hud" data-testid="cache-hud" class="cache-hud" aria-label="Live Cache HUD">
 				<div class="hud-header">
-					<h3>Live Cache HUD</h3>
-					<span id="hud-status-dot" class="status-dot status-idle"></span>
+					<div class="hud-header-left">
+						<h3>Live Cache HUD</h3>
+						<span id="hud-status-dot" class="status-dot status-idle" aria-hidden="true"></span>
+					</div>
+					<button id="close-hud-btn" class="icon-btn icon-btn-sm drawer-close-btn" type="button" aria-label="Close Cache HUD">✕</button>
 				</div>
 
 				<div class="hud-metric-card">
@@ -158,50 +283,109 @@
 	</div>
 
 	<!-- Settings Modal -->
-	<div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+	<div id="settings-modal" data-testid="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-title">
 		<div class="modal-backdrop" id="settings-backdrop"></div>
 		<div class="modal-panel">
 			<div class="modal-header">
 				<h2 id="settings-title">Provider &amp; Cache Settings</h2>
-				<button id="close-settings-btn" class="icon-btn" type="button" aria-label="Close">✕</button>
+				<button id="close-settings-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Settings">✕</button>
 			</div>
 			<form id="settings-form" class="modal-body">
-				<label class="field">
-					<span>Active Provider</span>
-					<select id="setting-provider" class="select-input">
-						<option value="faux">Faux (Offline Demo / Cache Simulator)</option>
-						<option value="gemini">Google Gemini (Explicit &amp; Implicit Caching)</option>
-						<option value="deepseek">DeepSeek / OpenAI-Compatible (KV Prefix Cache)</option>
+				<div class="field">
+					<label for="setting-provider">Active Provider</label>
+					<select id="setting-provider" data-testid="setting-provider" class="select-input">
+						<option value="faux">Faux (Offline Demo &amp; Cache Simulator)</option>
+						<option value="gemini">Google Gemini</option>
+						<option value="deepseek">DeepSeek / OpenAI-Compatible</option>
 					</select>
-				</label>
+				</div>
 
-				<label class="field">
-					<span>Model</span>
-					<input id="setting-model" class="text-input" type="text" placeholder="e.g. gemini-2.5-flash, deepseek-chat, faux-demo" />
-				</label>
+				<div class="field">
+					<label for="setting-model">Model</label>
+					<input
+						id="setting-model"
+						data-testid="setting-model"
+						class="text-input"
+						type="text"
+						placeholder="e.g. gemini-2.5-flash"
+					/>
+					<div id="model-presets" data-testid="model-presets" class="preset-chips" aria-label="Quick model presets"></div>
+				</div>
 
-				<label class="field">
-					<span>API Key (leave blank to use env var)</span>
-					<input id="setting-api-key" class="text-input" type="password" autocomplete="off" placeholder="GEMINI_API_KEY / DEEPSEEK_API_KEY" />
-				</label>
+				<div id="field-api-key" class="field">
+					<div class="field-label-row">
+						<label for="setting-api-key">API Key</label>
+						<span id="setting-key-status" data-testid="setting-key-status" class="key-status-badge">Not configured</span>
+					</div>
+					<div class="input-action-row">
+						<input
+							id="setting-api-key"
+							data-testid="setting-api-key"
+							class="text-input"
+							type="password"
+							autocomplete="off"
+							placeholder="Enter API key (or leave blank to keep current / use env)"
+						/>
+						<button
+							id="settings-clear-key-btn"
+							data-testid="settings-clear-key-btn"
+							class="btn btn-sm btn-secondary hidden"
+							type="button"
+						>Clear Saved Key</button>
+					</div>
+				</div>
 
-				<label class="field">
-					<span>Base URL (DeepSeek / OpenAI-compatible)</span>
-					<input id="setting-base-url" class="text-input" type="url" placeholder="https://api.deepseek.com" />
-				</label>
+				<div id="field-base-url" class="field">
+					<label for="setting-base-url">Base URL</label>
+					<input
+						id="setting-base-url"
+						data-testid="setting-base-url"
+						class="text-input"
+						type="url"
+						placeholder="https://api.deepseek.com"
+					/>
+				</div>
 
-				<label class="field checkbox-field">
-					<input id="setting-gemini-explicit" type="checkbox" checked />
-					<span>Enable Gemini Explicit Context Caching (<code>cachedContents</code>)</span>
-				</label>
+				<div id="field-gemini-explicit" class="field checkbox-field">
+					<input id="setting-gemini-explicit" data-testid="setting-gemini-explicit" type="checkbox" checked />
+					<label for="setting-gemini-explicit">
+						Enable Explicit Context Caching (caches static prompt prefix on Google servers for faster responses)
+					</label>
+				</div>
 
-				<div class="modal-footer">
-					<button id="cancel-settings-btn" class="btn btn-secondary" type="button">Cancel</button>
-					<button class="btn btn-primary" type="submit">Save Settings</button>
+				<div id="settings-test-result" data-testid="settings-test-result" class="test-result hidden" role="status" aria-live="polite"></div>
+
+				<div class="modal-footer modal-footer-split">
+					<button id="settings-test-btn" data-testid="settings-test-btn" class="btn btn-secondary" type="button">Test Connection</button>
+					<div class="modal-footer-right">
+						<button id="cancel-settings-btn" class="btn btn-ghost" type="button">Cancel</button>
+						<button id="settings-save-btn" data-testid="settings-save-btn" class="btn btn-primary" type="submit">Save Settings</button>
+					</div>
 				</div>
 			</form>
 		</div>
 	</div>
+
+	<!-- Accessible Confirmation Modal -->
+	<div id="confirm-modal" data-testid="confirm-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-description">
+		<div class="modal-backdrop" id="confirm-backdrop"></div>
+		<div class="modal-panel modal-panel-sm">
+			<div class="modal-header">
+				<h2 id="confirm-title">Confirm Action</h2>
+				<button id="confirm-close-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close confirmation dialog">✕</button>
+			</div>
+			<div class="modal-body">
+				<p id="confirm-description" class="confirm-description"></p>
+				<div class="modal-footer">
+					<button id="confirm-modal-cancel" data-testid="confirm-modal-cancel" class="btn btn-secondary" type="button">Cancel</button>
+					<button id="confirm-modal-confirm" data-testid="confirm-modal-confirm" class="btn btn-danger" type="button">Delete</button>
+				</div>
+			</div>
+		</div>
+	</div>
+
+	<!-- Toast Notifications -->
+	<div id="toast-region" data-testid="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
 
 	<script type="module" src="/app.js"></script>
 </body>

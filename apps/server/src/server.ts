@@ -106,6 +106,143 @@ async function tryServeFile(res: ServerResponse, filePath: string, headOnly = fa
 	}
 }
 
+function defaultModelForProvider(provider: ServerSettings["provider"]): string {
+	if (provider === "gemini") return "gemini-2.5-flash";
+	if (provider === "deepseek") return "deepseek-chat";
+	return "faux-demo";
+}
+
+function resolveKeySource(settings: ServerSettings): "settings" | "env" | "none" {
+	if (settings.apiKey && settings.apiKey.trim().length > 0) {
+		return "settings";
+	}
+	if (settings.provider === "gemini" && process.env.GEMINI_API_KEY) {
+		return "env";
+	}
+	if (settings.provider === "deepseek" && process.env.DEEPSEEK_API_KEY) {
+		return "env";
+	}
+	return "none";
+}
+
+function serializeSettings(settings: ServerSettings) {
+	const keySource = resolveKeySource(settings);
+	return {
+		provider: settings.provider,
+		model: settings.model,
+		baseURL: settings.baseURL,
+		geminiExplicitCache: settings.geminiExplicitCache,
+		hasApiKey: keySource !== "none",
+		keySource,
+	};
+}
+
+async function testProviderConnection(
+	saved: ServerSettings,
+	submitted: Partial<ServerSettings> & { clearApiKey?: boolean },
+): Promise<{ ok: boolean; provider: ServerSettings["provider"]; model: string; message: string }> {
+	const provider: ServerSettings["provider"] =
+		submitted.provider === "faux" || submitted.provider === "gemini" || submitted.provider === "deepseek"
+			? submitted.provider
+			: saved.provider;
+	const model =
+		submitted.model?.trim() || (provider === saved.provider ? saved.model : "") || defaultModelForProvider(provider);
+
+	if (provider === "faux") {
+		return {
+			ok: true,
+			provider,
+			model,
+			message: `Faux offline demo provider (${model}) is ready.`,
+		};
+	}
+
+	const savedKey = submitted.clearApiKey ? undefined : saved.apiKey;
+	const envKey = provider === "gemini" ? process.env.GEMINI_API_KEY : process.env.DEEPSEEK_API_KEY;
+	const apiKey = submitted.apiKey?.trim() || savedKey?.trim() || envKey?.trim();
+
+	if (!apiKey) {
+		const envName = provider === "gemini" ? "GEMINI_API_KEY" : "DEEPSEEK_API_KEY";
+		return {
+			ok: false,
+			provider,
+			model,
+			message: `No API key configured for ${provider}. Enter an API key or set ${envName}.`,
+		};
+	}
+
+	const controller = new AbortController();
+	const timer = setTimeout(() => controller.abort(), 8000);
+	try {
+		if (provider === "gemini") {
+			const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=1`;
+			const res = await fetch(url, { method: "GET", signal: controller.signal });
+			if (res.ok) {
+				return {
+					ok: true,
+					provider,
+					model,
+					message: `Connected to Google Gemini API (${model}).`,
+				};
+			}
+			let detail = `HTTP ${res.status}`;
+			try {
+				const body = (await res.json()) as { error?: { message?: string } };
+				if (body?.error?.message) detail = body.error.message;
+			} catch {
+				// Ignore JSON parse errors
+			}
+			return {
+				ok: false,
+				provider,
+				model,
+				message: `Gemini connection failed: ${detail}`,
+			};
+		}
+
+		// deepseek / OpenAI-compatible
+		const rawBase = submitted.baseURL?.trim() || saved.baseURL?.trim() || "https://api.deepseek.com";
+		const baseURL = rawBase.replace(/\/+$/, "");
+		const res = await fetch(`${baseURL}/models`, {
+			method: "GET",
+			headers: { Authorization: `Bearer ${apiKey}` },
+			signal: controller.signal,
+		});
+		if (res.ok) {
+			return {
+				ok: true,
+				provider,
+				model,
+				message: `Connected to ${baseURL} (${model}).`,
+			};
+		}
+		let detail = `HTTP ${res.status}`;
+		try {
+			const body = (await res.json()) as { error?: { message?: string } };
+			if (body?.error?.message) detail = body.error.message;
+		} catch {
+			// Ignore JSON parse errors
+		}
+		return {
+			ok: false,
+			provider,
+			model,
+			message: `DeepSeek connection failed: ${detail}`,
+		};
+	} catch (error) {
+		const err = error as Error;
+		const reason = err.name === "AbortError" ? "Request timed out after 8s" : err.message;
+		return {
+			ok: false,
+			provider,
+			model,
+			message: `Connection test failed: ${reason}`,
+		};
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
 /**
  * Creates a lightweight, zero-Express Node 22 HTTP + SSE server for `pi-sillytavern`.
  */
@@ -162,30 +299,41 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		if (pathname === "/api/settings") {
 			if (method === "GET") {
 				const settings = await store.getSettings();
-				sendJson(res, 200, {
-					provider: settings.provider,
-					model: settings.model,
-					baseURL: settings.baseURL,
-					geminiExplicitCache: settings.geminiExplicitCache,
-					hasApiKey: Boolean(settings.apiKey),
-				});
+				sendJson(res, 200, serializeSettings(settings));
 				return;
 			}
-			if (method === "POST") {
-				const body = await readJsonBody<Partial<ServerSettings>>(req);
+			if (method === "POST" || method === "PUT") {
+				const body = await readJsonBody<Partial<ServerSettings> & { clearApiKey?: boolean }>(req);
 				const updated = await store.saveSettings(body);
-				sendJson(res, 200, {
-					provider: updated.provider,
-					model: updated.model,
-					baseURL: updated.baseURL,
-					geminiExplicitCache: updated.geminiExplicitCache,
-					hasApiKey: Boolean(updated.apiKey),
-				});
+				sendJson(res, 200, serializeSettings(updated));
 				return;
 			}
 		}
+		if (pathname === "/api/settings/test" && method === "POST") {
+			const saved = await store.getSettings();
+			const body = await readJsonBody<Partial<ServerSettings> & { clearApiKey?: boolean }>(req);
+			const result = await testProviderConnection(saved, body);
+			sendJson(res, 200, result);
+			return;
+		}
 
 		// ---- Characters ----
+		const deleteCharacterAndOrphanedChats = async (id: string) => {
+			const deleted = await store.deleteCharacter(id);
+			const deletedChatIds: string[] = [];
+			if (deleted) {
+				const chats = await store.listChats();
+				for (const chat of chats) {
+					if (chat.characterId === id) {
+						orchestrator.disposeChat(chat.id);
+						await store.deleteChat(chat.id);
+						deletedChatIds.push(chat.id);
+					}
+				}
+			}
+			return { deleted, id, deletedChatIds };
+		};
+
 		if (pathname === "/api/characters") {
 			if (method === "GET") {
 				const characters = await store.listCharacters();
@@ -204,8 +352,8 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					sendError(res, 400, "Missing id query parameter");
 					return;
 				}
-				const deleted = await store.deleteCharacter(id);
-				sendJson(res, deleted ? 200 : 404, { deleted, id });
+				const result = await deleteCharacterAndOrphanedChats(id);
+				sendJson(res, result.deleted ? 200 : 404, result);
 				return;
 			}
 		}
@@ -221,8 +369,8 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				return;
 			}
 			if (method === "DELETE") {
-				const deleted = await store.deleteCharacter(id);
-				sendJson(res, deleted ? 200 : 404, { deleted, id });
+				const result = await deleteCharacterAndOrphanedChats(id);
+				sendJson(res, result.deleted ? 200 : 404, result);
 				return;
 			}
 		}
@@ -274,7 +422,11 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			if (method === "GET") {
 				const lorebooks = await store.listLorebooks();
 				sendJson(res, 200, {
-					lorebooks: lorebooks.map((b) => ({ ...b, entryCount: b.entries.length })),
+					lorebooks: lorebooks.map((b) => ({
+						...b,
+						enabled: b.enabled !== false,
+						entryCount: b.entries.length,
+					})),
 				});
 				return;
 			}
@@ -303,11 +455,92 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					sendError(res, 404, `Lorebook "${id}" not found`);
 					return;
 				}
-				sendJson(res, 200, { lorebook });
+				sendJson(res, 200, { lorebook: { ...lorebook, enabled: lorebook.enabled !== false } });
+				return;
+			}
+			if (method === "PATCH") {
+				const body = await readJsonBody<{ enabled?: boolean; name?: string; description?: string }>(req);
+				const updated = await store.updateLorebook(id, {
+					...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+					...(typeof body.name === "string" ? { name: body.name } : {}),
+					...(typeof body.description === "string" ? { description: body.description } : {}),
+				});
+				if (!updated) {
+					sendError(res, 404, `Lorebook "${id}" not found`);
+					return;
+				}
+				sendJson(res, 200, {
+					lorebook: {
+						...updated,
+						enabled: updated.enabled !== false,
+						entryCount: updated.entries.length,
+					},
+				});
 				return;
 			}
 			if (method === "DELETE") {
 				const deleted = await store.deleteLorebook(id);
+				sendJson(res, deleted ? 200 : 404, { deleted, id });
+				return;
+			}
+		}
+
+		// ---- Modules ----
+		if (pathname === "/api/modules") {
+			if (method === "GET") {
+				const modules = await store.listModules();
+				sendJson(res, 200, {
+					modules: modules.map((m) => ({
+						...m,
+						enabled: m.enabled !== false,
+						regexCount: m.regexScripts?.length ?? 0,
+						triggerCount: m.triggerScripts?.length ?? 0,
+					})),
+				});
+				return;
+			}
+		}
+		if (pathname.startsWith("/api/modules/")) {
+			const id = decodeURIComponent(pathname.slice("/api/modules/".length));
+			if (method === "GET") {
+				const mod = await store.getModule(id);
+				if (!mod) {
+					sendError(res, 404, `Module "${id}" not found`);
+					return;
+				}
+				sendJson(res, 200, {
+					module: {
+						...mod,
+						enabled: mod.enabled !== false,
+						regexCount: mod.regexScripts?.length ?? 0,
+						triggerCount: mod.triggerScripts?.length ?? 0,
+					},
+				});
+				return;
+			}
+			if (method === "PATCH") {
+				const body = await readJsonBody<{ enabled?: boolean; name?: string; description?: string }>(req);
+				const updated = await store.updateModule(id, {
+					...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+					...(typeof body.name === "string" ? { name: body.name } : {}),
+					...(typeof body.description === "string" ? { description: body.description } : {}),
+				});
+				if (!updated) {
+					sendError(res, 404, `Module "${id}" not found`);
+					return;
+				}
+				sendJson(res, 200, {
+					module: {
+						...updated,
+						enabled: updated.enabled !== false,
+						regexCount: updated.regexScripts?.length ?? 0,
+						triggerCount: updated.triggerScripts?.length ?? 0,
+					},
+				});
+				return;
+			}
+			if (method === "DELETE") {
+				const deleted = await store.deleteModule(id);
 				sendJson(res, deleted ? 200 : 404, { deleted, id });
 				return;
 			}
