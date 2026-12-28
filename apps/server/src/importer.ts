@@ -70,6 +70,7 @@ async function saveParsedRisumModule(
 		lorebook = await store.saveLorebook({
 			id: sanitizeId(`${modId}-lorebook`, "lore"),
 			name: `${parsed.name} Lorebook`,
+			enabled: true,
 			entries: parsed.lorebookEntries,
 		});
 	}
@@ -91,6 +92,7 @@ async function saveParsedRisumModule(
 		id: modId,
 		name: parsed.name,
 		description: parsed.description,
+		enabled: true,
 		namespace: parsed.namespace,
 		lorebookId: lorebook?.id,
 		regexScripts: parsed.regexScripts,

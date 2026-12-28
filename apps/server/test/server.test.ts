@@ -1064,4 +1064,301 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		expect(bodyB.kind).toBe("module");
 		expect(bodyB.name).toBe("Plaintext Risu Module B");
 	});
+
+	it("supports settings keySource, clearApiKey, and POST /api/settings/test", async () => {
+		const prevGemini = process.env.GEMINI_API_KEY;
+		const prevDeepSeek = process.env.DEEPSEEK_API_KEY;
+		delete process.env.GEMINI_API_KEY;
+		delete process.env.DEEPSEEK_API_KEY;
+
+		try {
+			// Default settings -> keySource: none
+			const initialRes = await fetch(`${baseUrl}/api/settings`);
+			expect(initialRes.status).toBe(200);
+			const initial = (await initialRes.json()) as Record<string, unknown>;
+			expect(initial.provider).toBe("faux");
+			expect(initial.keySource).toBe("none");
+			expect(initial.hasApiKey).toBe(false);
+			expect(initial.apiKey).toBeUndefined();
+
+			// Test faux immediately succeeds
+			const testFauxRes = await fetch(`${baseUrl}/api/settings/test`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "faux", model: "faux-demo" }),
+			});
+			expect(testFauxRes.status).toBe(200);
+			const testFaux = (await testFauxRes.json()) as { ok: boolean; provider: string; model: string; message: string };
+			expect(testFaux.ok).toBe(true);
+			expect(testFaux.provider).toBe("faux");
+			expect(testFaux.model).toBe("faux-demo");
+
+			// Test gemini without key returns ok: false
+			const testGeminiRes = await fetch(`${baseUrl}/api/settings/test`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "gemini", model: "gemini-2.5-flash" }),
+			});
+			expect(testGeminiRes.status).toBe(200);
+			const testGemini = (await testGeminiRes.json()) as { ok: boolean; provider: string; message: string };
+			expect(testGemini.ok).toBe(false);
+			expect(testGemini.provider).toBe("gemini");
+			expect(testGemini.message).toContain("GEMINI_API_KEY");
+
+			// Save key via PUT -> keySource: settings, raw key never returned
+			const saveKeyRes = await fetch(`${baseUrl}/api/settings`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ provider: "gemini", model: "gemini-2.5-flash", apiKey: "secret-test-key" }),
+			});
+			expect(saveKeyRes.status).toBe(200);
+			const saved = (await saveKeyRes.json()) as Record<string, unknown>;
+			expect(saved.keySource).toBe("settings");
+			expect(saved.hasApiKey).toBe(true);
+			expect(saved.apiKey).toBeUndefined();
+
+			// Clear saved key via PUT clearApiKey: true
+			const clearRes = await fetch(`${baseUrl}/api/settings`, {
+				method: "PUT",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ clearApiKey: true }),
+			});
+			expect(clearRes.status).toBe(200);
+			const cleared = (await clearRes.json()) as Record<string, unknown>;
+			expect(cleared.keySource).toBe("none");
+			expect(cleared.hasApiKey).toBe(false);
+
+			// Env var fallback -> keySource: env
+			process.env.GEMINI_API_KEY = "env-test-key";
+			const envRes = await fetch(`${baseUrl}/api/settings`);
+			const envSettings = (await envRes.json()) as Record<string, unknown>;
+			expect(envSettings.keySource).toBe("env");
+			expect(envSettings.hasApiKey).toBe(true);
+			expect(envSettings.apiKey).toBeUndefined();
+		} finally {
+			if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+			else delete process.env.GEMINI_API_KEY;
+			if (prevDeepSeek !== undefined) process.env.DEEPSEEK_API_KEY = prevDeepSeek;
+			else delete process.env.DEEPSEEK_API_KEY;
+		}
+	});
+
+	it("manages modules, lorebooks, and presets (list, toggle enabled, delete) and enforces enabled state at runtime", async () => {
+		const observedPrompts: string[] = [];
+		const mgmtServer = createServer({
+			port: 0,
+			host: "127.0.0.1",
+			dataDir: join(tmpDir, "mgmt-assets-data"),
+			fauxProvider: new FauxProvider({
+				defaultChunkSize: 64,
+				responses: [
+					(req) => {
+						observedPrompts.push(req.compiledPrompt.fullCanonical);
+						return { content: "MAGIC_TOKEN reply" };
+					},
+				],
+			}),
+		});
+		const { url } = await mgmtServer.start();
+		try {
+			// 1. Import a Risu module with lorebook + regex + trigger
+			const modJson = {
+				type: "risuModule",
+				module: {
+					id: "toggle-mod",
+					name: "Toggleable Module",
+					description: "Tests module toggle",
+					lorebook: [
+						{
+							key: "nebula",
+							comment: "Module Lore",
+							content: "MODULE_SECRET_LORE_BLOCK",
+							alwaysActive: true,
+						},
+					],
+					regex: [{ comment: "Replace Token", in: "MAGIC_TOKEN", out: "REPLACED_TOKEN", type: "editdisplay" }],
+					trigger: [
+						{
+							comment: "Set Flag",
+							type: "input",
+							conditions: [],
+							effect: [{ type: "setvar", operator: "=", var: "mod_ran", value: "yes" }],
+						},
+					],
+				},
+			};
+			const impModRes = await fetch(`${url}/api/import`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json", "X-Filename": "toggle-mod.json" },
+				body: JSON.stringify(modJson),
+			});
+			expect(impModRes.status).toBe(201);
+			const impMod = (await impModRes.json()) as { id: string };
+
+			// List modules
+			const listModsRes = await fetch(`${url}/api/modules`);
+			expect(listModsRes.status).toBe(200);
+			const listMods = (await listModsRes.json()) as {
+				modules: Array<{ id: string; enabled: boolean; regexCount: number; triggerCount: number }>;
+			};
+			expect(listMods.modules).toHaveLength(1);
+			expect(listMods.modules[0].enabled).toBe(true);
+			expect(listMods.modules[0].regexCount).toBe(1);
+			expect(listMods.modules[0].triggerCount).toBe(1);
+
+			// 2. Import standalone lorebook
+			const lbRes = await fetch(`${url}/api/lorebooks`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({
+					id: "standalone-lb",
+					name: "Standalone Lore",
+					entries: [
+						{
+							uid: "e1",
+							keys: ["constellation"],
+							secondaryKeys: [],
+							comment: "Constellation",
+							content: "STANDALONE_LORE_MARKER",
+							constant: true,
+							selective: false,
+							insertionOrder: 1,
+							enabled: true,
+						},
+					],
+				}),
+			});
+			expect(lbRes.status).toBe(201);
+
+			// 3. Import preset and verify delete
+			const presetRes = await fetch(`${url}/api/presets`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ id: "temp-preset", name: "Temp Preset", promptBlocks: [] }),
+			});
+			expect(presetRes.status).toBe(201);
+			const delPresetRes = await fetch(`${url}/api/presets/temp-preset`, { method: "DELETE" });
+			expect(delPresetRes.status).toBe(200);
+			const presetsAfter = (await (await fetch(`${url}/api/presets`)).json()) as { presets: unknown[] };
+			expect(presetsAfter.presets).toHaveLength(0);
+
+			// 4. Create chat and run Turn 1 with module & lorebook ENABLED
+			const chatRes = await fetch(`${url}/api/chats`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ title: "Toggle Test" }),
+			});
+			const chat = (await chatRes.json()) as { id: string };
+
+			const t1Res = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ userInput: "Turn 1" }),
+			});
+			const t1Events = parseSseStream(await t1Res.text());
+			const t1Done = t1Events.find((e) => e.event === "done")?.data;
+			expect(t1Done.message.displayContent).toContain("REPLACED_TOKEN");
+			expect(observedPrompts[0]).toContain("MODULE_SECRET_LORE_BLOCK");
+			expect(observedPrompts[0]).toContain("STANDALONE_LORE_MARKER");
+			const viewAfterT1 = (await (await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}`)).json()) as {
+				variables: Record<string, unknown>;
+			};
+			expect(viewAfterT1.variables.mod_ran).toBe("yes");
+
+			// 5. Disable module & standalone lorebook via PATCH
+			const patchModRes = await fetch(`${url}/api/modules/${encodeURIComponent(impMod.id)}`, {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ enabled: false }),
+			});
+			expect(patchModRes.status).toBe(200);
+			expect(((await patchModRes.json()) as { module: { enabled: boolean } }).module.enabled).toBe(false);
+
+			const patchLbRes = await fetch(`${url}/api/lorebooks/standalone-lb`, {
+				method: "PATCH",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ enabled: false }),
+			});
+			expect(patchLbRes.status).toBe(200);
+			expect(((await patchLbRes.json()) as { lorebook: { enabled: boolean } }).lorebook.enabled).toBe(false);
+
+			// Turn 2 with module & lorebook DISABLED -> neither lorebook nor regex should run
+			const t2Res = await fetch(`${url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ userInput: "Turn 2" }),
+			});
+			const t2Events = parseSseStream(await t2Res.text());
+			const t2Done = t2Events.find((e) => e.event === "done")?.data;
+			expect(t2Done.message.displayContent).toContain("MAGIC_TOKEN");
+			expect(t2Done.message.displayContent).not.toContain("REPLACED_TOKEN");
+			expect(observedPrompts[1]).not.toContain("MODULE_SECRET_LORE_BLOCK");
+			expect(observedPrompts[1]).not.toContain("STANDALONE_LORE_MARKER");
+
+			// 6. Delete module & standalone lorebook
+			const delModRes = await fetch(`${url}/api/modules/${encodeURIComponent(impMod.id)}`, { method: "DELETE" });
+			expect(delModRes.status).toBe(200);
+			const modsAfter = (await (await fetch(`${url}/api/modules`)).json()) as { modules: unknown[] };
+			expect(modsAfter.modules).toHaveLength(0);
+
+			const delLbRes = await fetch(`${url}/api/lorebooks/standalone-lb`, { method: "DELETE" });
+			expect(delLbRes.status).toBe(200);
+			const lbsAfter = (await (await fetch(`${url}/api/lorebooks`)).json()) as { lorebooks: unknown[] };
+			expect(lbsAfter.lorebooks).toHaveLength(0);
+		} finally {
+			await mgmtServer.stop();
+		}
+	});
+
+	it("cleans up orphaned chats when deleting a character so chats are never rebound to a demo character", async () => {
+		// Create custom character
+		const charRes = await fetch(`${baseUrl}/api/characters`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "ephemeral-hero",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Ephemeral Hero",
+				description: "Temporary test character",
+				personality: "Brave",
+				scenario: "Test arena",
+				firstMes: "Ready!",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "test",
+				characterVersion: "1.0",
+				extensions: {},
+			}),
+		});
+		expect(charRes.status).toBe(201);
+
+		// Create a chat bound to that character
+		const chatRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ characterId: "ephemeral-hero", title: "Hero Chat" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const createdChat = (await chatRes.json()) as { id: string };
+
+		// Delete the character -> orphaned chat must also be deleted
+		const delCharRes = await fetch(`${baseUrl}/api/characters/ephemeral-hero`, { method: "DELETE" });
+		expect(delCharRes.status).toBe(200);
+		const delPayload = (await delCharRes.json()) as { deleted: boolean; deletedChatIds: string[] };
+		expect(delPayload.deleted).toBe(true);
+		expect(delPayload.deletedChatIds).toContain(createdChat.id);
+
+		// Chat list should no longer contain the orphaned chat
+		const chatsAfter = (await (await fetch(`${baseUrl}/api/chats`)).json()) as { chats: Array<{ id: string }> };
+		expect(chatsAfter.chats.some((c) => c.id === createdChat.id)).toBe(false);
+
+		// Fetching deleted chat returns 404
+		const fetchOrphanRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(createdChat.id)}`);
+		expect(fetchOrphanRes.status).toBe(404);
+	});
 });
