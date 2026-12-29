@@ -138,7 +138,7 @@ export async function syncTriggerMutations(
 ): Promise<void> {
 	if (JSON.stringify(chatVars) !== prevVarsJson) {
 		session.variables = { ...chatVars };
-		await store.chatStore.patchVariables(chatId, chatVars, "chat");
+		await store.chatStore.replaceVariables(chatId, chatVars, "chat");
 	}
 
 	if (globalVars && prevGlobalVarsJson !== undefined && JSON.stringify(globalVars) !== prevGlobalVarsJson) {

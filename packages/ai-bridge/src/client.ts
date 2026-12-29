@@ -18,6 +18,10 @@ export class AIBridgeClient {
 		return this;
 	}
 
+	unregister(name: string): boolean {
+		return this.providers.delete(name);
+	}
+
 	getProvider(name: string): LLMProvider {
 		const provider = this.providers.get(name);
 		if (!provider) {

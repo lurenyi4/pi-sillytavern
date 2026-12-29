@@ -7,7 +7,7 @@ import type { AIBridgeClient, FauxProvider } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Lorebook, Preset } from "@pi-sillytavern/core";
 import { importArtifact } from "./importer.ts";
 import { ChatOrchestrator, type GenerateOptions } from "./orchestrator.ts";
-import { FileDataStore, type ServerSettings } from "./store.ts";
+import { DEFAULT_DEEPSEEK_BASE_URL, FileDataStore, resolveProviderCredential, type ServerSettings } from "./store.ts";
 
 export interface CreateServerOptions {
 	port?: number;
@@ -112,28 +112,21 @@ function defaultModelForProvider(provider: ServerSettings["provider"]): string {
 	return "faux-demo";
 }
 
-function resolveKeySource(settings: ServerSettings): "settings" | "env" | "none" {
-	if (settings.apiKey && settings.apiKey.trim().length > 0) {
-		return "settings";
-	}
-	if (settings.provider === "gemini" && process.env.GEMINI_API_KEY) {
-		return "env";
-	}
-	if (settings.provider === "deepseek" && process.env.DEEPSEEK_API_KEY) {
-		return "env";
-	}
-	return "none";
-}
-
 function serializeSettings(settings: ServerSettings) {
-	const keySource = resolveKeySource(settings);
+	const activeCred = resolveProviderCredential(settings, settings.provider, settings.baseURL);
+	const savedScopes = Object.keys(settings.apiKeys ?? {}).filter((scope) => Boolean(settings.apiKeys?.[scope]?.trim()));
 	return {
 		provider: settings.provider,
 		model: settings.model,
 		baseURL: settings.baseURL,
 		geminiExplicitCache: settings.geminiExplicitCache,
-		hasApiKey: keySource !== "none",
-		keySource,
+		hasApiKey: activeCred.keySource !== "none",
+		keySource: activeCred.keySource,
+		savedScopes,
+		envProviders: {
+			gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
+			deepseek: Boolean(process.env.DEEPSEEK_API_KEY?.trim()),
+		},
 	};
 }
 
@@ -157,11 +150,30 @@ async function testProviderConnection(
 		};
 	}
 
-	const savedKey = submitted.clearApiKey ? undefined : saved.apiKey;
-	const envKey = provider === "gemini" ? process.env.GEMINI_API_KEY : process.env.DEEPSEEK_API_KEY;
-	const apiKey = submitted.apiKey?.trim() || savedKey?.trim() || envKey?.trim();
+	const submittedBaseURL =
+		provider === "deepseek"
+			? submitted.baseURL !== undefined
+				? submitted.baseURL.trim() || undefined
+				: provider === saved.provider
+					? saved.baseURL
+					: undefined
+			: undefined;
+
+	const cred = resolveProviderCredential(saved, provider, submittedBaseURL, {
+		apiKey: submitted.apiKey,
+		clearApiKey: submitted.clearApiKey,
+	});
+	const apiKey = cred.apiKey;
 
 	if (!apiKey) {
+		if (cred.isCustomBaseUrl) {
+			return {
+				ok: false,
+				provider,
+				model,
+				message: `No API key configured for custom ${provider} endpoint (${cred.normalizedOrigin}). Enter an API key for this endpoint.`,
+			};
+		}
 		const envName = provider === "gemini" ? "GEMINI_API_KEY" : "DEEPSEEK_API_KEY";
 		return {
 			ok: false,
@@ -201,7 +213,7 @@ async function testProviderConnection(
 		}
 
 		// deepseek / OpenAI-compatible
-		const rawBase = submitted.baseURL?.trim() || saved.baseURL?.trim() || "https://api.deepseek.com";
+		const rawBase = cred.effectiveBaseURL || DEFAULT_DEEPSEEK_BASE_URL;
 		const baseURL = rawBase.replace(/\/+$/, "");
 		const res = await fetch(`${baseURL}/models`, {
 			method: "GET",
@@ -305,6 +317,9 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			if (method === "POST" || method === "PUT") {
 				const body = await readJsonBody<Partial<ServerSettings> & { clearApiKey?: boolean }>(req);
 				const updated = await store.saveSettings(body);
+				if (body.clearApiKey || body.apiKey !== undefined || body.baseURL !== undefined) {
+					orchestrator.invalidateProviderCache(updated.provider);
+				}
 				sendJson(res, 200, serializeSettings(updated));
 				return;
 			}

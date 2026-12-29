@@ -251,11 +251,27 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 			renderedContent: "Hello <%= getchar('name') %>",
 		});
 
-		expect(renderedPayload.renderedContent).toBe("<header>Start</header>\nHello Lyra\n<footer>End</footer>");
+		// Untrusted chat message bodies must NOT execute EJS markers by default;
+		// trusted [RENDER:BEFORE] / [RENDER:AFTER] hooks still run.
+		expect(renderedPayload.renderedContent).toBe(
+			"<header>Start</header>\nHello <%= getchar('name') %>\n<footer>End</footer>",
+		);
 
 		const directRender = await plugin.renderMessage("Body", { character });
 		expect(directRender.isIframe).toBe(true);
 		expect(directRender.iframeOptions).toBe("height=120");
+
+		// Untrusted message body with side-effectful EJS + MVU macro + @@iframe must remain inert literal text
+		const vars = createScopedVariables({ chat: { secret: "top-secret", mutated: false } });
+		const untrustedRender = await plugin.renderMessage(
+			"@@iframe\n<% setvar('mutated', true); %>Leaked=<%= getvar('secret') %> {{get_chat_variable::secret}}",
+			{ variables: vars },
+		);
+		expect(untrustedRender.isIframe).toBe(false);
+		expect(vars.chat.mutated).toBe(false);
+		expect(untrustedRender.content).toContain("<% setvar('mutated', true); %>");
+		expect(untrustedRender.content).toContain("{{get_chat_variable::secret}}");
+		expect(untrustedRender.content).not.toContain("top-secret");
 
 		unregister();
 		expect(eventBus.listenerCount()).toBe(0);

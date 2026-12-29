@@ -134,4 +134,26 @@ describe("JsonlChatStore", () => {
 	it("rejects path traversal session IDs", async () => {
 		await expect(store.createSession({ id: "../evil", characterId: "char-1" })).rejects.toThrow(/Invalid sessionId/);
 	});
+
+	it("persists durable variable deletions across reload and compaction", async () => {
+		await store.createSession({ id: "vars-del-1", characterId: "char-1", createdAt: 10 });
+		await store.patchVariables("vars-del-1", { keep: "yes", removeMe: "secret", alsoGone: 42 }, "chat", 11);
+
+		// Replace variables omitting `removeMe`
+		await store.replaceVariables("vars-del-1", { keep: "yes", alsoGone: 42 }, "chat", 12);
+		let reloaded = await store.loadSession("vars-del-1");
+		expect(reloaded.variables).toEqual({ keep: "yes", alsoGone: 42 });
+		expect(Object.hasOwn(reloaded.variables, "removeMe")).toBe(false);
+
+		// Tombstone deletion via patchVariables deletedKeys
+		await store.patchVariables("vars-del-1", { added: "ok" }, "chat", 13, ["alsoGone"]);
+		reloaded = await store.loadSession("vars-del-1");
+		expect(reloaded.variables).toEqual({ keep: "yes", added: "ok" });
+		expect(Object.hasOwn(reloaded.variables, "alsoGone")).toBe(false);
+
+		// Compact and reload again
+		await store.compactSession("vars-del-1");
+		const afterCompact = await store.loadSession("vars-del-1");
+		expect(afterCompact.variables).toEqual({ keep: "yes", added: "ok" });
+	});
 });

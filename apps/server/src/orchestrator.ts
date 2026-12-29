@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	AIBridgeClient,
 	DeepSeekProvider,
@@ -59,7 +59,7 @@ import {
 	toCbsVariables,
 } from "./risu-helpers.ts";
 import { captureRuntimeSnapshot, persistRuntimeMutations } from "./rpc-persistence.ts";
-import type { FileDataStore, ServerSettings } from "./store.ts";
+import { type FileDataStore, resolveProviderCredential, type ServerSettings } from "./store.ts";
 
 export interface RenderedIframeBlock extends ExtractedIframeBlock {
 	wrappedHtml: string;
@@ -207,6 +207,8 @@ export class ChatOrchestrator {
 	private readonly userName: string;
 	private readonly fauxProvider: FauxProvider;
 	private readonly chatStates = new Map<string, ChatRuntimeState>();
+	private readonly injectedProviders: ReadonlySet<string>;
+	private readonly providerCache = new Map<string, { cacheKey: string; provider: LLMProvider }>();
 
 	constructor(options: ChatOrchestratorOptions) {
 		this.store = options.store;
@@ -227,6 +229,7 @@ export class ChatOrchestrator {
 				],
 			});
 
+		this.injectedProviders = new Set(options.aiClient ? options.aiClient.listProviders() : []);
 		this.aiClient = options.aiClient ?? new AIBridgeClient([this.fauxProvider]);
 		if (!this.aiClient.listProviders().includes("faux")) {
 			this.aiClient.register(this.fauxProvider);
@@ -269,38 +272,70 @@ export class ChatOrchestrator {
 		this.chatStates.clear();
 	}
 
-	private resolveProvider(providerName: "faux" | "gemini" | "deepseek", settings: ServerSettings): LLMProvider {
+	/**
+	 * Evicts cached dynamic provider instances (e.g. when API keys or endpoints are updated/cleared).
+	 * Preserves explicitly pre-injected providers from constructor options.
+	 */
+	invalidateProviderCache(providerName?: string): void {
+		if (providerName) {
+			this.providerCache.delete(providerName);
+			if (!this.injectedProviders.has(providerName) && providerName !== "faux") {
+				this.aiClient.unregister(providerName);
+			}
+			return;
+		}
+		for (const name of this.providerCache.keys()) {
+			if (!this.injectedProviders.has(name) && name !== "faux") {
+				this.aiClient.unregister(name);
+			}
+		}
+		this.providerCache.clear();
+	}
+
+	/**
+	 * Resolves (and caches by `(provider, normalizedBaseUrl, credentialFingerprint)`) the LLMProvider.
+	 * Reuses the exact same instance when credentials/endpoint are unchanged (preserving Gemini explicit prefix caches)
+	 * and immediately rejects when a key is cleared or missing for a custom endpoint.
+	 */
+	resolveProvider(providerName: "faux" | "gemini" | "deepseek", settings: ServerSettings): LLMProvider {
 		if (providerName === "faux") {
 			return this.aiClient.getProvider("faux");
 		}
-		if (providerName === "gemini") {
-			if (this.aiClient.listProviders().includes("gemini") && !settings.apiKey) {
-				return this.aiClient.getProvider("gemini");
+		const cred = resolveProviderCredential(settings, providerName, settings.baseURL);
+		if (!cred.apiKey) {
+			if (this.injectedProviders.has(providerName) && !cred.isCustomBaseUrl) {
+				return this.aiClient.getProvider(providerName);
 			}
-			const apiKey = settings.apiKey || process.env.GEMINI_API_KEY;
-			if (!apiKey) {
-				throw new Error("Gemini API key is not configured. Set GEMINI_API_KEY or configure it in Settings.");
+			this.invalidateProviderCache(providerName);
+			if (cred.isCustomBaseUrl) {
+				throw new Error(
+					`API key is not configured for custom ${providerName} endpoint (${cred.normalizedOrigin}). Configure an API key for this endpoint in Settings.`,
+				);
 			}
-			const provider = new GeminiProvider({ apiKey });
-			this.aiClient.register(provider);
-			return provider;
+			const envName = providerName === "gemini" ? "GEMINI_API_KEY" : "DEEPSEEK_API_KEY";
+			const label = providerName === "gemini" ? "Gemini" : "DeepSeek";
+			throw new Error(`${label} API key is not configured. Set ${envName} or configure it in Settings.`);
 		}
-		if (providerName === "deepseek") {
-			if (this.aiClient.listProviders().includes("deepseek") && !settings.apiKey && !settings.baseURL) {
-				return this.aiClient.getProvider("deepseek");
-			}
-			const apiKey = settings.apiKey || process.env.DEEPSEEK_API_KEY;
-			if (!apiKey) {
-				throw new Error("DeepSeek API key is not configured. Set DEEPSEEK_API_KEY or configure it in Settings.");
-			}
-			const provider = new DeepSeekProvider({
-				apiKey,
-				baseURL: settings.baseURL || undefined,
-			});
-			this.aiClient.register(provider);
-			return provider;
+
+		const fingerprint = createHash("sha256").update(cred.apiKey).digest("hex");
+		const normalizedBaseUrl = cred.effectiveBaseURL ? cred.effectiveBaseURL.replace(/\/+$/, "") : cred.normalizedOrigin;
+		const cacheKey = `${providerName}::${normalizedBaseUrl}::${fingerprint}`;
+
+		const cached = this.providerCache.get(providerName);
+		if (cached && cached.cacheKey === cacheKey) {
+			return cached.provider;
 		}
-		return this.aiClient.getProvider("faux");
+
+		const provider: LLMProvider =
+			providerName === "gemini"
+				? new GeminiProvider({ apiKey: cred.apiKey })
+				: new DeepSeekProvider({
+						apiKey: cred.apiKey,
+						baseURL: cred.effectiveBaseURL,
+					});
+		this.providerCache.set(providerName, { cacheKey, provider });
+		this.aiClient.register(provider);
+		return provider;
 	}
 
 	async ensureDemoCharacter(): Promise<CharacterCard> {
@@ -660,7 +695,7 @@ export class ChatOrchestrator {
 		const { disabledModuleIds, disabledLorebookIds } = await this.getDisabledModuleFilters();
 		const allStoredLorebooks = await this.store.listLorebooks();
 		const lorebooks = allStoredLorebooks.filter((b) => b.enabled !== false && !disabledLorebookIds.has(b.id));
-		const regexScripts = await this.store.listRegexScripts(undefined, disabledModuleIds);
+		const regexScripts = await this.store.listRegexScriptsForCharacter(character.id, disabledModuleIds);
 		const triggerScripts = await this.collectTriggerScripts(character);
 		const [globalVars, characterVars, presetVars] = await Promise.all([
 			this.store.getGlobalVariables(),
@@ -797,7 +832,7 @@ export class ChatOrchestrator {
 		const seededRisuDefaults = seedRisuDefaultVariables(character, variables);
 		if (seeded.changed || seededRisuDefaults) {
 			session.variables = { ...variables.chat };
-			await this.store.chatStore.patchVariables(session.id, variables.chat, "chat");
+			await this.store.chatStore.replaceVariables(session.id, variables.chat, "chat");
 		}
 
 		// Append opening greeting if present
@@ -825,7 +860,7 @@ export class ChatOrchestrator {
 
 		// Execute RisuAI `start` triggers on new chat creation
 		const triggerScripts = await this.collectTriggerScripts(character);
-		const regexScripts = await this.store.listRegexScripts(undefined, disabledModuleIds);
+		const regexScripts = await this.store.listRegexScriptsForCharacter(character.id, disabledModuleIds);
 		const chatState = this.getChatState(session.id);
 		if (triggerScripts.length > 0) {
 			const prevVarsJson = JSON.stringify(variables.chat);
@@ -1142,6 +1177,15 @@ export class ChatOrchestrator {
 			}
 		}
 
+		// Validate and resolve AI provider BEFORE mutating chat history or persisting user messages
+		let provider: LLMProvider;
+		try {
+			provider = this.resolveProvider(providerName, settings);
+		} catch (error) {
+			yield { event: "error", data: { message: (error as Error).message } };
+			return;
+		}
+
 		// 0. Ensure start triggers / Lua scripts are initialized for this chat session
 		if (ctx.triggerScripts.length > 0 && !chatState.startTriggered) {
 			const prevVarsJson = JSON.stringify(ctx.variables.chat);
@@ -1187,6 +1231,7 @@ export class ChatOrchestrator {
 		const cbsVars = toCbsVariables(ctx.variables.chat);
 
 		// 1. Apply editinput regex + Lua editInput hooks, then append user message if provided (skipped on regenerate)
+		let appendedUserMsgId: string | undefined;
 		let processedUserInput = isRegenerate ? "" : (options.userInput?.trim() ?? "");
 		if (processedUserInput) {
 			processedUserInput = applyRegexScripts(processedUserInput, ctx.regexScripts, {
@@ -1222,7 +1267,19 @@ export class ChatOrchestrator {
 			};
 			await this.store.chatStore.appendMessage(chatId, userMsg, now);
 			session.messages.push(userMsg);
+			appendedUserMsgId = userMsg.id;
 		}
+
+		const rollbackAppendedUserMessage = async () => {
+			if (!appendedUserMsgId) return;
+			const msgId = appendedUserMsgId;
+			appendedUserMsgId = undefined;
+			await this.store.chatStore.deleteMessage(chatId, msgId);
+			const idx = session.messages.findIndex((m) => m.id === msgId);
+			if (idx >= 0) {
+				session.messages.splice(idx, 1);
+			}
+		};
 
 		// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput) and persist mutations
 		if (ctx.triggerScripts.length > 0 && !isRegenerate) {
@@ -1273,7 +1330,7 @@ export class ChatOrchestrator {
 		const seededRisuDefaults = seedRisuDefaultVariables(ctx.character, ctx.variables);
 		if (seeded.changed || seededRisuDefaults) {
 			session.variables = { ...ctx.variables.chat };
-			await this.store.chatStore.patchVariables(chatId, ctx.variables.chat, "chat");
+			await this.store.chatStore.replaceVariables(chatId, ctx.variables.chat, "chat");
 		}
 
 		// 3. Evaluate CBS macros on Tier 0 character fields in deterministicMode
@@ -1363,7 +1420,7 @@ export class ChatOrchestrator {
 
 		chatState.checkpointIndex = compiled.tier1.checkpointIndex;
 		if (JSON.stringify(ctx.variables.chat) !== prevChatVarsJson) {
-			await this.store.chatStore.patchVariables(chatId, ctx.variables.chat, "chat");
+			await this.store.chatStore.replaceVariables(chatId, ctx.variables.chat, "chat");
 		}
 
 		// Apply editprocess regex scripts and Lua editRequest hooks to Tier 2 blocks only (preserving Tier 0/1 immutability)
@@ -1423,15 +1480,7 @@ export class ChatOrchestrator {
 			},
 		};
 
-		// 6. Stream from AIBridgeClient
-		let provider: LLMProvider;
-		try {
-			provider = this.resolveProvider(providerName, settings);
-		} catch (error) {
-			yield { event: "error", data: { message: (error as Error).message } };
-			return;
-		}
-
+		// 6. Stream from AIBridgeClient (provider was validated before persisting user message)
 		let rawContent = "";
 		let rawReasoning = "";
 		let finalUsage: UsageMetrics = {
@@ -1471,11 +1520,13 @@ export class ChatOrchestrator {
 					rawReasoning = evt.reasoning ?? rawReasoning;
 					finalUsage = evt.usage;
 				} else if (evt.type === "error") {
+					await rollbackAppendedUserMessage();
 					yield { event: "error", data: { message: evt.error.message } };
 					return;
 				}
 			}
 		} catch (error) {
+			await rollbackAppendedUserMessage();
 			if (options.signal?.aborted) {
 				yield { event: "error", data: { message: "Generation aborted" } };
 				return;

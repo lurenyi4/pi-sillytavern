@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, join, normalize, resolve } from "node:path";
 import {
 	type CharacterCard,
@@ -26,17 +26,129 @@ export interface StoredModule {
 	createdAt: number;
 }
 
+export type ProviderKeySource = "settings" | "env" | "none";
+
 export interface ServerSettings {
 	provider: "faux" | "gemini" | "deepseek";
 	model: string;
+	/** Legacy single apiKey field (migrated into `apiKeys` on load and cleared on save). */
 	apiKey?: string;
+	/** Per-scope API keys keyed by `${provider}::${normalizedEndpointOrigin}`. */
+	apiKeys?: Record<string, string>;
 	baseURL?: string;
 	geminiExplicitCache: boolean;
+}
+
+export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
+export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+
+export function normalizeEndpointOrigin(provider: ServerSettings["provider"], baseURL?: string): string {
+	if (provider === "faux") return "default";
+	const defaultUrl = provider === "gemini" ? DEFAULT_GEMINI_BASE_URL : DEFAULT_DEEPSEEK_BASE_URL;
+	const raw = provider === "deepseek" ? baseURL?.trim() || defaultUrl : defaultUrl;
+	try {
+		return new URL(raw).origin.toLowerCase();
+	} catch {
+		return raw.replace(/\/+$/, "").toLowerCase();
+	}
+}
+
+export function buildCredentialScopeKey(provider: ServerSettings["provider"], baseURL?: string): string {
+	return `${provider}::${normalizeEndpointOrigin(provider, baseURL)}`;
+}
+
+export function isCustomEndpoint(provider: ServerSettings["provider"], baseURL?: string): boolean {
+	if (provider === "faux") return false;
+	const defaultOrigin = normalizeEndpointOrigin(provider, undefined);
+	return normalizeEndpointOrigin(provider, baseURL) !== defaultOrigin;
+}
+
+export interface ResolvedProviderCredential {
+	apiKey?: string;
+	keySource: ProviderKeySource;
+	scopeKey: string;
+	normalizedOrigin: string;
+	effectiveBaseURL?: string;
+	isCustomBaseUrl: boolean;
+}
+
+export function resolveProviderCredential(
+	settings: ServerSettings,
+	provider: ServerSettings["provider"],
+	baseURL?: string,
+	submitted?: { apiKey?: string; clearApiKey?: boolean },
+): ResolvedProviderCredential {
+	const effectiveBaseURL = provider === "deepseek" ? baseURL?.trim() || undefined : undefined;
+	const normalizedOrigin = normalizeEndpointOrigin(provider, effectiveBaseURL);
+	const scopeKey = `${provider}::${normalizedOrigin}`;
+	const isCustomBaseUrl = isCustomEndpoint(provider, effectiveBaseURL);
+
+	if (provider === "faux") {
+		return {
+			apiKey: undefined,
+			keySource: "none",
+			scopeKey,
+			normalizedOrigin,
+			effectiveBaseURL: undefined,
+			isCustomBaseUrl: false,
+		};
+	}
+
+	const submittedKey = submitted?.apiKey?.trim();
+	if (submittedKey) {
+		return {
+			apiKey: submittedKey,
+			keySource: "settings",
+			scopeKey,
+			normalizedOrigin,
+			effectiveBaseURL,
+			isCustomBaseUrl,
+		};
+	}
+
+	if (!submitted?.clearApiKey) {
+		const savedScopedKey = settings.apiKeys?.[scopeKey]?.trim();
+		if (savedScopedKey) {
+			return {
+				apiKey: savedScopedKey,
+				keySource: "settings",
+				scopeKey,
+				normalizedOrigin,
+				effectiveBaseURL,
+				isCustomBaseUrl,
+			};
+		}
+	}
+
+	// Only fall back to server env keys for the exact provider's official default endpoint (never custom baseURLs).
+	if (!isCustomBaseUrl) {
+		const envKey = provider === "gemini" ? process.env.GEMINI_API_KEY?.trim() : process.env.DEEPSEEK_API_KEY?.trim();
+		if (envKey) {
+			return {
+				apiKey: envKey,
+				keySource: "env",
+				scopeKey,
+				normalizedOrigin,
+				effectiveBaseURL,
+				isCustomBaseUrl: false,
+			};
+		}
+	}
+
+	return {
+		apiKey: undefined,
+		keySource: "none",
+		scopeKey,
+		normalizedOrigin,
+		effectiveBaseURL,
+		isCustomBaseUrl,
+	};
 }
 
 const DEFAULT_SETTINGS: ServerSettings = {
 	provider: "faux",
 	model: "faux-demo",
+	apiKeys: {},
 	geminiExplicitCache: true,
 };
 
@@ -148,22 +260,81 @@ export class FileDataStore {
 
 	async getSettings(): Promise<ServerSettings> {
 		const saved = await readJsonFile<Partial<ServerSettings>>(this.settingsPath);
+		const provider: ServerSettings["provider"] =
+			saved?.provider === "gemini" || saved?.provider === "deepseek" || saved?.provider === "faux"
+				? saved.provider
+				: DEFAULT_SETTINGS.provider;
+		const baseURL = typeof saved?.baseURL === "string" && saved.baseURL.trim() ? saved.baseURL.trim() : undefined;
+		const apiKeys: Record<string, string> = {};
+		if (saved?.apiKeys && typeof saved.apiKeys === "object") {
+			for (const [scope, key] of Object.entries(saved.apiKeys)) {
+				if (typeof key === "string" && key.trim().length > 0) {
+					apiKeys[scope] = key.trim();
+				}
+			}
+		}
+		// Migrate legacy single `apiKey` strictly into the saved provider/endpoint scope it belonged to
+		if (typeof saved?.apiKey === "string" && saved.apiKey.trim().length > 0 && provider !== "faux") {
+			const legacyScope = buildCredentialScopeKey(provider, baseURL);
+			if (!apiKeys[legacyScope]) {
+				apiKeys[legacyScope] = saved.apiKey.trim();
+			}
+		}
 		return {
-			...DEFAULT_SETTINGS,
-			...(saved ?? {}),
+			provider,
+			model: typeof saved?.model === "string" && saved.model.trim() ? saved.model.trim() : DEFAULT_SETTINGS.model,
+			...(baseURL ? { baseURL } : {}),
+			apiKeys,
+			geminiExplicitCache:
+				typeof saved?.geminiExplicitCache === "boolean"
+					? saved.geminiExplicitCache
+					: DEFAULT_SETTINGS.geminiExplicitCache,
 		};
 	}
 
 	async saveSettings(patch: Partial<ServerSettings> & { clearApiKey?: boolean }): Promise<ServerSettings> {
 		const current = await this.getSettings();
-		const { clearApiKey, ...rest } = patch;
-		const next: ServerSettings = {
-			...current,
-			...rest,
-		};
-		if (clearApiKey) {
-			delete next.apiKey;
+		const { clearApiKey, apiKey, apiKeys: patchApiKeys, ...rest } = patch;
+		const targetProvider: ServerSettings["provider"] =
+			rest.provider === "gemini" || rest.provider === "deepseek" || rest.provider === "faux"
+				? rest.provider
+				: current.provider;
+
+		let nextBaseURL: string | undefined;
+		if (rest.baseURL !== undefined) {
+			nextBaseURL = rest.baseURL.trim() || undefined;
+		} else if (targetProvider === current.provider) {
+			nextBaseURL = current.baseURL;
+		} else {
+			nextBaseURL = undefined;
 		}
+
+		const nextApiKeys: Record<string, string> = { ...(current.apiKeys ?? {}) };
+		if (patchApiKeys && typeof patchApiKeys === "object") {
+			for (const [scope, key] of Object.entries(patchApiKeys)) {
+				if (typeof key === "string" && key.trim().length > 0) {
+					nextApiKeys[scope] = key.trim();
+				} else {
+					delete nextApiKeys[scope];
+				}
+			}
+		}
+
+		const scopeKey = buildCredentialScopeKey(targetProvider, nextBaseURL);
+		if (clearApiKey) {
+			delete nextApiKeys[scopeKey];
+		} else if (typeof apiKey === "string" && apiKey.trim().length > 0 && targetProvider !== "faux") {
+			nextApiKeys[scopeKey] = apiKey.trim();
+		}
+
+		const next: ServerSettings = {
+			provider: targetProvider,
+			model: typeof rest.model === "string" && rest.model.trim() ? rest.model.trim() : current.model,
+			...(nextBaseURL ? { baseURL: nextBaseURL } : {}),
+			apiKeys: nextApiKeys,
+			geminiExplicitCache:
+				typeof rest.geminiExplicitCache === "boolean" ? rest.geminiExplicitCache : current.geminiExplicitCache,
+		};
 		await atomicWriteJson(this.settingsPath, next);
 		return next;
 	}
@@ -188,13 +359,22 @@ export class FileDataStore {
 
 	async deleteCharacter(id: string): Promise<boolean> {
 		assertSafeId(id);
+		let deleted = false;
 		try {
 			await unlink(join(this.charactersDir, `${id}.json`));
-			return true;
+			deleted = true;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-			throw error;
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
+		if (deleted) {
+			await Promise.all([
+				this.deleteRegexScripts(id),
+				this.deleteTriggerScripts(id),
+				this.deleteScopedVariables("character", id),
+				this.deleteAssets(id),
+			]);
+		}
+		return deleted;
 	}
 
 	// ---- Presets ----
@@ -318,6 +498,7 @@ export class FileDataStore {
 		}
 		await this.deleteRegexScripts(id);
 		await this.deleteTriggerScripts(id);
+		await this.deleteAssets(id);
 		if (existing.lorebookId) {
 			await this.deleteLorebook(existing.lorebookId).catch(() => {});
 		}
@@ -325,6 +506,26 @@ export class FileDataStore {
 	}
 
 	// ---- Regex Scripts ----
+
+	/**
+	 * Lists regex scripts applicable to a specific character:
+	 * global regex scripts + enabled module regex scripts + the active character's own regex scripts.
+	 * Strictly excludes regex scripts owned by other characters or disabled modules.
+	 */
+	async listRegexScriptsForCharacter(
+		characterId: string,
+		disabledModuleIds?: ReadonlySet<string>,
+	): Promise<RegexScript[]> {
+		assertSafeId(characterId);
+		const characters = await this.listCharacters();
+		const excludeOwnerIds = new Set<string>(disabledModuleIds ?? []);
+		for (const char of characters) {
+			if (char.id !== characterId) {
+				excludeOwnerIds.add(char.id);
+			}
+		}
+		return this.listRegexScripts(undefined, excludeOwnerIds);
+	}
 
 	async listRegexScripts(ownerId?: string, excludeOwnerIds?: ReadonlySet<string>): Promise<RegexScript[]> {
 		if (ownerId) {
@@ -429,6 +630,15 @@ export class FileDataStore {
 		}
 	}
 
+	async deleteAssets(ownerId: string): Promise<void> {
+		assertSafeId(ownerId);
+		const ownerRoot = resolve(this.assetsDir, ownerId);
+		if (!ownerRoot.startsWith(`${resolve(this.assetsDir)}/`)) {
+			throw new Error(`Invalid asset owner id: "${ownerId}"`);
+		}
+		await rm(ownerRoot, { recursive: true, force: true });
+	}
+
 	// ---- Scoped Variables (global / character / preset) ----
 
 	async getGlobalVariables(): Promise<VariableMap> {
@@ -449,6 +659,17 @@ export class FileDataStore {
 	async saveScopedVariables(scope: "character" | "preset", ownerId: string, variables: VariableMap): Promise<void> {
 		const safeOwner = sanitizeId(ownerId, scope);
 		await atomicWriteJson(join(this.variablesDir, `${scope}-${safeOwner}.json`), variables);
+	}
+
+	async deleteScopedVariables(scope: "character" | "preset", ownerId: string): Promise<boolean> {
+		assertSafeId(ownerId);
+		try {
+			await unlink(join(this.variablesDir, `${scope}-${ownerId}.json`));
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
 	}
 
 	// ---- Chats (via JsonlChatStore) ----
