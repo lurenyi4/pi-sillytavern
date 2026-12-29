@@ -19,7 +19,12 @@ import {
 	set as pathSet,
 	unset as pathUnset,
 } from "./lodash-lite.ts";
-import { evaluateSafeExpression, evaluateSafeProgram, FORBIDDEN_IDENTIFIERS } from "./safe-interpreter.ts";
+import {
+	createPreparedSafeScope,
+	evaluateSafeExpression,
+	evaluateSafeProgram,
+	FORBIDDEN_IDENTIFIERS,
+} from "./safe-interpreter.ts";
 
 export interface JsonPatchOperation {
 	op: "add" | "remove" | "replace" | "move" | "copy" | "test";
@@ -544,13 +549,27 @@ function tokenizeEjsSegment(segment: string): { tokens: EjsToken[]; hasTags: boo
 	return { tokens, hasTags };
 }
 
-/**
- * Compiles an EJS template string into an async JavaScript function body.
- * Preserves `<#escape-ejs>...</#escape-ejs>` regions as literal text without executing inner tags.
- */
-export function compileEjsToCode(template: string): { code: string; hasEjsTags: boolean } {
+const MAX_TEMPLATE_CACHE_SIZE = 512;
+
+interface CompiledEjsTemplate {
+	code: string;
+	hasEjsTags: boolean;
+	hasEscapeBlocks: boolean;
+}
+
+const COMPILED_EJS_CACHE = new Map<string, CompiledEjsTemplate>();
+
+function compileEjsCached(template: string): CompiledEjsTemplate {
+	const cached = COMPILED_EJS_CACHE.get(template);
+	if (cached !== undefined) {
+		COMPILED_EJS_CACHE.delete(template);
+		COMPILED_EJS_CACHE.set(template, cached);
+		return cached;
+	}
+
 	const chunks: string[] = ["const __out = [];"];
 	let hasEjsTags = false;
+	let hasEscapeBlocks = false;
 
 	const emitTokens = (tokens: EjsToken[]) => {
 		for (const tok of tokens) {
@@ -578,6 +597,7 @@ export function compileEjsToCode(template: string): { code: string; hasEjsTags: 
 	let lastIdx = 0;
 	ESCAPE_EJS_BLOCK_RE.lastIndex = 0;
 	for (let match = ESCAPE_EJS_BLOCK_RE.exec(template); match !== null; match = ESCAPE_EJS_BLOCK_RE.exec(template)) {
+		hasEscapeBlocks = true;
 		if (match.index > lastIdx) {
 			const { tokens, hasTags } = tokenizeEjsSegment(template.slice(lastIdx, match.index));
 			if (hasTags) hasEjsTags = true;
@@ -598,8 +618,29 @@ export function compileEjsToCode(template: string): { code: string; hasEjsTags: 
 	}
 
 	chunks.push('return __out.join("");');
-	const code = chunks.join("\n");
-	return { code, hasEjsTags };
+	const result: CompiledEjsTemplate = {
+		code: chunks.join("\n"),
+		hasEjsTags,
+		hasEscapeBlocks,
+	};
+
+	if (COMPILED_EJS_CACHE.size >= MAX_TEMPLATE_CACHE_SIZE) {
+		const oldestKey = COMPILED_EJS_CACHE.keys().next().value;
+		if (oldestKey !== undefined) {
+			COMPILED_EJS_CACHE.delete(oldestKey);
+		}
+	}
+	COMPILED_EJS_CACHE.set(template, result);
+	return result;
+}
+
+/**
+ * Compiles an EJS template string into an async JavaScript function body.
+ * Preserves `<#escape-ejs>...</#escape-ejs>` regions as literal text without executing inner tags.
+ */
+export function compileEjsToCode(template: string): { code: string; hasEjsTags: boolean } {
+	const compiled = compileEjsCached(template);
+	return { code: compiled.code, hasEjsTags: compiled.hasEjsTags };
 }
 
 /**
@@ -630,57 +671,104 @@ export function matchKeys(text: string, keys: string | readonly string[]): boole
 	return false;
 }
 
-interface SandboxRuntime {
-	env: Record<string, unknown>;
-	readOnlyObjects: WeakSet<object>;
+const SANDBOX_FORBIDDEN_DEFINE_KEYS = new Set([
+	...FORBIDDEN_PATCH_KEYS,
+	...FORBIDDEN_IDENTIFIERS,
+	"Object",
+	"Array",
+	"Promise",
+]);
+
+export interface ExpressionEvalResult {
+	value: unknown;
+	accessedScopes: VariableScope[];
+	mutatedScopes: VariableScope[];
+	usedDynamicFeatures: boolean;
+}
+
+/**
+ * Reusable EJS sandbox environment constructed once per compilation pass or chat view render.
+ * Shares helper closures, variable proxies, lorebook lookups, and read-only snapshots across
+ * evaluations while keeping per-evaluation telemetry, `define()` bindings, and overlay globals isolated.
+ */
+export interface PreparedEjsSandbox {
+	evaluateEjs(template: string, extraGlobals?: Record<string, unknown>): Promise<EjsEvalResult>;
+	evaluateExpression(expression: string, extraGlobals?: Record<string, unknown>): Promise<ExpressionEvalResult>;
+}
+
+interface ActiveEvalFrame {
 	accessedScopes: Set<VariableScope>;
 	mutatedScopes: Set<VariableScope>;
 	localInjections: TemplatePromptInjection[];
+	callOverlay: Record<string, unknown>;
 }
 
-function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
+/**
+ * Builds a reusable prepared EJS execution environment once for a pass over multiple
+ * lorebook entries, prompt blocks, or chat messages.
+ */
+export function createPreparedEjsSandbox(context: EjsEvalContext = {}): PreparedEjsSandbox {
 	const variables = context.variables ?? createScopedVariables();
-	const accessedScopes = new Set<VariableScope>();
-	const mutatedScopes = new Set<VariableScope>();
 	const sharedInjections = context.injections;
-	const localInjections: TemplatePromptInjection[] = [];
+	const timeoutMs = context.timeoutMs ?? 2000;
 	let autoInjectCounter = 0;
+
+	let activeFrame: ActiveEvalFrame = {
+		accessedScopes: new Set<VariableScope>(),
+		mutatedScopes: new Set<VariableScope>(),
+		localInjections: [],
+		callOverlay: Object.create(null) as Record<string, unknown>,
+	};
+
+	const allBooks: Lorebook[] = [];
+	if (context.character?.characterBook) {
+		allBooks.push(context.character.characterBook);
+	}
+	if (context.lorebooks) {
+		for (const book of context.lorebooks) {
+			if (book !== context.character?.characterBook) {
+				allBooks.push(book);
+			}
+		}
+	}
 
 	const getvar = (path: string, options?: GetVarOptions): unknown => {
 		const explicitScope = options?.scope;
 		if (explicitScope) {
-			accessedScopes.add(explicitScope);
+			activeFrame.accessedScopes.add(explicitScope);
 			const val = pathGet(variables[explicitScope], path);
 			return val === undefined ? options?.defaults : val;
 		}
 		for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 			const scope = VARIABLE_SCOPE_ORDER[i];
 			if (pathHas(variables[scope], path)) {
-				accessedScopes.add(scope);
+				activeFrame.accessedScopes.add(scope);
 				const val = pathGet(variables[scope], path);
 				return val === undefined ? options?.defaults : val;
 			}
 		}
 		// Reading an unset dynamic variable without explicit scope still depends on mutable chat state
-		accessedScopes.add("chat");
+		activeFrame.accessedScopes.add("chat");
 		return options?.defaults;
 	};
 
 	const setvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		mutatedScopes.add(scope);
+		activeFrame.mutatedScopes.add(scope);
 		pathSet(variables[scope], path, value);
+		if (scope === "chat") chatVarsVersion++;
 		return value;
 	};
 
 	const incvar = (path: string, amount = 1, options?: SetVarOptions): number => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		accessedScopes.add(scope);
-		mutatedScopes.add(scope);
+		activeFrame.accessedScopes.add(scope);
+		activeFrame.mutatedScopes.add(scope);
 		const cur = Number(pathGet(variables[scope], path) ?? 0);
 		const delta = Number(amount);
 		const next = (Number.isFinite(cur) ? cur : 0) + (Number.isFinite(delta) ? delta : 1);
 		pathSet(variables[scope], path, next);
+		if (scope === "chat") chatVarsVersion++;
 		return next;
 	};
 
@@ -690,31 +778,34 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 
 	const delvar = (path: string, options?: SetVarOptions): boolean => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		mutatedScopes.add(scope);
+		activeFrame.mutatedScopes.add(scope);
+		if (scope === "chat") chatVarsVersion++;
 		return pathUnset(variables[scope], path);
 	};
 
 	const insvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		accessedScopes.add(scope);
+		activeFrame.accessedScopes.add(scope);
 		if (pathHas(variables[scope], path)) {
 			return pathGet(variables[scope], path);
 		}
-		mutatedScopes.add(scope);
+		activeFrame.mutatedScopes.add(scope);
 		pathSet(variables[scope], path, value);
+		if (scope === "chat") chatVarsVersion++;
 		return value;
 	};
 
 	const patchVariables = (operations: readonly JsonPatchOperation[], options?: SetVarOptions): VariableMap => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		accessedScopes.add(scope);
-		mutatedScopes.add(scope);
+		activeFrame.accessedScopes.add(scope);
+		activeFrame.mutatedScopes.add(scope);
 		const patched = jsonPatch(variables[scope], operations);
 		// Update scope bag in place so references remain synchronized
 		for (const k of Object.keys(variables[scope])) {
 			delete variables[scope][k];
 		}
 		Object.assign(variables[scope], patched);
+		if (scope === "chat") chatVarsVersion++;
 		return cloneDeep(variables[scope]);
 	};
 
@@ -748,17 +839,18 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 				for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 					const scope = VARIABLE_SCOPE_ORDER[i];
 					if (Object.hasOwn(variables[scope], prop)) {
-						accessedScopes.add(scope);
+						activeFrame.accessedScopes.add(scope);
 						return variables[scope][prop];
 					}
 				}
-				accessedScopes.add("chat");
+				activeFrame.accessedScopes.add("chat");
 				return undefined;
 			},
 			set(_target, prop, value) {
 				if (typeof prop === "symbol") return false;
-				mutatedScopes.add("chat");
+				activeFrame.mutatedScopes.add("chat");
 				variables.chat[prop] = value;
+				chatVarsVersion++;
 				return true;
 			},
 			has(_target, prop) {
@@ -766,7 +858,7 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 				for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 					const scope = VARIABLE_SCOPE_ORDER[i];
 					if (Object.hasOwn(variables[scope], prop)) {
-						accessedScopes.add(scope);
+						activeFrame.accessedScopes.add(scope);
 						return true;
 					}
 				}
@@ -775,7 +867,7 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 			ownKeys() {
 				const keys = new Set<string>();
 				for (const scope of VARIABLE_SCOPE_ORDER) {
-					accessedScopes.add(scope);
+					activeFrame.accessedScopes.add(scope);
 					for (const k of Object.keys(variables[scope])) {
 						keys.add(k);
 					}
@@ -800,13 +892,6 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 	);
 
 	const getwi = (lorebookName: string, entryNameOrUid: string): string => {
-		const allBooks: Lorebook[] = [];
-		if (context.character?.characterBook) {
-			allBooks.push(context.character.characterBook);
-		}
-		if (context.lorebooks) {
-			allBooks.push(...context.lorebooks);
-		}
 		const targetBook = String(lorebookName ?? "")
 			.trim()
 			.toLowerCase();
@@ -847,7 +932,7 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 			order: options?.order ?? 100,
 			tier: options?.tier ?? 2,
 		};
-		localInjections.push(injection);
+		activeFrame.localInjections.push(injection);
 		if (sharedInjections) {
 			const existingIdx = sharedInjections.findIndex((item) => item.id === injection.id);
 			if (existingIdx >= 0) {
@@ -860,11 +945,11 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 	};
 
 	const getPromptsInjected = (): TemplatePromptInjection[] => {
-		return [...(sharedInjections ?? localInjections)];
+		return [...(sharedInjections ?? activeFrame.localInjections)];
 	};
 
 	const hasPromptsInjected = (id?: string): boolean => {
-		const list = sharedInjections ?? localInjections;
+		const list = sharedInjections ?? activeFrame.localInjections;
 		if (id === undefined) return list.length > 0;
 		return list.some((item) => item.id === id);
 	};
@@ -942,14 +1027,6 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 	const chatId = context.chatId ?? "";
 	const characterId = context.character?.id ?? "";
 
-	const SANDBOX_FORBIDDEN_DEFINE_KEYS = new Set([
-		...FORBIDDEN_PATCH_KEYS,
-		...FORBIDDEN_IDENTIFIERS,
-		"Object",
-		"Array",
-		"Promise",
-	]);
-
 	const readOnlyObjects = new WeakSet<object>();
 	const markReadOnlyDeep = (value: unknown): void => {
 		if (value === null || typeof value !== "object") return;
@@ -964,21 +1041,42 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 		}
 	};
 
-	const sillyTavernContextSnapshot = {
-		name1: userName,
-		name2: charName,
-		chatId,
-		characterId,
-		chat: messages.map((m, i) => formatChatMsg(m, i)),
-		characters: context.character ? [cloneDeep(context.character)] : [],
-		chatMetadata: {
-			variables: cloneDeep(variables.chat),
-		},
-	};
-	markReadOnlyDeep(sillyTavernContextSnapshot);
+	// Lazily build SillyTavern.getContext() snapshot only when actually accessed by a template.
+	let chatVarsVersion = 0;
+	let cachedSnapshotVersion = -1;
+	let cachedFormattedChat: ReturnType<typeof formatChatMsg>[] | null = null;
+	let cachedCharacters: CharacterCard[] | null = null;
+	let cachedContextSnapshot: Record<string, unknown> | null = null;
 
 	const sillyTavernObject = {
-		getContext: () => sillyTavernContextSnapshot,
+		getContext: () => {
+			if (cachedContextSnapshot === null || cachedSnapshotVersion !== chatVarsVersion) {
+				if (cachedFormattedChat === null) {
+					cachedFormattedChat = messages.map((m, i) => formatChatMsg(m, i));
+					markReadOnlyDeep(cachedFormattedChat);
+				}
+				if (cachedCharacters === null) {
+					cachedCharacters = context.character ? [cloneDeep(context.character)] : [];
+					markReadOnlyDeep(cachedCharacters);
+				}
+				const chatVarsClone = cloneDeep(variables.chat);
+				markReadOnlyDeep(chatVarsClone);
+				const chatMetadata = { variables: chatVarsClone };
+				readOnlyObjects.add(chatMetadata);
+				cachedContextSnapshot = {
+					name1: userName,
+					name2: charName,
+					chatId,
+					characterId,
+					chat: cachedFormattedChat,
+					characters: cachedCharacters,
+					chatMetadata,
+				};
+				readOnlyObjects.add(cachedContextSnapshot);
+				cachedSnapshotVersion = chatVarsVersion;
+			}
+			return cachedContextSnapshot;
+		},
 	};
 	readOnlyObjects.add(sillyTavernObject);
 
@@ -1025,22 +1123,14 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 		define: (name: string, value: unknown): unknown => {
 			const key = String(name ?? "").trim();
 			if (key && !SANDBOX_FORBIDDEN_DEFINE_KEYS.has(key)) {
-				sandboxGlobals[key] = value;
+				activeFrame.callOverlay[key] = value;
 			}
 			return value;
 		},
 		evalTemplate: async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
-			const res = await evaluateEjs(String(nestedTemplate ?? ""), {
-				...context,
-				variables,
-				injections: sharedInjections ?? localInjections,
-				globals: {
-					...(context.globals ?? {}),
-					...(extraGlobals ?? {}),
-				},
-			});
-			for (const s of res.accessedScopes) accessedScopes.add(s);
-			for (const s of res.mutatedScopes) mutatedScopes.add(s);
+			const res = await runEjs(String(nestedTemplate ?? ""), extraGlobals);
+			for (const s of res.accessedScopes) activeFrame.accessedScopes.add(s);
+			for (const s of res.mutatedScopes) activeFrame.mutatedScopes.add(s);
 			return res.output;
 		},
 		matchKeys,
@@ -1068,12 +1158,124 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 		}
 	}
 
+	const baseScope = createPreparedSafeScope(sandboxGlobals);
+
+	const buildCallOverlay = (extraGlobals?: Record<string, unknown>): Record<string, unknown> => {
+		const overlay = Object.create(null) as Record<string, unknown>;
+		if (extraGlobals) {
+			for (const [k, v] of Object.entries(extraGlobals)) {
+				if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+					overlay[k] = v;
+				}
+			}
+		}
+		return overlay;
+	};
+
+	const runEjs = async (template: string, extraGlobals?: Record<string, unknown>): Promise<EjsEvalResult> => {
+		// Fast path: plain text with no EJS tags and no <#escape-ejs> wrappers
+		if (!template.includes("<%") && !template.includes("<#escape-ejs")) {
+			return {
+				output: template.includes("%%>") ? template.replace(/%%>/g, "%>") : template,
+				injections: [],
+				accessedScopes: [],
+				mutatedScopes: [],
+				hasEjsTags: false,
+				usedDynamicFeatures: false,
+			};
+		}
+
+		const { code, hasEjsTags, hasEscapeBlocks } = compileEjsCached(template);
+
+		if (!hasEjsTags && !hasEscapeBlocks) {
+			return {
+				output: template.replace(/<%%/g, "<%").replace(/%%>/g, "%>"),
+				injections: [],
+				accessedScopes: [],
+				mutatedScopes: [],
+				hasEjsTags: false,
+				usedDynamicFeatures: false,
+			};
+		}
+
+		const prevFrame = activeFrame;
+		const frame: ActiveEvalFrame = {
+			accessedScopes: new Set<VariableScope>(),
+			mutatedScopes: new Set<VariableScope>(),
+			localInjections: [],
+			callOverlay: buildCallOverlay(extraGlobals),
+		};
+		activeFrame = frame;
+
+		let output: string;
+		try {
+			output = await evaluateSafeProgram<string>(code, baseScope, {
+				timeoutMs,
+				readOnlyObjects,
+				callOverlay: frame.callOverlay,
+			});
+		} finally {
+			activeFrame = prevFrame;
+		}
+
+		const accessedList = Array.from(frame.accessedScopes);
+		const mutatedList = Array.from(frame.mutatedScopes);
+		const readMutableScope = accessedList.some((scope) => MUTABLE_SCOPES.has(scope));
+		const usedDynamicFeatures =
+			hasEjsTags && (readMutableScope || mutatedList.length > 0 || frame.localInjections.length > 0);
+
+		return {
+			output: String(output ?? ""),
+			injections: frame.localInjections,
+			accessedScopes: accessedList,
+			mutatedScopes: mutatedList,
+			hasEjsTags,
+			usedDynamicFeatures,
+		};
+	};
+
+	const runExpression = async (
+		expression: string,
+		extraGlobals?: Record<string, unknown>,
+	): Promise<ExpressionEvalResult> => {
+		const prevFrame = activeFrame;
+		const frame: ActiveEvalFrame = {
+			accessedScopes: new Set<VariableScope>(),
+			mutatedScopes: new Set<VariableScope>(),
+			localInjections: [],
+			callOverlay: buildCallOverlay(extraGlobals),
+		};
+		activeFrame = frame;
+
+		let value: unknown;
+		try {
+			value = await evaluateSafeExpression<unknown>(expression, baseScope, {
+				timeoutMs,
+				readOnlyObjects,
+				callOverlay: frame.callOverlay,
+			});
+		} finally {
+			activeFrame = prevFrame;
+		}
+
+		const accessedScopes = Array.from(frame.accessedScopes);
+		const mutatedScopes = Array.from(frame.mutatedScopes);
+		const usedDynamicFeatures =
+			accessedScopes.some((scope) => MUTABLE_SCOPES.has(scope)) ||
+			mutatedScopes.length > 0 ||
+			frame.localInjections.length > 0;
+
+		return {
+			value,
+			accessedScopes,
+			mutatedScopes,
+			usedDynamicFeatures,
+		};
+	};
+
 	return {
-		env: sandboxGlobals,
-		readOnlyObjects,
-		accessedScopes,
-		mutatedScopes,
-		localInjections,
+		evaluateEjs: runEjs,
+		evaluateExpression: runExpression,
 	};
 }
 
@@ -1082,12 +1284,20 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
  * with zero `node:vm` / host-realm reachability and strict step/timeout/call-depth limits.
  */
 export async function evaluateEjs(template: string, context: EjsEvalContext = {}): Promise<EjsEvalResult> {
-	const timeoutMs = context.timeoutMs ?? 2000;
-	const { code, hasEjsTags } = compileEjsToCode(template);
+	// Fast path: skip sandbox construction entirely for plain text without EJS tags or escape blocks
+	if (!template.includes("<%") && !template.includes("<#escape-ejs")) {
+		return {
+			output: template.includes("%%>") ? template.replace(/%%>/g, "%>") : template,
+			injections: [],
+			accessedScopes: [],
+			mutatedScopes: [],
+			hasEjsTags: false,
+			usedDynamicFeatures: false,
+		};
+	}
 
-	// Fast path: no EJS tags and no <#escape-ejs> wrappers
-	if (!hasEjsTags && !ESCAPE_EJS_BLOCK_RE.test(template)) {
-		ESCAPE_EJS_BLOCK_RE.lastIndex = 0;
+	const { hasEjsTags, hasEscapeBlocks } = compileEjsCached(template);
+	if (!hasEjsTags && !hasEscapeBlocks) {
 		return {
 			output: template.replace(/<%%/g, "<%").replace(/%%>/g, "%>"),
 			injections: [],
@@ -1097,28 +1307,9 @@ export async function evaluateEjs(template: string, context: EjsEvalContext = {}
 			usedDynamicFeatures: false,
 		};
 	}
-	ESCAPE_EJS_BLOCK_RE.lastIndex = 0;
 
-	const sandbox = createTemplateSandbox(context);
-	const output = await evaluateSafeProgram<string>(code, sandbox.env, {
-		timeoutMs,
-		readOnlyObjects: sandbox.readOnlyObjects,
-	});
-
-	const accessedList = Array.from(sandbox.accessedScopes);
-	const mutatedList = Array.from(sandbox.mutatedScopes);
-	const readMutableScope = accessedList.some((scope) => MUTABLE_SCOPES.has(scope));
-	const usedDynamicFeatures =
-		hasEjsTags && (readMutableScope || mutatedList.length > 0 || sandbox.localInjections.length > 0);
-
-	return {
-		output: String(output ?? ""),
-		injections: sandbox.localInjections,
-		accessedScopes: accessedList,
-		mutatedScopes: mutatedList,
-		hasEjsTags,
-		usedDynamicFeatures,
-	};
+	const sandbox = createPreparedEjsSandbox(context);
+	return sandbox.evaluateEjs(template);
 }
 
 /**
@@ -1128,32 +1319,9 @@ export async function evaluateEjs(template: string, context: EjsEvalContext = {}
 export async function evaluateTemplateExpression(
 	expression: string,
 	context: EjsEvalContext = {},
-): Promise<{
-	value: unknown;
-	accessedScopes: VariableScope[];
-	mutatedScopes: VariableScope[];
-	usedDynamicFeatures: boolean;
-}> {
-	const timeoutMs = context.timeoutMs ?? 2000;
-	const sandbox = createTemplateSandbox(context);
-	const value = await evaluateSafeExpression<unknown>(expression, sandbox.env, {
-		timeoutMs,
-		readOnlyObjects: sandbox.readOnlyObjects,
-	});
-
-	const accessedScopes = Array.from(sandbox.accessedScopes);
-	const mutatedScopes = Array.from(sandbox.mutatedScopes);
-	const usedDynamicFeatures =
-		accessedScopes.some((scope) => MUTABLE_SCOPES.has(scope)) ||
-		mutatedScopes.length > 0 ||
-		sandbox.localInjections.length > 0;
-
-	return {
-		value,
-		accessedScopes,
-		mutatedScopes,
-		usedDynamicFeatures,
-	};
+): Promise<ExpressionEvalResult> {
+	const sandbox = createPreparedEjsSandbox(context);
+	return sandbox.evaluateExpression(expression);
 }
 
 /**

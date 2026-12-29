@@ -1321,12 +1321,14 @@ class Parser {
 
 class Scope {
 	readonly parent: Scope | null;
+	readonly isReadOnly: boolean;
 	private readonly bindings = new Map<string, { value: unknown; isConst: boolean }>();
 	private readonly backingObject?: Record<string, unknown>;
 
-	constructor(parent: Scope | null, backingObject?: Record<string, unknown>) {
+	constructor(parent: Scope | null, backingObject?: Record<string, unknown>, isReadOnly = false) {
 		this.parent = parent;
 		this.backingObject = backingObject;
+		this.isReadOnly = isReadOnly;
 	}
 
 	define(name: string, value: unknown, isConst = false): void {
@@ -1366,11 +1368,11 @@ class Scope {
 			local.value = value;
 			return value;
 		}
-		if (this.backingObject && Object.hasOwn(this.backingObject, name)) {
+		if (!this.isReadOnly && this.backingObject && Object.hasOwn(this.backingObject, name)) {
 			this.backingObject[name] = value;
 			return value;
 		}
-		if (this.parent) return this.parent.set(name, value);
+		if (this.parent && !this.parent.isReadOnly) return this.parent.set(name, value);
 		this.bindings.set(name, { value, isConst: false });
 		return value;
 	}
@@ -2674,20 +2676,78 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T
 	}
 }
 
+const SHARED_BUILTIN_SCOPE = new Scope(null, Object.freeze(createSafeBuiltins()), true);
+
+const MAX_AST_CACHE_SIZE = 512;
+const PROGRAM_AST_CACHE = new Map<string, Stmt[]>();
+const EXPRESSION_AST_CACHE = new Map<string, Expr>();
+
+function parseProgramCached(code: string): Stmt[] {
+	const cached = PROGRAM_AST_CACHE.get(code);
+	if (cached !== undefined) {
+		PROGRAM_AST_CACHE.delete(code);
+		PROGRAM_AST_CACHE.set(code, cached);
+		return cached;
+	}
+	const tokens = tokenize(code);
+	const ast = new Parser(tokens).parseProgram();
+	if (PROGRAM_AST_CACHE.size >= MAX_AST_CACHE_SIZE) {
+		const oldestKey = PROGRAM_AST_CACHE.keys().next().value;
+		if (oldestKey !== undefined) {
+			PROGRAM_AST_CACHE.delete(oldestKey);
+		}
+	}
+	PROGRAM_AST_CACHE.set(code, ast);
+	return ast;
+}
+
+function parseExpressionCached(expression: string): Expr {
+	const cached = EXPRESSION_AST_CACHE.get(expression);
+	if (cached !== undefined) {
+		EXPRESSION_AST_CACHE.delete(expression);
+		EXPRESSION_AST_CACHE.set(expression, cached);
+		return cached;
+	}
+	const tokens = tokenize(expression);
+	const ast = new Parser(tokens).parseSingleExpression();
+	if (EXPRESSION_AST_CACHE.size >= MAX_AST_CACHE_SIZE) {
+		const oldestKey = EXPRESSION_AST_CACHE.keys().next().value;
+		if (oldestKey !== undefined) {
+			EXPRESSION_AST_CACHE.delete(oldestKey);
+		}
+	}
+	EXPRESSION_AST_CACHE.set(expression, ast);
+	return ast;
+}
+
+/**
+ * Reusable read-only base scope wrapping shared safe builtins + caller-provided environment bindings.
+ * Each evaluation creates a lightweight child scope so per-template `let`/`const`/`__out` and overlay
+ * bindings remain isolated without rebuilding builtins or base environment objects.
+ */
+export interface PreparedSafeScope {
+	readonly scope: Scope;
+}
+
+export function createPreparedSafeScope(env: Record<string, unknown>): PreparedSafeScope {
+	return { scope: new Scope(SHARED_BUILTIN_SCOPE, env, true) };
+}
+
 /**
  * Evaluates a JavaScript program body (array of statements) inside the pure-TS isolated interpreter
  * and returns the value of its top-level `return` statement (or `undefined`).
  */
 export async function evaluateSafeProgram<T = unknown>(
 	code: string,
-	env: Record<string, unknown>,
-	options: SafeInterpreterOptions = {},
+	env: Record<string, unknown> | PreparedSafeScope,
+	options: SafeInterpreterOptions & { callOverlay?: Record<string, unknown> } = {},
 ): Promise<T> {
 	const timeoutMs = options.timeoutMs ?? 2000;
-	const tokens = tokenize(code);
-	const ast = new Parser(tokens).parseProgram();
-	const builtinScope = new Scope(null, createSafeBuiltins());
-	const rootScope = new Scope(builtinScope, env);
+	const ast = parseProgramCached(code);
+	const rootScope =
+		"scope" in env && env.scope instanceof Scope
+			? new Scope(env.scope, options.callOverlay)
+			: new Scope(SHARED_BUILTIN_SCOPE, env as Record<string, unknown>);
 	const evaluator = new Evaluator(options);
 
 	const run = async (): Promise<T> => {
@@ -2703,14 +2763,15 @@ export async function evaluateSafeProgram<T = unknown>(
  */
 export async function evaluateSafeExpression<T = unknown>(
 	expression: string,
-	env: Record<string, unknown>,
-	options: SafeInterpreterOptions = {},
+	env: Record<string, unknown> | PreparedSafeScope,
+	options: SafeInterpreterOptions & { callOverlay?: Record<string, unknown> } = {},
 ): Promise<T> {
 	const timeoutMs = options.timeoutMs ?? 2000;
-	const tokens = tokenize(expression);
-	const ast = new Parser(tokens).parseSingleExpression();
-	const builtinScope = new Scope(null, createSafeBuiltins());
-	const rootScope = new Scope(builtinScope, env);
+	const ast = parseExpressionCached(expression);
+	const rootScope =
+		"scope" in env && env.scope instanceof Scope
+			? new Scope(env.scope, options.callOverlay)
+			: new Scope(SHARED_BUILTIN_SCOPE, env as Record<string, unknown>);
 	const evaluator = new Evaluator(options);
 
 	return withTimeout(evaluator.evalExpr(ast, rootScope, undefined) as Promise<T>, timeoutMs);

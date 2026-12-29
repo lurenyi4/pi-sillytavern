@@ -1,7 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readdir, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ChatMessage, ChatSession, VariableMap, VariableScope } from "../types.ts";
+
+export interface ChatSessionSummary {
+	id: string;
+	characterId: string;
+	presetId?: string;
+	title?: string;
+	createdAt: number;
+	updatedAt: number;
+	messageCount: number;
+}
 
 export interface SessionHeaderRecord {
 	type: "session_header";
@@ -105,10 +115,165 @@ function serializeRecord(record: JsonlSessionRecord): string {
  */
 export class JsonlChatStore {
 	readonly directory: string;
+	private readonly indexPath: string;
 	private readonly writeQueues = new Map<string, Promise<void>>();
+	private summaryIndex: Map<string, ChatSessionSummary> | null = null;
+	private indexLoadPromise: Promise<Map<string, ChatSessionSummary>> | null = null;
+	private indexWriteQueue: Promise<void> = Promise.resolve();
 
 	constructor(options: JsonlChatStoreOptions) {
 		this.directory = options.directory;
+		this.indexPath = join(this.directory, "chats-index.json");
+	}
+
+	private toSummary(session: ChatSession): ChatSessionSummary {
+		return {
+			id: session.id,
+			characterId: session.characterId,
+			...(session.presetId !== undefined ? { presetId: session.presetId } : {}),
+			...(session.title !== undefined ? { title: session.title } : {}),
+			createdAt: session.createdAt,
+			updatedAt: session.updatedAt,
+			messageCount: session.messages.length,
+		};
+	}
+
+	private persistIndex(index: Map<string, ChatSessionSummary>): Promise<void> {
+		const payload: Record<string, ChatSessionSummary> = {};
+		for (const [id, summary] of index) {
+			payload[id] = summary;
+		}
+		const content = `${JSON.stringify({ version: 1, sessions: payload })}\n`;
+		const next = this.indexWriteQueue.then(
+			() => this.atomicWrite(this.indexPath, content),
+			() => this.atomicWrite(this.indexPath, content),
+		);
+		this.indexWriteQueue = next.catch(() => {});
+		return next;
+	}
+
+	private async ensureSummaryIndex(): Promise<Map<string, ChatSessionSummary>> {
+		if (this.summaryIndex !== null) {
+			return this.summaryIndex;
+		}
+		if (this.indexLoadPromise !== null) {
+			return this.indexLoadPromise;
+		}
+		this.indexLoadPromise = this.loadOrRebuildSummaryIndex()
+			.then((index) => {
+				this.summaryIndex = index;
+				this.indexLoadPromise = null;
+				return index;
+			})
+			.catch((error) => {
+				this.indexLoadPromise = null;
+				throw error;
+			});
+		return this.indexLoadPromise;
+	}
+
+	private async loadOrRebuildSummaryIndex(): Promise<Map<string, ChatSessionSummary>> {
+		const diskIds = await this.listSessions();
+		const diskIdSet = new Set(diskIds);
+		const index = new Map<string, ChatSessionSummary>();
+		let dirty = false;
+
+		try {
+			const raw = await readFile(this.indexPath, "utf8");
+			const parsed = JSON.parse(raw) as { version?: number; sessions?: Record<string, ChatSessionSummary> };
+			if (parsed && parsed.version === 1 && parsed.sessions && typeof parsed.sessions === "object") {
+				for (const [id, entry] of Object.entries(parsed.sessions)) {
+					if (
+						diskIdSet.has(id) &&
+						entry &&
+						typeof entry.id === "string" &&
+						typeof entry.characterId === "string" &&
+						typeof entry.createdAt === "number" &&
+						typeof entry.updatedAt === "number" &&
+						typeof entry.messageCount === "number"
+					) {
+						index.set(id, entry);
+					} else {
+						dirty = true;
+					}
+				}
+			} else {
+				dirty = true;
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+				dirty = true;
+			} else if (diskIds.length > 0) {
+				dirty = true;
+			}
+		}
+
+		// Lazily rebuild any .jsonl sessions missing from the persisted index
+		const missingIds = diskIds.filter((id) => !index.has(id));
+		if (missingIds.length > 0) {
+			dirty = true;
+			const loaded = await Promise.all(
+				missingIds.map(async (id) => {
+					try {
+						return await this.loadSession(id);
+					} catch {
+						return null;
+					}
+				}),
+			);
+			for (const session of loaded) {
+				if (session) {
+					index.set(session.id, this.toSummary(session));
+				}
+			}
+		}
+
+		if (dirty && (index.size > 0 || diskIds.length === 0)) {
+			await this.persistIndex(index).catch(() => {});
+		}
+
+		return index;
+	}
+
+	private async updateSummaryOnRecord(sessionId: string, record: JsonlSessionRecord): Promise<void> {
+		const index = await this.ensureSummaryIndex();
+		let summary = index.get(sessionId);
+		if (!summary) {
+			try {
+				const loaded = await this.loadSession(sessionId);
+				summary = this.toSummary(loaded);
+				index.set(sessionId, summary);
+				await this.persistIndex(index);
+			} catch {
+				// Ignore if session cannot be loaded
+			}
+			return;
+		}
+
+		switch (record.type) {
+			case "message_append":
+				summary.messageCount += 1;
+				summary.updatedAt = Math.max(summary.updatedAt, record.timestamp);
+				break;
+			case "message_delete":
+				summary.messageCount = Math.max(0, summary.messageCount - 1);
+				summary.updatedAt = Math.max(summary.updatedAt, record.timestamp);
+				break;
+			case "message_update":
+			case "variables_patch":
+			case "variables_replace":
+				summary.updatedAt = Math.max(summary.updatedAt, record.timestamp);
+				break;
+			case "session_meta":
+				if (record.patch.title !== undefined) summary.title = record.patch.title;
+				if (record.patch.presetId !== undefined) summary.presetId = record.patch.presetId;
+				summary.updatedAt = Math.max(summary.updatedAt, record.timestamp);
+				break;
+			case "session_header":
+				return;
+		}
+
+		await this.persistIndex(index);
 	}
 
 	private getSessionPath(sessionId: string): string {
@@ -168,7 +333,7 @@ export class JsonlChatStore {
 			await this.atomicWrite(filePath, serializeRecord(header));
 		});
 
-		return {
+		const session: ChatSession = {
 			id: sessionId,
 			characterId: input.characterId,
 			presetId: input.presetId,
@@ -179,6 +344,12 @@ export class JsonlChatStore {
 			variables: {},
 			metadata: input.metadata ? { ...input.metadata } : undefined,
 		};
+
+		const index = await this.ensureSummaryIndex();
+		index.set(sessionId, this.toSummary(session));
+		await this.persistIndex(index);
+
+		return session;
 	}
 
 	/**
@@ -189,6 +360,7 @@ export class JsonlChatStore {
 		await this.enqueue(sessionId, async () => {
 			await appendFile(filePath, serializeRecord(record), "utf8");
 		});
+		await this.updateSummaryOnRecord(sessionId, record);
 	}
 
 	async appendMessage(sessionId: string, message: ChatMessage, timestamp = Date.now()): Promise<void> {
@@ -405,6 +577,10 @@ export class JsonlChatStore {
 			}
 		}
 
+		if (this.summaryIndex !== null) {
+			this.summaryIndex.set(session.id, this.toSummary(session));
+		}
+
 		return session;
 	}
 
@@ -452,8 +628,23 @@ export class JsonlChatStore {
 			}
 
 			await this.atomicWrite(filePath, lines.join(""));
+			if (this.summaryIndex !== null) {
+				this.summaryIndex.set(session.id, this.toSummary(session));
+				await this.persistIndex(this.summaryIndex);
+			}
 			return session;
 		});
+	}
+
+	/**
+	 * Returns lightweight metadata summaries for all chat sessions sorted by `updatedAt` descending.
+	 * Uses the in-memory + persisted `chats-index.json` without replaying full JSONL histories.
+	 */
+	async listSessionSummaries(): Promise<ChatSessionSummary[]> {
+		const index = await this.ensureSummaryIndex();
+		return Array.from(index.values())
+			.sort((a, b) => b.updatedAt - a.updatedAt)
+			.map((summary) => ({ ...summary }));
 	}
 
 	async listSessions(): Promise<string[]> {
@@ -478,5 +669,9 @@ export class JsonlChatStore {
 				if (error.code !== "ENOENT") throw error;
 			});
 		});
+		const index = await this.ensureSummaryIndex();
+		if (index.delete(sessionId)) {
+			await this.persistIndex(index);
+		}
 	}
 }
