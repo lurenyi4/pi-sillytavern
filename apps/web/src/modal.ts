@@ -34,12 +34,14 @@ export class ModalFocusManager {
 	}
 
 	open(modal: HTMLElement, options: { initialFocus?: HTMLElement | null; onClose?: () => void } = {}): void {
+		let restoreFocusTo: HTMLElement | null =
+			document.activeElement instanceof HTMLElement ? document.activeElement : null;
 		const alreadyIdx = this.stack.findIndex((entry) => entry.modal === modal);
 		if (alreadyIdx >= 0) {
+			restoreFocusTo = this.stack[alreadyIdx].restoreFocusTo;
 			this.stack.splice(alreadyIdx, 1);
 		}
-		const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-		this.stack.push({ modal, restoreFocusTo: trigger, onClose: options.onClose });
+		this.stack.push({ modal, restoreFocusTo, onClose: options.onClose });
 		modal.classList.remove("hidden");
 
 		const target = options.initialFocus ?? this.getFocusableElements(modal)[0] ?? modal;
@@ -55,13 +57,29 @@ export class ModalFocusManager {
 		const idx = this.stack.findIndex((entry) => entry.modal === modal);
 		if (idx < 0) return;
 		const [removed] = this.stack.splice(idx, 1);
+		while (this.stack.length > 0 && this.stack[this.stack.length - 1].modal.classList.contains("hidden")) {
+			this.stack.pop();
+		}
 		const target = removed.restoreFocusTo;
+		if (this.stack.length > 0) {
+			const nextTop = this.stack[this.stack.length - 1].modal;
+			if (target?.isConnected && nextTop.contains(target)) {
+				target.focus();
+			} else {
+				const fallback = this.getFocusableElements(nextTop)[0] ?? nextTop;
+				fallback.focus();
+			}
+			return;
+		}
 		if (target?.isConnected) {
 			target.focus();
 		}
 	}
 
 	closeTop(): boolean {
+		while (this.stack.length > 0 && this.stack[this.stack.length - 1].modal.classList.contains("hidden")) {
+			this.stack.pop();
+		}
 		if (this.stack.length === 0) return false;
 		const top = this.stack[this.stack.length - 1];
 		if (top.onClose) {
@@ -82,12 +100,11 @@ export class ModalFocusManager {
 	}
 
 	private readonly handleKeyDown = (ev: KeyboardEvent): void => {
+		while (this.stack.length > 0 && this.stack[this.stack.length - 1].modal.classList.contains("hidden")) {
+			this.stack.pop();
+		}
 		if (this.stack.length === 0) return;
 		const top = this.stack[this.stack.length - 1];
-		if (top.modal.classList.contains("hidden")) {
-			this.stack.pop();
-			return;
-		}
 		if (ev.key !== "Tab") return;
 
 		const focusable = this.getFocusableElements(top.modal);

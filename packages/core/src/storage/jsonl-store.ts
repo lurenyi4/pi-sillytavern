@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { mapWithConcurrency } from "../async-utils.ts";
 import type { ChatMessage, ChatSession, TurnSettlement, VariableMap, VariableScope } from "../types.ts";
@@ -445,7 +446,20 @@ export class JsonlChatStore {
 	async appendRecord(sessionId: string, record: JsonlSessionRecord): Promise<void> {
 		const filePath = this.getSessionPath(sessionId);
 		await this.enqueue(sessionId, async () => {
-			await appendFile(filePath, serializeRecord(record), "utf8");
+			// Open strictly existing session file without O_CREAT so an in-flight write
+			// completing after deleteSession() never recreates a headerless orphan .jsonl.
+			const handle = await open(filePath, fsConstants.O_WRONLY | fsConstants.O_APPEND);
+			try {
+				const data = Buffer.from(serializeRecord(record), "utf8");
+				let offset = 0;
+				while (offset < data.length) {
+					const { bytesWritten } = await handle.write(data, offset, data.length - offset);
+					if (bytesWritten === 0) break;
+					offset += bytesWritten;
+				}
+			} finally {
+				await handle.close();
+			}
 			try {
 				await this.updateSummaryOnRecordLocked(sessionId, record);
 			} catch {

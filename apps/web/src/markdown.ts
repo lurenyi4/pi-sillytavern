@@ -20,9 +20,21 @@ const RISU_BUTTON_TAG_RE =
 	/<button\s+type="button"\s+class="risu-trigger-btn"\s+data-risu-trigger="([^"]*)">([^<]*)<\/button>/g;
 const RISU_ASSET_IMG_RE = /<img\s+src="(\/api\/assets\/[^"]*)"\s+alt="([^"]*)"\s+class="risu-asset-img"\s*\/>/g;
 
-function sanitizeLinkUrl(rawUrl: string): string | null {
+function createRenderNonce(text: string): string {
+	let nonce = `${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36)}`;
+	while (text.includes(nonce)) {
+		nonce += Math.random().toString(36).slice(2, 6);
+	}
+	return nonce;
+}
+
+function sanitizeLinkUrl(rawUrl: string, nonce: string): string | null {
 	const trimmed = unescapeBasicEntities(rawUrl).trim();
 	if (!trimmed) return null;
+	// Never allow internal render placeholders or PUA sentinels inside link href attributes
+	if (trimmed.includes(nonce) || trimmed.includes("\uE000") || trimmed.includes("\uE001")) {
+		return null;
+	}
 	try {
 		const parsed = new URL(trimmed, "https://example.invalid");
 		if (parsed.protocol === "http:" || parsed.protocol === "https:" || parsed.protocol === "mailto:") {
@@ -34,17 +46,10 @@ function sanitizeLinkUrl(rawUrl: string): string | null {
 	}
 }
 
-function renderInlineMarkdown(escapedText: string): string {
-	const codeTokens: string[] = [];
-	let working = escapedText.replace(/`([^`\n]+)`/g, (_m, code: string) => {
-		const idx = codeTokens.length;
-		codeTokens.push(`<code>${code}</code>`);
-		return `\uE002CODE_${idx}\uE003`;
-	});
-
+function renderInlineMarkdown(escapedText: string, nonce: string): string {
 	// Safe markdown links: [label](url)
-	working = working.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label: string, url: string) => {
-		const safeUrl = sanitizeLinkUrl(url);
+	let working = escapedText.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label: string, url: string) => {
+		const safeUrl = sanitizeLinkUrl(url, nonce);
 		if (!safeUrl) return full;
 		return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="md-link">${label}</a>`;
 	});
@@ -55,9 +60,6 @@ function renderInlineMarkdown(escapedText: string): string {
 		.replace(/~~([^~\n]+)~~/g, "<del>$1</del>")
 		.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
 
-	for (let i = 0; i < codeTokens.length; i++) {
-		working = working.replace(`\uE002CODE_${i}\uE003`, codeTokens[i]);
-	}
 	return working;
 }
 
@@ -88,28 +90,15 @@ function splitTableRow(line: string): string[] {
  * GFM tables, inline code, and fenced code blocks with language badges & Copy buttons.
  */
 export function renderRichMarkdown(text: string): string {
-	const preservedTokens: string[] = [];
-	const tokenized = text
-		.replace(RISU_BUTTON_TAG_RE, (_match, rawData: string, rawLabel: string) => {
-			const safeData = escapeHtml(unescapeBasicEntities(rawData));
-			const safeLabel = escapeHtml(unescapeBasicEntities(rawLabel));
-			const idx = preservedTokens.length;
-			preservedTokens.push(
-				`<button type="button" class="risu-trigger-btn" data-risu-trigger="${safeData}">${safeLabel}</button>`,
-			);
-			return `\uE000RISU_TOKEN_${idx}\uE001`;
-		})
-		.replace(RISU_ASSET_IMG_RE, (_match, rawSrc: string, rawAlt: string) => {
-			const safeSrc = escapeHtml(unescapeBasicEntities(rawSrc));
-			const safeAlt = escapeHtml(unescapeBasicEntities(rawAlt));
-			const idx = preservedTokens.length;
-			preservedTokens.push(`<img src="${safeSrc}" alt="${safeAlt}" class="risu-asset-img" />`);
-			return `\uE000RISU_TOKEN_${idx}\uE001`;
-		});
+	const nonce = createRenderNonce(text);
+	const fenceSentinel = (idx: number) => `\uE000FENCE_${nonce}_${idx}\uE001`;
+	const icodeSentinel = (idx: number) => `\uE000ICODE_${nonce}_${idx}\uE001`;
+	const risuSentinel = (idx: number) => `\uE000RISU_${nonce}_${idx}\uE001`;
+	const fenceLineRe = new RegExp(`^\uE000FENCE_${nonce}_(\\d+)\uE001$`);
 
-	// Extract fenced code blocks before line-level parsing
+	// 1. Extract fenced code blocks FIRST so Risu HTML tags inside code blocks remain inert escaped code
 	const codeBlocks: string[] = [];
-	const withCodePlaceholders = tokenized.replace(
+	const withFencePlaceholders = text.replace(
 		/```([a-zA-Z0-9_+-]*)\r?\n?([\s\S]*?)```/g,
 		(_m, lang: string, body: string) => {
 			const idx = codeBlocks.length;
@@ -125,11 +114,39 @@ export function renderRichMarkdown(text: string): string {
 					`<pre><code>${escapeHtml(trimmedBody)}</code></pre>` +
 					`</div>`,
 			);
-			return `\n\uE004FENCE_${idx}\uE005\n`;
+			return `\n${fenceSentinel(idx)}\n`;
 		},
 	);
 
-	const lines = withCodePlaceholders.replace(/\r\n/g, "\n").split("\n");
+	// 2. Extract inline code BEFORE Risu tag extraction so inline code remains inert escaped code
+	const inlineCodeTokens: string[] = [];
+	const withInlineCodePlaceholders = withFencePlaceholders.replace(/`([^`\n]+)`/g, (_m, code: string) => {
+		const idx = inlineCodeTokens.length;
+		inlineCodeTokens.push(`<code>${escapeHtml(code)}</code>`);
+		return icodeSentinel(idx);
+	});
+
+	// 3. Preserve sanitized RisuAI trigger buttons and local /api/assets/ images
+	const preservedTokens: string[] = [];
+	const tokenized = withInlineCodePlaceholders
+		.replace(RISU_BUTTON_TAG_RE, (_match, rawData: string, rawLabel: string) => {
+			const safeData = escapeHtml(unescapeBasicEntities(rawData));
+			const safeLabel = escapeHtml(unescapeBasicEntities(rawLabel));
+			const idx = preservedTokens.length;
+			preservedTokens.push(
+				`<button type="button" class="risu-trigger-btn" data-risu-trigger="${safeData}">${safeLabel}</button>`,
+			);
+			return risuSentinel(idx);
+		})
+		.replace(RISU_ASSET_IMG_RE, (_match, rawSrc: string, rawAlt: string) => {
+			const safeSrc = escapeHtml(unescapeBasicEntities(rawSrc));
+			const safeAlt = escapeHtml(unescapeBasicEntities(rawAlt));
+			const idx = preservedTokens.length;
+			preservedTokens.push(`<img src="${safeSrc}" alt="${safeAlt}" class="risu-asset-img" />`);
+			return risuSentinel(idx);
+		});
+
+	const lines = tokenized.replace(/\r\n/g, "\n").split("\n");
 	const htmlParts: string[] = [];
 	let i = 0;
 
@@ -143,7 +160,7 @@ export function renderRichMarkdown(text: string): string {
 		}
 
 		// Fenced code placeholder
-		const fenceMatch = /^\uE004FENCE_(\d+)\uE005$/.exec(trimmed);
+		const fenceMatch = fenceLineRe.exec(trimmed);
 		if (fenceMatch) {
 			htmlParts.push(codeBlocks[Number(fenceMatch[1])] ?? "");
 			i++;
@@ -154,7 +171,7 @@ export function renderRichMarkdown(text: string): string {
 		const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
 		if (headingMatch) {
 			const level = headingMatch[1].length;
-			const content = renderInlineMarkdown(escapeHtml(headingMatch[2]));
+			const content = renderInlineMarkdown(escapeHtml(headingMatch[2]), nonce);
 			htmlParts.push(
 				`<div class="md-heading md-h${level}" role="heading" aria-level="${Math.min(6, level + 2)}">${content}</div>`,
 			);
@@ -177,7 +194,7 @@ export function renderRichMarkdown(text: string): string {
 				i++;
 			}
 			htmlParts.push(
-				`<blockquote class="md-blockquote">${quoteLines.map((l) => renderInlineMarkdown(escapeHtml(l))).join("<br />")}</blockquote>`,
+				`<blockquote class="md-blockquote">${quoteLines.map((l) => renderInlineMarkdown(escapeHtml(l), nonce)).join("<br />")}</blockquote>`,
 			);
 			continue;
 		}
@@ -191,11 +208,11 @@ export function renderRichMarkdown(text: string): string {
 				bodyRows.push(splitTableRow(lines[i]));
 				i++;
 			}
-			const thead = `<thead><tr>${headerCells.map((c) => `<th>${renderInlineMarkdown(escapeHtml(c))}</th>`).join("")}</tr></thead>`;
+			const thead = `<thead><tr>${headerCells.map((c) => `<th>${renderInlineMarkdown(escapeHtml(c), nonce)}</th>`).join("")}</tr></thead>`;
 			const tbody = `<tbody>${bodyRows
 				.map(
 					(row) =>
-						`<tr>${headerCells.map((_, colIdx) => `<td>${renderInlineMarkdown(escapeHtml(row[colIdx] ?? ""))}</td>`).join("")}</tr>`,
+						`<tr>${headerCells.map((_, colIdx) => `<td>${renderInlineMarkdown(escapeHtml(row[colIdx] ?? ""), nonce)}</td>`).join("")}</tr>`,
 				)
 				.join("")}</tbody>`;
 			htmlParts.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
@@ -210,7 +227,7 @@ export function renderRichMarkdown(text: string): string {
 				i++;
 			}
 			htmlParts.push(
-				`<ul class="md-list">${items.map((item) => `<li>${renderInlineMarkdown(escapeHtml(item))}</li>`).join("")}</ul>`,
+				`<ul class="md-list">${items.map((item) => `<li>${renderInlineMarkdown(escapeHtml(item), nonce)}</li>`).join("")}</ul>`,
 			);
 			continue;
 		}
@@ -223,7 +240,7 @@ export function renderRichMarkdown(text: string): string {
 				i++;
 			}
 			htmlParts.push(
-				`<ol class="md-list">${items.map((item) => `<li>${renderInlineMarkdown(escapeHtml(item))}</li>`).join("")}</ol>`,
+				`<ol class="md-list">${items.map((item) => `<li>${renderInlineMarkdown(escapeHtml(item), nonce)}</li>`).join("")}</ol>`,
 			);
 			continue;
 		}
@@ -235,7 +252,7 @@ export function renderRichMarkdown(text: string): string {
 			const t = l.trim();
 			if (
 				!t ||
-				/^\uE004FENCE_\d+\uE005$/.test(t) ||
+				fenceLineRe.test(t) ||
 				/^#{1,6}\s+/.test(t) ||
 				t.startsWith(">") ||
 				/^[-*+]\s+/.test(t) ||
@@ -245,15 +262,21 @@ export function renderRichMarkdown(text: string): string {
 			) {
 				break;
 			}
-			paraLines.push(renderInlineMarkdown(escapeHtml(l)));
+			paraLines.push(renderInlineMarkdown(escapeHtml(l), nonce));
 			i++;
 		}
 		htmlParts.push(`<p class="md-p">${paraLines.join("<br />")}</p>`);
 	}
 
 	let html = htmlParts.join("\n");
+	// Use function replacers so `$&`, `$'`, `` $` ``, `$$` in code or Risu labels are never interpreted
+	for (let c = 0; c < inlineCodeTokens.length; c++) {
+		const token = inlineCodeTokens[c];
+		html = html.replace(icodeSentinel(c), () => token);
+	}
 	for (let p = 0; p < preservedTokens.length; p++) {
-		html = html.replace(`\uE000RISU_TOKEN_${p}\uE001`, preservedTokens[p]);
+		const token = preservedTokens[p];
+		html = html.replace(risuSentinel(p), () => token);
 	}
 	return html;
 }

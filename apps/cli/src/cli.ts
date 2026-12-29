@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createServer } from "@pi-sillytavern/server";
 import { runBenchCache } from "./bench-cache.ts";
 import { runReplChat } from "./chat.ts";
@@ -123,14 +126,16 @@ export async function runCli(
 	return 1;
 }
 
-const isMain =
-	process.argv[1] &&
-	(process.argv[1].endsWith("/cli.js") ||
-		process.argv[1].endsWith("/cli.ts") ||
-		process.argv[1].endsWith("\\cli.js") ||
-		process.argv[1].endsWith("\\cli.ts"));
+function isMainEntry(): boolean {
+	if (!process.argv[1]) return false;
+	try {
+		return realpathSync(resolve(process.argv[1])) === realpathSync(fileURLToPath(import.meta.url));
+	} catch {
+		return false;
+	}
+}
 
-if (isMain) {
+if (isMainEntry()) {
 	runCli(process.argv.slice(2))
 		.then((code) => {
 			if (code !== 0) process.exit(code);

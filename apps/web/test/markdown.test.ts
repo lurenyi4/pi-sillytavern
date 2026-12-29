@@ -1,0 +1,77 @@
+import { describe, expect, it } from "vitest";
+import { renderRichMarkdown } from "../src/markdown.ts";
+
+describe("renderRichMarkdown — placeholder hardening & code-context isolation (P1.2)", () => {
+	it("prevents PUA sentinel spoofing in plain text and link URLs", () => {
+		const payload = [
+			"Look at \uE000FENCE_0\uE001 and \uE000ICODE_0\uE001 and \uE000RISU_0\uE001",
+			'Spoofed link: [click](https://example.com/\uE000FENCE_0\uE001"onclick="alert(1))',
+			"",
+			"```js",
+			'const x = "safe";',
+			"```",
+		].join("\n");
+
+		const html = renderRichMarkdown(payload);
+		// The spoofed link containing PUA sentinel characters must not become an active <a> tag
+		expect(html).not.toContain('href="https://example.com/\uE000');
+		expect(html).not.toContain('onclick="alert(1)"');
+		// The real fenced code block still renders cleanly
+		expect(html).toContain('class="md-code-block"');
+		expect(html).toContain("const x = &quot;safe&quot;;");
+	});
+
+	it("preserves $&, $', $`, $$, and $1 literally inside fenced code, inline code, and Risu tags", () => {
+		const payload = [
+			"Inline: `$& $' $$ $1`",
+			"",
+			"```bash",
+			"echo $& $' $` $$ $1",
+			"```",
+			"",
+			'<button type="button" class="risu-trigger-btn" data-risu-trigger="act_$&_$$_$1">Trigger $& $$ $1</button>',
+		].join("\n");
+
+		const html = renderRichMarkdown(payload);
+		expect(html).toContain("<code>$&amp; $&#39; $$ $1</code>");
+		expect(html).toContain("echo $&amp; $&#39; $` $$ $1");
+		expect(html).toContain('data-risu-trigger="act_$&amp;_$$_$1"');
+		expect(html).toContain(">Trigger $&amp; $$ $1</button>");
+	});
+
+	it("does not expand Risu buttons or asset images inside fenced or inline code blocks", () => {
+		const payload = [
+			'Inline button: `<button type="button" class="risu-trigger-btn" data-risu-trigger="boom">Click</button>`',
+			'Inline img: `<img src="/api/assets/secret.png" alt="x" class="risu-asset-img" />`',
+			"",
+			"```html",
+			'<button type="button" class="risu-trigger-btn" data-risu-trigger="fenced_boom">Fenced</button>',
+			'<img src="/api/assets/fenced.png" alt="y" class="risu-asset-img" />',
+			"```",
+			"",
+			'Outside button: <button type="button" class="risu-trigger-btn" data-risu-trigger="real_trigger">Real</button>',
+			'Outside img: <img src="/api/assets/real.png" alt="RealImg" class="risu-asset-img" />',
+		].join("\n");
+
+		const html = renderRichMarkdown(payload);
+
+		// Code blocks must contain escaped HTML, never active data-risu-trigger or md-asset-img
+		expect(html).not.toContain('data-risu-trigger="boom"');
+		expect(html).not.toContain('data-risu-trigger="fenced_boom"');
+		expect(html).not.toContain('src="/api/assets/secret.png"');
+		expect(html).not.toContain('src="/api/assets/fenced.png"');
+
+		// Escaped forms appear inside code
+		expect(html).toContain(
+			"&lt;button type=&quot;button&quot; class=&quot;risu-trigger-btn&quot; data-risu-trigger=&quot;boom&quot;&gt;Click&lt;/button&gt;",
+		);
+		expect(html).toContain(
+			"&lt;button type=&quot;button&quot; class=&quot;risu-trigger-btn&quot; data-risu-trigger=&quot;fenced_boom&quot;&gt;Fenced&lt;/button&gt;",
+		);
+
+		// Outside code blocks, Risu button and asset image still render properly
+		expect(html).toContain('data-risu-trigger="real_trigger"');
+		expect(html).toContain('class="risu-asset-img"');
+		expect(html).toContain('src="/api/assets/real.png"');
+	});
+});

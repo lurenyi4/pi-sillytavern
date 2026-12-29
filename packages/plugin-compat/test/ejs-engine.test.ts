@@ -371,4 +371,26 @@ describe("ST-Prompt-Template EJS Engine", () => {
 		);
 		expect(instRes.output).toBe("true|true|true|true|true|true|true|false");
 	});
+
+	it("supports negative from/to indices in lookupOriginalTurns and returns empty array when start > end (P2.1)", async () => {
+		const messages = [
+			{ id: "m0", role: "assistant" as const, content: "Zero", createdAt: 1, swipes: [], swipeId: 0 },
+			{ id: "m1", role: "user" as const, content: "One", createdAt: 2, swipes: [], swipeId: 0 },
+			{ id: "m2", role: "assistant" as const, content: "Two", createdAt: 3, swipes: [], swipeId: 0 },
+			{ id: "m3", role: "user" as const, content: "Three", createdAt: 4, swipes: [], swipeId: 0 },
+		];
+
+		const res = await evaluateEjs(
+			[
+				"<%= lookupOriginalTurns({ from: -2 }).map((t) => t.content).join(',') %>",
+				"|",
+				"<%= lookupOriginalTurns({ from: -3, to: -2 }).map((t) => t.content).join(',') %>",
+				"|",
+				"<%= lookupOriginalTurns({ from: -1, to: -3 }).length %>",
+			].join(""),
+			{ messages },
+		);
+
+		expect(res.output).toBe("Two,Three|One,Two|0");
+	});
 });

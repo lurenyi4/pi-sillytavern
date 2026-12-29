@@ -173,4 +173,19 @@ describe("JsonlChatStore", () => {
 		const summariesAfter = await store.listSessionSummaries();
 		expect(summariesAfter.map((s) => s.id)).not.toContain("summary-sync-1");
 	});
+
+	it("rejects appendMessage/patchVariables on a deleted session with ENOENT and never recreates an orphan .jsonl file", async () => {
+		await store.createSession({ id: "deleted-race-1", characterId: "char-1", title: "Race Test", createdAt: 10 });
+		await store.deleteSession("deleted-race-1");
+
+		await expect(
+			store.appendMessage("deleted-race-1", makeMessage("m1", "assistant", "orphan", 20), 20),
+		).rejects.toThrow(/ENOENT/);
+		await expect(store.patchVariables("deleted-race-1", { k: "v" }, "chat", 21)).rejects.toThrow(/ENOENT/);
+
+		// Ensure no headerless orphan file was recreated on disk
+		const summaries = await store.listSessionSummaries();
+		expect(summaries.map((s) => s.id)).not.toContain("deleted-race-1");
+		expect(await store.listSessions()).not.toContain("deleted-race-1");
+	});
 });

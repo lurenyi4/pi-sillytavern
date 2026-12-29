@@ -54,7 +54,7 @@ Because Tier 2 is always placed strictly **after** the Tier 0 + Tier 1 boundary,
 
 ## Quick Start
 
-Requires **Node.js >= 22**.
+Requires **Node.js >= 22** (macOS, Linux, and Windows).
 
 ```bash
 # Install dependencies & build all packages + apps
@@ -66,6 +66,32 @@ npm run check
 npm test
 
 # Start the HTTP + SSE server and Web UI (http://127.0.0.1:8080)
+npm start
+```
+
+### Platform-Specific Startup (macOS / Linux / Windows)
+
+**macOS / Linux (`bash` / `zsh`):**
+
+```bash
+GEMINI_API_KEY="your-key" PORT=8080 PI_ST_DATA_DIR="./data" npm start
+```
+
+**Windows (PowerShell):**
+
+```powershell
+$env:GEMINI_API_KEY = "your-key"
+$env:PORT = "8080"
+$env:PI_ST_DATA_DIR = ".\data"
+npm start
+```
+
+**Windows (Command Prompt / `cmd.exe`):**
+
+```cmd
+set GEMINI_API_KEY=your-key
+set PORT=8080
+set PI_ST_DATA_DIR=.\data
 npm start
 ```
 
@@ -81,16 +107,18 @@ npm start
 
 ### CLI Examples (`pi-st`)
 
+After running `npm run build`, invoke the local workspace CLI via `node apps/cli/dist/cli.js` (works identically on macOS, Linux, and Windows without publishing to npm):
+
 ```bash
 # Start the local web UI + API server
-npx pi-st serve --port 8080 --data ./data
+node apps/cli/dist/cli.js serve --port 8080 --data ./data
 
 # Inspect any .png, .charx, .risum, .risup, .risupreset, or .json file
-npx pi-st inspect ./character.charx
+node apps/cli/dist/cli.js inspect ./character.charx
 
 # Benchmark multi-turn prefix cache hit rate (offline Faux or live Gemini/DeepSeek)
-npx pi-st bench-cache --card ./character.png --preset ./preset.json --turns 5 --provider gemini
+node apps/cli/dist/cli.js bench-cache --card ./character.png --preset ./preset.json --turns 5 --provider gemini
 
 # Interactive terminal REPL chat with live per-turn cache stats
-npx pi-st chat --card ./character.png --provider faux
+node apps/cli/dist/cli.js chat --card ./character.png --provider faux
 ```
