@@ -20,6 +20,8 @@ export interface UsageMetrics {
 export interface CacheOptions {
 	/** Enable provider prompt caching features (default: true). */
 	enabled?: boolean;
+	/** Optional chat/session identifier to isolate explicit caches per conversation. */
+	sessionId?: string;
 	/** Minimum prefix tokens to trigger Gemini explicit `cachedContents` (default: 4096). */
 	explicitCacheMinTokens?: number;
 	/** Uncached Tier 1 token delta threshold before refreshing Gemini explicit `cachedContents` (default: 4096). */

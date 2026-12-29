@@ -367,4 +367,72 @@ describe("JS-Slash-Runner TavernHelper Runtime API", () => {
 
 		helper.dispose();
 	});
+
+	it("supports audio, web_worker, iframe_globals, scripts_and_buttons, cross_plugin, and getLastValidVariable APIs", async () => {
+		const { helper } = createHostFixture();
+
+		// Audio APIs
+		helper.insertAudioList("bgm", [{ url: "https://example.com/theme.mp3", name: "Theme" }]);
+		expect(helper.getAudioList("bgm")).toHaveLength(1);
+		helper.setAudioSettings("bgm", { volume: 0.5, mode: "single" });
+		expect(helper.getAudioSettings("bgm")).toEqual({ enabled: true, mode: "single", volume: 0.5 });
+		expect(helper.playAudio("bgm").playing).toBe(true);
+		expect(helper.pauseAudio("bgm").playing).toBe(false);
+		expect(helper.stopAudio("bgm").current).toBeUndefined();
+		helper.replaceAudioList("bgm", []);
+		expect(helper.getAudioList("bgm")).toEqual([]);
+
+		// Web Worker APIs
+		const worker = helper.createWorker("self.onmessage = () => {};");
+		const workerMsgs: unknown[] = [];
+		helper.eventOn(`worker_message_${worker.id}`, (payload) => {
+			workerMsgs.push(payload);
+		});
+		const delivered = await helper.postWorkerMessage(worker.id, { ping: 1 });
+		expect(delivered.delivered).toBe(true);
+		expect(workerMsgs).toEqual([{ ping: 1 }]);
+		expect(helper.terminateWorker(worker.id)).toBe(true);
+		await expect(helper.postWorkerMessage(worker.id, { ping: 2 })).rejects.toThrow(/not active/);
+
+		// Iframe globals & Scripts/Buttons
+		expect(helper.getIframeName()).toBeTruthy();
+		expect(helper.getScriptName()).toBe("Aria");
+		expect(helper.getScriptId()).toBe("char-1");
+		const btnEvent = helper.getButtonEvent("Attack");
+		expect(btnEvent).toBe("button_char-1_Attack");
+		helper.appendInexistentScriptButtons([
+			{ name: "Attack", visible: true },
+			{ name: "Attack", visible: false },
+			{ name: "Defend", visible: true },
+		]);
+		expect(helper.getScriptButtons().map((b) => b.name)).toEqual(["Attack", "Defend"]);
+		const buttonClicks: unknown[] = [];
+		helper.eventOnButton("Attack", (arg) => {
+			buttonClicks.push(arg);
+		});
+		await helper.eventEmit(btnEvent, "slash");
+		expect(buttonClicks).toEqual(["slash"]);
+
+		const waiter = helper.waitGlobalInitialized<{ ok: boolean }>("MyGlobal", 500);
+		helper.initializeGlobal("MyGlobal", { ok: true });
+		expect(await waiter).toEqual({ ok: true });
+
+		// getLastValidVariable
+		await helper.createChatMessages([{ role: "assistant", message: "Initial", data: { mood: "happy" } }]);
+		await helper.createChatMessages([{ role: "user", message: "No vars here" }]);
+		expect(helper.getLastValidVariable("mood")).toBe("happy");
+
+		// Cross-plugin
+		expect(helper.getExtensionType("JS-Slash-Runner")).toBe("system");
+		expect(helper.isInstalledExtension("JS-Slash-Runner")).toBe(true);
+		expect(helper.isInstalledExtension("non-existent-ext")).toBe(false);
+		const reloaded: unknown[] = [];
+		helper.eventOn("iframe_reload_requested", (name) => {
+			reloaded.push(name);
+		});
+		await helper.reloadIframe("TH-frame-1");
+		expect(reloaded).toEqual(["TH-frame-1"]);
+
+		helper.dispose();
+	});
 });

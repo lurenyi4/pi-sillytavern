@@ -22,6 +22,9 @@ interface ModuleSummary {
 	name: string;
 	description?: string;
 	enabled?: boolean;
+	scope?: "global" | "character" | "chat";
+	characterIds?: string[];
+	chatIds?: string[];
 	lorebookId?: string;
 	regexCount?: number;
 	triggerCount?: number;
@@ -62,6 +65,7 @@ interface ChatDetail {
 	presetId?: string;
 	title?: string;
 	messages: RenderedMessage[];
+	backgroundHtml?: string;
 }
 
 interface CacheMetaPayload {
@@ -426,12 +430,37 @@ const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
 	"isCharacterTavernRegexesEnabled",
 	"getScriptButtons",
 	"replaceScriptButtons",
+	"getAllEnabledScriptButtons",
+	"getButtonEvent",
+	"getScriptName",
+	"getScriptId",
+	"getIframeName",
 	"getVariables",
 	"getAllVariables",
+	"getLastValidVariable",
 	"replaceVariables",
 	"insertOrAssignVariables",
 	"insertVariables",
 	"deleteVariable",
+	"getAudioList",
+	"playAudio",
+	"pauseAudio",
+	"insertAudioList",
+	"appendAudioList",
+	"replaceAudioList",
+	"getAudioSettings",
+	"setAudioSettings",
+	"registerWorker",
+	"terminateWorker",
+	"getExtensionType",
+	"getExtensionInstallationInfo",
+	"getExtensionStatus",
+	"isInstalledExtension",
+	"importRawCharacter",
+	"reloadIframe",
+	"getTavernHelperVersion",
+	"getTavernVersion",
+	"getCharaFilename",
 	"getWorldbookNames",
 	"getWorldbook",
 	"createWorldbook",
@@ -475,6 +504,46 @@ const iframeBindings = new Map<Window, PluginIframeBinding>();
 
 function revokeIframeBindings(): void {
 	iframeBindings.clear();
+}
+
+function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSource?: Window | null): void {
+	for (const [win, binding] of iframeBindings.entries()) {
+		if (excludeSource && win === excludeSource) continue;
+		if (!binding.iframe.isConnected || binding.iframe.contentWindow !== win) {
+			iframeBindings.delete(win);
+			continue;
+		}
+		try {
+			win.postMessage({ __piStRpc: true, kind: "event", event: eventName, args }, "*");
+		} catch {
+			// Ignore detached iframe postMessage errors
+		}
+	}
+}
+
+function renderBackgroundHtmlLayer(backgroundHtml?: string): void {
+	const chatPane = document.querySelector<HTMLElement>(".chat-pane");
+	if (!chatPane) return;
+	const existing = document.getElementById("risu-background-layer") as HTMLIFrameElement | null;
+	const trimmed = backgroundHtml?.trim() ?? "";
+	if (!trimmed) {
+		existing?.remove();
+		return;
+	}
+	if (existing && existing.dataset.bgHtml === trimmed) {
+		return;
+	}
+	const iframe = existing ?? document.createElement("iframe");
+	iframe.id = "risu-background-layer";
+	iframe.className = "background-html-layer";
+	iframe.setAttribute("sandbox", "allow-scripts");
+	iframe.setAttribute("aria-hidden", "true");
+	iframe.tabIndex = -1;
+	iframe.dataset.bgHtml = trimmed;
+	iframe.srcdoc = trimmed;
+	if (!existing) {
+		chatPane.prepend(iframe);
+	}
 }
 
 function registerMessageIframes(card: HTMLElement, chatId: string, messageId: string): void {
@@ -1285,10 +1354,12 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 		titleEl.textContent = "No active chat";
 		container.innerHTML = "";
 		container.appendChild(buildWelcomeElement());
+		renderBackgroundHtmlLayer(undefined);
 		resetCacheHud();
 		return;
 	}
 
+	renderBackgroundHtmlLayer(state.activeChat.backgroundHtml);
 	titleEl.textContent = state.activeChat.title || `Chat ${state.activeChat.id.slice(0, 8)}`;
 	container.innerHTML = "";
 
@@ -1467,6 +1538,7 @@ async function openChat(chatId: string): Promise<void> {
 		}
 		renderSidebar();
 		renderChat();
+		broadcastIframeEvent("chat_id_changed", [chatId]);
 		await refreshDiagnostics(chatId);
 	} catch (error) {
 		showErrorBanner({ message: `Failed to load chat: ${(error as Error).message}` });
@@ -1545,6 +1617,13 @@ async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
 		state.activeChat = updated;
 		syncActiveChatSummary();
 		renderChat();
+		if (payload.action === "edit") {
+			broadcastIframeEvent("message_edited", [payload.messageId]);
+		} else if (payload.action === "delete") {
+			broadcastIframeEvent("message_deleted", [payload.messageId]);
+		} else if (payload.action === "swipe") {
+			broadcastIframeEvent("message_swiped", [payload.messageId]);
+		}
 	} catch (error) {
 		showErrorBanner({ message: `Message action failed: ${(error as Error).message}` });
 	}
@@ -1616,6 +1695,7 @@ async function streamGeneration(
 	textBody.innerHTML = "";
 	reasoningBody.textContent = "";
 	reasoningDetails.classList.add("hidden");
+	broadcastIframeEvent("generation_started", [chatId]);
 
 	try {
 		const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/generate`, {
@@ -1667,9 +1747,11 @@ async function streamGeneration(
 					reasoningBody.textContent = streamedReasoning;
 					container.scrollTop = container.scrollHeight;
 				} else if (eventType === "token") {
-					streamedText += String(parsed.text ?? "");
+					const delta = String(parsed.text ?? "");
+					streamedText += delta;
 					textBody.innerHTML = renderBasicMarkdown(streamedText);
 					container.scrollTop = container.scrollHeight;
+					broadcastIframeEvent("js_stream_token_received_incrementally", [delta, streamedText]);
 				} else if (eventType === "usage") {
 					updateHudUsage(parsed as UsagePayload);
 				} else if (eventType === "error") {
@@ -1696,6 +1778,11 @@ async function streamGeneration(
 
 		await openChat(chatId);
 		await refreshChatsList();
+		if (!hadError) {
+			broadcastIframeEvent("js_stream_token_received_fully", [streamedText]);
+			broadcastIframeEvent("message_received", [chatId]);
+		}
+		broadcastIframeEvent("generation_ended", [chatId]);
 
 		if (hadError) {
 			const composerInput = el<HTMLTextAreaElement>("composer-input");
@@ -1803,6 +1890,7 @@ async function sendPrompt(inputText: string): Promise<void> {
 	`;
 	container.appendChild(assistantCard);
 	container.scrollTop = container.scrollHeight;
+	broadcastIframeEvent("message_sent", [trimmed]);
 
 	await streamGeneration(
 		chatId,
@@ -1834,7 +1922,7 @@ async function importFiles(files: FileList | File[]): Promise<void> {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/octet-stream",
-					"X-Filename": file.name,
+					"X-Filename": encodeURIComponent(file.name),
 				},
 				body: buf,
 			});
@@ -1992,6 +2080,9 @@ function setupIframeRpcRelay(): void {
 			});
 			if (iframeBindings.get(source) === binding && binding.iframe.isConnected) {
 				source.postMessage(response, "*");
+			}
+			if (!response.error && method === "eventEmit" && Array.isArray(data.args) && typeof data.args[0] === "string") {
+				broadcastIframeEvent(data.args[0], data.args.slice(1), source);
 			}
 			if (
 				!response.error &&
@@ -2195,9 +2286,11 @@ function setupEvents(): void {
 					provider,
 					...(provider === "deepseek" ? { baseURL } : {}),
 					clearApiKey: true,
+					clearKeyOnly: true,
 				}),
 			});
 			el<HTMLInputElement>("setting-api-key").value = "";
+			syncProviderIndicators();
 			updateSettingsFieldVisibility(provider);
 			showTestResult({ ok: true, message: "Saved API key cleared." });
 			showToast("Saved API key cleared", "info");

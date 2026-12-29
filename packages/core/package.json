@@ -19,9 +19,6 @@
 		"clean": "rm -rf dist",
 		"build": "tsc -p tsconfig.build.json"
 	},
-	"dependencies": {
-		"yaml": "^2.7.0"
-	},
 	"engines": {
 		"node": ">=22.0.0"
 	}

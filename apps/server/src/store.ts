@@ -12,11 +12,16 @@ import {
 	type VariableMap,
 } from "@pi-sillytavern/core";
 
+export type ModuleScope = "global" | "character" | "chat";
+
 export interface StoredModule {
 	id: string;
 	name: string;
 	description: string;
 	enabled?: boolean;
+	scope?: ModuleScope;
+	characterIds?: string[];
+	chatIds?: string[];
 	namespace?: string;
 	lorebookId?: string;
 	regexScripts: RegexScript[];
@@ -24,6 +29,22 @@ export interface StoredModule {
 	backgroundEmbedding?: string;
 	assetKeys: string[];
 	createdAt: number;
+}
+
+export function isModuleActiveForContext(
+	mod: StoredModule,
+	context?: { characterId?: string; chatId?: string },
+): boolean {
+	if (mod.enabled === false) return false;
+	const scope: ModuleScope = mod.scope ?? "global";
+	if (scope === "global") return true;
+	if (scope === "character") {
+		return Boolean(context?.characterId && mod.characterIds?.includes(context.characterId));
+	}
+	if (scope === "chat") {
+		return Boolean(context?.chatId && mod.chatIds?.includes(context.chatId));
+	}
+	return true;
 }
 
 export type ProviderKeySource = "settings" | "env" | "none";
@@ -292,16 +313,39 @@ export class FileDataStore {
 		};
 	}
 
-	async saveSettings(patch: Partial<ServerSettings> & { clearApiKey?: boolean }): Promise<ServerSettings> {
+	async saveSettings(
+		patch: Partial<ServerSettings> & { clearApiKey?: boolean; clearKeyOnly?: boolean },
+	): Promise<ServerSettings> {
 		const current = await this.getSettings();
-		const { clearApiKey, apiKey, apiKeys: patchApiKeys, ...rest } = patch;
-		const targetProvider: ServerSettings["provider"] =
+		const { clearApiKey, clearKeyOnly, apiKey, apiKeys: patchApiKeys, ...rest } = patch;
+		const keyTargetProvider: ServerSettings["provider"] =
 			rest.provider === "gemini" || rest.provider === "deepseek" || rest.provider === "faux"
 				? rest.provider
 				: current.provider;
 
+		// When clearing a saved API key for a specific (possibly non-active) provider without changing
+		// the active model/settings, preserve the active provider/model/baseURL pairing.
+		const preserveActiveProvider =
+			Boolean(clearApiKey) &&
+			(clearKeyOnly === true ||
+				(rest.model === undefined &&
+					rest.geminiExplicitCache === undefined &&
+					rest.provider !== undefined &&
+					rest.provider !== current.provider));
+
+		const targetProvider: ServerSettings["provider"] = preserveActiveProvider ? current.provider : keyTargetProvider;
+
+		const keyTargetBaseURL =
+			rest.baseURL !== undefined
+				? rest.baseURL.trim() || undefined
+				: keyTargetProvider === current.provider
+					? current.baseURL
+					: undefined;
+
 		let nextBaseURL: string | undefined;
-		if (rest.baseURL !== undefined) {
+		if (preserveActiveProvider) {
+			nextBaseURL = current.baseURL;
+		} else if (rest.baseURL !== undefined) {
 			nextBaseURL = rest.baseURL.trim() || undefined;
 		} else if (targetProvider === current.provider) {
 			nextBaseURL = current.baseURL;
@@ -320,10 +364,10 @@ export class FileDataStore {
 			}
 		}
 
-		const scopeKey = buildCredentialScopeKey(targetProvider, nextBaseURL);
+		const scopeKey = buildCredentialScopeKey(keyTargetProvider, keyTargetBaseURL);
 		if (clearApiKey) {
 			delete nextApiKeys[scopeKey];
-		} else if (typeof apiKey === "string" && apiKey.trim().length > 0 && targetProvider !== "faux") {
+		} else if (typeof apiKey === "string" && apiKey.trim().length > 0 && keyTargetProvider !== "faux") {
 			nextApiKeys[scopeKey] = apiKey.trim();
 		}
 
@@ -455,25 +499,30 @@ export class FileDataStore {
 
 	async listModules(): Promise<StoredModule[]> {
 		const modules = await listJsonCollection<StoredModule>(this.modulesDir);
-		return modules.map((mod) => ({ ...mod, enabled: mod.enabled !== false }));
+		return modules.map((mod) => ({ ...mod, enabled: mod.enabled !== false, scope: mod.scope ?? "global" }));
 	}
 
 	async getModule(id: string): Promise<StoredModule | null> {
 		assertSafeId(id);
 		const mod = await readJsonFile<StoredModule>(join(this.modulesDir, `${id}.json`));
-		return mod ? { ...mod, enabled: mod.enabled !== false } : null;
+		return mod ? { ...mod, enabled: mod.enabled !== false, scope: mod.scope ?? "global" } : null;
 	}
 
 	async saveModule(mod: StoredModule): Promise<StoredModule> {
 		const id = sanitizeId(mod.id || mod.name || "module", "mod");
-		const normalized: StoredModule = { ...mod, id, enabled: mod.enabled ?? true };
+		const normalized: StoredModule = {
+			...mod,
+			id,
+			enabled: mod.enabled ?? true,
+			scope: mod.scope ?? "global",
+		};
 		await atomicWriteJson(join(this.modulesDir, `${id}.json`), normalized);
 		return normalized;
 	}
 
 	async updateModule(
 		id: string,
-		patch: Partial<Pick<StoredModule, "enabled" | "name" | "description">>,
+		patch: Partial<Pick<StoredModule, "enabled" | "name" | "description" | "scope" | "characterIds" | "chatIds">>,
 	): Promise<StoredModule | null> {
 		assertSafeId(id);
 		const existing = await this.getModule(id);

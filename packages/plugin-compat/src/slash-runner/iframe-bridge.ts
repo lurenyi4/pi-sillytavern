@@ -1,5 +1,5 @@
 import { parseDecorators } from "../prompt-template/decorators.ts";
-import type { TavernHelper } from "./tavern-helper.ts";
+import { type TavernHelper, tavern_events } from "./tavern-helper.ts";
 
 export interface IframeRpcRequest {
 	__piStRpc: true;
@@ -50,9 +50,15 @@ export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
 	"isCharacterTavernRegexesEnabled",
 	"getScriptButtons",
 	"replaceScriptButtons",
+	"appendInexistentScriptButtons",
+	"getScriptName",
+	"getScriptId",
+	"getIframeName",
+	"getButtonEvent",
 	// Variables
 	"getVariables",
 	"getAllVariables",
+	"getLastValidVariable",
 	"replaceVariables",
 	"insertOrAssignVariables",
 	"insertVariables",
@@ -86,9 +92,29 @@ export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
 	// Macros, EJS & Slash commands
 	"substitudeMacros",
 	"substituteMacros",
+	"registerMacroLike",
+	"unregisterMacroLike",
 	"triggerSlash",
 	"triggerSlashWithResult",
 	"__evalEjsTemplate",
+	// Audio
+	"playAudio",
+	"pauseAudio",
+	"stopAudio",
+	"getAudioList",
+	"insertAudioList",
+	"replaceAudioList",
+	"getAudioSettings",
+	"setAudioSettings",
+	// Web Worker
+	"createWorker",
+	"postWorkerMessage",
+	"terminateWorker",
+	// Cross-plugin
+	"getExtensionType",
+	"isInstalledExtension",
+	"importRawCharacter",
+	"reloadIframe",
 	// Generation
 	"generate",
 	"generateRaw",
@@ -305,6 +331,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	const timeoutMs = options.timeoutMs ?? 10000;
 	const targetOrigin = JSON.stringify(options.targetOrigin ?? "*");
 	const rpcMethods = JSON.stringify(DEFAULT_ALLOWED_RPC_METHODS.filter((m) => !m.startsWith("__")));
+	const eventsJson = JSON.stringify(tavern_events);
 
 	return `(function () {
 	if (window.__piStShimInstalled) return;
@@ -393,6 +420,18 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			for (var i = 0; i < keys.length; i++) {
 				callRpc("__unsubscribeEvent", [keys[i]]).catch(function () {});
 			}
+		},
+		eventOnButton: function (buttonName, fn) {
+			var activeUnsub = null;
+			var cancelled = false;
+			callRpc("getButtonEvent", [buttonName]).then(function (evName) {
+				if (cancelled || !evName) return;
+				activeUnsub = addListener(evName, fn, false);
+			}).catch(function () {});
+			return function () {
+				cancelled = true;
+				if (activeUnsub) activeUnsub();
+			};
 		}
 	};
 
@@ -732,17 +771,70 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		initializeGlobal("Mvu", mvuShim);
 	}
 
+	// ==================== window.tavern_events & window.z ====================
+	window.tavern_events = ${eventsJson};
+	if (!window.z) {
+		function makeSchema(check) {
+			var schema = {
+				safeParse: function (val) {
+					try { return { success: true, data: check(val) }; }
+					catch (err) { return { success: false, error: { message: err && err.message ? err.message : String(err) } }; }
+				},
+				parse: function (val) { return check(val); },
+				optional: function () {
+					return makeSchema(function (v) { return v === undefined ? undefined : check(v); });
+				},
+				nullable: function () {
+					return makeSchema(function (v) { return v === null ? null : check(v); });
+				},
+				default: function (defVal) {
+					return makeSchema(function (v) { return v === undefined ? (typeof defVal === "function" ? defVal() : defVal) : check(v); });
+				}
+			};
+			return schema;
+		}
+		window.z = {
+			string: function () { return makeSchema(function (v) { if (typeof v !== "string") throw new Error("Expected string"); return v; }); },
+			number: function () { return makeSchema(function (v) { if (typeof v !== "number" || !Number.isFinite(v)) throw new Error("Expected number"); return v; }); },
+			boolean: function () { return makeSchema(function (v) { if (typeof v !== "boolean") throw new Error("Expected boolean"); return v; }); },
+			any: function () { return makeSchema(function (v) { return v; }); },
+			unknown: function () { return makeSchema(function (v) { return v; }); },
+			enum: function (values) { return makeSchema(function (v) { if (!Array.isArray(values) || values.indexOf(v) === -1) throw new Error("Invalid enum value"); return v; }); },
+			array: function (itemSchema) {
+				return makeSchema(function (v) {
+					if (!Array.isArray(v)) throw new Error("Expected array");
+					return v.map(function (item) { return itemSchema.parse(item); });
+				});
+			},
+			object: function (shape) {
+				return makeSchema(function (v) {
+					if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error("Expected object");
+					var out = {};
+					var keys = Object.keys(shape || {});
+					for (var k = 0; k < keys.length; k++) {
+						var key = keys[k];
+						out[key] = shape[key].parse(v[key]);
+					}
+					return out;
+				});
+			}
+		};
+	}
+
 	window.TavernHelper = helper;
 	var globalAliases = [
-		"getVariables", "getAllVariables", "replaceVariables", "insertOrAssignVariables", "insertVariables", "deleteVariable",
-		"eventOn", "eventOnce", "eventEmit", "eventRemoveListener", "eventClearEvent", "eventClearAll",
-		"triggerSlash", "triggerSlashWithResult", "substitudeMacros", "substituteMacros",
+		"getVariables", "getAllVariables", "getLastValidVariable", "replaceVariables", "insertOrAssignVariables", "insertVariables", "deleteVariable",
+		"eventOn", "eventOnce", "eventEmit", "eventRemoveListener", "eventClearEvent", "eventClearAll", "eventOnButton",
+		"triggerSlash", "triggerSlashWithResult", "substitudeMacros", "substituteMacros", "registerMacroLike", "unregisterMacroLike",
 		"getChatMessages", "setChatMessages", "createChatMessages", "deleteChatMessages", "rotateChatMessages", "getLastMessageId", "getCurrentMessageId",
 		"getTavernRegexes", "replaceTavernRegexes", "isCharacterTavernRegexesEnabled",
-		"getScriptButtons", "replaceScriptButtons",
-		"injectPrompts", "uninjectPrompts",
+		"getScriptButtons", "replaceScriptButtons", "appendInexistentScriptButtons", "getScriptName", "getScriptId", "getIframeName", "getButtonEvent",
+		"injectPrompts", "uninjectPrompts", "getInjectedPrompts",
 		"getWorldbookNames", "getWorldbook", "createWorldbook", "deleteWorldbook", "replaceWorldbook", "createWorldbookEntries", "deleteWorldbookEntries", "getLorebookEntries",
-		"getCharacter", "getPreset",
+		"getCharacter", "getPreset", "getPresetNames",
+		"playAudio", "pauseAudio", "stopAudio", "getAudioList", "insertAudioList", "replaceAudioList", "getAudioSettings", "setAudioSettings",
+		"createWorker", "postWorkerMessage", "terminateWorker",
+		"getExtensionType", "isInstalledExtension", "importRawCharacter", "reloadIframe",
 		"generate", "generateRaw"
 	];
 	for (var j = 0; j < globalAliases.length; j++) {

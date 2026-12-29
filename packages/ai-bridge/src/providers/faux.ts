@@ -1,6 +1,6 @@
 import { defaultTokenEstimator } from "@pi-sillytavern/prompt-engine";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
-import { createEmptyUsage, normalizeUsage } from "../usage.ts";
+import { collectStreamCompletion, normalizeUsage } from "../usage.ts";
 
 export interface FauxResponseSpec {
 	content: string;
@@ -130,31 +130,6 @@ export class FauxProvider implements LLMProvider {
 	}
 
 	async complete(request: GenerateRequest): Promise<GenerateResult> {
-		let content = "";
-		let reasoning: string | undefined;
-		let usage: UsageMetrics = createEmptyUsage();
-		let finishReason: string | undefined;
-		let cacheKey: string | undefined;
-
-		for await (const event of this.stream(request)) {
-			if (event.type === "start") {
-				cacheKey = event.cacheKey;
-			} else if (event.type === "done") {
-				content = event.content;
-				reasoning = event.reasoning;
-				usage = event.usage;
-				finishReason = event.finishReason;
-			}
-		}
-
-		return {
-			provider: this.name,
-			model: request.model,
-			content,
-			...(reasoning ? { reasoning } : {}),
-			usage,
-			...(finishReason ? { finishReason } : {}),
-			...(cacheKey ? { cacheKey } : {}),
-		};
+		return collectStreamCompletion(this.name, request.model, this.stream(request));
 	}
 }

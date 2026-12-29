@@ -166,4 +166,32 @@ describe("Preset parser (.risup, .risupreset, SillyTavern OpenAI JSON)", () => {
 		expect(blocks[3].tier).toBe(2);
 		expect(parsed.chatHistoryIndex).toBe(3);
 	});
+
+	it("maps RisuAI bot role to assistant and avoids duplicating top-level prompts present in promptTemplate", () => {
+		const risuJson = {
+			name: "Risu Template Order Preset",
+			mainPrompt: "Top-level main prompt.",
+			globalNote: "Top-level global note.",
+			jailbreak: "Top-level jailbreak.",
+			promptTemplate: [
+				{ type: "main", role: "system", text: "" },
+				{ type: "plain", role: "bot", name: "Prefill", text: "Bot assistant prefill." },
+				{ type: "chat" },
+				{ type: "globalNote", role: "system", text: "" },
+				{ type: "jailbreak", role: "system", text: "" },
+			],
+		};
+
+		const parsed = parsePreset(JSON.stringify(risuJson), "risu-order.json");
+		const blocks = parsed.preset.promptBlocks;
+		expect(blocks.map((b) => b.content)).toEqual([
+			"Top-level main prompt.",
+			"Bot assistant prefill.",
+			"Top-level global note.",
+			"Top-level jailbreak.",
+		]);
+		expect(blocks[1].role).toBe("assistant");
+		expect(parsed.chatHistoryIndex).toBe(2);
+		expect(parsed.preset.postHistoryInstructions).toBeUndefined();
+	});
 });

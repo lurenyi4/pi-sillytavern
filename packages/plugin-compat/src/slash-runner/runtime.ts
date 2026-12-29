@@ -18,6 +18,26 @@ export interface ScriptButton {
 	[key: string]: unknown;
 }
 
+export type AudioChannel = "bgm" | "ambient";
+
+export interface AudioTrack {
+	url: string;
+	name?: string;
+}
+
+export interface AudioSettings {
+	enabled: boolean;
+	mode: "repeat" | "random" | "single" | "stop";
+	volume: number;
+}
+
+export type ExtensionType = "system" | "local" | "global";
+
+export interface WorkerHandle {
+	id: string;
+	terminated: boolean;
+}
+
 export interface SlashRunnerPromptInjection {
 	id: string;
 	position: "in_chat" | "none" | "before_prompt" | "after_prompt" | string;
@@ -79,6 +99,12 @@ export interface TavernRuntimeHost {
 	upsertPromptInjections(injections: SlashRunnerPromptInjection[]): void;
 	removePromptInjections(ids: string[]): void;
 	generate?: HostGenerateCallback;
+	scriptName?: string;
+	scriptId?: string;
+	iframeName?: string;
+	getExtensionType?(name: string): ExtensionType | null;
+	importRawCharacter?(name: string, content: string | Record<string, unknown>): Promise<CharacterCard | null>;
+	reloadIframe?(iframeName?: string): Promise<void> | void;
 }
 
 export interface InMemoryTavernHostOptions {

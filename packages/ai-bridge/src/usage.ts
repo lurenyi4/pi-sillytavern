@@ -1,4 +1,4 @@
-import type { UsageMetrics } from "./types.ts";
+import type { GenerateResult, StreamEvent, UsageMetrics } from "./types.ts";
 
 export function computeCacheHitRate(cacheReadTokens: number, inputTokens: number): number {
 	if (inputTokens <= 0 || cacheReadTokens <= 0) return 0;
@@ -41,5 +41,44 @@ export function normalizeUsage(input: NormalizeUsageInput): UsageMetrics {
 		totalTokens,
 		...(input.reasoningTokens !== undefined ? { reasoningTokens: Math.max(0, input.reasoningTokens) } : {}),
 		cacheHitRate,
+	};
+}
+
+/**
+ * Shared `complete()` stream collector for all `LLMProvider` implementations.
+ */
+export async function collectStreamCompletion(
+	provider: string,
+	model: string,
+	events: AsyncIterable<StreamEvent>,
+): Promise<GenerateResult> {
+	let content = "";
+	let reasoning: string | undefined;
+	let usage: UsageMetrics = createEmptyUsage();
+	let finishReason: string | undefined;
+	let cacheKey: string | undefined;
+	let explicitCacheUsed: boolean | undefined;
+
+	for await (const event of events) {
+		if (event.type === "start") {
+			cacheKey = event.cacheKey;
+			explicitCacheUsed = event.explicitCacheUsed;
+		} else if (event.type === "done") {
+			content = event.content;
+			reasoning = event.reasoning;
+			usage = event.usage;
+			finishReason = event.finishReason;
+		}
+	}
+
+	return {
+		provider,
+		model,
+		content,
+		...(reasoning ? { reasoning } : {}),
+		usage,
+		...(finishReason ? { finishReason } : {}),
+		...(cacheKey ? { cacheKey } : {}),
+		...(explicitCacheUsed !== undefined ? { explicitCacheUsed } : {}),
 	};
 }

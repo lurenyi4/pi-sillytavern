@@ -77,8 +77,8 @@ describe("ST-Prompt-Template EJS Engine", () => {
 		const sandboxCheck = await evaluateEjs("<%= typeof process %>");
 		expect(sandboxCheck.output).toBe("undefined");
 
-		// Sync infinite loop must time out
-		await expect(evaluateEjs("<% while (true) {} %>", { timeoutMs: 50 })).rejects.toThrow(/timed out/i);
+		// Sync infinite loop must terminate via step limit or timeout
+		await expect(evaluateEjs("<% while (true) {} %>", { timeoutMs: 50 })).rejects.toThrow(/timed out|step limit/i);
 
 		// Async hanging promise must time out
 		await expect(evaluateEjs("<% await new Promise(() => {}); %>", { timeoutMs: 50 })).rejects.toThrow(/timed out/i);
@@ -227,15 +227,21 @@ describe("ST-Prompt-Template EJS Engine", () => {
 		expect(await EjsTemplate.evalTemplate("Val=<%= getvar('c') %>", ctx)).toBe("Val=2");
 	});
 
-	it("isolates VM-realm built-ins from host prototypes and blocks host Function constructor escapes", async () => {
+	it("blocks prototype pollution, host Function constructor escapes, and RCE payloads without node:vm", async () => {
 		const variables = createScopedVariables({ chat: { hp: 100 } });
 
-		// Attempting to pollute Object.prototype / Array.prototype inside VM must NOT affect host or subsequent runs
-		await evaluateEjs("<% Object.prototype.stPolluted = 'yes'; Array.prototype.stArrPolluted = 'yes'; %>", {
-			variables,
-		});
+		// Attempting to pollute Object.prototype / Array.prototype must be blocked and NOT affect host or subsequent runs
+		await expect(
+			evaluateEjs("<% Object.prototype.stPolluted = 'yes'; Array.prototype.stArrPolluted = 'yes'; %>", {
+				variables,
+			}),
+		).rejects.toThrow();
 		expect((Object.prototype as Record<string, unknown>).stPolluted).toBeUndefined();
 		expect((Array.prototype as unknown as Record<string, unknown>).stArrPolluted).toBeUndefined();
+
+		// Attempting __proto__ mutation must be blocked
+		await expect(evaluateEjs("<% ({}).__proto__.stProtoPolluted = 'yes'; %>", { variables })).rejects.toThrow();
+		expect((Object.prototype as Record<string, unknown>).stProtoPolluted).toBeUndefined();
 
 		const secondRun = await evaluateEjs("<%= ({}).stPolluted ?? 'clean' %>|<%= ([]).stArrPolluted ?? 'clean' %>", {
 			variables,
@@ -250,14 +256,23 @@ describe("ST-Prompt-Template EJS Engine", () => {
 				"stCtor=<%= typeof SillyTavern.getContext.constructor %>",
 				"stCtxCtor=<%= typeof SillyTavern.getContext().constructor %>",
 				"varsCtor=<%= typeof variables.constructor %>",
+				"arrowCtor=<%= typeof (() => {}).constructor %>",
+				"globalThis=<%= typeof globalThis %>",
+				"Function=<%= typeof Function %>",
+				"eval=<%= typeof eval %>",
+				"require=<%= typeof require %>",
 			].join("|"),
 			{ variables, character: sampleCharacter },
 		);
 		expect(escapeChecks.output).toBe(
-			"fnCtor=undefined|lodashCtor=undefined|stCtor=undefined|stCtxCtor=undefined|varsCtor=undefined",
+			"fnCtor=undefined|lodashCtor=undefined|stCtor=undefined|stCtxCtor=undefined|varsCtor=undefined|arrowCtor=undefined|globalThis=undefined|Function=undefined|eval=undefined|require=undefined",
 		);
 
-		// VM-realm code generation via Function constructor is also disabled (`codeGeneration: { strings: false }`)
+		// Known RCE / constructor-chain sandbox escape payloads must all fail
 		await expect(evaluateEjs("<%= ({}).constructor.constructor('return 1')() %>")).rejects.toThrow();
+		await expect(evaluateEjs("<%= this.constructor.constructor('return process')().env %>")).rejects.toThrow();
+		await expect(evaluateEjs("<%= (() => {}).constructor('return process')() %>")).rejects.toThrow();
+		await expect(evaluateEjs("<%= getvar.constructor('return process')() %>", { variables })).rejects.toThrow();
+		await expect(evaluateEjs("<%= (function f() { return f(); })() %>")).rejects.toThrow(/call stack/i);
 	});
 });

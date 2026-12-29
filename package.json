@@ -17,7 +17,7 @@
 		"dev": "npm run build --workspace=@pi-sillytavern/web && node --experimental-strip-types apps/server/src/main.ts",
 		"start": "npm run start --workspace=@pi-sillytavern/server",
 		"typecheck": "tsc --noEmit",
-		"lint": "biome check .",
+		"lint": "biome check --error-on-warnings .",
 		"format": "biome format --write .",
 		"check": "npm run typecheck && npm run lint",
 		"test": "vitest run",
