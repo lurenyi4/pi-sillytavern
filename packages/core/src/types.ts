@@ -149,6 +149,32 @@ export interface ChatMessage {
 	isHidden?: boolean;
 }
 
+export interface TurnSettlement {
+	turnMessageId: string;
+	settledAt: number;
+	mvuUpdates: VariableMap;
+	suggestedOptions: string[];
+	rawOutput?: string;
+	provider?: string;
+	model?: string;
+}
+
+export interface OriginalTurnRecord {
+	/** 0-based index in the raw chat session history. */
+	index: number;
+	/** 1-based turn number (`index + 1`). */
+	turnNumber: number;
+	messageId: string;
+	role: MessageRole;
+	name?: string;
+	content: string;
+	timestamp: number;
+	swipeId: number;
+	swipeCount: number;
+	activeSwipe?: ChatSwipe;
+	isHidden?: boolean;
+}
+
 export interface ChatSession {
 	id: string;
 	characterId: string;
@@ -158,6 +184,12 @@ export interface ChatSession {
 	updatedAt: number;
 	messages: ChatMessage[];
 	variables: VariableMap;
+	/** Persistent per-session steering guide injected into Tier 2 volatile tail. */
+	guide?: string;
+	/** Latest suggested follow-up options produced by background turn settlement. */
+	suggestedOptions?: string[];
+	/** Metadata for the most recent background turn settlement. */
+	latestSettlement?: TurnSettlement;
 	metadata?: Record<string, unknown>;
 }
 

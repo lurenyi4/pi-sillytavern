@@ -4,6 +4,7 @@ import type {
 	CoreEventName,
 	LorebookEntry,
 	MessageRole,
+	OriginalTurnRecord,
 	Preset,
 	RegexPlacement,
 	RegexScript,
@@ -315,6 +316,62 @@ export class TavernHelper {
 
 	setCurrentMessageId(messageId: number | undefined): void {
 		this.currentMessageIdOverride = messageId;
+	}
+
+	/**
+	 * Returns verbatim original turn data at 0-based `index` (supports negative indexing from the end),
+	 * independent of Tier 1 prompt compaction.
+	 */
+	getOriginalTurn(index: number): OriginalTurnRecord | null {
+		const messages = this.host.getSession().messages;
+		if (!Number.isInteger(index) || messages.length === 0) return null;
+		const resolved = normalizeMessageIndex(index, messages.length);
+		if (resolved < 0 || resolved >= messages.length) return null;
+		const msg = messages[resolved];
+		const activeSwipe =
+			msg.swipes.length > 0 && msg.swipeId >= 0 && msg.swipeId < msg.swipes.length
+				? cloneDeep(msg.swipes[msg.swipeId])
+				: undefined;
+		return {
+			index: resolved,
+			turnNumber: resolved + 1,
+			messageId: msg.id,
+			role: msg.role,
+			...(msg.name ? { name: msg.name } : {}),
+			content: activeSwipe ? activeSwipe.content : msg.content,
+			timestamp: msg.createdAt,
+			swipeId: msg.swipeId,
+			swipeCount: msg.swipes.length,
+			...(activeSwipe ? { activeSwipe } : {}),
+			...(msg.isHidden ? { isHidden: true } : {}),
+		};
+	}
+
+	/**
+	 * Queries verbatim original turns by optional 0-based inclusive `[from, to]` range and/or
+	 * case-insensitive substring `q`.
+	 */
+	lookupOriginalTurns(query: { from?: number; to?: number; q?: string } = {}): OriginalTurnRecord[] {
+		const messages = this.host.getSession().messages;
+		if (messages.length === 0) return [];
+		const start =
+			query.from !== undefined && Number.isInteger(query.from)
+				? Math.max(0, normalizeMessageIndex(query.from, messages.length))
+				: 0;
+		const end =
+			query.to !== undefined && Number.isInteger(query.to)
+				? Math.min(messages.length - 1, normalizeMessageIndex(query.to, messages.length))
+				: messages.length - 1;
+		if (start > end) return [];
+		const needle = query.q?.trim().toLowerCase() ?? "";
+		const results: OriginalTurnRecord[] = [];
+		for (let i = start; i <= end; i++) {
+			const turn = this.getOriginalTurn(i);
+			if (!turn) continue;
+			if (needle && !turn.content.toLowerCase().includes(needle)) continue;
+			results.push(turn);
+		}
+		return results;
 	}
 
 	getChatMessages(range?: number | string, options: GetChatMessagesOptions = {}): TavernChatMessage[] {

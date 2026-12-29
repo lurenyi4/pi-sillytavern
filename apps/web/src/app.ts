@@ -535,8 +535,14 @@ const BACKGROUND_HTML_CSP_META =
 	"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: https: http:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';\">";
 
 function wrapBackgroundHtmlWithCsp(rawHtml: string): string {
-	if (/<head[\s>]/i.test(rawHtml)) {
-		return rawHtml.replace(/<head([^>]*)>/i, `<head$1>${BACKGROUND_HTML_CSP_META}`);
+	// Skip HTML comments (e.g. `<!-- <head> -->`) so commented-out tags cannot bypass CSP injection.
+	const tokenRe = /<!--[\s\S]*?-->|<head\b[^>]*>/gi;
+	for (let match = tokenRe.exec(rawHtml); match !== null; match = tokenRe.exec(rawHtml)) {
+		if (match[0].startsWith("<!--")) {
+			continue;
+		}
+		const insertAt = match.index + match[0].length;
+		return `${rawHtml.slice(0, insertAt)}${BACKGROUND_HTML_CSP_META}${rawHtml.slice(insertAt)}`;
 	}
 	return `<!doctype html><html><head><meta charset="utf-8">${BACKGROUND_HTML_CSP_META}</head><body>${rawHtml}</body></html>`;
 }

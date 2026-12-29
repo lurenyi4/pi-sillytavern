@@ -731,20 +731,77 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		}
 	}
 
+	const isStaticScope = (scope: VariableScope): boolean => !MUTABLE_SCOPES.has(scope);
+
+	const wrapScopedValue = (scope: VariableScope, value: unknown): unknown => {
+		if (value === null || typeof value !== "object") {
+			return value;
+		}
+		// Never hand out live references to static scopes (global/character/preset):
+		// deep-clone so nested mutations cannot silently corrupt static scopes without
+		// recording mutatedScopes / usedDynamicFeatures.
+		if (isStaticScope(scope)) {
+			return cloneDeep(value);
+		}
+		// For mutable scopes (chat/message), wrap nested objects/arrays in a recursive
+		// tracking Proxy so nested mutations (e.g. `variables.stats.hp = 50`) are always
+		// recorded in `mutatedScopes` and `usedDynamicFeatures`.
+		return new Proxy(value as Record<PropertyKey, unknown>, {
+			get(target, prop, receiver) {
+				const inner = Reflect.get(target, prop, receiver);
+				if (typeof inner === "function") {
+					if (Array.isArray(target)) {
+						const mutatingArrayMethods = new Set([
+							"push",
+							"pop",
+							"shift",
+							"unshift",
+							"splice",
+							"sort",
+							"reverse",
+							"fill",
+							"copyWithin",
+						]);
+						if (typeof prop === "string" && mutatingArrayMethods.has(prop)) {
+							return (...args: unknown[]) => {
+								frameStorage.getStore()?.mutatedScopes.add(scope);
+								return (inner as (...a: unknown[]) => unknown).apply(target, args);
+							};
+						}
+					}
+					return inner.bind(target);
+				}
+				return wrapScopedValue(scope, inner);
+			},
+			set(target, prop, nextVal, receiver) {
+				frameStorage.getStore()?.mutatedScopes.add(scope);
+				return Reflect.set(target, prop, nextVal, receiver);
+			},
+			deleteProperty(target, prop) {
+				frameStorage.getStore()?.mutatedScopes.add(scope);
+				return Reflect.deleteProperty(target, prop);
+			},
+			defineProperty(target, prop, descriptor) {
+				frameStorage.getStore()?.mutatedScopes.add(scope);
+				return Reflect.defineProperty(target, prop, descriptor);
+			},
+		});
+	};
+
 	const getvar = (path: string, options?: GetVarOptions): unknown => {
 		const frame = frameStorage.getStore();
 		const explicitScope = options?.scope;
 		if (explicitScope) {
 			frame?.accessedScopes.add(explicitScope);
 			const val = pathGet(variables[explicitScope], path);
-			return val === undefined ? options?.defaults : val;
+			return val === undefined ? options?.defaults : wrapScopedValue(explicitScope, val);
 		}
 		for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 			const scope = VARIABLE_SCOPE_ORDER[i];
 			if (pathHas(variables[scope], path)) {
 				frame?.accessedScopes.add(scope);
 				const val = pathGet(variables[scope], path);
-				return val === undefined ? options?.defaults : val;
+				return val === undefined ? options?.defaults : wrapScopedValue(scope, val);
 			}
 		}
 		// Reading an unset dynamic variable without explicit scope still depends on mutable chat state
@@ -786,11 +843,11 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		const frame = frameStorage.getStore();
 		frame?.accessedScopes.add(scope);
 		if (pathHas(variables[scope], path)) {
-			return pathGet(variables[scope], path);
+			return wrapScopedValue(scope, pathGet(variables[scope], path));
 		}
 		frame?.mutatedScopes.add(scope);
 		pathSet(variables[scope], path, value);
-		return value;
+		return wrapScopedValue(scope, value);
 	};
 
 	const patchVariables = (operations: readonly JsonPatchOperation[], options?: SetVarOptions): VariableMap => {
@@ -839,7 +896,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 					const scope = VARIABLE_SCOPE_ORDER[i];
 					if (Object.hasOwn(variables[scope], prop)) {
 						frame?.accessedScopes.add(scope);
-						return variables[scope][prop];
+						return wrapScopedValue(scope, variables[scope][prop]);
 					}
 				}
 				frame?.accessedScopes.add("chat");
@@ -850,6 +907,11 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 				frameStorage.getStore()?.mutatedScopes.add("chat");
 				variables.chat[prop] = value;
 				return true;
+			},
+			deleteProperty(_target, prop) {
+				if (typeof prop === "symbol") return false;
+				frameStorage.getStore()?.mutatedScopes.add("chat");
+				return delete variables.chat[prop];
 			},
 			has(_target, prop) {
 				if (typeof prop === "symbol") return false;
@@ -882,7 +944,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 						return {
 							enumerable: true,
 							configurable: true,
-							value: variables[scope][prop],
+							value: wrapScopedValue(scope, variables[scope][prop]),
 						};
 					}
 				}
@@ -982,6 +1044,50 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		is_hidden: Boolean(msg.isHidden),
 		variables: cloneDeep(msg.variables ?? {}),
 	});
+
+	const formatOriginalTurn = (msg: ChatMessage, index: number) => {
+		const activeSwipe =
+			msg.swipes.length > 0 && msg.swipeId >= 0 && msg.swipeId < msg.swipes.length
+				? cloneDeep(msg.swipes[msg.swipeId])
+				: undefined;
+		return {
+			index,
+			turnNumber: index + 1,
+			messageId: msg.id,
+			role: msg.role,
+			...(msg.name ? { name: msg.name } : {}),
+			content: activeSwipe ? activeSwipe.content : msg.content,
+			timestamp: msg.createdAt,
+			swipeId: msg.swipeId,
+			swipeCount: msg.swipes.length,
+			...(activeSwipe ? { activeSwipe } : {}),
+			...(msg.isHidden ? { isHidden: true } : {}),
+		};
+	};
+
+	const getOriginalTurn = (index: number) => {
+		if (!Number.isInteger(index) || messages.length === 0) return null;
+		const resolved = index < 0 ? messages.length + index : index;
+		if (resolved < 0 || resolved >= messages.length) return null;
+		return formatOriginalTurn(messages[resolved], resolved);
+	};
+
+	const lookupOriginalTurns = (query?: { from?: number; to?: number; q?: string }) => {
+		if (messages.length === 0) return [];
+		const start = query?.from !== undefined && Number.isInteger(query.from) ? Math.max(0, query.from) : 0;
+		const end =
+			query?.to !== undefined && Number.isInteger(query.to)
+				? Math.min(messages.length - 1, query.to)
+				: messages.length - 1;
+		const needle = query?.q?.trim().toLowerCase() ?? "";
+		const out = [];
+		for (let i = start; i <= end; i++) {
+			const record = formatOriginalTurn(messages[i], i);
+			if (needle && !record.content.toLowerCase().includes(needle)) continue;
+			out.push(record);
+		}
+		return out;
+	};
 
 	const getChatMessage = (index: number) => {
 		if (messages.length === 0) return undefined;
@@ -1110,6 +1216,8 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		getchar,
 		getChatMessage,
 		getChatMessages,
+		getOriginalTurn,
+		lookupOriginalTurns,
 		injectPrompt,
 		getPromptsInjected,
 		hasPromptsInjected,

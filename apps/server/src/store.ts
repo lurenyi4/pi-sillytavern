@@ -60,6 +60,8 @@ export interface ServerSettings {
 	apiKeys?: Record<string, string>;
 	baseURL?: string;
 	geminiExplicitCache: boolean;
+	/** When true, runs decoupled post-turn MVU settlement & suggested option generation after foreground prose. */
+	backgroundSettlement?: boolean;
 }
 
 export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
@@ -173,6 +175,7 @@ const DEFAULT_SETTINGS: ServerSettings = {
 	model: "faux-demo",
 	apiKeys: {},
 	geminiExplicitCache: true,
+	backgroundSettlement: false,
 };
 
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
@@ -316,6 +319,10 @@ export class FileDataStore {
 				typeof saved?.geminiExplicitCache === "boolean"
 					? saved.geminiExplicitCache
 					: DEFAULT_SETTINGS.geminiExplicitCache,
+			backgroundSettlement:
+				typeof saved?.backgroundSettlement === "boolean"
+					? saved.backgroundSettlement
+					: DEFAULT_SETTINGS.backgroundSettlement,
 		};
 	}
 
@@ -384,6 +391,8 @@ export class FileDataStore {
 			apiKeys: nextApiKeys,
 			geminiExplicitCache:
 				typeof rest.geminiExplicitCache === "boolean" ? rest.geminiExplicitCache : current.geminiExplicitCache,
+			backgroundSettlement:
+				typeof rest.backgroundSettlement === "boolean" ? rest.backgroundSettlement : current.backgroundSettlement,
 		};
 		await atomicWriteJson(this.settingsPath, next);
 		return next;
@@ -469,6 +478,7 @@ export class FileDataStore {
 		assertSafeId(id);
 		try {
 			await unlink(join(this.presetsDir, `${id}.json`));
+			await this.deleteScopedVariables("preset", id);
 			return true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;

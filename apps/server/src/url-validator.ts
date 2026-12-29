@@ -3,6 +3,7 @@ import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
 import { Readable } from "node:stream";
+import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 export interface ResolvedAddress {
 	address: string;
@@ -347,7 +348,7 @@ export async function validateProviderBaseUrl(rawUrl: string, options?: Validate
 }
 
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
-const NULL_BODY_STATUS_CODES = new Set([101, 204, 205, 304]);
+const NULL_BODY_STATUS_CODES = new Set([204, 205, 304]);
 
 async function serializeRequestBody(
 	input: Parameters<typeof fetch>[0],
@@ -420,6 +421,9 @@ export function createSsrfSafeFetch(options?: ValidateProviderBaseUrlOptions): t
 		if (!mergedHeaders.has("host")) {
 			requestHeaders.host = url.host;
 		}
+		if (!mergedHeaders.has("accept-encoding")) {
+			requestHeaders["accept-encoding"] = "identity";
+		}
 
 		const bodyBuffer = await serializeRequestBody(input, init);
 		if (bodyBuffer !== null && !mergedHeaders.has("content-length")) {
@@ -471,50 +475,86 @@ export function createSsrfSafeFetch(options?: ValidateProviderBaseUrlOptions): t
 					path: `${url.pathname}${url.search}`,
 					method,
 					headers: requestHeaders,
+					agent: false,
 					lookup: pinnedLookup as never,
 					...(isHttps && isIP(strippedHost) === 0 ? { servername: strippedHost } : {}),
 					...(signal ? { signal } : {}),
 				},
 				(res) => {
-					const status = res.statusCode ?? 500;
-					if (REDIRECT_STATUS_CODES.has(status) || (status >= 300 && status < 400 && res.headers.location)) {
-						res.resume();
-						res.destroy();
-						rejectResponse(new TypeError(`SSRF-safe fetch rejected HTTP redirect (${status})`));
-						return;
-					}
-
-					const responseHeaders = new Headers();
-					for (const [key, val] of Object.entries(res.headers)) {
-						if (val === undefined) continue;
-						if (Array.isArray(val)) {
-							for (const item of val) responseHeaders.append(key, item);
-						} else {
-							responseHeaders.append(key, val);
+					try {
+						const status = res.statusCode ?? 500;
+						if (REDIRECT_STATUS_CODES.has(status) || (status >= 300 && status < 400 && res.headers.location)) {
+							res.resume();
+							res.destroy();
+							rejectResponse(new TypeError(`SSRF-safe fetch rejected HTTP redirect (${status})`));
+							return;
 						}
-					}
 
-					const noBody = method === "HEAD" || NULL_BODY_STATUS_CODES.has(status);
-					if (noBody) {
-						res.resume();
+						if (status < 200 || status > 599) {
+							res.resume();
+							res.destroy();
+							rejectResponse(new TypeError(`SSRF-safe fetch rejected unsupported HTTP status (${status})`));
+							return;
+						}
+
+						const responseHeaders = new Headers();
+						for (const [key, val] of Object.entries(res.headers)) {
+							if (val === undefined) continue;
+							if (Array.isArray(val)) {
+								for (const item of val) responseHeaders.append(key, item);
+							} else {
+								responseHeaders.append(key, val);
+							}
+						}
+
+						const noBody = method === "HEAD" || NULL_BODY_STATUS_CODES.has(status);
+						if (noBody) {
+							res.resume();
+							resolveResponse(
+								new Response(null, {
+									status,
+									statusText: res.statusMessage ?? "",
+									headers: responseHeaders,
+								}),
+							);
+							return;
+						}
+
+						const rawEncoding = responseHeaders.get("content-encoding")?.split(",")[0]?.trim().toLowerCase();
+						let bodyStream: Readable = res;
+						if (rawEncoding === "gzip" || rawEncoding === "x-gzip") {
+							const gunzip = createGunzip();
+							res.on("error", (err) => gunzip.destroy(err));
+							bodyStream = res.pipe(gunzip);
+							responseHeaders.delete("content-encoding");
+							responseHeaders.delete("content-length");
+						} else if (rawEncoding === "deflate") {
+							const inflate = createInflate();
+							res.on("error", (err) => inflate.destroy(err));
+							bodyStream = res.pipe(inflate);
+							responseHeaders.delete("content-encoding");
+							responseHeaders.delete("content-length");
+						} else if (rawEncoding === "br") {
+							const brotli = createBrotliDecompress();
+							res.on("error", (err) => brotli.destroy(err));
+							bodyStream = res.pipe(brotli);
+							responseHeaders.delete("content-encoding");
+							responseHeaders.delete("content-length");
+						}
+
+						const webStream = Readable.toWeb(bodyStream) as ReadableStream<Uint8Array>;
 						resolveResponse(
-							new Response(null, {
+							new Response(webStream, {
 								status,
 								statusText: res.statusMessage ?? "",
 								headers: responseHeaders,
 							}),
 						);
-						return;
+					} catch (err) {
+						res.resume();
+						res.destroy();
+						rejectResponse(err);
 					}
-
-					const webStream = Readable.toWeb(res) as ReadableStream<Uint8Array>;
-					resolveResponse(
-						new Response(webStream, {
-							status,
-							statusText: res.statusMessage ?? "",
-							headers: responseHeaders,
-						}),
-					);
 				},
 			);
 

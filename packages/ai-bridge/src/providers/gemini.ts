@@ -146,6 +146,12 @@ function mergeAlternatingContents(head: readonly GeminiContent[], tail: readonly
 	return merged;
 }
 
+function parseExpireTimeMs(expireTime: string | undefined, fallbackMs: number): number {
+	if (!expireTime) return fallbackMs;
+	const parsed = Date.parse(expireTime);
+	return Number.isFinite(parsed) ? parsed : fallbackMs;
+}
+
 function isStaleCachedContentError(err: unknown): boolean {
 	if (!err || typeof err !== "object") return false;
 	const record = err as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown };
@@ -199,7 +205,7 @@ export class GeminiProvider implements LLMProvider {
 
 	private pruneCacheRegistry(nowMs: number): void {
 		for (const [key, entry] of this.cacheRegistry) {
-			if (entry.expiresAtMs <= nowMs) {
+			if (!Number.isFinite(entry.expiresAtMs) || entry.expiresAtMs <= nowMs) {
 				this.cacheRegistry.delete(key);
 			}
 		}
@@ -279,7 +285,7 @@ export class GeminiProvider implements LLMProvider {
 							name: existing.name,
 							config: { ttl: `${ttlSeconds}s` },
 						});
-						existing.expiresAtMs = updated.expireTime ? Date.parse(updated.expireTime) : nowMs + ttlSeconds * 1000;
+						existing.expiresAtMs = parseExpireTimeMs(updated.expireTime, nowMs + ttlSeconds * 1000);
 					} catch {
 						// If refresh fails while still valid, keep using the existing handle
 					}
@@ -309,7 +315,7 @@ export class GeminiProvider implements LLMProvider {
 			});
 
 			if (created.name) {
-				const expiresAtMs = created.expireTime ? Date.parse(created.expireTime) : nowMs + ttlSeconds * 1000;
+				const expiresAtMs = parseExpireTimeMs(created.expireTime, nowMs + ttlSeconds * 1000);
 				const tokenCount = created.usageMetadata?.totalTokenCount ?? formatted.cacheablePrefix.estimatedTokens;
 				const cachedMessageCount = formatted.cacheablePrefix.contents.length;
 				const lastCachedPartsCount =

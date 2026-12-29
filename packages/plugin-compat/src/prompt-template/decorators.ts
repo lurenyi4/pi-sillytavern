@@ -379,11 +379,41 @@ export function applyInjectDirectives(
 			}
 		}
 
-		// Default: safe Tier 2 volatile tail injection
+		// Honor @INJECT pos=in_chat depth when depth > 0 and history (Tier 1) messages exist
+		if (directive.pos === "in_chat" && !directive.target && directive.depth !== undefined && directive.depth > 0) {
+			let firstTier1Idx = -1;
+			let lastTier1Idx = -1;
+			for (let i = 0; i < out.length; i++) {
+				if (out[i].tier === 1) {
+					if (firstTier1Idx === -1) firstTier1Idx = i;
+					lastTier1Idx = i;
+				}
+			}
+			if (firstTier1Idx !== -1 && lastTier1Idx !== -1) {
+				const insertIdx = Math.max(firstTier1Idx, lastTier1Idx + 1 - directive.depth);
+				out.splice(insertIdx, 0, {
+					role: directive.role,
+					content: directive.content,
+					tier: 1,
+					source: `inject.in_chat.depth_${directive.depth}`,
+				});
+				warnings.push(
+					`@INJECT pos=in_chat depth=${directive.depth} inserted into Tier 1 history; this may invalidate KV prefix caching.`,
+				);
+				continue;
+			}
+		}
+
+		// Default: safe Tier 2 volatile tail injection (never silently mutate Tier 0 or Tier 1)
+		if (directive.tier !== 2) {
+			warnings.push(
+				`@INJECT fallback (pos=${directive.pos}${directive.target ? `, unmatched target="${directive.target}"` : ""}) requested tier=${directive.tier}; forced to Tier 2 to preserve prefix cache.`,
+			);
+		}
 		fallbackTier2Injections.push({
 			role: directive.role,
 			content: directive.content,
-			tier: directive.tier,
+			tier: 2,
 			source: `inject.${directive.pos}`,
 		});
 	}

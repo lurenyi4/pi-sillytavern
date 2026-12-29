@@ -30,8 +30,10 @@ export {
 	type MessageAppendRecord,
 	type MessageDeleteRecord,
 	type MessageUpdateRecord,
+	type SessionGuideRecord,
 	type SessionHeaderRecord,
 	type SessionMetaRecord,
+	type TurnSettlementRecord,
 	type VariablesPatchRecord,
 	type VariablesReplaceRecord,
 } from "./storage/jsonl-store.ts";
@@ -46,6 +48,7 @@ export type {
 	LorebookPosition,
 	LorebookSelectiveLogic,
 	MessageRole,
+	OriginalTurnRecord,
 	Preset,
 	PromptBlock,
 	PromptBlockTierHint,
@@ -73,6 +76,7 @@ export type {
 	TriggerSystemPromptEffect,
 	TriggerV2HeaderEffect,
 	TriggerVarCondition,
+	TurnSettlement,
 	VariableMap,
 	VariableScope,
 } from "./types.ts";
