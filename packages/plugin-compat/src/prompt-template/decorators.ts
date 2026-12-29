@@ -336,14 +336,14 @@ export function applyInjectDirectives(
 					out.splice(idx, 0, {
 						role: directive.role,
 						content: directive.content,
-						tier: directive.tier,
+						tier: targetBlock.tier,
 						source: `inject.before.${directive.target}`,
 					});
 				} else if (directive.pos === "after") {
 					out.splice(idx + 1, 0, {
 						role: directive.role,
 						content: directive.content,
-						tier: directive.tier,
+						tier: targetBlock.tier,
 						source: `inject.after.${directive.target}`,
 					});
 				} else if (directive.pos === "replace") {

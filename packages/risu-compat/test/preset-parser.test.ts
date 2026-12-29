@@ -194,4 +194,30 @@ describe("Preset parser (.risup, .risupreset, SillyTavern OpenAI JSON)", () => {
 		expect(parsed.chatHistoryIndex).toBe(2);
 		expect(parsed.preset.postHistoryInstructions).toBeUndefined();
 	});
+
+	it("classifies POST_HISTORY_IDENTIFIERS as Tier 2 even when placed before chatHistory in prompt_order", () => {
+		const stPreset = {
+			name: "Early Jailbreak Preset",
+			prompts: [
+				{ identifier: "main", name: "Main", role: "system", content: "Main prompt.", enabled: true },
+				{ identifier: "jailbreak", name: "JB", role: "system", content: "Post-history note.", enabled: true },
+				{ identifier: "chatHistory", name: "Chat History", role: "system", content: "", marker: true },
+			],
+			prompt_order: [
+				{
+					character_id: 100001,
+					order: [
+						{ identifier: "main", enabled: true },
+						{ identifier: "jailbreak", enabled: true },
+						{ identifier: "chatHistory", enabled: true },
+					],
+				},
+			],
+		};
+
+		const parsed = parsePreset(JSON.stringify(stPreset), "early-jb.json");
+		const byId = new Map(parsed.preset.promptBlocks.map((b) => [b.identifier, b]));
+		expect(byId.get("main")?.tier).toBe(0);
+		expect(byId.get("jailbreak")?.tier).toBe(2);
+	});
 });

@@ -142,4 +142,35 @@ describe("DeepSeekProvider", () => {
 		expect(result.usage.cacheReadTokens).toBe(800);
 		expect(result.usage.cacheHitRate).toBeCloseTo(0.8, 5);
 	});
+
+	it("wires custom fetch option into OpenAI SDK with redirect: 'error'", async () => {
+		const seenRedirects: Array<RequestRedirect | undefined> = [];
+		const customFetch: typeof fetch = vi.fn(async (_input, init) => {
+			seenRedirects.push(init?.redirect);
+			const sse = [
+				'data: {"choices":[{"delta":{"content":"Pinned response"},"finish_reason":"stop"}]}\n\n',
+				"data: [DONE]\n\n",
+			].join("");
+			return new Response(sse, {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+
+		const provider = new DeepSeekProvider({
+			apiKey: "test-key",
+			baseURL: "https://api.example.com/v1",
+			fetch: customFetch,
+		});
+		const compiled = compiler.compile({
+			character: makeCharacter(),
+			history: [],
+			userInput: "Ping",
+		});
+
+		const result = await provider.complete({ compiledPrompt: compiled, model: "deepseek-chat" });
+		expect(result.content).toBe("Pinned response");
+		expect(customFetch).toHaveBeenCalledTimes(1);
+		expect(seenRedirects).toEqual(["error"]);
+	});
 });

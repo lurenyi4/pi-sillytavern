@@ -1,5 +1,13 @@
 import { lookup } from "node:dns/promises";
+import { request as httpRequest } from "node:http";
+import { request as httpsRequest } from "node:https";
 import { isIP } from "node:net";
+import { Readable } from "node:stream";
+
+export interface ResolvedAddress {
+	address: string;
+	family: number;
+}
 
 export interface ValidateProviderBaseUrlOptions {
 	/**
@@ -8,7 +16,12 @@ export interface ValidateProviderBaseUrlOptions {
 	 */
 	allowPrivateUrls?: boolean;
 	/** Optional DNS resolver override for unit testing. */
-	dnsLookup?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+	dnsLookup?: (hostname: string) => Promise<ResolvedAddress[]>;
+}
+
+export interface ValidatedProviderUrl {
+	url: URL;
+	addresses: ResolvedAddress[];
 }
 
 export class ProviderUrlValidationError extends Error {
@@ -119,11 +132,11 @@ export function isPrivateOrReservedIpv6(ip: string): boolean {
 	const groups = expandIpv6ToGroups(ip);
 	if (!groups) return true;
 
-	const isAllZeroExceptLast =
+	const isAllZeroPrefix96 =
 		groups[0] === 0 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0 && groups[4] === 0 && groups[5] === 0;
 
-	// :: (unspecified) and ::1 (loopback)
-	if (isAllZeroExceptLast && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) {
+	// ::/96 (unspecified ::, loopback ::1, and deprecated IPv4-compatible IPv6 addresses)
+	if (isAllZeroPrefix96) {
 		return true;
 	}
 
@@ -151,6 +164,26 @@ export function isPrivateOrReservedIpv6(ip: string): boolean {
 	) {
 		const ipv4 = `${(groups[6] >> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >> 8) & 0xff}.${groups[7] & 0xff}`;
 		return isPrivateOrReservedIpv4(ipv4);
+	}
+
+	// 64:ff9b:1::/48 (RFC 8215 local-use NAT64)
+	if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0x0001) {
+		return true;
+	}
+
+	// 100::/64 (RFC 6666 discard-only)
+	if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) {
+		return true;
+	}
+
+	// 2001::/32 (Teredo tunneling)
+	if (groups[0] === 0x2001 && groups[1] === 0x0000) {
+		return true;
+	}
+
+	// 2002::/16 (6to4 tunneling)
+	if (groups[0] === 0x2002) {
+		return true;
 	}
 
 	// fc00::/7 (Unique Local Addresses: fc00:: - fdff::)
@@ -254,23 +287,35 @@ export function validateProviderBaseUrlSync(rawUrl: string, options?: ValidatePr
 }
 
 /**
- * Full async SSRF validation of a provider `baseURL`, including DNS resolution checks
- * to block hostnames that resolve to loopback, RFC1918, link-local, or metadata IPs.
+ * Resolves and validates a provider URL, returning both the parsed URL and
+ * the validated resolved IP addresses for pinned-IP outbound connections.
  */
-export async function validateProviderBaseUrl(rawUrl: string, options?: ValidateProviderBaseUrlOptions): Promise<URL> {
+export async function resolveAndValidateProviderUrl(
+	rawUrl: string,
+	options?: ValidateProviderBaseUrlOptions,
+): Promise<ValidatedProviderUrl> {
 	const parsed = validateProviderBaseUrlSync(rawUrl, options);
-	if (isPrivateUrlsAllowed(options)) {
-		return parsed;
+	const allowPrivate = isPrivateUrlsAllowed(options);
+	const strippedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+	const ipFamily = isIP(strippedHost);
+	if (allowPrivate) {
+		if (ipFamily !== 0) {
+			return { url: parsed, addresses: [{ address: strippedHost, family: ipFamily }] };
+		}
+		if (options?.dnsLookup) {
+			const records = await options.dnsLookup(strippedHost);
+			return { url: parsed, addresses: records };
+		}
+		return { url: parsed, addresses: [] };
 	}
 
-	const strippedHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-	if (isIP(strippedHost) !== 0) {
-		return parsed;
+	if (ipFamily !== 0) {
+		return { url: parsed, addresses: [{ address: strippedHost, family: ipFamily }] };
 	}
 
 	const resolveDns = options?.dnsLookup ?? (async (host: string) => lookup(host, { all: true, verbatim: true }));
 
-	let records: Array<{ address: string; family: number }>;
+	let records: ResolvedAddress[];
 	try {
 		records = await resolveDns(strippedHost);
 	} catch {
@@ -289,5 +334,199 @@ export async function validateProviderBaseUrl(rawUrl: string, options?: Validate
 		}
 	}
 
-	return parsed;
+	return { url: parsed, addresses: records };
+}
+
+/**
+ * Full async SSRF validation of a provider `baseURL`, including DNS resolution checks
+ * to block hostnames that resolve to loopback, RFC1918, link-local, or metadata IPs.
+ */
+export async function validateProviderBaseUrl(rawUrl: string, options?: ValidateProviderBaseUrlOptions): Promise<URL> {
+	const { url } = await resolveAndValidateProviderUrl(rawUrl, options);
+	return url;
+}
+
+const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const NULL_BODY_STATUS_CODES = new Set([101, 204, 205, 304]);
+
+async function serializeRequestBody(
+	input: Parameters<typeof fetch>[0],
+	init?: Parameters<typeof fetch>[1],
+): Promise<Buffer | null> {
+	const body = init?.body;
+	if (body === undefined) {
+		if (input instanceof Request && input.body !== null) {
+			return Buffer.from(await input.arrayBuffer());
+		}
+		return null;
+	}
+	if (body === null) return null;
+	if (typeof body === "string") return Buffer.from(body, "utf-8");
+	if (body instanceof ArrayBuffer) return Buffer.from(body);
+	if (ArrayBuffer.isView(body)) {
+		return Buffer.from(body.buffer, body.byteOffset, body.byteLength);
+	}
+	if (body instanceof URLSearchParams) {
+		return Buffer.from(body.toString(), "utf-8");
+	}
+	if (typeof Blob !== "undefined" && body instanceof Blob) {
+		return Buffer.from(await body.arrayBuffer());
+	}
+	if (typeof (body as ReadableStream<Uint8Array>).getReader === "function") {
+		const reader = (body as ReadableStream<Uint8Array>).getReader();
+		const chunks: Buffer[] = [];
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			if (value) chunks.push(Buffer.from(value));
+		}
+		return Buffer.concat(chunks);
+	}
+	return Buffer.from(String(body), "utf-8");
+}
+
+/**
+ * Creates a `fetch`-compatible function that resolves and validates DNS once,
+ * pins the outbound TCP/TLS socket directly to the validated IP address(es)
+ * (preventing TOCTOU DNS rebinding), preserves `Host` and TLS SNI `servername`,
+ * and rejects HTTP redirects (`redirect: "error"`).
+ */
+export function createSsrfSafeFetch(options?: ValidateProviderBaseUrlOptions): typeof fetch {
+	return (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
+		const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+		const validated = await resolveAndValidateProviderUrl(rawUrl, options);
+
+		if (isPrivateUrlsAllowed(options) && validated.addresses.length === 0) {
+			return globalThis.fetch(input, {
+				...init,
+				redirect: "error",
+			});
+		}
+
+		const { url, addresses } = validated;
+		const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+		const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+
+		const mergedHeaders = new Headers(input instanceof Request ? input.headers : undefined);
+		if (init?.headers) {
+			new Headers(init.headers).forEach((value, key) => {
+				mergedHeaders.set(key, value);
+			});
+		}
+		const requestHeaders: Record<string, string> = {};
+		mergedHeaders.forEach((value, key) => {
+			requestHeaders[key] = value;
+		});
+		if (!mergedHeaders.has("host")) {
+			requestHeaders.host = url.host;
+		}
+
+		const bodyBuffer = await serializeRequestBody(input, init);
+		if (bodyBuffer !== null && !mergedHeaders.has("content-length")) {
+			requestHeaders["content-length"] = String(bodyBuffer.length);
+		}
+
+		const pinnedLookup = (
+			_hostname: string,
+			lookupOpts: { all?: boolean } | ((err: NodeJS.ErrnoException | null, address: string, family: number) => void),
+			cb?: (err: NodeJS.ErrnoException | null, address: string | ResolvedAddress[], family?: number) => void,
+		) => {
+			const callback = typeof lookupOpts === "function" ? lookupOpts : cb;
+			const returnAll = typeof lookupOpts === "object" && Boolean(lookupOpts?.all);
+			if (!callback) return;
+			if (addresses.length === 0) {
+				callback(new Error("No validated addresses available for pinned lookup"), "" as unknown as string, 0);
+				return;
+			}
+			if (returnAll) {
+				(callback as unknown as (err: NodeJS.ErrnoException | null, addresses: ResolvedAddress[]) => void)(
+					null,
+					addresses,
+				);
+			} else {
+				const first = addresses[0];
+				(callback as unknown as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(
+					null,
+					first.address,
+					first.family,
+				);
+			}
+		};
+
+		const strippedHost = url.hostname.replace(/^\[|\]$/g, "");
+		const isHttps = url.protocol === "https:";
+		const requester = isHttps ? httpsRequest : httpRequest;
+
+		return new Promise<Response>((resolveResponse, rejectResponse) => {
+			if (signal?.aborted) {
+				rejectResponse(signal.reason instanceof Error ? signal.reason : new DOMException("Aborted", "AbortError"));
+				return;
+			}
+
+			const req = requester(
+				{
+					protocol: url.protocol,
+					hostname: strippedHost,
+					port: url.port ? Number(url.port) : isHttps ? 443 : 80,
+					path: `${url.pathname}${url.search}`,
+					method,
+					headers: requestHeaders,
+					lookup: pinnedLookup as never,
+					...(isHttps && isIP(strippedHost) === 0 ? { servername: strippedHost } : {}),
+					...(signal ? { signal } : {}),
+				},
+				(res) => {
+					const status = res.statusCode ?? 500;
+					if (REDIRECT_STATUS_CODES.has(status) || (status >= 300 && status < 400 && res.headers.location)) {
+						res.resume();
+						res.destroy();
+						rejectResponse(new TypeError(`SSRF-safe fetch rejected HTTP redirect (${status})`));
+						return;
+					}
+
+					const responseHeaders = new Headers();
+					for (const [key, val] of Object.entries(res.headers)) {
+						if (val === undefined) continue;
+						if (Array.isArray(val)) {
+							for (const item of val) responseHeaders.append(key, item);
+						} else {
+							responseHeaders.append(key, val);
+						}
+					}
+
+					const noBody = method === "HEAD" || NULL_BODY_STATUS_CODES.has(status);
+					if (noBody) {
+						res.resume();
+						resolveResponse(
+							new Response(null, {
+								status,
+								statusText: res.statusMessage ?? "",
+								headers: responseHeaders,
+							}),
+						);
+						return;
+					}
+
+					const webStream = Readable.toWeb(res) as ReadableStream<Uint8Array>;
+					resolveResponse(
+						new Response(webStream, {
+							status,
+							statusText: res.statusMessage ?? "",
+							headers: responseHeaders,
+						}),
+					);
+				},
+			);
+
+			req.on("error", (err) => {
+				rejectResponse(err);
+			});
+
+			if (bodyBuffer !== null) {
+				req.end(bodyBuffer);
+			} else {
+				req.end();
+			}
+		});
+	}) as typeof fetch;
 }

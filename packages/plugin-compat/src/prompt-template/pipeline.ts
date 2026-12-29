@@ -13,10 +13,13 @@ import {
 } from "@pi-sillytavern/core";
 import {
 	type CompiledPrompt,
+	canonicalizeMessages,
 	type DynamicInjection,
+	estimateMessagesTokens,
 	type PromptCompileInput,
 	PromptCompiler,
 	type PromptTier,
+	sha256Hex,
 } from "@pi-sillytavern/prompt-engine";
 import { parse as parseYaml } from "yaml";
 import {
@@ -612,16 +615,60 @@ export class PromptTemplatePlugin {
 			dynamicInjections: hookDynamicInjections,
 		});
 
-		// 8. Apply @INJECT directives (post-compile) and synchronize tier0/tier1/tier2 arrays
-		// so provider formatters (Gemini & DeepSeek) preserve matched @INJECT edits and insertions.
+		// 8. Apply @INJECT directives (post-compile), synchronize tier0/tier1/tier2 arrays
+		// in canonical tier order, and recompute all canonical strings, hashes, and token counts
+		// so provider formatters (Gemini & DeepSeek) and cache analyzers stay strictly consistent.
 		if (allDirectives.length > 0) {
 			const applied = applyInjectDirectives(compiled.allMessages, allDirectives);
 			pluginWarnings.push(...applied.warnings);
-			const nextAllMessages = [...applied.blocks, ...applied.fallbackTier2Injections];
-			compiled.tier0.blocks = nextAllMessages.filter((b) => b.tier === 0);
-			compiled.tier1.messages = nextAllMessages.filter((b) => b.tier === 1);
-			compiled.tier2.blocks = nextAllMessages.filter((b) => b.tier === 2);
-			compiled.allMessages = nextAllMessages;
+			const combined = [...applied.blocks, ...applied.fallbackTier2Injections];
+			const estimator = input.options?.tokenEstimator;
+
+			const tier0Blocks = combined.filter((b) => b.tier === 0);
+			const tier1Messages = combined.filter((b) => b.tier === 1);
+			const tier2Blocks = combined.filter((b) => b.tier === 2);
+
+			const tier0Canonical = canonicalizeMessages(tier0Blocks);
+			const tier0PrefixHash = sha256Hex(tier0Canonical);
+			const tier0Tokens = estimateMessagesTokens(tier0Blocks, estimator);
+
+			const tier1Canonical = canonicalizeMessages(tier1Messages);
+			const tier1HistoryHash = sha256Hex(tier1Canonical);
+			const tier1Tokens = estimateMessagesTokens(tier1Messages, estimator);
+
+			const stablePrefixMessages = [...tier0Blocks, ...tier1Messages];
+			const stablePrefixCanonical = canonicalizeMessages(stablePrefixMessages);
+			const stablePrefixHash = sha256Hex(stablePrefixCanonical);
+
+			const tier2Tokens = estimateMessagesTokens(tier2Blocks, estimator);
+			const orderedAllMessages = [...tier0Blocks, ...tier1Messages, ...tier2Blocks];
+			const fullCanonical = canonicalizeMessages(orderedAllMessages);
+
+			compiled.tier0 = {
+				blocks: tier0Blocks,
+				canonicalText: tier0Canonical,
+				prefixHash: tier0PrefixHash,
+				estimatedTokens: tier0Tokens,
+			};
+			compiled.tier1 = {
+				...compiled.tier1,
+				messages: tier1Messages,
+				canonicalText: tier1Canonical,
+				historyHash: tier1HistoryHash,
+				combinedPrefixHash: stablePrefixHash,
+				estimatedTokens: tier1Tokens,
+			};
+			compiled.tier2 = {
+				...compiled.tier2,
+				blocks: tier2Blocks,
+				estimatedTokens: tier2Tokens,
+			};
+			compiled.allMessages = orderedAllMessages;
+			compiled.stablePrefixCanonical = stablePrefixCanonical;
+			compiled.stablePrefixHash = stablePrefixHash;
+			compiled.fullCanonical = fullCanonical;
+			compiled.cacheablePrefixTokens = tier0Tokens + tier1Tokens;
+			compiled.totalEstimatedTokens = tier0Tokens + tier1Tokens + tier2Tokens;
 		}
 
 		compiled.warnings.push(...pluginWarnings);

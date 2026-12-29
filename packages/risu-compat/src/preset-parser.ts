@@ -210,7 +210,7 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 		// - Depth-injected (injection_position === 1) or blocks placed after chatHistory -> Tier 2 (volatile suffix)
 		// - Static system/main/nsfw/jailbreak blocks before chatHistory -> Tier 0 (immutable static prefix)
 		const isDepthInjected = injectionPosition === 1;
-		const isPostHistory = seenChatHistory || (POST_HISTORY_IDENTIFIERS.has(entry.identifier) && seenChatHistory);
+		const isPostHistory = seenChatHistory || POST_HISTORY_IDENTIFIERS.has(entry.identifier);
 		const tier: PromptBlockTierHint = isDepthInjected || isPostHistory ? 2 : 0;
 
 		promptBlocks.push({

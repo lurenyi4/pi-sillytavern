@@ -417,6 +417,7 @@ const MESSAGE_MUTATING_RPC_METHODS = new Set([
 ]);
 
 const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
+	// Chat messages
 	"getChatMessages",
 	"setChatMessages",
 	"createChatMessages",
@@ -425,16 +426,18 @@ const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
 	"getLastMessageId",
 	"getCurrentMessageId",
 	"formatAsTavernRegexedString",
+	// Regexes & Script buttons
 	"getTavernRegexes",
 	"replaceTavernRegexes",
 	"isCharacterTavernRegexesEnabled",
 	"getScriptButtons",
 	"replaceScriptButtons",
-	"getAllEnabledScriptButtons",
-	"getButtonEvent",
+	"appendInexistentScriptButtons",
 	"getScriptName",
 	"getScriptId",
 	"getIframeName",
+	"getButtonEvent",
+	// Variables
 	"getVariables",
 	"getAllVariables",
 	"getLastValidVariable",
@@ -442,25 +445,7 @@ const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
 	"insertOrAssignVariables",
 	"insertVariables",
 	"deleteVariable",
-	"getAudioList",
-	"playAudio",
-	"pauseAudio",
-	"insertAudioList",
-	"appendAudioList",
-	"replaceAudioList",
-	"getAudioSettings",
-	"setAudioSettings",
-	"registerWorker",
-	"terminateWorker",
-	"getExtensionType",
-	"getExtensionInstallationInfo",
-	"getExtensionStatus",
-	"isInstalledExtension",
-	"importRawCharacter",
-	"reloadIframe",
-	"getTavernHelperVersion",
-	"getTavernVersion",
-	"getCharaFilename",
+	// Worldbook / Lorebook
 	"getWorldbookNames",
 	"getWorldbook",
 	"createWorldbook",
@@ -474,20 +459,45 @@ const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
 	"createLorebookEntries",
 	"deleteLorebookEntries",
 	"getCharWorldbookNames",
+	// Character & Preset
 	"getCharacter",
 	"getPreset",
 	"getPresetNames",
+	// Prompt injection
 	"injectPrompts",
 	"uninjectPrompts",
 	"getInjectedPrompts",
+	// Events
 	"eventEmit",
 	"__subscribeEvent",
 	"__unsubscribeEvent",
+	// Macros, EJS & Slash commands
 	"substitudeMacros",
 	"substituteMacros",
+	"registerMacroLike",
+	"unregisterMacroLike",
 	"triggerSlash",
 	"triggerSlashWithResult",
 	"__evalEjsTemplate",
+	// Audio
+	"playAudio",
+	"pauseAudio",
+	"stopAudio",
+	"getAudioList",
+	"insertAudioList",
+	"replaceAudioList",
+	"getAudioSettings",
+	"setAudioSettings",
+	// Web Worker
+	"createWorker",
+	"postWorkerMessage",
+	"terminateWorker",
+	// Cross-plugin
+	"getExtensionType",
+	"isInstalledExtension",
+	"importRawCharacter",
+	"reloadIframe",
+	// Generation
 	"generate",
 	"generateRaw",
 ]);
@@ -521,6 +531,16 @@ function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSo
 	}
 }
 
+const BACKGROUND_HTML_CSP_META =
+	"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: https: http:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';\">";
+
+function wrapBackgroundHtmlWithCsp(rawHtml: string): string {
+	if (/<head[\s>]/i.test(rawHtml)) {
+		return rawHtml.replace(/<head([^>]*)>/i, `<head$1>${BACKGROUND_HTML_CSP_META}`);
+	}
+	return `<!doctype html><html><head><meta charset="utf-8">${BACKGROUND_HTML_CSP_META}</head><body>${rawHtml}</body></html>`;
+}
+
 function renderBackgroundHtmlLayer(backgroundHtml?: string): void {
 	const chatPane = document.querySelector<HTMLElement>(".chat-pane");
 	if (!chatPane) return;
@@ -538,9 +558,11 @@ function renderBackgroundHtmlLayer(backgroundHtml?: string): void {
 	iframe.className = "background-html-layer";
 	iframe.setAttribute("sandbox", "allow-scripts");
 	iframe.setAttribute("aria-hidden", "true");
+	iframe.setAttribute("inert", "");
+	iframe.inert = true;
 	iframe.tabIndex = -1;
 	iframe.dataset.bgHtml = trimmed;
-	iframe.srcdoc = trimmed;
+	iframe.srcdoc = wrapBackgroundHtmlWithCsp(trimmed);
 	if (!existing) {
 		chatPane.prepend(iframe);
 	}
@@ -2082,7 +2104,7 @@ function setupIframeRpcRelay(): void {
 				source.postMessage(response, "*");
 			}
 			if (!response.error && method === "eventEmit" && Array.isArray(data.args) && typeof data.args[0] === "string") {
-				broadcastIframeEvent(data.args[0], data.args.slice(1), source);
+				broadcastIframeEvent(data.args[0], data.args.slice(1));
 			}
 			if (
 				!response.error &&

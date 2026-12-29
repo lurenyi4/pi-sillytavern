@@ -7,6 +7,7 @@ import {
 	type ChatSessionSummary,
 	JsonlChatStore,
 	type Lorebook,
+	mapWithConcurrency,
 	type Preset,
 	type RegexScript,
 	type TriggerScript,
@@ -216,25 +217,6 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
 
 const MAX_FS_CONCURRENCY = 32;
 
-async function mapWithConcurrency<T, R>(
-	items: readonly T[],
-	concurrency: number,
-	fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-	if (items.length === 0) return [];
-	const results = new Array<R>(items.length);
-	let nextIndex = 0;
-	const workerCount = Math.min(concurrency, items.length);
-	const workers = Array.from({ length: workerCount }, async () => {
-		while (nextIndex < items.length) {
-			const idx = nextIndex++;
-			results[idx] = await fn(items[idx]);
-		}
-	});
-	await Promise.all(workers);
-	return results;
-}
-
 async function listJsonCollection<T>(dir: string): Promise<T[]> {
 	try {
 		const entries = (await readdir(dir)).filter((name) => name.endsWith(".json")).sort();
@@ -440,9 +422,29 @@ export class FileDataStore {
 				this.deleteTriggerScripts(id),
 				this.deleteScopedVariables("character", id),
 				this.deleteAssets(id),
+				this.pruneModuleReferences("characterIds", id),
 			]);
 		}
 		return deleted;
+	}
+
+	private async pruneModuleReferences(field: "characterIds" | "chatIds", targetId: string): Promise<void> {
+		const modules = await this.listModules();
+		const updates: Promise<StoredModule>[] = [];
+		for (const mod of modules) {
+			const ids = mod[field];
+			if (!Array.isArray(ids) || !ids.includes(targetId)) continue;
+			const filtered = ids.filter((entry) => entry !== targetId);
+			updates.push(
+				this.saveModule({
+					...mod,
+					[field]: filtered,
+				}),
+			);
+		}
+		if (updates.length > 0) {
+			await Promise.all(updates);
+		}
 	}
 
 	// ---- Presets ----
@@ -770,5 +772,6 @@ export class FileDataStore {
 
 	async deleteChat(id: string): Promise<void> {
 		await this.chatStore.deleteSession(id);
+		await this.pruneModuleReferences("chatIds", id);
 	}
 }

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { mapWithConcurrency } from "../async-utils.ts";
 import type { ChatMessage, ChatSession, VariableMap, VariableScope } from "../types.ts";
 
 export interface ChatSessionSummary {
@@ -19,25 +20,6 @@ interface IndexedSessionSummary extends ChatSessionSummary {
 }
 
 const MAX_INDEX_IO_CONCURRENCY = 32;
-
-async function mapWithConcurrency<T, R>(
-	items: readonly T[],
-	concurrency: number,
-	fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-	if (items.length === 0) return [];
-	const results = new Array<R>(items.length);
-	let nextIndex = 0;
-	const workerCount = Math.min(concurrency, items.length);
-	const workers = Array.from({ length: workerCount }, async () => {
-		while (nextIndex < items.length) {
-			const idx = nextIndex++;
-			results[idx] = await fn(items[idx]);
-		}
-	});
-	await Promise.all(workers);
-	return results;
-}
 
 export interface SessionHeaderRecord {
 	type: "session_header";
@@ -103,6 +85,7 @@ export interface IncrementalReadResult {
 	records: JsonlSessionRecord[];
 	nextOffset: number;
 	fileSize: number;
+	fileMtimeMs: number;
 }
 
 export interface CreateSessionInput {
@@ -274,9 +257,8 @@ export class JsonlChatStore {
 			dirty = true;
 			const rebuilt = await mapWithConcurrency(staleOrMissingIds, MAX_INDEX_IO_CONCURRENCY, async (id) => {
 				try {
-					const session = await this.loadSessionUnlocked(id);
-					const latestStats = (await this.statSessionFile(id)) ?? diskStats.get(id);
-					return { session, stats: latestStats };
+					const { session, fileSize, fileMtimeMs } = await this.loadSessionWithStatsUnlocked(id);
+					return { session, stats: { fileSize, fileMtimeMs } };
 				} catch {
 					return null;
 				}
@@ -317,11 +299,11 @@ export class JsonlChatStore {
 		// a non-existent or already-deleted messageId never undercounts messageCount).
 		if (!summary || record.type === "message_delete") {
 			try {
-				const loaded = await this.loadSessionUnlocked(sessionId);
-				const latestStats = (await this.statSessionFile(sessionId)) ?? fileStats;
+				const { session: loaded, fileSize, fileMtimeMs } = await this.loadSessionWithStatsUnlocked(sessionId);
 				index.set(sessionId, {
 					...this.toSummary(loaded),
-					...(latestStats ?? {}),
+					fileSize,
+					fileMtimeMs,
 				});
 				await this.persistIndex(index);
 			} catch {
@@ -535,9 +517,10 @@ export class JsonlChatStore {
 		const filePath = this.getSessionPath(sessionId);
 		const info = await stat(filePath);
 		const fileSize = info.size;
+		const fileMtimeMs = info.mtimeMs;
 
 		if (fromByteOffset >= fileSize) {
-			return { records: [], nextOffset: fromByteOffset, fileSize };
+			return { records: [], nextOffset: fromByteOffset, fileSize, fileMtimeMs };
 		}
 
 		const bytesToRead = fileSize - fromByteOffset;
@@ -554,7 +537,7 @@ export class JsonlChatStore {
 			const lastNewlineIndex = slice.lastIndexOf(0x0a);
 			if (lastNewlineIndex === -1) {
 				// Partial trailing line not yet flushed with newline.
-				return { records: [], nextOffset: fromByteOffset, fileSize };
+				return { records: [], nextOffset: fromByteOffset, fileSize, fileMtimeMs };
 			}
 
 			const completeBytes = slice.subarray(0, lastNewlineIndex + 1);
@@ -571,6 +554,7 @@ export class JsonlChatStore {
 				records,
 				nextOffset: fromByteOffset + lastNewlineIndex + 1,
 				fileSize,
+				fileMtimeMs,
 			};
 		} finally {
 			await handle.close();
@@ -581,21 +565,18 @@ export class JsonlChatStore {
 	 * Replays all JSONL records for a session into a materialized `ChatSession`.
 	 */
 	async loadSession(sessionId: string): Promise<ChatSession> {
-		const session = await this.loadSessionUnlocked(sessionId);
-		if (this.summaryIndex !== null && !this.writeQueues.has(sessionId)) {
-			const fileStats = await this.statSessionFile(sessionId);
-			if (!this.writeQueues.has(sessionId)) {
-				this.summaryIndex.set(session.id, {
-					...this.toSummary(session),
-					...(fileStats ?? {}),
-				});
-			}
-		}
-		return session;
+		return this.loadSessionUnlocked(sessionId);
 	}
 
 	private async loadSessionUnlocked(sessionId: string): Promise<ChatSession> {
-		const { records } = await this.readIncremental(sessionId, 0);
+		const { session } = await this.loadSessionWithStatsUnlocked(sessionId);
+		return session;
+	}
+
+	private async loadSessionWithStatsUnlocked(
+		sessionId: string,
+	): Promise<{ session: ChatSession; fileSize: number; fileMtimeMs: number }> {
+		const { records, fileSize, fileMtimeMs } = await this.readIncremental(sessionId, 0);
 		if (records.length === 0 || records[0].type !== "session_header") {
 			throw new Error(`Session "${sessionId}" is missing a valid session_header record`);
 		}
@@ -683,7 +664,7 @@ export class JsonlChatStore {
 			}
 		}
 
-		return session;
+		return { session, fileSize, fileMtimeMs };
 	}
 
 	/**

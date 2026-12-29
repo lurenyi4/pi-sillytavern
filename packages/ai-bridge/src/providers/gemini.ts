@@ -58,6 +58,8 @@ export interface GeminiProviderOptions {
 	defaultTtlSeconds?: number;
 	/** Default refresh window in seconds before expiry (default: 300). */
 	defaultRefreshThresholdSeconds?: number;
+	/** Maximum number of explicit cache handles retained in memory (default: 64). */
+	maxCacheEntries?: number;
 	/** Clock function for deterministic testing (default: Date.now). */
 	now?: () => number;
 }
@@ -144,6 +146,24 @@ function mergeAlternatingContents(head: readonly GeminiContent[], tail: readonly
 	return merged;
 }
 
+function isStaleCachedContentError(err: unknown): boolean {
+	if (!err || typeof err !== "object") return false;
+	const record = err as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown };
+	const status =
+		typeof record.status === "number"
+			? record.status
+			: typeof record.statusCode === "number"
+				? record.statusCode
+				: typeof record.code === "number"
+					? record.code
+					: undefined;
+	const message = typeof record.message === "string" ? record.message : String(err);
+	if (status === 404 || status === 400) {
+		return true;
+	}
+	return /\b(404|400|NOT_FOUND|INVALID_ARGUMENT)\b/i.test(message) || /cachedContent|cached content/i.test(message);
+}
+
 /**
  * Google Gemini streaming provider (`@google/genai`).
  *
@@ -163,6 +183,7 @@ export class GeminiProvider implements LLMProvider {
 	private readonly explicitCacheRefreshDeltaTokens: number;
 	private readonly defaultTtlSeconds: number;
 	private readonly defaultRefreshThresholdSeconds: number;
+	private readonly maxCacheEntries: number;
 	private readonly now: () => number;
 	private readonly cacheRegistry = new Map<string, ExplicitCacheEntry>();
 
@@ -172,7 +193,27 @@ export class GeminiProvider implements LLMProvider {
 		this.explicitCacheRefreshDeltaTokens = options.explicitCacheRefreshDeltaTokens ?? 4096;
 		this.defaultTtlSeconds = options.defaultTtlSeconds ?? 3600;
 		this.defaultRefreshThresholdSeconds = options.defaultRefreshThresholdSeconds ?? 300;
+		this.maxCacheEntries = Math.max(1, options.maxCacheEntries ?? 64);
 		this.now = options.now ?? (() => Date.now());
+	}
+
+	private pruneCacheRegistry(nowMs: number): void {
+		for (const [key, entry] of this.cacheRegistry) {
+			if (entry.expiresAtMs <= nowMs) {
+				this.cacheRegistry.delete(key);
+			}
+		}
+		while (this.cacheRegistry.size > this.maxCacheEntries) {
+			const oldestKey = this.cacheRegistry.keys().next().value;
+			if (oldestKey === undefined) break;
+			this.cacheRegistry.delete(oldestKey);
+		}
+	}
+
+	private setCacheEntry(key: string, entry: ExplicitCacheEntry, nowMs: number): void {
+		this.cacheRegistry.delete(key);
+		this.cacheRegistry.set(key, entry);
+		this.pruneCacheRegistry(nowMs);
 	}
 
 	/** Exposes active explicit cache count for diagnostics/testing. */
@@ -212,6 +253,7 @@ export class GeminiProvider implements LLMProvider {
 		const refreshDeltaTokens = cacheOpts?.explicitCacheRefreshDeltaTokens ?? this.explicitCacheRefreshDeltaTokens;
 		const currentTier1Tokens = request.compiledPrompt.tier1.estimatedTokens;
 		const nowMs = this.now();
+		this.pruneCacheRegistry(nowMs);
 
 		const existing = this.cacheRegistry.get(cacheKey);
 		if (existing && existing.expiresAtMs > nowMs) {
@@ -227,6 +269,9 @@ export class GeminiProvider implements LLMProvider {
 			const uncachedTier1Delta = Math.max(0, currentTier1Tokens - existing.cachedTier1Tokens);
 
 			if (hasMatchingPrefix && sliced && uncachedTier1Delta < refreshDeltaTokens) {
+				// Touch LRU order
+				this.cacheRegistry.delete(cacheKey);
+				this.cacheRegistry.set(cacheKey, existing);
 				// Refresh TTL if approaching expiry
 				if (existing.expiresAtMs - nowMs <= refreshThresholdMs) {
 					try {
@@ -269,15 +314,19 @@ export class GeminiProvider implements LLMProvider {
 				const cachedMessageCount = formatted.cacheablePrefix.contents.length;
 				const lastCachedPartsCount =
 					cachedMessageCount > 0 ? formatted.cacheablePrefix.contents[cachedMessageCount - 1].parts.length : 0;
-				this.cacheRegistry.set(cacheKey, {
-					name: created.name,
-					expiresAtMs,
-					tokenCount,
-					cachedMessageCount,
-					lastCachedPartsCount,
-					cachedTier1Tokens: currentTier1Tokens,
-					cachedPrefixHash: formatted.cacheablePrefix.prefixHash,
-				});
+				this.setCacheEntry(
+					cacheKey,
+					{
+						name: created.name,
+						expiresAtMs,
+						tokenCount,
+						cachedMessageCount,
+						lastCachedPartsCount,
+						cachedTier1Tokens: currentTier1Tokens,
+						cachedPrefixHash: formatted.cacheablePrefix.prefixHash,
+					},
+					nowMs,
+				);
 				return { cacheName: created.name, cacheWriteTokens: tokenCount, cacheKey, uncachedPrefixRemainder: [] };
 			}
 		} catch {
@@ -290,20 +339,10 @@ export class GeminiProvider implements LLMProvider {
 	async *stream(request: GenerateRequest): AsyncGenerator<StreamEvent, void, unknown> {
 		const minTokens = request.cache?.explicitCacheMinTokens ?? this.explicitCacheMinTokens;
 		const formatted = formatForGemini(request.compiledPrompt, { explicitCacheMinTokens: minTokens });
-		const { cacheName, cacheWriteTokens, cacheKey, uncachedPrefixRemainder } = await this.resolveExplicitCache(
-			request.model,
-			formatted,
-			request,
-		);
-		const explicitCacheUsed = Boolean(cacheName);
-
-		yield {
-			type: "start",
-			provider: this.name,
-			model: request.model,
-			cacheKey,
-			explicitCacheUsed,
-		};
+		const resolved = await this.resolveExplicitCache(request.model, formatted, request);
+		const { cacheName, cacheKey, uncachedPrefixRemainder } = resolved;
+		let cacheWriteTokens = resolved.cacheWriteTokens;
+		let explicitCacheUsed = Boolean(cacheName);
 
 		const config: Record<string, unknown> = {};
 		if (request.temperature !== undefined) config.temperature = request.temperature;
@@ -331,11 +370,41 @@ export class GeminiProvider implements LLMProvider {
 		let latestUsage: UsageMetrics = normalizeUsage({ cacheWriteTokens });
 
 		try {
-			const responseStream = await this.client.models.generateContentStream({
+			let responseStream: AsyncIterable<GeminiStreamChunkLike>;
+			try {
+				responseStream = await this.client.models.generateContentStream({
+					model: request.model,
+					contents,
+					config,
+				});
+			} catch (streamInitErr) {
+				if (explicitCacheUsed && isStaleCachedContentError(streamInitErr)) {
+					this.cacheRegistry.delete(cacheKey);
+					explicitCacheUsed = false;
+					cacheWriteTokens = 0;
+					latestUsage = normalizeUsage({ cacheWriteTokens: 0 });
+					const fallbackConfig: Record<string, unknown> = { ...config };
+					delete fallbackConfig.cachedContent;
+					if (formatted.systemInstruction) {
+						fallbackConfig.systemInstruction = formatted.systemInstruction;
+					}
+					responseStream = await this.client.models.generateContentStream({
+						model: request.model,
+						contents: formatted.contents,
+						config: fallbackConfig,
+					});
+				} else {
+					throw streamInitErr;
+				}
+			}
+
+			yield {
+				type: "start",
+				provider: this.name,
 				model: request.model,
-				contents,
-				config,
-			});
+				cacheKey,
+				explicitCacheUsed,
+			};
 
 			for await (const chunk of responseStream) {
 				if (request.signal?.aborted) {

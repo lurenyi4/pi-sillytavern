@@ -14,7 +14,7 @@ import {
 	resolveProviderCredential,
 	type ServerSettings,
 } from "./store.ts";
-import { ProviderUrlValidationError, validateProviderBaseUrl } from "./url-validator.ts";
+import { createSsrfSafeFetch, ProviderUrlValidationError, validateProviderBaseUrl } from "./url-validator.ts";
 
 export interface CreateServerOptions {
 	port?: number;
@@ -57,7 +57,6 @@ const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const ALLOWED_IMPORT_CONTENT_TYPES = [
 	"application/octet-stream",
 	"application/json",
-	"multipart/form-data",
 	"application/zip",
 	"application/x-zip-compressed",
 	"image/",
@@ -73,37 +72,75 @@ function decodeFilenameHeader(raw: string | string[] | undefined): string {
 	}
 }
 
-function sanitizeAttachmentFilename(assetPath: string): string {
-	const base = assetPath.split(/[\\/]/).pop() || "asset";
-	return base.replace(/["\\\r\n]/g, "_");
+function buildAttachmentContentDisposition(assetPath: string): string {
+	const base = (assetPath.split(/[\\/]/).pop() || "asset").replace(/[\r\n]/g, "_");
+	const asciiFallback = base.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_") || "asset";
+	const rfc5987 = encodeURIComponent(base).replace(
+		/['()*]/g,
+		(ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`,
+	);
+	return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${rfc5987}`;
 }
 
-function normalizeHostHeader(hostHeader: string | undefined): string | null {
+function normalizeHostHeader(hostHeader: string | undefined): { host: string; hostname: string } | null {
 	if (!hostHeader) return null;
 	const trimmed = hostHeader.trim().toLowerCase();
 	if (!trimmed || /[\s/@\\]/.test(trimmed)) return null;
 	try {
 		const url = new URL(`http://${trimmed}`);
-		return url.host.toLowerCase();
+		return {
+			host: url.host.toLowerCase(),
+			hostname: url.hostname.toLowerCase().replace(/^\[|\]$/g, ""),
+		};
 	} catch {
 		return null;
 	}
 }
 
+function buildAllowedApiHostnames(boundHost: string): Set<string> {
+	const allowed = new Set<string>(["localhost", "127.0.0.1", "::1"]);
+	const cleanBound = boundHost
+		.trim()
+		.toLowerCase()
+		.replace(/^\[|\]$/g, "");
+	if (cleanBound && cleanBound !== "0.0.0.0" && cleanBound !== "::") {
+		allowed.add(cleanBound);
+	}
+	const extra = process.env.PI_ST_ALLOWED_HOSTS;
+	if (extra) {
+		for (const item of extra.split(",")) {
+			const normalized = item
+				.trim()
+				.toLowerCase()
+				.replace(/^\[|\]$/g, "");
+			if (normalized) allowed.add(normalized);
+		}
+	}
+	return allowed;
+}
+
 function validateMutatingApiRequest(
 	req: IncomingMessage,
 	pathname: string,
+	allowedHostnames: ReadonlySet<string>,
 ): { status: number; message: string } | null {
 	const method = (req.method ?? "GET").toUpperCase();
 	if (!pathname.startsWith("/api/") || !MUTATING_METHODS.has(method)) {
 		return null;
 	}
 
-	// 1. Validate Host header
-	const normalizedHost = normalizeHostHeader(req.headers.host);
-	if (req.headers.host !== undefined && !normalizedHost) {
+	// 1. Validate Host header syntax & allowlist (DNS rebinding protection)
+	if (req.headers.host === undefined) {
+		return { status: 403, message: "Missing Host header" };
+	}
+	const parsedHost = normalizeHostHeader(req.headers.host);
+	if (!parsedHost) {
 		return { status: 400, message: "Invalid Host header" };
 	}
+	if (!allowedHostnames.has(parsedHost.hostname)) {
+		return { status: 403, message: `Disallowed Host header "${parsedHost.hostname}"` };
+	}
+	const normalizedHost = parsedHost.host;
 
 	// 2. Reject cross-site Sec-Fetch-Site requests (CSRF protection)
 	const secFetchSite =
@@ -339,7 +376,8 @@ async function testProviderConnection(
 			await validateProviderBaseUrl(cred.effectiveBaseURL);
 		}
 		const baseURL = rawBase.replace(/\/+$/, "");
-		const res = await fetch(`${baseURL}/models`, {
+		const safeFetch = createSsrfSafeFetch();
+		const res = await safeFetch(`${baseURL}/models`, {
 			method: "GET",
 			headers: { Authorization: `Bearer ${apiKey}` },
 			redirect: "error",
@@ -412,7 +450,8 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 		const pathname = parsedUrl.pathname;
 
-		const securityViolation = validateMutatingApiRequest(req, pathname);
+		const allowedHostnames = buildAllowedApiHostnames(host);
+		const securityViolation = validateMutatingApiRequest(req, pathname, allowedHostnames);
 		if (securityViolation) {
 			sendError(res, securityViolation.status, securityViolation.message);
 			return;
@@ -890,7 +929,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				"Content-Security-Policy": "sandbox; default-src 'none'",
 			};
 			if (isActiveAsset) {
-				headers["Content-Disposition"] = `attachment; filename="${sanitizeAttachmentFilename(assetPath)}"`;
+				headers["Content-Disposition"] = buildAttachmentContentDisposition(assetPath);
 			}
 			res.writeHead(200, headers);
 			res.end(Buffer.from(bytes));
@@ -900,6 +939,11 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		// ---- Static Web UI Assets ----
 		if (method === "GET" || method === "HEAD") {
 			const headOnly = method === "HEAD";
+			if (pathname === "/favicon.ico") {
+				res.writeHead(204, { "Cache-Control": "public, max-age=86400" });
+				res.end();
+				return;
+			}
 			if (pathname === "/" || pathname === "/index.html") {
 				if (await tryServeFile(res, join(webDir, "public", "index.html"), headOnly)) return;
 			} else if (pathname === "/styles.css") {

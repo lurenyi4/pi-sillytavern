@@ -272,4 +272,10 @@ describe("Sandboxed Iframe RPC Bridge & HTML Block Extractor", () => {
 		rpcHost.dispose();
 		helper.dispose();
 	});
+
+	it("uses a longer RPC timeout for generate and generateRaw in the client shim", () => {
+		const shim = generateIframeClientShim({ timeoutMs: 15_000 });
+		expect(shim).toContain('method === "generate" || method === "generateRaw"');
+		expect(shim).toContain("Math.max(TIMEOUT_MS, 120000)");
+	});
 });
