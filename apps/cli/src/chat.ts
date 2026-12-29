@@ -3,14 +3,23 @@ import { readFile } from "node:fs/promises";
 import { stdin as input, stdout as output } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { DeepSeekProvider, FauxProvider, GeminiProvider, type LLMProvider } from "@pi-sillytavern/ai-bridge";
-import type { CharacterCard, ChatMessage, Lorebook } from "@pi-sillytavern/core";
+import type { CharacterCard, ChatMessage, Lorebook, Preset } from "@pi-sillytavern/core";
 import { type CompiledPrompt, PromptCacheAnalyzer, PromptCompiler } from "@pi-sillytavern/prompt-engine";
-import { parseCharacterCard } from "@pi-sillytavern/risu-compat";
+import { parseCharacterCard, parsePreset } from "@pi-sillytavern/risu-compat";
 
 export interface ReplChatOptions {
 	cardPath?: string;
+	presetPath?: string;
+	maxContextTokens?: number;
 	provider?: "faux" | "gemini" | "deepseek";
 	model?: string;
+}
+
+function resolvePresetMaxContext(preset?: Preset): number | undefined {
+	const ps = preset?.providerSettings;
+	if (!ps || typeof ps !== "object") return undefined;
+	const raw = ps.maxContext ?? ps.max_context ?? ps.maxContextTokens;
+	return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : undefined;
 }
 
 function createDefaultReplCharacter(): CharacterCard {
@@ -42,12 +51,18 @@ function createDefaultReplCharacter(): CharacterCard {
 export async function runReplChat(options: ReplChatOptions = {}): Promise<void> {
 	let card: CharacterCard = createDefaultReplCharacter();
 	let lorebooks: Lorebook[] = [];
+	let preset: Preset | undefined;
 
 	if (options.cardPath) {
 		const raw = await readFile(options.cardPath);
 		const bundle = parseCharacterCard(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
 		card = bundle.card;
 		lorebooks = bundle.lorebooks;
+	}
+	if (options.presetPath) {
+		const raw = await readFile(options.presetPath);
+		const parsed = parsePreset(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), options.presetPath);
+		preset = parsed.preset;
 	}
 
 	const providerName = options.provider ?? "faux";
@@ -77,6 +92,7 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 		model = options.model ?? "faux-cli";
 	}
 
+	const maxContextTokens = options.maxContextTokens ?? resolvePresetMaxContext(preset);
 	const compiler = new PromptCompiler();
 	const analyzer = new PromptCacheAnalyzer();
 	const history: ChatMessage[] = [];
@@ -97,9 +113,11 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 
 			const compiled = compiler.compile({
 				character: card,
+				preset,
 				lorebooks,
 				history,
 				userInput: line,
+				...(maxContextTokens ? { options: { maxContextTokens } } : {}),
 			});
 			const report = prevCompiled ? analyzer.compare(prevCompiled, compiled) : undefined;
 

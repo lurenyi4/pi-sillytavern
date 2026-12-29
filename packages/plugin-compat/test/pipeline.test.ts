@@ -1,4 +1,5 @@
 import { type CharacterCard, createScopedVariables, EventBus, type Lorebook, type Preset } from "@pi-sillytavern/core";
+import { formatForDeepSeek, formatForGemini } from "@pi-sillytavern/prompt-engine";
 import { describe, expect, it } from "vitest";
 import {
 	expandVariableMacros,
@@ -351,5 +352,96 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 		expect(turn1.tier0.prefixHash).toBe(turn2.tier0.prefixHash);
 		expect(turn1.tier2.blocks.some((b) => b.content.includes("HP=100"))).toBe(true);
 		expect(turn2.tier2.blocks.some((b) => b.content.includes("HP=45"))).toBe(true);
+	});
+
+	it("synchronizes matched @INJECT directives back into tier arrays for Gemini and DeepSeek formatters", async () => {
+		const preset: Preset = {
+			id: "preset-inject-sync",
+			name: "InjectSyncPreset",
+			promptBlocks: [
+				{
+					identifier: "base-rules",
+					name: "Base Rules",
+					role: "system",
+					content: "Follow the rules.",
+					enabled: true,
+					tier: 0,
+				},
+				{
+					identifier: "injector",
+					name: "Rule Injector",
+					role: "system",
+					content: ['@INJECT pos=after target="preset.base-rules" role=system', "ALWAYS_VERIFIED", "@END_INJECT"].join(
+						"\n",
+					),
+					enabled: true,
+					tier: 2,
+				},
+			],
+		};
+
+		const plugin = new PromptTemplatePlugin();
+		const compiled = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset,
+			history: [{ id: "m1", role: "user", content: "Hello", createdAt: 1, swipes: [], swipeId: 0 }],
+		});
+
+		const gemini = formatForGemini(compiled);
+		const deepseek = formatForDeepSeek(compiled);
+
+		const geminiText = [
+			...(gemini.systemInstruction?.parts.map((p) => p.text) ?? []),
+			...gemini.contents.flatMap((c) => c.parts.map((p) => p.text)),
+		].join("\n");
+		expect(geminiText).toContain("ALWAYS_VERIFIED");
+		expect(deepseek.messages.map((m) => m.content).join("\n")).toContain("ALWAYS_VERIFIED");
+	});
+
+	it("passes messages, chatId, messageIndex, swipeId, and swipes into EJS [RENDER:*] hooks", async () => {
+		const lorebook: Lorebook = {
+			id: "lb-render-history",
+			name: "RenderHistoryBook",
+			entries: [
+				{
+					uid: "r-meta",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[RENDER:AFTER]",
+					content:
+						"Chat=<%= chatId %>|Idx=<%= messageIndex %>|Swipe=<%= swipeId %>/<%= swipes.length %>|LastUser=<%= lastUserMessage %>|Count=<%= getChatMessages().length %>",
+					constant: false,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+			],
+		};
+
+		const plugin = new PromptTemplatePlugin();
+		const rendered = await plugin.renderMessage("Assistant reply", {
+			character: createTestCharacter(lorebook),
+			chatId: "chat-99",
+			messageIndex: 1,
+			swipeId: 2,
+			swipes: ["v0", "v1", "v2"],
+			messages: [
+				{ id: "m0", role: "user", content: "First user line", createdAt: 1, swipes: [], swipeId: 0 },
+				{
+					id: "m1",
+					role: "assistant",
+					content: "Assistant reply",
+					createdAt: 2,
+					swipes: [
+						{ id: "s0", content: "v0", createdAt: 2 },
+						{ id: "s1", content: "v1", createdAt: 2 },
+						{ id: "s2", content: "v2", createdAt: 2 },
+					],
+					swipeId: 2,
+				},
+			],
+		});
+
+		expect(rendered.content).toContain("Chat=chat-99|Idx=1|Swipe=2/3|LastUser=First user line|Count=2");
 	});
 });

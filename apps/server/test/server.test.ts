@@ -1425,7 +1425,9 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 	it("binds credentials per (provider, endpoint), blocks env key leaks to custom baseURL, invalidates cleared keys, and reuses GeminiProvider when unchanged", async () => {
 		const prevDeepSeekEnv = process.env.DEEPSEEK_API_KEY;
 		const prevGeminiEnv = process.env.GEMINI_API_KEY;
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
 		process.env.DEEPSEEK_API_KEY = "env-deepseek-secret-must-not-leak";
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
 		delete process.env.GEMINI_API_KEY;
 
 		// Local mock HTTP server to verify no Authorization header leaks on custom baseURL
@@ -1518,12 +1520,19 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 			} else {
 				process.env.GEMINI_API_KEY = prevGeminiEnv;
 			}
+			if (prevAllowPrivate === undefined) {
+				delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			} else {
+				process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+			}
 			await credServer.stop();
 			await new Promise<void>((resolve) => mockEndpoint.close(() => resolve()));
 		}
 	});
 
 	it("does not persist duplicate user messages when generation fails and is retried", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
 		const retryServer = createServer({
 			port: 0,
 			host: "127.0.0.1",
@@ -1579,6 +1588,11 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 			expect(afterRetry?.messages.filter((m) => m.role === "user")).toHaveLength(1);
 			expect(afterRetry?.messages.filter((m) => m.role === "assistant")).toHaveLength(2); // greeting + reply
 		} finally {
+			if (prevAllowPrivate === undefined) {
+				delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			} else {
+				process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+			}
 			await retryServer.stop();
 		}
 	});
@@ -1721,5 +1735,259 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		};
 		expect(apiReloaded.variables.alpha).toBeUndefined();
 		expect(apiReloaded.variables.beta).toBe("200");
+	});
+
+	it("blocks SSRF private/loopback/metadata/non-http provider baseURLs by default on /api/settings and /api/settings/test", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		try {
+			const blockedUrls = [
+				"http://127.0.0.1:8080/v1",
+				"http://localhost:11434/v1",
+				"http://169.254.169.254/latest/meta-data",
+				"http://[::1]:8080/v1",
+				"http://[::ffff:127.0.0.1]:8080/v1",
+				"file:///etc/passwd",
+				"https://user:pass@api.deepseek.com/v1",
+			];
+			for (const badUrl of blockedUrls) {
+				const putRes = await fetch(`${baseUrl}/api/settings`, {
+					method: "PUT",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ provider: "deepseek", model: "deepseek-chat", baseURL: badUrl }),
+				});
+				expect(putRes.status).toBe(400);
+
+				const testRes = await fetch(`${baseUrl}/api/settings/test`, {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({ provider: "deepseek", model: "deepseek-chat", baseURL: badUrl, apiKey: "test" }),
+				});
+				expect(testRes.status).toBe(400);
+			}
+		} finally {
+			if (prevAllowPrivate !== undefined) {
+				process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+			}
+		}
+	});
+
+	it("sandboxes active MIME assets (.svg, .html, .js) with attachment disposition, nosniff, and sandbox CSP", async () => {
+		const ownerId = "xss-asset-owner";
+		await server.store.saveAsset(ownerId, "evil.svg", new TextEncoder().encode('<svg onload="alert(1)"></svg>'));
+		await server.store.saveAsset(ownerId, "page.html", new TextEncoder().encode("<script>alert(1)</script>"));
+		await server.store.saveAsset(ownerId, "script.js", new TextEncoder().encode("alert(1)"));
+		await server.store.saveAsset(ownerId, "safe.png", new Uint8Array([0x89, 0x50, 0x4e, 0x47]));
+
+		for (const file of ["evil.svg", "page.html", "script.js"]) {
+			const res = await fetch(`${baseUrl}/api/assets/${ownerId}/${file}`);
+			expect(res.status).toBe(200);
+			expect(res.headers.get("content-type")).toBe("application/octet-stream");
+			expect(res.headers.get("content-disposition")).toContain("attachment");
+			expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+			expect(res.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'");
+		}
+
+		const pngRes = await fetch(`${baseUrl}/api/assets/${ownerId}/safe.png`);
+		expect(pngRes.status).toBe(200);
+		expect(pngRes.headers.get("content-type")).toBe("image/png");
+		expect(pngRes.headers.get("content-disposition")).toBeNull();
+		expect(pngRes.headers.get("x-content-type-options")).toBe("nosniff");
+		expect(pngRes.headers.get("content-security-policy")).toBe("sandbox; default-src 'none'");
+	});
+
+	it("enforces CSRF Origin, Sec-Fetch-Site, and strict Content-Type on mutating API routes", async () => {
+		// Cross-origin Origin header -> 403
+		const badOrigin = await fetch(`${baseUrl}/api/settings`, {
+			method: "PUT",
+			headers: {
+				"Content-Type": "application/json",
+				Origin: "https://evil.example",
+			},
+			body: JSON.stringify({ provider: "faux", model: "faux-demo" }),
+		});
+		expect(badOrigin.status).toBe(403);
+
+		// Cross-site Sec-Fetch-Site header -> 403
+		const badFetchSite = await fetch(`${baseUrl}/api/settings`, {
+			method: "PUT",
+			headers: {
+				"Content-Type": "application/json",
+				"Sec-Fetch-Site": "cross-site",
+			},
+			body: JSON.stringify({ provider: "faux", model: "faux-demo" }),
+		});
+		expect(badFetchSite.status).toBe(403);
+
+		// Non-JSON Content-Type on JSON mutation route -> 415
+		const badCt = await fetch(`${baseUrl}/api/settings`, {
+			method: "PUT",
+			headers: { "Content-Type": "text/plain" },
+			body: JSON.stringify({ provider: "faux", model: "faux-demo" }),
+		});
+		expect(badCt.status).toBe(415);
+
+		const formCt = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/x-www-form-urlencoded" },
+			body: "title=csrf",
+		});
+		expect(formCt.status).toBe(415);
+	});
+
+	it("decodes percent-encoded non-ASCII X-Filename headers on /api/import", async () => {
+		const card = {
+			spec: "chara_card_v3",
+			spec_version: "3.0",
+			data: {
+				name: "星野テスト",
+				description: "Unicode filename import test",
+				first_mes: "こんにちは",
+				system_prompt: "",
+			},
+		};
+		const res = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Filename": encodeURIComponent("角色卡-星野テスト.json"),
+			},
+			body: JSON.stringify(card),
+		});
+		expect(res.status).toBe(201);
+		const body = (await res.json()) as { kind: string; name: string };
+		expect(body.kind).toBe("character");
+		expect(body.name).toBe("星野テスト");
+	});
+
+	it("preserves active provider when clearing a saved API key for another provider", async () => {
+		await fetch(`${baseUrl}/api/settings`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ provider: "gemini", model: "gemini-2.5-flash", apiKey: "gem-secret" }),
+		});
+		await fetch(`${baseUrl}/api/settings`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ provider: "faux", model: "faux-demo" }),
+		});
+		const clearRes = await fetch(`${baseUrl}/api/settings`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ provider: "gemini", clearApiKey: true, clearKeyOnly: true }),
+		});
+		expect(clearRes.status).toBe(200);
+		const after = (await clearRes.json()) as { provider: string; model: string; savedScopes: string[] };
+		expect(after.provider).toBe("faux");
+		expect(after.model).toBe("faux-demo");
+		expect(after.savedScopes.some((s) => s.startsWith("gemini::"))).toBe(false);
+	});
+
+	it("keeps embedded character_book isolated from global lorebooks and supports module scoping + backgroundHtml + generate RPC", async () => {
+		// 1. Embedded characterBook should NOT be added to global /api/lorebooks
+		const beforeBooks = (await (await fetch(`${baseUrl}/api/lorebooks`)).json()) as {
+			lorebooks: Array<{ id: string }>;
+		};
+		const cardWithBook = {
+			spec: "chara_card_v3",
+			spec_version: "3.0",
+			data: {
+				name: "Isolated Book Hero",
+				description: "Has embedded book",
+				first_mes: "Hi!",
+				system_prompt: "",
+				character_book: {
+					name: "Private Hero Lore",
+					entries: [{ id: 1, keys: ["secret"], content: "Private lore", enabled: true }],
+				},
+			},
+		};
+		const importCardRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Filename": "hero.json" },
+			body: JSON.stringify(cardWithBook),
+		});
+		expect(importCardRes.status).toBe(201);
+		const importedCard = (await importCardRes.json()) as { id: string };
+
+		const afterBooks = (await (await fetch(`${baseUrl}/api/lorebooks`)).json()) as {
+			lorebooks: Array<{ id: string }>;
+		};
+		expect(afterBooks.lorebooks.length).toBe(beforeBooks.lorebooks.length);
+
+		// 2. Import a module with backgroundEmbedding and scope it to this character only
+		const modPayload = {
+			type: "risuModule",
+			name: "Scoped Starfield",
+			description: "Character-scoped background",
+			id: "scoped-starfield-mod",
+			backgroundEmbedding: "<style>body{background:#000}</style><div class='stars'></div>",
+			regex: [],
+			trigger: [],
+		};
+		const modRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Filename": "starfield.json" },
+			body: JSON.stringify(modPayload),
+		});
+		expect(modRes.status).toBe(201);
+		const importedMod = (await modRes.json()) as { id: string };
+
+		const patchMod = await fetch(`${baseUrl}/api/modules/${encodeURIComponent(importedMod.id)}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ scope: "character", characterIds: [importedCard.id] }),
+		});
+		expect(patchMod.status).toBe(200);
+		const patchedMod = (await patchMod.json()) as { module: { scope: string; characterIds: string[] } };
+		expect(patchedMod.module.scope).toBe("character");
+		expect(patchedMod.module.characterIds).toEqual([importedCard.id]);
+
+		// Chat with Hero receives backgroundHtml; chat with a different character does not
+		const heroChat = (await (
+			await fetch(`${baseUrl}/api/chats`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ characterId: importedCard.id, title: "Hero Chat" }),
+			})
+		).json()) as { id: string; backgroundHtml?: string };
+		expect(heroChat.backgroundHtml).toContain("stars");
+
+		const otherCharRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json", "X-Filename": "other.json" },
+			body: JSON.stringify({
+				spec: "chara_card_v3",
+				spec_version: "3.0",
+				data: { name: "Other Hero", description: "No module", first_mes: "Hey", system_prompt: "" },
+			}),
+		});
+		const otherChar = (await otherCharRes.json()) as { id: string };
+
+		const otherChat = (await (
+			await fetch(`${baseUrl}/api/chats`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ characterId: otherChar.id, title: "Other Chat" }),
+			})
+		).json()) as { id: string; backgroundHtml?: string };
+		expect(otherChat.backgroundHtml).toBeUndefined();
+
+		// 3. Iframe generate RPC invokes active FauxProvider and returns generated text
+		const genRpcRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(heroChat.id)}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				id: "rpc-gen-1",
+				method: "generate",
+				args: [{ user_input: "Say hello from RPC" }],
+			}),
+		});
+		expect(genRpcRes.status).toBe(200);
+		const genRpc = (await genRpcRes.json()) as { result?: string; error?: unknown };
+		expect(genRpc.error).toBeUndefined();
+		expect(typeof genRpc.result).toBe("string");
+		expect(genRpc.result!.length).toBeGreaterThan(0);
 	});
 });

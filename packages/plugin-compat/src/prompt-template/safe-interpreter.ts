@@ -1,0 +1,2717 @@
+/**
+ * Pure-TypeScript isolated JavaScript/expression AST interpreter for ST-Prompt-Template EJS.
+ *
+ * Security guarantees:
+ * - Zero `node:vm`, zero `eval`, zero `Function` constructor, zero host-realm reachability.
+ * - Blocks all prototype/constructor/meta property accesses (`constructor`, `__proto__`,
+ *   `prototype`, `caller`, `callee`, `arguments`, `__defineGetter__`, `__defineSetter__`,
+ *   `__lookupGetter__`, `__lookupSetter__`).
+ * - Blocks dangerous globals (`Function`, `eval`, `globalThis`, `global`, `process`,
+ *   `require`, `module`, `exports`, `Proxy`, `Reflect`, `WebAssembly`).
+ * - Enforces strict execution budgets: AST step count, wall-clock timeout, and call stack depth.
+ */
+
+export const FORBIDDEN_PROPERTY_NAMES: ReadonlySet<string> = new Set([
+	"constructor",
+	"__proto__",
+	"prototype",
+	"caller",
+	"callee",
+	"arguments",
+	"__defineGetter__",
+	"__defineSetter__",
+	"__lookupGetter__",
+	"__lookupSetter__",
+]);
+
+export const FORBIDDEN_IDENTIFIERS: ReadonlySet<string> = new Set([
+	"Function",
+	"eval",
+	"globalThis",
+	"global",
+	"process",
+	"require",
+	"module",
+	"exports",
+	"Proxy",
+	"Reflect",
+	"WebAssembly",
+]);
+
+export interface SafeInterpreterOptions {
+	/** Maximum wall-clock execution time in milliseconds. Default: 2000. */
+	timeoutMs?: number;
+	/** Maximum number of AST evaluation steps. Default: 50_000. */
+	maxSteps?: number;
+	/** Maximum nested function call depth. Default: 64. */
+	maxCallDepth?: number;
+	/** Read-only object references whose properties cannot be mutated by interpreted code. */
+	readOnlyObjects?: WeakSet<object>;
+}
+
+// ==================== LEXER ====================
+
+type TokenKind = "num" | "str" | "tpl_nosub" | "tpl_head" | "tpl_mid" | "tpl_tail" | "regex" | "id" | "punc" | "eof";
+
+interface Token {
+	kind: TokenKind;
+	value: string;
+	pos: number;
+	flags?: string;
+}
+
+const MULTI_CHAR_OPS = [
+	">>>=",
+	"===",
+	"!==",
+	">>>",
+	"**=",
+	"<<=",
+	">>=",
+	"&&=",
+	"||=",
+	"??=",
+	"...",
+	"==",
+	"!=",
+	"<=",
+	">=",
+	"&&",
+	"||",
+	"??",
+	"?.",
+	"=>",
+	"++",
+	"--",
+	"**",
+	"<<",
+	">>",
+	"+=",
+	"-=",
+	"*=",
+	"/=",
+	"%=",
+	"&=",
+	"|=",
+	"^=",
+];
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+	"return",
+	"throw",
+	"case",
+	"typeof",
+	"void",
+	"delete",
+	"in",
+	"instanceof",
+	"of",
+	"new",
+	"await",
+	"else",
+	"do",
+]);
+
+const REGEX_PRECEDING_PUNCS = new Set([
+	"(",
+	"[",
+	"{",
+	",",
+	";",
+	":",
+	"?",
+	"=",
+	"+=",
+	"-=",
+	"*=",
+	"/=",
+	"%=",
+	"&&=",
+	"||=",
+	"??=",
+	"!",
+	"~",
+	"+",
+	"-",
+	"*",
+	"/",
+	"%",
+	"**",
+	"==",
+	"!=",
+	"===",
+	"!==",
+	"<",
+	"<=",
+	">",
+	">=",
+	"&&",
+	"||",
+	"??",
+	"&",
+	"|",
+	"^",
+	"<<",
+	">>",
+	">>>",
+	"=>",
+]);
+
+function isIdentStart(ch: string): boolean {
+	return (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || ch === "_" || ch === "$";
+}
+
+function isIdentPart(ch: string): boolean {
+	return isIdentStart(ch) || (ch >= "0" && ch <= "9");
+}
+
+function isDigit(ch: string): boolean {
+	return ch >= "0" && ch <= "9";
+}
+
+function readEscape(src: string, idx: number): { char: string; nextIdx: number } {
+	const ch = src[idx];
+	switch (ch) {
+		case "n":
+			return { char: "\n", nextIdx: idx + 1 };
+		case "r":
+			return { char: "\r", nextIdx: idx + 1 };
+		case "t":
+			return { char: "\t", nextIdx: idx + 1 };
+		case "b":
+			return { char: "\b", nextIdx: idx + 1 };
+		case "f":
+			return { char: "\f", nextIdx: idx + 1 };
+		case "v":
+			return { char: "\v", nextIdx: idx + 1 };
+		case "0":
+			return { char: "\0", nextIdx: idx + 1 };
+		case "\\":
+		case "'":
+		case '"':
+		case "`":
+		case "$":
+			return { char: ch, nextIdx: idx + 1 };
+		case "x": {
+			const hex = src.slice(idx + 1, idx + 3);
+			if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+				return { char: String.fromCharCode(Number.parseInt(hex, 16)), nextIdx: idx + 3 };
+			}
+			return { char: "x", nextIdx: idx + 1 };
+		}
+		case "u": {
+			if (src[idx + 1] === "{") {
+				const end = src.indexOf("}", idx + 2);
+				if (end > idx + 2) {
+					const hex = src.slice(idx + 2, end);
+					return { char: String.fromCodePoint(Number.parseInt(hex, 16)), nextIdx: end + 1 };
+				}
+			}
+			const hex = src.slice(idx + 1, idx + 5);
+			if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+				return { char: String.fromCharCode(Number.parseInt(hex, 16)), nextIdx: idx + 5 };
+			}
+			return { char: "u", nextIdx: idx + 1 };
+		}
+		case "\r":
+			return { char: "", nextIdx: src[idx + 1] === "\n" ? idx + 2 : idx + 1 };
+		case "\n":
+			return { char: "", nextIdx: idx + 1 };
+		default:
+			return { char: ch ?? "", nextIdx: idx + 1 };
+	}
+}
+
+function tokenize(src: string): Token[] {
+	const tokens: Token[] = [];
+	const braceStack: Array<"normal" | "template"> = [];
+	let i = 0;
+	const len = src.length;
+
+	const canStartRegex = (): boolean => {
+		const prev = tokens[tokens.length - 1];
+		if (!prev) return true;
+		if (prev.kind === "id") return REGEX_PRECEDING_KEYWORDS.has(prev.value);
+		if (prev.kind === "punc") return REGEX_PRECEDING_PUNCS.has(prev.value);
+		return false;
+	};
+
+	const readTemplatePart = (isHead: boolean) => {
+		const start = i;
+		let out = "";
+		while (i < len) {
+			const ch = src[i];
+			if (ch === "\\") {
+				const esc = readEscape(src, i + 1);
+				out += esc.char;
+				i = esc.nextIdx;
+				continue;
+			}
+			if (ch === "`") {
+				i++;
+				tokens.push({ kind: isHead ? "tpl_nosub" : "tpl_tail", value: out, pos: start });
+				return;
+			}
+			if (ch === "$" && src[i + 1] === "{") {
+				i += 2;
+				tokens.push({ kind: isHead ? "tpl_head" : "tpl_mid", value: out, pos: start });
+				braceStack.push("template");
+				return;
+			}
+			out += ch;
+			i++;
+		}
+		throw new SyntaxError(`Unterminated template literal at position ${start}`);
+	};
+
+	while (i < len) {
+		const ch = src[i];
+
+		// Whitespace
+		if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n" || ch === "\uFEFF") {
+			i++;
+			continue;
+		}
+
+		// Line comment
+		if (ch === "/" && src[i + 1] === "/") {
+			i += 2;
+			while (i < len && src[i] !== "\n") i++;
+			continue;
+		}
+
+		// Block comment
+		if (ch === "/" && src[i + 1] === "*") {
+			i += 2;
+			while (i < len && !(src[i] === "*" && src[i + 1] === "/")) i++;
+			i += 2;
+			continue;
+		}
+
+		// Closing brace for template interpolation
+		if (ch === "}" && braceStack.length > 0) {
+			const top = braceStack.pop();
+			if (top === "template") {
+				i++;
+				readTemplatePart(false);
+				continue;
+			}
+			tokens.push({ kind: "punc", value: "}", pos: i });
+			i++;
+			continue;
+		}
+
+		if (ch === "{") {
+			braceStack.push("normal");
+			tokens.push({ kind: "punc", value: "{", pos: i });
+			i++;
+			continue;
+		}
+
+		// Template literal
+		if (ch === "`") {
+			i++;
+			readTemplatePart(true);
+			continue;
+		}
+
+		// String literal
+		if (ch === "'" || ch === '"') {
+			const quote = ch;
+			const start = i++;
+			let out = "";
+			while (i < len && src[i] !== quote) {
+				if (src[i] === "\\") {
+					const esc = readEscape(src, i + 1);
+					out += esc.char;
+					i = esc.nextIdx;
+				} else {
+					out += src[i++];
+				}
+			}
+			if (src[i] !== quote) {
+				throw new SyntaxError(`Unterminated string literal at position ${start}`);
+			}
+			i++;
+			tokens.push({ kind: "str", value: out, pos: start });
+			continue;
+		}
+
+		// Regex literal
+		if (ch === "/" && canStartRegex()) {
+			const start = i++;
+			let pattern = "";
+			let inClass = false;
+			while (i < len) {
+				const rc = src[i];
+				if (rc === "\\") {
+					pattern += rc + (src[i + 1] ?? "");
+					i += 2;
+					continue;
+				}
+				if (rc === "[") inClass = true;
+				else if (rc === "]") inClass = false;
+				else if (rc === "/" && !inClass) {
+					i++;
+					break;
+				}
+				pattern += rc;
+				i++;
+			}
+			let flags = "";
+			while (i < len && isIdentStart(src[i])) {
+				flags += src[i++];
+			}
+			tokens.push({ kind: "regex", value: pattern, flags, pos: start });
+			continue;
+		}
+
+		// Number literal
+		if (isDigit(ch) || (ch === "." && isDigit(src[i + 1] ?? ""))) {
+			const start = i;
+			if (ch === "0" && (src[i + 1] === "x" || src[i + 1] === "X")) {
+				i += 2;
+				while (i < len && /[0-9a-fA-F_]/.test(src[i])) i++;
+			} else if (ch === "0" && (src[i + 1] === "b" || src[i + 1] === "B")) {
+				i += 2;
+				while (i < len && /[01_]/.test(src[i])) i++;
+			} else if (ch === "0" && (src[i + 1] === "o" || src[i + 1] === "O")) {
+				i += 2;
+				while (i < len && /[0-7_]/.test(src[i])) i++;
+			} else {
+				while (i < len && (isDigit(src[i]) || src[i] === "_")) i++;
+				if (src[i] === "." && isDigit(src[i + 1] ?? "")) {
+					i++;
+					while (i < len && (isDigit(src[i]) || src[i] === "_")) i++;
+				}
+				if (src[i] === "e" || src[i] === "E") {
+					i++;
+					if (src[i] === "+" || src[i] === "-") i++;
+					while (i < len && (isDigit(src[i]) || src[i] === "_")) i++;
+				}
+			}
+			tokens.push({ kind: "num", value: src.slice(start, i).replace(/_/g, ""), pos: start });
+			continue;
+		}
+
+		// Identifier / keyword
+		if (isIdentStart(ch)) {
+			const start = i++;
+			while (i < len && isIdentPart(src[i])) i++;
+			tokens.push({ kind: "id", value: src.slice(start, i), pos: start });
+			continue;
+		}
+
+		// Multi-character punctuation/operators
+		let matchedOp: string | undefined;
+		for (const op of MULTI_CHAR_OPS) {
+			if (src.startsWith(op, i)) {
+				matchedOp = op;
+				break;
+			}
+		}
+		if (matchedOp) {
+			tokens.push({ kind: "punc", value: matchedOp, pos: i });
+			i += matchedOp.length;
+			continue;
+		}
+
+		// Single-character punctuation
+		tokens.push({ kind: "punc", value: ch, pos: i });
+		i++;
+	}
+
+	tokens.push({ kind: "eof", value: "", pos: len });
+	return tokens;
+}
+
+// ==================== AST NODES ====================
+
+type Pattern =
+	| { type: "Identifier"; name: string }
+	| { type: "ArrayPattern"; elements: Array<Pattern | { type: "RestElement"; argument: Pattern } | null> }
+	| {
+			type: "ObjectPattern";
+			properties: Array<
+				| { type: "Property"; key: string; value: Pattern; defaultValue?: Expr }
+				| { type: "RestElement"; argument: Pattern }
+			>;
+	  }
+	| { type: "AssignmentPattern"; left: Pattern; right: Expr };
+
+type Stmt =
+	| { type: "BlockStatement"; body: Stmt[] }
+	| { type: "EmptyStatement" }
+	| { type: "ExpressionStatement"; expression: Expr }
+	| { type: "VariableDeclaration"; kind: "const" | "let" | "var"; declarations: Array<{ id: Pattern; init?: Expr }> }
+	| { type: "IfStatement"; test: Expr; consequent: Stmt; alternate?: Stmt }
+	| { type: "WhileStatement"; test: Expr; body: Stmt }
+	| { type: "DoWhileStatement"; body: Stmt; test: Expr }
+	| { type: "ForStatement"; init?: Stmt | Expr; test?: Expr; update?: Expr; body: Stmt }
+	| { type: "ForOfStatement"; kind: "const" | "let" | "var" | null; left: Pattern; right: Expr; body: Stmt }
+	| { type: "ForInStatement"; kind: "const" | "let" | "var" | null; left: Pattern; right: Expr; body: Stmt }
+	| { type: "SwitchStatement"; discriminant: Expr; cases: Array<{ test?: Expr; consequent: Stmt[] }> }
+	| { type: "ReturnStatement"; argument?: Expr }
+	| { type: "BreakStatement" }
+	| { type: "ContinueStatement" }
+	| { type: "ThrowStatement"; argument: Expr }
+	| { type: "TryStatement"; block: Stmt; handler?: { param?: Pattern; body: Stmt }; finalizer?: Stmt }
+	| { type: "FunctionDeclaration"; name: string; params: Pattern[]; body: Stmt[]; async: boolean };
+
+type Expr =
+	| { type: "Literal"; value: unknown }
+	| { type: "RegexLiteral"; pattern: string; flags: string }
+	| { type: "Identifier"; name: string }
+	| { type: "ThisExpression" }
+	| { type: "TemplateLiteral"; quasis: string[]; expressions: Expr[] }
+	| { type: "ArrayExpression"; elements: Array<Expr | { type: "SpreadElement"; argument: Expr } | null> }
+	| {
+			type: "ObjectExpression";
+			properties: Array<
+				{ type: "Property"; key: Expr; computed: boolean; value: Expr } | { type: "SpreadElement"; argument: Expr }
+			>;
+	  }
+	| { type: "FunctionExpression"; name?: string; params: Pattern[]; body: Stmt[]; async: boolean }
+	| { type: "ArrowFunctionExpression"; params: Pattern[]; body: Stmt[] | Expr; async: boolean }
+	| { type: "UnaryExpression"; operator: string; argument: Expr }
+	| { type: "AwaitExpression"; argument: Expr }
+	| { type: "UpdateExpression"; operator: "++" | "--"; argument: Expr; prefix: boolean }
+	| { type: "BinaryExpression"; operator: string; left: Expr; right: Expr }
+	| { type: "LogicalExpression"; operator: "&&" | "||" | "??"; left: Expr; right: Expr }
+	| { type: "ConditionalExpression"; test: Expr; consequent: Expr; alternate: Expr }
+	| { type: "AssignmentExpression"; operator: string; left: Expr | Pattern; right: Expr }
+	| { type: "MemberExpression"; object: Expr; property: Expr; computed: boolean; optional: boolean }
+	| {
+			type: "CallExpression";
+			callee: Expr;
+			arguments: Array<Expr | { type: "SpreadElement"; argument: Expr }>;
+			optional: boolean;
+	  }
+	| { type: "NewExpression"; callee: Expr; arguments: Array<Expr | { type: "SpreadElement"; argument: Expr }> }
+	| { type: "SequenceExpression"; expressions: Expr[] };
+
+// ==================== PARSER ====================
+
+const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??="]);
+
+class Parser {
+	private readonly tokens: Token[];
+	private idx = 0;
+
+	constructor(tokens: Token[]) {
+		this.tokens = tokens;
+	}
+
+	private peek(offset = 0): Token {
+		return this.tokens[Math.min(this.idx + offset, this.tokens.length - 1)];
+	}
+
+	private next(): Token {
+		return this.tokens[this.idx++];
+	}
+
+	private isPunc(val: string, offset = 0): boolean {
+		const t = this.peek(offset);
+		return t.kind === "punc" && t.value === val;
+	}
+
+	private isKw(val: string, offset = 0): boolean {
+		const t = this.peek(offset);
+		return t.kind === "id" && t.value === val;
+	}
+
+	private expectPunc(val: string): Token {
+		const t = this.peek();
+		if (t.kind !== "punc" || t.value !== val) {
+			throw new SyntaxError(`Expected "${val}" at position ${t.pos}, got "${t.value || t.kind}"`);
+		}
+		return this.next();
+	}
+
+	private expectId(): Token {
+		const t = this.peek();
+		if (t.kind !== "id") {
+			throw new SyntaxError(`Expected identifier at position ${t.pos}, got "${t.value || t.kind}"`);
+		}
+		return this.next();
+	}
+
+	private consumeOptionalSemicolon(): void {
+		if (this.isPunc(";")) this.next();
+	}
+
+	parseProgram(): Stmt[] {
+		const body: Stmt[] = [];
+		while (this.peek().kind !== "eof") {
+			body.push(this.parseStatement());
+		}
+		return body;
+	}
+
+	parseSingleExpression(): Expr {
+		const expr = this.parseExpression();
+		this.consumeOptionalSemicolon();
+		if (this.peek().kind !== "eof") {
+			throw new SyntaxError(`Unexpected token "${this.peek().value}" at position ${this.peek().pos}`);
+		}
+		return expr;
+	}
+
+	private parseStatement(): Stmt {
+		const t = this.peek();
+		if (t.kind === "punc" && t.value === ";") {
+			this.next();
+			return { type: "EmptyStatement" };
+		}
+		if (t.kind === "punc" && t.value === "{") {
+			return this.parseBlockStatement();
+		}
+		if (t.kind === "id") {
+			if (t.value === "const" || t.value === "let" || t.value === "var") {
+				return this.parseVariableDeclaration(true);
+			}
+			if (t.value === "if") return this.parseIfStatement();
+			if (t.value === "while") return this.parseWhileStatement();
+			if (t.value === "do") return this.parseDoWhileStatement();
+			if (t.value === "for") return this.parseForStatement();
+			if (t.value === "switch") return this.parseSwitchStatement();
+			if (t.value === "return") return this.parseReturnStatement();
+			if (t.value === "break") {
+				this.next();
+				this.consumeOptionalSemicolon();
+				return { type: "BreakStatement" };
+			}
+			if (t.value === "continue") {
+				this.next();
+				this.consumeOptionalSemicolon();
+				return { type: "ContinueStatement" };
+			}
+			if (t.value === "throw") {
+				this.next();
+				const argument = this.parseExpression();
+				this.consumeOptionalSemicolon();
+				return { type: "ThrowStatement", argument };
+			}
+			if (t.value === "try") return this.parseTryStatement();
+			if (t.value === "function") return this.parseFunctionDeclaration(false);
+			if (t.value === "async" && this.isKw("function", 1)) {
+				this.next();
+				return this.parseFunctionDeclaration(true);
+			}
+		}
+
+		const expression = this.parseExpression();
+		this.consumeOptionalSemicolon();
+		return { type: "ExpressionStatement", expression };
+	}
+
+	private parseBlockStatement(): { type: "BlockStatement"; body: Stmt[] } {
+		this.expectPunc("{");
+		const body: Stmt[] = [];
+		while (!this.isPunc("}") && this.peek().kind !== "eof") {
+			body.push(this.parseStatement());
+		}
+		this.expectPunc("}");
+		return { type: "BlockStatement", body };
+	}
+
+	private parsePattern(): Pattern {
+		if (this.isPunc("[")) {
+			this.next();
+			const elements: Array<Pattern | { type: "RestElement"; argument: Pattern } | null> = [];
+			while (!this.isPunc("]") && this.peek().kind !== "eof") {
+				if (this.isPunc(",")) {
+					elements.push(null);
+					this.next();
+					continue;
+				}
+				if (this.isPunc("...")) {
+					this.next();
+					elements.push({ type: "RestElement", argument: this.parsePattern() });
+					if (this.isPunc(",")) this.next();
+					break;
+				}
+				let pat = this.parsePattern();
+				if (this.isPunc("=")) {
+					this.next();
+					pat = { type: "AssignmentPattern", left: pat, right: this.parseAssignmentExpression() };
+				}
+				elements.push(pat);
+				if (this.isPunc(",")) this.next();
+			}
+			this.expectPunc("]");
+			return { type: "ArrayPattern", elements };
+		}
+
+		if (this.isPunc("{")) {
+			this.next();
+			const properties: Array<
+				| { type: "Property"; key: string; value: Pattern; defaultValue?: Expr }
+				| { type: "RestElement"; argument: Pattern }
+			> = [];
+			while (!this.isPunc("}") && this.peek().kind !== "eof") {
+				if (this.isPunc("...")) {
+					this.next();
+					properties.push({ type: "RestElement", argument: this.parsePattern() });
+					if (this.isPunc(",")) this.next();
+					break;
+				}
+				const keyTok = this.next();
+				const key = keyTok.value;
+				let value: Pattern = { type: "Identifier", name: key };
+				let defaultValue: Expr | undefined;
+				if (this.isPunc(":")) {
+					this.next();
+					value = this.parsePattern();
+				}
+				if (this.isPunc("=")) {
+					this.next();
+					defaultValue = this.parseAssignmentExpression();
+				}
+				properties.push({ type: "Property", key, value, defaultValue });
+				if (this.isPunc(",")) this.next();
+			}
+			this.expectPunc("}");
+			return { type: "ObjectPattern", properties };
+		}
+
+		const id = this.expectId();
+		return { type: "Identifier", name: id.value };
+	}
+
+	private parseVariableDeclaration(consumeSemi: boolean): Stmt {
+		const kind = this.next().value as "const" | "let" | "var";
+		const declarations: Array<{ id: Pattern; init?: Expr }> = [];
+		do {
+			const id = this.parsePattern();
+			let init: Expr | undefined;
+			if (this.isPunc("=")) {
+				this.next();
+				init = this.parseAssignmentExpression();
+			}
+			declarations.push({ id, init });
+		} while (this.isPunc(",") && this.next());
+		if (consumeSemi) this.consumeOptionalSemicolon();
+		return { type: "VariableDeclaration", kind, declarations };
+	}
+
+	private parseIfStatement(): Stmt {
+		this.next(); // if
+		this.expectPunc("(");
+		const test = this.parseExpression();
+		this.expectPunc(")");
+		const consequent = this.parseStatement();
+		let alternate: Stmt | undefined;
+		if (this.isKw("else")) {
+			this.next();
+			alternate = this.parseStatement();
+		}
+		return { type: "IfStatement", test, consequent, alternate };
+	}
+
+	private parseWhileStatement(): Stmt {
+		this.next();
+		this.expectPunc("(");
+		const test = this.parseExpression();
+		this.expectPunc(")");
+		const body = this.parseStatement();
+		return { type: "WhileStatement", test, body };
+	}
+
+	private parseDoWhileStatement(): Stmt {
+		this.next();
+		const body = this.parseStatement();
+		if (!this.isKw("while")) {
+			throw new SyntaxError(`Expected "while" after do-block at position ${this.peek().pos}`);
+		}
+		this.next();
+		this.expectPunc("(");
+		const test = this.parseExpression();
+		this.expectPunc(")");
+		this.consumeOptionalSemicolon();
+		return { type: "DoWhileStatement", body, test };
+	}
+
+	private parseForStatement(): Stmt {
+		this.next(); // for
+		this.expectPunc("(");
+
+		// Check for `for (const/let/var x of/in ...)`
+		const saveIdx = this.idx;
+		if (this.isKw("const") || this.isKw("let") || this.isKw("var")) {
+			const kind = this.next().value as "const" | "let" | "var";
+			const left = this.parsePattern();
+			if (this.isKw("of") || this.isKw("in")) {
+				const loopKind = this.next().value as "of" | "in";
+				const right = this.parseExpression();
+				this.expectPunc(")");
+				const body = this.parseStatement();
+				return loopKind === "of"
+					? { type: "ForOfStatement", kind, left, right, body }
+					: { type: "ForInStatement", kind, left, right, body };
+			}
+			// Not for-of / for-in; rewind and parse as C-style for
+			this.idx = saveIdx;
+		}
+
+		let init: Stmt | Expr | undefined;
+		if (!this.isPunc(";")) {
+			if (this.isKw("const") || this.isKw("let") || this.isKw("var")) {
+				init = this.parseVariableDeclaration(false);
+			} else {
+				init = this.parseExpression();
+			}
+		}
+		this.expectPunc(";");
+		const test = this.isPunc(";") ? undefined : this.parseExpression();
+		this.expectPunc(";");
+		const update = this.isPunc(")") ? undefined : this.parseExpression();
+		this.expectPunc(")");
+		const body = this.parseStatement();
+		return { type: "ForStatement", init, test, update, body };
+	}
+
+	private parseSwitchStatement(): Stmt {
+		this.next();
+		this.expectPunc("(");
+		const discriminant = this.parseExpression();
+		this.expectPunc(")");
+		this.expectPunc("{");
+		const cases: Array<{ test?: Expr; consequent: Stmt[] }> = [];
+		while (!this.isPunc("}") && this.peek().kind !== "eof") {
+			let test: Expr | undefined;
+			if (this.isKw("case")) {
+				this.next();
+				test = this.parseExpression();
+				this.expectPunc(":");
+			} else if (this.isKw("default")) {
+				this.next();
+				this.expectPunc(":");
+			} else {
+				throw new SyntaxError(`Expected "case" or "default" at position ${this.peek().pos}`);
+			}
+			const consequent: Stmt[] = [];
+			while (!this.isKw("case") && !this.isKw("default") && !this.isPunc("}") && this.peek().kind !== "eof") {
+				consequent.push(this.parseStatement());
+			}
+			cases.push({ test, consequent });
+		}
+		this.expectPunc("}");
+		return { type: "SwitchStatement", discriminant, cases };
+	}
+
+	private parseReturnStatement(): Stmt {
+		this.next();
+		if (this.isPunc(";") || this.isPunc("}") || this.peek().kind === "eof") {
+			this.consumeOptionalSemicolon();
+			return { type: "ReturnStatement" };
+		}
+		const argument = this.parseExpression();
+		this.consumeOptionalSemicolon();
+		return { type: "ReturnStatement", argument };
+	}
+
+	private parseTryStatement(): Stmt {
+		this.next();
+		const block = this.parseBlockStatement();
+		let handler: { param?: Pattern; body: Stmt } | undefined;
+		let finalizer: Stmt | undefined;
+		if (this.isKw("catch")) {
+			this.next();
+			let param: Pattern | undefined;
+			if (this.isPunc("(")) {
+				this.next();
+				param = this.parsePattern();
+				this.expectPunc(")");
+			}
+			handler = { param, body: this.parseBlockStatement() };
+		}
+		if (this.isKw("finally")) {
+			this.next();
+			finalizer = this.parseBlockStatement();
+		}
+		return { type: "TryStatement", block, handler, finalizer };
+	}
+
+	private parseParamList(): Pattern[] {
+		this.expectPunc("(");
+		const params: Pattern[] = [];
+		while (!this.isPunc(")") && this.peek().kind !== "eof") {
+			if (this.isPunc("...")) {
+				this.next();
+				params.push({ type: "ArrayPattern", elements: [{ type: "RestElement", argument: this.parsePattern() }] });
+				if (this.isPunc(",")) this.next();
+				break;
+			}
+			let pat = this.parsePattern();
+			if (this.isPunc("=")) {
+				this.next();
+				pat = { type: "AssignmentPattern", left: pat, right: this.parseAssignmentExpression() };
+			}
+			params.push(pat);
+			if (this.isPunc(",")) this.next();
+		}
+		this.expectPunc(")");
+		return params;
+	}
+
+	private parseFunctionDeclaration(isAsync: boolean): Stmt {
+		this.next(); // function
+		const name = this.expectId().value;
+		const params = this.parseParamList();
+		const body = this.parseBlockStatement().body;
+		return { type: "FunctionDeclaration", name, params, body, async: isAsync };
+	}
+
+	// ---- Expressions ----
+
+	private parseExpression(): Expr {
+		const first = this.parseAssignmentExpression();
+		if (!this.isPunc(",")) return first;
+		const expressions = [first];
+		while (this.isPunc(",")) {
+			this.next();
+			expressions.push(this.parseAssignmentExpression());
+		}
+		return { type: "SequenceExpression", expressions };
+	}
+
+	private tryParseArrowFunction(): Expr | null {
+		const save = this.idx;
+		try {
+			let isAsync = false;
+			if (this.isKw("async")) {
+				isAsync = true;
+				this.next();
+			}
+			let params: Pattern[];
+			if (this.peek().kind === "id" && this.isPunc("=>", 1)) {
+				params = [{ type: "Identifier", name: this.next().value }];
+			} else if (this.isPunc("(")) {
+				params = this.parseParamList();
+				if (!this.isPunc("=>")) {
+					this.idx = save;
+					return null;
+				}
+			} else {
+				this.idx = save;
+				return null;
+			}
+			this.expectPunc("=>");
+			const body = this.isPunc("{") ? this.parseBlockStatement().body : this.parseAssignmentExpression();
+			return { type: "ArrowFunctionExpression", params, body, async: isAsync };
+		} catch {
+			this.idx = save;
+			return null;
+		}
+	}
+
+	private parseAssignmentExpression(): Expr {
+		const arrow = this.tryParseArrowFunction();
+		if (arrow) return arrow;
+
+		const left = this.parseConditionalExpression();
+		const t = this.peek();
+		if (t.kind === "punc" && ASSIGN_OPS.has(t.value)) {
+			this.next();
+			const right = this.parseAssignmentExpression();
+			return { type: "AssignmentExpression", operator: t.value, left, right };
+		}
+		return left;
+	}
+
+	private parseConditionalExpression(): Expr {
+		const test = this.parseNullishOr();
+		if (this.isPunc("?")) {
+			this.next();
+			const consequent = this.parseAssignmentExpression();
+			this.expectPunc(":");
+			const alternate = this.parseAssignmentExpression();
+			return { type: "ConditionalExpression", test, consequent, alternate };
+		}
+		return test;
+	}
+
+	private parseNullishOr(): Expr {
+		let left = this.parseLogicalAnd();
+		while (this.isPunc("||") || this.isPunc("??")) {
+			const operator = this.next().value as "||" | "??";
+			const right = this.parseLogicalAnd();
+			left = { type: "LogicalExpression", operator, left, right };
+		}
+		return left;
+	}
+
+	private parseLogicalAnd(): Expr {
+		let left = this.parseBitwiseOr();
+		while (this.isPunc("&&")) {
+			this.next();
+			const right = this.parseBitwiseOr();
+			left = { type: "LogicalExpression", operator: "&&", left, right };
+		}
+		return left;
+	}
+
+	private parseBitwiseOr(): Expr {
+		let left = this.parseBitwiseXor();
+		while (this.isPunc("|")) {
+			const operator = this.next().value;
+			left = { type: "BinaryExpression", operator, left, right: this.parseBitwiseXor() };
+		}
+		return left;
+	}
+
+	private parseBitwiseXor(): Expr {
+		let left = this.parseBitwiseAnd();
+		while (this.isPunc("^")) {
+			const operator = this.next().value;
+			left = { type: "BinaryExpression", operator, left, right: this.parseBitwiseAnd() };
+		}
+		return left;
+	}
+
+	private parseBitwiseAnd(): Expr {
+		let left = this.parseEquality();
+		while (this.isPunc("&")) {
+			const operator = this.next().value;
+			left = { type: "BinaryExpression", operator, left, right: this.parseEquality() };
+		}
+		return left;
+	}
+
+	private parseEquality(): Expr {
+		let left = this.parseRelational();
+		while (this.isPunc("===") || this.isPunc("!==") || this.isPunc("==") || this.isPunc("!=")) {
+			const operator = this.next().value;
+			left = { type: "BinaryExpression", operator, left, right: this.parseRelational() };
+		}
+		return left;
+	}
+
+	private parseRelational(): Expr {
+		let left = this.parseShift();
+		while (
+			this.isPunc("<") ||
+			this.isPunc("<=") ||
+			this.isPunc(">") ||
+			this.isPunc(">=") ||
+			this.isKw("in") ||
+			this.isKw("instanceof")
+		) {
+			const operator = this.next().value;
+			left = { type: "BinaryExpression", operator, left, right: this.parseShift() };
+		}
+		return left;
+	}
+
+	private parseShift(): Expr {
+		let left = this.parseAdditive();
+		while (this.isPunc("<<") || this.isPunc(">>") || this.isPunc(">>>")) {
+			const operator = this.next().value;
+			left = { type: "BinaryExpression", operator, left, right: this.parseAdditive() };
+		}
+		return left;
+	}
+
+	private parseAdditive(): Expr {
+		let left = this.parseMultiplicative();
+		while (this.isPunc("+") || this.isPunc("-")) {
+			const operator = this.next().value;
+			left = { type: "BinaryExpression", operator, left, right: this.parseMultiplicative() };
+		}
+		return left;
+	}
+
+	private parseMultiplicative(): Expr {
+		let left = this.parseExponentiation();
+		while (this.isPunc("*") || this.isPunc("/") || this.isPunc("%")) {
+			const operator = this.next().value;
+			left = { type: "BinaryExpression", operator, left, right: this.parseExponentiation() };
+		}
+		return left;
+	}
+
+	private parseExponentiation(): Expr {
+		const left = this.parseUnary();
+		if (this.isPunc("**")) {
+			this.next();
+			return { type: "BinaryExpression", operator: "**", left, right: this.parseExponentiation() };
+		}
+		return left;
+	}
+
+	private parseUnary(): Expr {
+		if (this.isKw("await")) {
+			this.next();
+			return { type: "AwaitExpression", argument: this.parseUnary() };
+		}
+		if (
+			this.isPunc("!") ||
+			this.isPunc("-") ||
+			this.isPunc("+") ||
+			this.isPunc("~") ||
+			this.isKw("typeof") ||
+			this.isKw("void") ||
+			this.isKw("delete")
+		) {
+			const operator = this.next().value;
+			return { type: "UnaryExpression", operator, argument: this.parseUnary() };
+		}
+		if (this.isPunc("++") || this.isPunc("--")) {
+			const operator = this.next().value as "++" | "--";
+			return { type: "UpdateExpression", operator, argument: this.parseUnary(), prefix: true };
+		}
+		return this.parsePostfix();
+	}
+
+	private parsePostfix(): Expr {
+		const expr = this.parseCallAndMember();
+		if (this.isPunc("++") || this.isPunc("--")) {
+			const operator = this.next().value as "++" | "--";
+			return { type: "UpdateExpression", operator, argument: expr, prefix: false };
+		}
+		return expr;
+	}
+
+	private parseCallArguments(): Array<Expr | { type: "SpreadElement"; argument: Expr }> {
+		this.expectPunc("(");
+		const args: Array<Expr | { type: "SpreadElement"; argument: Expr }> = [];
+		while (!this.isPunc(")") && this.peek().kind !== "eof") {
+			if (this.isPunc("...")) {
+				this.next();
+				args.push({ type: "SpreadElement", argument: this.parseAssignmentExpression() });
+			} else {
+				args.push(this.parseAssignmentExpression());
+			}
+			if (this.isPunc(",")) this.next();
+		}
+		this.expectPunc(")");
+		return args;
+	}
+
+	private parseCallAndMember(): Expr {
+		let expr: Expr;
+		if (this.isKw("new")) {
+			this.next();
+			let callee = this.parsePrimary();
+			while (this.isPunc(".") || this.isPunc("[")) {
+				if (this.isPunc(".")) {
+					this.next();
+					const prop = this.next();
+					callee = {
+						type: "MemberExpression",
+						object: callee,
+						property: { type: "Literal", value: prop.value },
+						computed: false,
+						optional: false,
+					};
+				} else {
+					this.next();
+					const prop = this.parseExpression();
+					this.expectPunc("]");
+					callee = { type: "MemberExpression", object: callee, property: prop, computed: true, optional: false };
+				}
+			}
+			const args = this.isPunc("(") ? this.parseCallArguments() : [];
+			expr = { type: "NewExpression", callee, arguments: args };
+		} else {
+			expr = this.parsePrimary();
+		}
+
+		while (true) {
+			if (this.isPunc(".")) {
+				this.next();
+				const prop = this.next();
+				expr = {
+					type: "MemberExpression",
+					object: expr,
+					property: { type: "Literal", value: prop.value },
+					computed: false,
+					optional: false,
+				};
+			} else if (this.isPunc("?.")) {
+				this.next();
+				if (this.isPunc("[")) {
+					this.next();
+					const prop = this.parseExpression();
+					this.expectPunc("]");
+					expr = { type: "MemberExpression", object: expr, property: prop, computed: true, optional: true };
+				} else if (this.isPunc("(")) {
+					expr = { type: "CallExpression", callee: expr, arguments: this.parseCallArguments(), optional: true };
+				} else {
+					const prop = this.next();
+					expr = {
+						type: "MemberExpression",
+						object: expr,
+						property: { type: "Literal", value: prop.value },
+						computed: false,
+						optional: true,
+					};
+				}
+			} else if (this.isPunc("[")) {
+				this.next();
+				const prop = this.parseExpression();
+				this.expectPunc("]");
+				expr = { type: "MemberExpression", object: expr, property: prop, computed: true, optional: false };
+			} else if (this.isPunc("(")) {
+				expr = { type: "CallExpression", callee: expr, arguments: this.parseCallArguments(), optional: false };
+			} else {
+				break;
+			}
+		}
+
+		return expr;
+	}
+
+	private parsePrimary(): Expr {
+		const t = this.peek();
+
+		if (t.kind === "num") {
+			this.next();
+			return { type: "Literal", value: Number(t.value) };
+		}
+		if (t.kind === "str") {
+			this.next();
+			return { type: "Literal", value: t.value };
+		}
+		if (t.kind === "regex") {
+			this.next();
+			return { type: "RegexLiteral", pattern: t.value, flags: t.flags ?? "" };
+		}
+		if (t.kind === "tpl_nosub") {
+			this.next();
+			return { type: "TemplateLiteral", quasis: [t.value], expressions: [] };
+		}
+		if (t.kind === "tpl_head") {
+			const quasis: string[] = [this.next().value];
+			const expressions: Expr[] = [];
+			while (true) {
+				expressions.push(this.parseExpression());
+				const nextTok = this.next();
+				quasis.push(nextTok.value);
+				if (nextTok.kind === "tpl_tail") break;
+				if (nextTok.kind !== "tpl_mid") {
+					throw new SyntaxError(`Malformed template literal at position ${nextTok.pos}`);
+				}
+			}
+			return { type: "TemplateLiteral", quasis, expressions };
+		}
+
+		if (t.kind === "id") {
+			if (t.value === "true") {
+				this.next();
+				return { type: "Literal", value: true };
+			}
+			if (t.value === "false") {
+				this.next();
+				return { type: "Literal", value: false };
+			}
+			if (t.value === "null") {
+				this.next();
+				return { type: "Literal", value: null };
+			}
+			if (t.value === "undefined") {
+				this.next();
+				return { type: "Literal", value: undefined };
+			}
+			if (t.value === "this") {
+				this.next();
+				return { type: "ThisExpression" };
+			}
+			if (t.value === "function" || (t.value === "async" && this.isKw("function", 1))) {
+				const isAsync = t.value === "async";
+				if (isAsync) this.next();
+				this.next(); // function
+				const name = this.peek().kind === "id" ? this.next().value : undefined;
+				const params = this.parseParamList();
+				const body = this.parseBlockStatement().body;
+				return { type: "FunctionExpression", name, params, body, async: isAsync };
+			}
+			this.next();
+			return { type: "Identifier", name: t.value };
+		}
+
+		if (t.kind === "punc" && t.value === "(") {
+			this.next();
+			const inner = this.parseExpression();
+			this.expectPunc(")");
+			return inner;
+		}
+
+		if (t.kind === "punc" && t.value === "[") {
+			this.next();
+			const elements: Array<Expr | { type: "SpreadElement"; argument: Expr } | null> = [];
+			while (!this.isPunc("]") && this.peek().kind !== "eof") {
+				if (this.isPunc(",")) {
+					elements.push(null);
+					this.next();
+					continue;
+				}
+				if (this.isPunc("...")) {
+					this.next();
+					elements.push({ type: "SpreadElement", argument: this.parseAssignmentExpression() });
+				} else {
+					elements.push(this.parseAssignmentExpression());
+				}
+				if (this.isPunc(",")) this.next();
+			}
+			this.expectPunc("]");
+			return { type: "ArrayExpression", elements };
+		}
+
+		if (t.kind === "punc" && t.value === "{") {
+			this.next();
+			const properties: Array<
+				{ type: "Property"; key: Expr; computed: boolean; value: Expr } | { type: "SpreadElement"; argument: Expr }
+			> = [];
+			while (!this.isPunc("}") && this.peek().kind !== "eof") {
+				if (this.isPunc("...")) {
+					this.next();
+					properties.push({ type: "SpreadElement", argument: this.parseAssignmentExpression() });
+				} else {
+					let key: Expr;
+					let computed = false;
+					if (this.isPunc("[")) {
+						computed = true;
+						this.next();
+						key = this.parseAssignmentExpression();
+						this.expectPunc("]");
+					} else {
+						const kTok = this.next();
+						key = { type: "Literal", value: kTok.kind === "num" ? Number(kTok.value) : kTok.value };
+					}
+
+					if (this.isPunc(":")) {
+						this.next();
+						const value = this.parseAssignmentExpression();
+						properties.push({ type: "Property", key, computed, value });
+					} else if (this.isPunc("(")) {
+						// Method shorthand `{ foo(a) { ... } }`
+						const params = this.parseParamList();
+						const body = this.parseBlockStatement().body;
+						properties.push({
+							type: "Property",
+							key,
+							computed,
+							value: { type: "FunctionExpression", params, body, async: false },
+						});
+					} else if (!computed && key.type === "Literal" && typeof key.value === "string") {
+						// Shorthand `{ a }`
+						properties.push({
+							type: "Property",
+							key,
+							computed: false,
+							value: { type: "Identifier", name: key.value },
+						});
+					} else {
+						throw new SyntaxError(`Expected ":" in object literal at position ${this.peek().pos}`);
+					}
+				}
+				if (this.isPunc(",")) this.next();
+			}
+			this.expectPunc("}");
+			return { type: "ObjectExpression", properties };
+		}
+
+		throw new SyntaxError(`Unexpected token "${t.value || t.kind}" at position ${t.pos}`);
+	}
+}
+
+// ==================== EVALUATOR ====================
+
+class Scope {
+	readonly parent: Scope | null;
+	private readonly bindings = new Map<string, { value: unknown; isConst: boolean }>();
+	private readonly backingObject?: Record<string, unknown>;
+
+	constructor(parent: Scope | null, backingObject?: Record<string, unknown>) {
+		this.parent = parent;
+		this.backingObject = backingObject;
+	}
+
+	define(name: string, value: unknown, isConst = false): void {
+		if (FORBIDDEN_IDENTIFIERS.has(name) || FORBIDDEN_PROPERTY_NAMES.has(name)) {
+			throw new Error(`Forbidden identifier in template: "${name}"`);
+		}
+		this.bindings.set(name, { value, isConst });
+	}
+
+	has(name: string): boolean {
+		if (FORBIDDEN_IDENTIFIERS.has(name)) return false;
+		if (this.bindings.has(name)) return true;
+		if (this.backingObject && Object.hasOwn(this.backingObject, name)) return true;
+		return this.parent ? this.parent.has(name) : false;
+	}
+
+	get(name: string): unknown {
+		if (FORBIDDEN_IDENTIFIERS.has(name)) return undefined;
+		const local = this.bindings.get(name);
+		if (local !== undefined) return local.value;
+		if (this.backingObject && Object.hasOwn(this.backingObject, name)) {
+			return this.backingObject[name];
+		}
+		if (this.parent) return this.parent.get(name);
+		throw new ReferenceError(`${name} is not defined`);
+	}
+
+	set(name: string, value: unknown): unknown {
+		if (FORBIDDEN_IDENTIFIERS.has(name) || FORBIDDEN_PROPERTY_NAMES.has(name)) {
+			throw new Error(`Cannot assign to forbidden identifier "${name}"`);
+		}
+		const local = this.bindings.get(name);
+		if (local !== undefined) {
+			if (local.isConst) {
+				throw new TypeError(`Assignment to constant variable "${name}"`);
+			}
+			local.value = value;
+			return value;
+		}
+		if (this.backingObject && Object.hasOwn(this.backingObject, name)) {
+			this.backingObject[name] = value;
+			return value;
+		}
+		if (this.parent) return this.parent.set(name, value);
+		this.bindings.set(name, { value, isConst: false });
+		return value;
+	}
+}
+
+type Signal = { kind: "return"; value: unknown } | { kind: "break" } | { kind: "continue" };
+
+const SAFE_OBJECT_BUILTIN = Object.freeze({
+	keys: (obj: unknown) =>
+		obj && typeof obj === "object" ? Object.keys(obj as object).filter((k) => !FORBIDDEN_PROPERTY_NAMES.has(k)) : [],
+	values: (obj: unknown) =>
+		obj && typeof obj === "object"
+			? Object.entries(obj as object)
+					.filter(([k]) => !FORBIDDEN_PROPERTY_NAMES.has(k))
+					.map(([, v]) => v)
+			: [],
+	entries: (obj: unknown) =>
+		obj && typeof obj === "object"
+			? Object.entries(obj as object).filter(([k]) => !FORBIDDEN_PROPERTY_NAMES.has(k))
+			: [],
+	fromEntries: (entries: Iterable<[PropertyKey, unknown]>) => {
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of entries) {
+			const key = String(k);
+			if (!FORBIDDEN_PROPERTY_NAMES.has(key)) out[key] = v;
+		}
+		return out;
+	},
+	assign: (target: Record<string, unknown>, ...sources: unknown[]) => {
+		if (!target || typeof target !== "object") throw new TypeError("Cannot convert undefined or null to object");
+		for (const src of sources) {
+			if (!src || typeof src !== "object") continue;
+			for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+				if (!FORBIDDEN_PROPERTY_NAMES.has(k)) target[k] = v;
+			}
+		}
+		return target;
+	},
+	hasOwn: (obj: unknown, prop: PropertyKey) => {
+		if (typeof prop === "string" && FORBIDDEN_PROPERTY_NAMES.has(prop)) return false;
+		return obj !== null && obj !== undefined && Object.hasOwn(obj as object, prop);
+	},
+	is: Object.is,
+	freeze: Object.freeze,
+});
+
+const SAFE_ARRAY_BUILTIN = Object.freeze({
+	isArray: Array.isArray,
+	from: Array.from,
+	of: Array.of,
+});
+
+const SAFE_PROMISE_BUILTIN = Object.freeze({
+	resolve: <T>(v?: T) => Promise.resolve(v),
+	reject: (e?: unknown) => Promise.reject(e),
+	all: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.all(items),
+	allSettled: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.allSettled(items),
+	race: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.race(items),
+});
+
+const SAFE_JSON_BUILTIN = Object.freeze({
+	parse: (text: string) => JSON.parse(text) as unknown,
+	stringify: (val: unknown, replacer?: unknown, space?: string | number) =>
+		JSON.stringify(val, replacer as never, space),
+});
+
+const SAFE_MATH_BUILTIN = Object.freeze({
+	abs: Math.abs,
+	acos: Math.acos,
+	asin: Math.asin,
+	atan: Math.atan,
+	atan2: Math.atan2,
+	ceil: Math.ceil,
+	clz32: Math.clz32,
+	cos: Math.cos,
+	exp: Math.exp,
+	floor: Math.floor,
+	fround: Math.fround,
+	hypot: Math.hypot,
+	imul: Math.imul,
+	log: Math.log,
+	log10: Math.log10,
+	log2: Math.log2,
+	max: Math.max,
+	min: Math.min,
+	pow: Math.pow,
+	random: Math.random,
+	round: Math.round,
+	sign: Math.sign,
+	sin: Math.sin,
+	sqrt: Math.sqrt,
+	tan: Math.tan,
+	trunc: Math.trunc,
+	E: Math.E,
+	LN2: Math.LN2,
+	LN10: Math.LN10,
+	PI: Math.PI,
+	SQRT2: Math.SQRT2,
+});
+
+const SAFE_NUMBER_BUILTIN = Object.assign((v: unknown) => Number(v), {
+	isFinite: Number.isFinite,
+	isInteger: Number.isInteger,
+	isNaN: Number.isNaN,
+	isSafeInteger: Number.isSafeInteger,
+	parseFloat: Number.parseFloat,
+	parseInt: Number.parseInt,
+	MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
+	MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
+	EPSILON: Number.EPSILON,
+	NaN: Number.NaN,
+	POSITIVE_INFINITY: Number.POSITIVE_INFINITY,
+	NEGATIVE_INFINITY: Number.NEGATIVE_INFINITY,
+});
+
+const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = {
+	Date: (...args) => (args.length === 0 ? new Date() : new Date(...(args as [string | number | Date]))),
+	RegExp: (...args) => new RegExp(String(args[0] ?? ""), args[1] !== undefined ? String(args[1]) : undefined),
+	Map: (...args) => new Map(args[0] as Iterable<readonly [unknown, unknown]> | undefined),
+	Set: (...args) => new Set(args[0] as Iterable<unknown> | undefined),
+	Array: (...args) => (args.length === 1 && typeof args[0] === "number" ? new Array(args[0]) : [...args]),
+	Object: (...args) => (args.length === 0 ? {} : Object(args[0])),
+	Error: (...args) => new Error(args[0] !== undefined ? String(args[0]) : undefined),
+	TypeError: (...args) => new TypeError(args[0] !== undefined ? String(args[0]) : undefined),
+	RangeError: (...args) => new RangeError(args[0] !== undefined ? String(args[0]) : undefined),
+	URLSearchParams: (...args) => new URLSearchParams(args[0] as string | Record<string, string> | undefined),
+	Promise: (...args) => {
+		const executor = args[0];
+		if (typeof executor !== "function") {
+			throw new TypeError("Promise resolver is not a function");
+		}
+		return new Promise((resolve, reject) => {
+			void (executor as (res: (v: unknown) => void, rej: (e: unknown) => void) => unknown)(resolve, reject);
+		});
+	},
+};
+
+function createSafeBuiltins(): Record<string, unknown> {
+	const builtins: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+	builtins.Object = SAFE_OBJECT_BUILTIN;
+	builtins.Array = SAFE_ARRAY_BUILTIN;
+	builtins.Math = SAFE_MATH_BUILTIN;
+	builtins.JSON = SAFE_JSON_BUILTIN;
+	builtins.Promise = SAFE_PROMISE_BUILTIN;
+	builtins.Number = SAFE_NUMBER_BUILTIN;
+	builtins.String = (v: unknown) => String(v);
+	builtins.Boolean = (v: unknown) => Boolean(v);
+	builtins.Date = Object.assign(
+		(...args: unknown[]) => (args.length === 0 ? Date() : new Date(args[0] as string | number).toString()),
+		{
+			now: Date.now,
+			parse: Date.parse,
+			UTC: Date.UTC,
+		},
+	);
+	builtins.RegExp = (pattern: unknown, flags?: unknown) =>
+		new RegExp(String(pattern ?? ""), flags !== undefined ? String(flags) : undefined);
+	builtins.Map = SAFE_CONSTRUCTORS.Map;
+	builtins.Set = SAFE_CONSTRUCTORS.Set;
+	builtins.Error = SAFE_CONSTRUCTORS.Error;
+	builtins.TypeError = SAFE_CONSTRUCTORS.TypeError;
+	builtins.RangeError = SAFE_CONSTRUCTORS.RangeError;
+	builtins.URLSearchParams = SAFE_CONSTRUCTORS.URLSearchParams;
+	builtins.parseInt = Number.parseInt;
+	builtins.parseFloat = Number.parseFloat;
+	builtins.isNaN = Number.isNaN;
+	builtins.isFinite = Number.isFinite;
+	builtins.NaN = Number.NaN;
+	builtins.Infinity = Number.POSITIVE_INFINITY;
+	builtins.undefined = undefined;
+	builtins.encodeURIComponent = encodeURIComponent;
+	builtins.decodeURIComponent = decodeURIComponent;
+	builtins.encodeURI = encodeURI;
+	builtins.decodeURI = decodeURI;
+	builtins.console = Object.freeze({
+		log: () => {},
+		info: () => {},
+		warn: () => {},
+		error: () => {},
+		debug: () => {},
+	});
+	return builtins;
+}
+
+class Evaluator {
+	private steps = 0;
+	private callDepth = 0;
+	private readonly maxSteps: number;
+	private readonly maxCallDepth: number;
+	private readonly deadlineMs: number;
+	private readonly timeoutMs: number;
+	private readonly readOnlyObjects: WeakSet<object>;
+
+	constructor(options: SafeInterpreterOptions) {
+		this.timeoutMs = options.timeoutMs ?? 2000;
+		this.maxSteps = options.maxSteps ?? 50_000;
+		this.maxCallDepth = options.maxCallDepth ?? 64;
+		this.deadlineMs = Date.now() + this.timeoutMs;
+		this.readOnlyObjects = options.readOnlyObjects ?? new WeakSet();
+	}
+
+	private tick(): void {
+		this.steps++;
+		if (this.steps > this.maxSteps) {
+			throw new Error(`EJS template execution exceeded maximum step limit (${this.maxSteps})`);
+		}
+		if ((this.steps & 63) === 0 && Date.now() > this.deadlineMs) {
+			throw new Error(`EJS template execution timed out after ${this.timeoutMs}ms`);
+		}
+	}
+
+	private assertSafeProperty(prop: unknown): string | number | symbol {
+		const key = typeof prop === "number" || typeof prop === "symbol" ? prop : String(prop);
+		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) {
+			return "__blocked__";
+		}
+		return key;
+	}
+
+	private isForbiddenProperty(prop: unknown): boolean {
+		return typeof prop !== "symbol" && FORBIDDEN_PROPERTY_NAMES.has(String(prop));
+	}
+
+	private safeGetProperty(obj: unknown, prop: unknown): unknown {
+		if (this.isForbiddenProperty(prop)) {
+			return undefined;
+		}
+		if (obj === null || obj === undefined) {
+			throw new TypeError(`Cannot read properties of ${String(obj)} (reading '${String(prop)}')`);
+		}
+		const key = this.assertSafeProperty(prop);
+		if (typeof obj === "function") {
+			// Only allow safe static properties on safe built-in functions (e.g. Date.now, Number.isFinite)
+			if (Object.hasOwn(obj, key)) {
+				return (obj as unknown as Record<PropertyKey, unknown>)[key];
+			}
+			return undefined;
+		}
+		return (obj as Record<PropertyKey, unknown>)[key];
+	}
+
+	private safeSetProperty(obj: unknown, prop: unknown, value: unknown): unknown {
+		if (this.isForbiddenProperty(prop)) {
+			throw new Error(`Forbidden property access: "${String(prop)}"`);
+		}
+		if (obj === null || obj === undefined || (typeof obj !== "object" && typeof obj !== "function")) {
+			throw new TypeError(`Cannot set properties of ${String(obj)} (setting '${String(prop)}')`);
+		}
+		if (typeof obj === "object" && (this.readOnlyObjects.has(obj) || Object.isFrozen(obj))) {
+			// Ignore mutations on read-only/frozen objects silently (matching non-strict JS / SillyTavern proxy)
+			return value;
+		}
+		const key = this.assertSafeProperty(prop);
+		(obj as Record<PropertyKey, unknown>)[key] = value;
+		return value;
+	}
+
+	private async bindPattern(pattern: Pattern, value: unknown, scope: Scope, isConst: boolean): Promise<void> {
+		switch (pattern.type) {
+			case "Identifier":
+				scope.define(pattern.name, value, isConst);
+				return;
+			case "AssignmentPattern": {
+				const resolved = value === undefined ? await this.evalExpr(pattern.right, scope, undefined) : value;
+				await this.bindPattern(pattern.left, resolved, scope, isConst);
+				return;
+			}
+			case "ArrayPattern": {
+				const arr = Array.isArray(value)
+					? value
+					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
+						? Array.from(value as Iterable<unknown>)
+						: [];
+				for (let i = 0; i < pattern.elements.length; i++) {
+					const el = pattern.elements[i];
+					if (!el) continue;
+					if (el.type === "RestElement") {
+						await this.bindPattern(el.argument, arr.slice(i), scope, isConst);
+						break;
+					}
+					await this.bindPattern(el, arr[i], scope, isConst);
+				}
+				return;
+			}
+			case "ObjectPattern": {
+				const obj = (value ?? {}) as Record<string, unknown>;
+				const usedKeys = new Set<string>();
+				for (const prop of pattern.properties) {
+					if (prop.type === "RestElement") {
+						const rest: Record<string, unknown> = {};
+						for (const [k, v] of Object.entries(obj)) {
+							if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) {
+								rest[k] = v;
+							}
+						}
+						await this.bindPattern(prop.argument, rest, scope, isConst);
+						break;
+					}
+					usedKeys.add(prop.key);
+					let propVal = this.isForbiddenProperty(prop.key) ? undefined : obj[prop.key];
+					if (propVal === undefined && prop.defaultValue) {
+						propVal = await this.evalExpr(prop.defaultValue, scope, undefined);
+					}
+					await this.bindPattern(prop.value, propVal, scope, isConst);
+				}
+				return;
+			}
+		}
+	}
+
+	private createClosure(
+		params: Pattern[],
+		body: Stmt[] | Expr,
+		closureScope: Scope,
+		isAsync: boolean,
+		name?: string,
+	): (...args: unknown[]) => unknown {
+		let selfRef: ((...args: unknown[]) => unknown) | undefined;
+		const invoke = async (...args: unknown[]): Promise<unknown> => {
+			this.callDepth++;
+			if (this.callDepth > this.maxCallDepth) {
+				this.callDepth--;
+				throw new RangeError(`Maximum call stack size exceeded (${this.maxCallDepth})`);
+			}
+			try {
+				const fnScope = new Scope(closureScope);
+				if (name && selfRef) {
+					fnScope.define(name, selfRef, true);
+				}
+				for (let i = 0; i < params.length; i++) {
+					const p = params[i];
+					if (p.type === "ArrayPattern" && p.elements.length === 1 && p.elements[0]?.type === "RestElement") {
+						await this.bindPattern(p.elements[0].argument, args.slice(i), fnScope, false);
+						break;
+					}
+					await this.bindPattern(p, args[i], fnScope, false);
+				}
+				if (Array.isArray(body)) {
+					const sig = await this.evalBlock(body, fnScope, undefined);
+					return sig?.kind === "return" ? sig.value : undefined;
+				}
+				return await this.evalExpr(body, fnScope, undefined);
+			} finally {
+				this.callDepth--;
+			}
+		};
+
+		if (isAsync) {
+			selfRef = (...args: unknown[]) => invoke(...args);
+			return selfRef;
+		}
+		// Sync-looking closures used inside callbacks like Array.prototype.map / filter / sort
+		// Provide a synchronous fast-path for non-async closures.
+		selfRef = (...args: unknown[]) => {
+			this.callDepth++;
+			if (this.callDepth > this.maxCallDepth) {
+				this.callDepth--;
+				throw new RangeError(`Maximum call stack size exceeded (${this.maxCallDepth})`);
+			}
+			try {
+				const fnScope = new Scope(closureScope);
+				if (name && selfRef) {
+					fnScope.define(name, selfRef, true);
+				}
+				for (let i = 0; i < params.length; i++) {
+					const p = params[i];
+					if (p.type === "ArrayPattern" && p.elements.length === 1 && p.elements[0]?.type === "RestElement") {
+						this.bindPatternSync(p.elements[0].argument, args.slice(i), fnScope, false);
+						break;
+					}
+					this.bindPatternSync(p, args[i], fnScope, false);
+				}
+				if (Array.isArray(body)) {
+					const sig = this.evalBlockSync(body, fnScope, undefined);
+					return sig?.kind === "return" ? sig.value : undefined;
+				}
+				return this.evalExprSync(body, fnScope, undefined);
+			} finally {
+				this.callDepth--;
+			}
+		};
+		return selfRef;
+	}
+
+	async evalBlock(stmts: Stmt[], scope: Scope, thisVal: unknown): Promise<Signal | undefined> {
+		// Hoist function declarations
+		for (const stmt of stmts) {
+			if (stmt.type === "FunctionDeclaration") {
+				scope.define(stmt.name, this.createClosure(stmt.params, stmt.body, scope, stmt.async), false);
+			}
+		}
+		for (const stmt of stmts) {
+			const sig = await this.evalStmt(stmt, scope, thisVal);
+			if (sig) return sig;
+		}
+		return undefined;
+	}
+
+	async evalStmt(stmt: Stmt, scope: Scope, thisVal: unknown): Promise<Signal | undefined> {
+		this.tick();
+		switch (stmt.type) {
+			case "EmptyStatement":
+			case "FunctionDeclaration":
+				return undefined;
+			case "BlockStatement":
+				return this.evalBlock(stmt.body, new Scope(scope), thisVal);
+			case "ExpressionStatement":
+				await this.evalExpr(stmt.expression, scope, thisVal);
+				return undefined;
+			case "VariableDeclaration": {
+				for (const decl of stmt.declarations) {
+					const val = decl.init ? await this.evalExpr(decl.init, scope, thisVal) : undefined;
+					await this.bindPattern(decl.id, val, scope, stmt.kind === "const");
+				}
+				return undefined;
+			}
+			case "IfStatement": {
+				const cond = await this.evalExpr(stmt.test, scope, thisVal);
+				if (cond) {
+					return this.evalStmt(stmt.consequent, scope, thisVal);
+				}
+				if (stmt.alternate) {
+					return this.evalStmt(stmt.alternate, scope, thisVal);
+				}
+				return undefined;
+			}
+			case "WhileStatement": {
+				while (await this.evalExpr(stmt.test, scope, thisVal)) {
+					this.tick();
+					const sig = await this.evalStmt(stmt.body, scope, thisVal);
+					if (sig?.kind === "break") break;
+					if (sig?.kind === "return") return sig;
+				}
+				return undefined;
+			}
+			case "DoWhileStatement": {
+				do {
+					this.tick();
+					const sig = await this.evalStmt(stmt.body, scope, thisVal);
+					if (sig?.kind === "break") break;
+					if (sig?.kind === "return") return sig;
+				} while (await this.evalExpr(stmt.test, scope, thisVal));
+				return undefined;
+			}
+			case "ForStatement": {
+				const loopScope = new Scope(scope);
+				if (stmt.init) {
+					if ("type" in stmt.init && stmt.init.type === "VariableDeclaration") {
+						await this.evalStmt(stmt.init, loopScope, thisVal);
+					} else {
+						await this.evalExpr(stmt.init as Expr, loopScope, thisVal);
+					}
+				}
+				while (!stmt.test || (await this.evalExpr(stmt.test, loopScope, thisVal))) {
+					this.tick();
+					const sig = await this.evalStmt(stmt.body, new Scope(loopScope), thisVal);
+					if (sig?.kind === "break") break;
+					if (sig?.kind === "return") return sig;
+					if (stmt.update) {
+						await this.evalExpr(stmt.update, loopScope, thisVal);
+					}
+				}
+				return undefined;
+			}
+			case "ForOfStatement": {
+				const iterable = (await this.evalExpr(stmt.right, scope, thisVal)) as Iterable<unknown>;
+				if (iterable && typeof iterable[Symbol.iterator] === "function") {
+					for (const item of iterable) {
+						this.tick();
+						const iterScope = new Scope(scope);
+						await this.bindPattern(stmt.left, item, iterScope, stmt.kind === "const");
+						const sig = await this.evalStmt(stmt.body, iterScope, thisVal);
+						if (sig?.kind === "break") break;
+						if (sig?.kind === "return") return sig;
+					}
+				}
+				return undefined;
+			}
+			case "ForInStatement": {
+				const obj = await this.evalExpr(stmt.right, scope, thisVal);
+				if (obj && typeof obj === "object") {
+					for (const key of Object.keys(obj as object)) {
+						if (FORBIDDEN_PROPERTY_NAMES.has(key)) continue;
+						this.tick();
+						const iterScope = new Scope(scope);
+						await this.bindPattern(stmt.left, key, iterScope, stmt.kind === "const");
+						const sig = await this.evalStmt(stmt.body, iterScope, thisVal);
+						if (sig?.kind === "break") break;
+						if (sig?.kind === "return") return sig;
+					}
+				}
+				return undefined;
+			}
+			case "SwitchStatement": {
+				const disc = await this.evalExpr(stmt.discriminant, scope, thisVal);
+				const swScope = new Scope(scope);
+				let matched = false;
+				let defaultIdx = -1;
+				for (let i = 0; i < stmt.cases.length; i++) {
+					const c = stmt.cases[i];
+					if (!c.test) {
+						defaultIdx = i;
+						if (!matched) continue;
+					}
+					if (!matched && c.test) {
+						const testVal = await this.evalExpr(c.test, swScope, thisVal);
+						if (testVal === disc) matched = true;
+					}
+					if (matched) {
+						for (const s of c.consequent) {
+							const sig = await this.evalStmt(s, swScope, thisVal);
+							if (sig?.kind === "break") return undefined;
+							if (sig) return sig;
+						}
+					}
+				}
+				if (!matched && defaultIdx >= 0) {
+					for (let i = defaultIdx; i < stmt.cases.length; i++) {
+						for (const s of stmt.cases[i].consequent) {
+							const sig = await this.evalStmt(s, swScope, thisVal);
+							if (sig?.kind === "break") return undefined;
+							if (sig) return sig;
+						}
+					}
+				}
+				return undefined;
+			}
+			case "ReturnStatement": {
+				const value = stmt.argument ? await this.evalExpr(stmt.argument, scope, thisVal) : undefined;
+				return { kind: "return", value };
+			}
+			case "BreakStatement":
+				return { kind: "break" };
+			case "ContinueStatement":
+				return { kind: "continue" };
+			case "ThrowStatement": {
+				throw await this.evalExpr(stmt.argument, scope, thisVal);
+			}
+			case "TryStatement": {
+				let result: Signal | undefined;
+				try {
+					result = await this.evalStmt(stmt.block, scope, thisVal);
+				} catch (err) {
+					if (stmt.handler) {
+						const catchScope = new Scope(scope);
+						if (stmt.handler.param) {
+							await this.bindPattern(stmt.handler.param, err, catchScope, false);
+						}
+						result = await this.evalStmt(stmt.handler.body, catchScope, thisVal);
+					} else {
+						throw err;
+					}
+				} finally {
+					if (stmt.finalizer) {
+						await this.evalStmt(stmt.finalizer, scope, thisVal);
+					}
+				}
+				return result;
+			}
+		}
+	}
+
+	async evalExpr(expr: Expr, scope: Scope, thisVal: unknown): Promise<unknown> {
+		this.tick();
+		switch (expr.type) {
+			case "Literal":
+				return expr.value;
+			case "RegexLiteral":
+				return new RegExp(expr.pattern, expr.flags);
+			case "Identifier":
+				return scope.get(expr.name);
+			case "ThisExpression":
+				return thisVal;
+			case "TemplateLiteral": {
+				let out = expr.quasis[0] ?? "";
+				for (let i = 0; i < expr.expressions.length; i++) {
+					const val = await this.evalExpr(expr.expressions[i], scope, thisVal);
+					out += String(val) + (expr.quasis[i + 1] ?? "");
+				}
+				return out;
+			}
+			case "ArrayExpression": {
+				const out: unknown[] = [];
+				for (const el of expr.elements) {
+					if (el === null) {
+						out.push(undefined);
+					} else if (el.type === "SpreadElement") {
+						const iter = (await this.evalExpr(el.argument, scope, thisVal)) as Iterable<unknown>;
+						out.push(...iter);
+					} else {
+						out.push(await this.evalExpr(el, scope, thisVal));
+					}
+				}
+				return out;
+			}
+			case "ObjectExpression": {
+				const out: Record<string, unknown> = {};
+				for (const prop of expr.properties) {
+					if (prop.type === "SpreadElement") {
+						const src = await this.evalExpr(prop.argument, scope, thisVal);
+						if (src && typeof src === "object") {
+							for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+								if (!FORBIDDEN_PROPERTY_NAMES.has(k)) out[k] = v;
+							}
+						}
+					} else {
+						const keyVal = prop.computed
+							? await this.evalExpr(prop.key, scope, thisVal)
+							: (prop.key as { type: "Literal"; value: unknown }).value;
+						const keyStr = String(keyVal);
+						if (FORBIDDEN_PROPERTY_NAMES.has(keyStr)) {
+							throw new Error(`Forbidden object property: "${keyStr}"`);
+						}
+						out[keyStr] = await this.evalExpr(prop.value, scope, thisVal);
+					}
+				}
+				return out;
+			}
+			case "FunctionExpression":
+				return this.createClosure(expr.params, expr.body, scope, expr.async, expr.name);
+			case "ArrowFunctionExpression":
+				return this.createClosure(expr.params, expr.body, scope, expr.async);
+			case "AwaitExpression":
+				return await this.evalExpr(expr.argument, scope, thisVal);
+			case "UnaryExpression": {
+				if (expr.operator === "typeof") {
+					if (expr.argument.type === "Identifier") {
+						if (!scope.has(expr.argument.name)) return "undefined";
+						return typeof scope.get(expr.argument.name);
+					}
+					return typeof (await this.evalExpr(expr.argument, scope, thisVal));
+				}
+				if (expr.operator === "delete") {
+					if (expr.argument.type === "MemberExpression") {
+						const obj = await this.evalExpr(expr.argument.object, scope, thisVal);
+						const prop = expr.argument.computed
+							? await this.evalExpr(expr.argument.property, scope, thisVal)
+							: (expr.argument.property as { type: "Literal"; value: unknown }).value;
+						if (this.isForbiddenProperty(prop)) return false;
+						if (obj && typeof obj === "object" && !this.readOnlyObjects.has(obj) && !Object.isFrozen(obj)) {
+							return delete (obj as Record<PropertyKey, unknown>)[String(prop)];
+						}
+						return false;
+					}
+					return true;
+				}
+				const arg = await this.evalExpr(expr.argument, scope, thisVal);
+				switch (expr.operator) {
+					case "!":
+						return !arg;
+					case "-":
+						return -(arg as number);
+					case "+":
+						return +(arg as number);
+					case "~":
+						return ~(arg as number);
+					case "void":
+						return undefined;
+					default:
+						throw new SyntaxError(`Unsupported unary operator: ${expr.operator}`);
+				}
+			}
+			case "UpdateExpression": {
+				const delta = expr.operator === "++" ? 1 : -1;
+				if (expr.argument.type === "Identifier") {
+					const cur = Number(scope.get(expr.argument.name));
+					const next = cur + delta;
+					scope.set(expr.argument.name, next);
+					return expr.prefix ? next : cur;
+				}
+				if (expr.argument.type === "MemberExpression") {
+					const obj = await this.evalExpr(expr.argument.object, scope, thisVal);
+					const prop = expr.argument.computed
+						? await this.evalExpr(expr.argument.property, scope, thisVal)
+						: (expr.argument.property as { type: "Literal"; value: unknown }).value;
+					const cur = Number(this.safeGetProperty(obj, prop));
+					const next = cur + delta;
+					this.safeSetProperty(obj, prop, next);
+					return expr.prefix ? next : cur;
+				}
+				throw new SyntaxError("Invalid update expression target");
+			}
+			case "LogicalExpression": {
+				const left = await this.evalExpr(expr.left, scope, thisVal);
+				if (expr.operator === "&&") return left ? await this.evalExpr(expr.right, scope, thisVal) : left;
+				if (expr.operator === "||") return left ? left : await this.evalExpr(expr.right, scope, thisVal);
+				return left !== null && left !== undefined ? left : await this.evalExpr(expr.right, scope, thisVal);
+			}
+			case "BinaryExpression": {
+				const l = await this.evalExpr(expr.left, scope, thisVal);
+				const r = await this.evalExpr(expr.right, scope, thisVal);
+				return applyBinaryOp(expr.operator, l, r);
+			}
+			case "ConditionalExpression": {
+				const test = await this.evalExpr(expr.test, scope, thisVal);
+				return test
+					? await this.evalExpr(expr.consequent, scope, thisVal)
+					: await this.evalExpr(expr.alternate, scope, thisVal);
+			}
+			case "AssignmentExpression": {
+				const applyOp = (cur: unknown, next: unknown): unknown => {
+					switch (expr.operator) {
+						case "=":
+							return next;
+						case "+=":
+							return (cur as any) + (next as any);
+						case "-=":
+							return (cur as number) - (next as number);
+						case "*=":
+							return (cur as number) * (next as number);
+						case "/=":
+							return (cur as number) / (next as number);
+						case "%=":
+							return (cur as number) % (next as number);
+						case "**=":
+							return (cur as number) ** (next as number);
+						case "&&=":
+							return cur ? next : cur;
+						case "||=":
+							return cur ? cur : next;
+						case "??=":
+							return cur !== null && cur !== undefined ? cur : next;
+						default:
+							throw new SyntaxError(`Unsupported assignment operator: ${expr.operator}`);
+					}
+				};
+
+				if (expr.left.type === "Identifier") {
+					const val =
+						expr.operator === "="
+							? await this.evalExpr(expr.right, scope, thisVal)
+							: applyOp(scope.get(expr.left.name), await this.evalExpr(expr.right, scope, thisVal));
+					return scope.set(expr.left.name, val);
+				}
+				if (expr.left.type === "MemberExpression") {
+					const obj = await this.evalExpr(expr.left.object, scope, thisVal);
+					const prop = expr.left.computed
+						? await this.evalExpr(expr.left.property, scope, thisVal)
+						: (expr.left.property as { type: "Literal"; value: unknown }).value;
+					const val =
+						expr.operator === "="
+							? await this.evalExpr(expr.right, scope, thisVal)
+							: applyOp(this.safeGetProperty(obj, prop), await this.evalExpr(expr.right, scope, thisVal));
+					return this.safeSetProperty(obj, prop, val);
+				}
+				throw new SyntaxError("Invalid assignment target");
+			}
+			case "MemberExpression": {
+				const obj = await this.evalExpr(expr.object, scope, thisVal);
+				if (expr.optional && (obj === null || obj === undefined)) {
+					return undefined;
+				}
+				const prop = expr.computed
+					? await this.evalExpr(expr.property, scope, thisVal)
+					: (expr.property as { type: "Literal"; value: unknown }).value;
+				return this.safeGetProperty(obj, prop);
+			}
+			case "CallExpression": {
+				let calleeFn: unknown;
+				let callThis: unknown;
+				if (expr.callee.type === "MemberExpression") {
+					const obj = await this.evalExpr(expr.callee.object, scope, thisVal);
+					if ((expr.callee.optional || expr.optional) && (obj === null || obj === undefined)) {
+						return undefined;
+					}
+					const prop = expr.callee.computed
+						? await this.evalExpr(expr.callee.property, scope, thisVal)
+						: (expr.callee.property as { type: "Literal"; value: unknown }).value;
+					calleeFn = this.safeGetProperty(obj, prop);
+					callThis = obj;
+				} else {
+					calleeFn = await this.evalExpr(expr.callee, scope, thisVal);
+				}
+				if (expr.optional && (calleeFn === null || calleeFn === undefined)) {
+					return undefined;
+				}
+				if (typeof calleeFn !== "function") {
+					throw new TypeError(`${expr.callee.type === "Identifier" ? expr.callee.name : "Value"} is not a function`);
+				}
+				const evalArgs: unknown[] = [];
+				for (const a of expr.arguments) {
+					if (a.type === "SpreadElement") {
+						const iter = (await this.evalExpr(a.argument, scope, thisVal)) as Iterable<unknown>;
+						evalArgs.push(...iter);
+					} else {
+						evalArgs.push(await this.evalExpr(a, scope, thisVal));
+					}
+				}
+				return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, evalArgs);
+			}
+			case "NewExpression": {
+				const evalArgs: unknown[] = [];
+				for (const a of expr.arguments) {
+					if (a.type === "SpreadElement") {
+						const iter = (await this.evalExpr(a.argument, scope, thisVal)) as Iterable<unknown>;
+						evalArgs.push(...iter);
+					} else {
+						evalArgs.push(await this.evalExpr(a, scope, thisVal));
+					}
+				}
+				if (expr.callee.type === "Identifier") {
+					const ctor = SAFE_CONSTRUCTORS[expr.callee.name];
+					if (ctor) {
+						return ctor(...evalArgs);
+					}
+				}
+				throw new Error(
+					`Constructor "${expr.callee.type === "Identifier" ? expr.callee.name : "unknown"}" is not allowed in template sandbox`,
+				);
+			}
+			case "SequenceExpression": {
+				let last: unknown;
+				for (const sub of expr.expressions) {
+					last = await this.evalExpr(sub, scope, thisVal);
+				}
+				return last;
+			}
+		}
+	}
+
+	// ---- Synchronous fast-path for non-async callbacks (e.g. arr.map(x => x * 2)) ----
+
+	private bindPatternSync(pattern: Pattern, value: unknown, scope: Scope, isConst: boolean): void {
+		switch (pattern.type) {
+			case "Identifier":
+				scope.define(pattern.name, value, isConst);
+				return;
+			case "AssignmentPattern": {
+				const resolved = value === undefined ? this.evalExprSync(pattern.right, scope, undefined) : value;
+				this.bindPatternSync(pattern.left, resolved, scope, isConst);
+				return;
+			}
+			case "ArrayPattern": {
+				const arr = Array.isArray(value) ? value : [];
+				for (let i = 0; i < pattern.elements.length; i++) {
+					const el = pattern.elements[i];
+					if (!el) continue;
+					if (el.type === "RestElement") {
+						this.bindPatternSync(el.argument, arr.slice(i), scope, isConst);
+						break;
+					}
+					this.bindPatternSync(el, arr[i], scope, isConst);
+				}
+				return;
+			}
+			case "ObjectPattern": {
+				const obj = (value ?? {}) as Record<string, unknown>;
+				const usedKeys = new Set<string>();
+				for (const prop of pattern.properties) {
+					if (prop.type === "RestElement") {
+						const rest: Record<string, unknown> = {};
+						for (const [k, v] of Object.entries(obj)) {
+							if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) rest[k] = v;
+						}
+						this.bindPatternSync(prop.argument, rest, scope, isConst);
+						break;
+					}
+					usedKeys.add(prop.key);
+					let propVal = this.isForbiddenProperty(prop.key) ? undefined : obj[prop.key];
+					if (propVal === undefined && prop.defaultValue) {
+						propVal = this.evalExprSync(prop.defaultValue, scope, undefined);
+					}
+					this.bindPatternSync(prop.value, propVal, scope, isConst);
+				}
+				return;
+			}
+		}
+	}
+
+	private evalBlockSync(stmts: Stmt[], scope: Scope, thisVal: unknown): Signal | undefined {
+		for (const stmt of stmts) {
+			if (stmt.type === "FunctionDeclaration") {
+				scope.define(stmt.name, this.createClosure(stmt.params, stmt.body, scope, stmt.async), false);
+			}
+		}
+		for (const stmt of stmts) {
+			const sig = this.evalStmtSync(stmt, scope, thisVal);
+			if (sig) return sig;
+		}
+		return undefined;
+	}
+
+	private evalStmtSync(stmt: Stmt, scope: Scope, thisVal: unknown): Signal | undefined {
+		this.tick();
+		switch (stmt.type) {
+			case "EmptyStatement":
+			case "FunctionDeclaration":
+				return undefined;
+			case "BlockStatement":
+				return this.evalBlockSync(stmt.body, new Scope(scope), thisVal);
+			case "ExpressionStatement":
+				this.evalExprSync(stmt.expression, scope, thisVal);
+				return undefined;
+			case "VariableDeclaration": {
+				for (const decl of stmt.declarations) {
+					const val = decl.init ? this.evalExprSync(decl.init, scope, thisVal) : undefined;
+					this.bindPatternSync(decl.id, val, scope, stmt.kind === "const");
+				}
+				return undefined;
+			}
+			case "IfStatement":
+				return this.evalExprSync(stmt.test, scope, thisVal)
+					? this.evalStmtSync(stmt.consequent, scope, thisVal)
+					: stmt.alternate
+						? this.evalStmtSync(stmt.alternate, scope, thisVal)
+						: undefined;
+			case "WhileStatement": {
+				while (this.evalExprSync(stmt.test, scope, thisVal)) {
+					this.tick();
+					const sig = this.evalStmtSync(stmt.body, scope, thisVal);
+					if (sig?.kind === "break") break;
+					if (sig?.kind === "return") return sig;
+				}
+				return undefined;
+			}
+			case "DoWhileStatement": {
+				do {
+					this.tick();
+					const sig = this.evalStmtSync(stmt.body, scope, thisVal);
+					if (sig?.kind === "break") break;
+					if (sig?.kind === "return") return sig;
+				} while (this.evalExprSync(stmt.test, scope, thisVal));
+				return undefined;
+			}
+			case "ForStatement": {
+				const loopScope = new Scope(scope);
+				if (stmt.init) {
+					if ("type" in stmt.init && stmt.init.type === "VariableDeclaration") {
+						this.evalStmtSync(stmt.init, loopScope, thisVal);
+					} else {
+						this.evalExprSync(stmt.init as Expr, loopScope, thisVal);
+					}
+				}
+				while (!stmt.test || this.evalExprSync(stmt.test, loopScope, thisVal)) {
+					this.tick();
+					const sig = this.evalStmtSync(stmt.body, new Scope(loopScope), thisVal);
+					if (sig?.kind === "break") break;
+					if (sig?.kind === "return") return sig;
+					if (stmt.update) this.evalExprSync(stmt.update, loopScope, thisVal);
+				}
+				return undefined;
+			}
+			case "ForOfStatement": {
+				const iterable = this.evalExprSync(stmt.right, scope, thisVal) as Iterable<unknown>;
+				if (iterable && typeof iterable[Symbol.iterator] === "function") {
+					for (const item of iterable) {
+						this.tick();
+						const iterScope = new Scope(scope);
+						this.bindPatternSync(stmt.left, item, iterScope, stmt.kind === "const");
+						const sig = this.evalStmtSync(stmt.body, iterScope, thisVal);
+						if (sig?.kind === "break") break;
+						if (sig?.kind === "return") return sig;
+					}
+				}
+				return undefined;
+			}
+			case "ForInStatement": {
+				const obj = this.evalExprSync(stmt.right, scope, thisVal);
+				if (obj && typeof obj === "object") {
+					for (const key of Object.keys(obj as object)) {
+						if (FORBIDDEN_PROPERTY_NAMES.has(key)) continue;
+						this.tick();
+						const iterScope = new Scope(scope);
+						this.bindPatternSync(stmt.left, key, iterScope, stmt.kind === "const");
+						const sig = this.evalStmtSync(stmt.body, iterScope, thisVal);
+						if (sig?.kind === "break") break;
+						if (sig?.kind === "return") return sig;
+					}
+				}
+				return undefined;
+			}
+			case "ReturnStatement":
+				return { kind: "return", value: stmt.argument ? this.evalExprSync(stmt.argument, scope, thisVal) : undefined };
+			case "BreakStatement":
+				return { kind: "break" };
+			case "ContinueStatement":
+				return { kind: "continue" };
+			case "ThrowStatement":
+				throw this.evalExprSync(stmt.argument, scope, thisVal);
+			case "TryStatement": {
+				let result: Signal | undefined;
+				try {
+					result = this.evalStmtSync(stmt.block, scope, thisVal);
+				} catch (err) {
+					if (stmt.handler) {
+						const catchScope = new Scope(scope);
+						if (stmt.handler.param) this.bindPatternSync(stmt.handler.param, err, catchScope, false);
+						result = this.evalStmtSync(stmt.handler.body, catchScope, thisVal);
+					} else {
+						throw err;
+					}
+				} finally {
+					if (stmt.finalizer) this.evalStmtSync(stmt.finalizer, scope, thisVal);
+				}
+				return result;
+			}
+			case "SwitchStatement": {
+				const disc = this.evalExprSync(stmt.discriminant, scope, thisVal);
+				const swScope = new Scope(scope);
+				let matched = false;
+				let defaultIdx = -1;
+				for (let i = 0; i < stmt.cases.length; i++) {
+					const c = stmt.cases[i];
+					if (!c.test) {
+						defaultIdx = i;
+						if (!matched) continue;
+					}
+					if (!matched && c.test && this.evalExprSync(c.test, swScope, thisVal) === disc) matched = true;
+					if (matched) {
+						for (const s of c.consequent) {
+							const sig = this.evalStmtSync(s, swScope, thisVal);
+							if (sig?.kind === "break") return undefined;
+							if (sig) return sig;
+						}
+					}
+				}
+				if (!matched && defaultIdx >= 0) {
+					for (let i = defaultIdx; i < stmt.cases.length; i++) {
+						for (const s of stmt.cases[i].consequent) {
+							const sig = this.evalStmtSync(s, swScope, thisVal);
+							if (sig?.kind === "break") return undefined;
+							if (sig) return sig;
+						}
+					}
+				}
+				return undefined;
+			}
+		}
+	}
+
+	private evalExprSync(expr: Expr, scope: Scope, thisVal: unknown): unknown {
+		this.tick();
+		switch (expr.type) {
+			case "Literal":
+				return expr.value;
+			case "RegexLiteral":
+				return new RegExp(expr.pattern, expr.flags);
+			case "Identifier":
+				return scope.get(expr.name);
+			case "ThisExpression":
+				return thisVal;
+			case "TemplateLiteral": {
+				let out = expr.quasis[0] ?? "";
+				for (let i = 0; i < expr.expressions.length; i++) {
+					out += String(this.evalExprSync(expr.expressions[i], scope, thisVal)) + (expr.quasis[i + 1] ?? "");
+				}
+				return out;
+			}
+			case "ArrayExpression": {
+				const out: unknown[] = [];
+				for (const el of expr.elements) {
+					if (el === null) out.push(undefined);
+					else if (el.type === "SpreadElement")
+						out.push(...(this.evalExprSync(el.argument, scope, thisVal) as Iterable<unknown>));
+					else out.push(this.evalExprSync(el, scope, thisVal));
+				}
+				return out;
+			}
+			case "ObjectExpression": {
+				const out: Record<string, unknown> = {};
+				for (const prop of expr.properties) {
+					if (prop.type === "SpreadElement") {
+						const src = this.evalExprSync(prop.argument, scope, thisVal);
+						if (src && typeof src === "object") {
+							for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+								if (!FORBIDDEN_PROPERTY_NAMES.has(k)) out[k] = v;
+							}
+						}
+					} else {
+						const keyVal = prop.computed
+							? this.evalExprSync(prop.key, scope, thisVal)
+							: (prop.key as { type: "Literal"; value: unknown }).value;
+						const keyStr = String(keyVal);
+						if (FORBIDDEN_PROPERTY_NAMES.has(keyStr)) throw new Error(`Forbidden object property: "${keyStr}"`);
+						out[keyStr] = this.evalExprSync(prop.value, scope, thisVal);
+					}
+				}
+				return out;
+			}
+			case "FunctionExpression":
+				return this.createClosure(expr.params, expr.body, scope, expr.async, expr.name);
+			case "ArrowFunctionExpression":
+				return this.createClosure(expr.params, expr.body, scope, expr.async);
+			case "AwaitExpression":
+				throw new SyntaxError("await is only valid in async functions");
+			case "UnaryExpression": {
+				if (expr.operator === "typeof") {
+					if (expr.argument.type === "Identifier") {
+						return scope.has(expr.argument.name) ? typeof scope.get(expr.argument.name) : "undefined";
+					}
+					return typeof this.evalExprSync(expr.argument, scope, thisVal);
+				}
+				if (expr.operator === "delete") {
+					if (expr.argument.type === "MemberExpression") {
+						const obj = this.evalExprSync(expr.argument.object, scope, thisVal);
+						const prop = expr.argument.computed
+							? this.evalExprSync(expr.argument.property, scope, thisVal)
+							: (expr.argument.property as { type: "Literal"; value: unknown }).value;
+						if (this.isForbiddenProperty(prop)) return false;
+						if (obj && typeof obj === "object" && !this.readOnlyObjects.has(obj) && !Object.isFrozen(obj)) {
+							return delete (obj as Record<PropertyKey, unknown>)[String(prop)];
+						}
+						return false;
+					}
+					return true;
+				}
+				const arg = this.evalExprSync(expr.argument, scope, thisVal);
+				if (expr.operator === "!") return !arg;
+				if (expr.operator === "-") return -(arg as number);
+				if (expr.operator === "+") return +(arg as number);
+				if (expr.operator === "~") return ~(arg as number);
+				if (expr.operator === "void") return undefined;
+				throw new SyntaxError(`Unsupported unary operator: ${expr.operator}`);
+			}
+			case "UpdateExpression": {
+				const delta = expr.operator === "++" ? 1 : -1;
+				if (expr.argument.type === "Identifier") {
+					const cur = Number(scope.get(expr.argument.name));
+					const next = cur + delta;
+					scope.set(expr.argument.name, next);
+					return expr.prefix ? next : cur;
+				}
+				if (expr.argument.type === "MemberExpression") {
+					const obj = this.evalExprSync(expr.argument.object, scope, thisVal);
+					const prop = expr.argument.computed
+						? this.evalExprSync(expr.argument.property, scope, thisVal)
+						: (expr.argument.property as { type: "Literal"; value: unknown }).value;
+					const cur = Number(this.safeGetProperty(obj, prop));
+					const next = cur + delta;
+					this.safeSetProperty(obj, prop, next);
+					return expr.prefix ? next : cur;
+				}
+				throw new SyntaxError("Invalid update expression target");
+			}
+			case "LogicalExpression": {
+				const left = this.evalExprSync(expr.left, scope, thisVal);
+				if (expr.operator === "&&") return left ? this.evalExprSync(expr.right, scope, thisVal) : left;
+				if (expr.operator === "||") return left ? left : this.evalExprSync(expr.right, scope, thisVal);
+				return left !== null && left !== undefined ? left : this.evalExprSync(expr.right, scope, thisVal);
+			}
+			case "BinaryExpression":
+				return applyBinaryOp(
+					expr.operator,
+					this.evalExprSync(expr.left, scope, thisVal),
+					this.evalExprSync(expr.right, scope, thisVal),
+				);
+			case "ConditionalExpression":
+				return this.evalExprSync(expr.test, scope, thisVal)
+					? this.evalExprSync(expr.consequent, scope, thisVal)
+					: this.evalExprSync(expr.alternate, scope, thisVal);
+			case "AssignmentExpression": {
+				const rVal = this.evalExprSync(expr.right, scope, thisVal);
+				const combine = (cur: unknown) => {
+					if (expr.operator === "=") return rVal;
+					if (expr.operator === "+=") return (cur as any) + (rVal as any);
+					if (expr.operator === "-=") return (cur as number) - (rVal as number);
+					if (expr.operator === "*=") return (cur as number) * (rVal as number);
+					if (expr.operator === "/=") return (cur as number) / (rVal as number);
+					if (expr.operator === "%=") return (cur as number) % (rVal as number);
+					if (expr.operator === "**=") return (cur as number) ** (rVal as number);
+					if (expr.operator === "&&=") return cur ? rVal : cur;
+					if (expr.operator === "||=") return cur ? cur : rVal;
+					return cur !== null && cur !== undefined ? cur : rVal;
+				};
+				if (expr.left.type === "Identifier") {
+					const val = expr.operator === "=" ? rVal : combine(scope.get(expr.left.name));
+					return scope.set(expr.left.name, val);
+				}
+				if (expr.left.type === "MemberExpression") {
+					const obj = this.evalExprSync(expr.left.object, scope, thisVal);
+					const prop = expr.left.computed
+						? this.evalExprSync(expr.left.property, scope, thisVal)
+						: (expr.left.property as { type: "Literal"; value: unknown }).value;
+					const val = expr.operator === "=" ? rVal : combine(this.safeGetProperty(obj, prop));
+					return this.safeSetProperty(obj, prop, val);
+				}
+				throw new SyntaxError("Invalid assignment target");
+			}
+			case "MemberExpression": {
+				const obj = this.evalExprSync(expr.object, scope, thisVal);
+				if (expr.optional && (obj === null || obj === undefined)) return undefined;
+				const prop = expr.computed
+					? this.evalExprSync(expr.property, scope, thisVal)
+					: (expr.property as { type: "Literal"; value: unknown }).value;
+				return this.safeGetProperty(obj, prop);
+			}
+			case "CallExpression": {
+				let calleeFn: unknown;
+				let callThis: unknown;
+				if (expr.callee.type === "MemberExpression") {
+					const obj = this.evalExprSync(expr.callee.object, scope, thisVal);
+					if ((expr.callee.optional || expr.optional) && (obj === null || obj === undefined)) return undefined;
+					const prop = expr.callee.computed
+						? this.evalExprSync(expr.callee.property, scope, thisVal)
+						: (expr.callee.property as { type: "Literal"; value: unknown }).value;
+					calleeFn = this.safeGetProperty(obj, prop);
+					callThis = obj;
+				} else {
+					calleeFn = this.evalExprSync(expr.callee, scope, thisVal);
+				}
+				if (expr.optional && (calleeFn === null || calleeFn === undefined)) return undefined;
+				if (typeof calleeFn !== "function") throw new TypeError("Value is not a function");
+				const evalArgs: unknown[] = [];
+				for (const a of expr.arguments) {
+					if (a.type === "SpreadElement")
+						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
+					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
+				}
+				return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, evalArgs);
+			}
+			case "NewExpression": {
+				const evalArgs: unknown[] = [];
+				for (const a of expr.arguments) {
+					if (a.type === "SpreadElement")
+						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
+					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
+				}
+				if (expr.callee.type === "Identifier" && SAFE_CONSTRUCTORS[expr.callee.name]) {
+					return SAFE_CONSTRUCTORS[expr.callee.name](...evalArgs);
+				}
+				throw new Error("Constructor is not allowed in template sandbox");
+			}
+			case "SequenceExpression": {
+				let last: unknown;
+				for (const sub of expr.expressions) last = this.evalExprSync(sub, scope, thisVal);
+				return last;
+			}
+		}
+	}
+}
+
+function applyBinaryOp(operator: string, l: unknown, r: unknown): unknown {
+	switch (operator) {
+		case "+":
+			return (l as any) + (r as any);
+		case "-":
+			return (l as number) - (r as number);
+		case "*":
+			return (l as number) * (r as number);
+		case "/":
+			return (l as number) / (r as number);
+		case "%":
+			return (l as number) % (r as number);
+		case "**":
+			return (l as number) ** (r as number);
+		case "==":
+			// biome-ignore lint/suspicious/noDoubleEquals: intentional JS == semantics in interpreter
+			return l == r;
+		case "!=":
+			// biome-ignore lint/suspicious/noDoubleEquals: intentional JS != semantics in interpreter
+			return l != r;
+		case "===":
+			return l === r;
+		case "!==":
+			return l !== r;
+		case "<":
+			return (l as any) < (r as any);
+		case "<=":
+			return (l as any) <= (r as any);
+		case ">":
+			return (l as any) > (r as any);
+		case ">=":
+			return (l as any) >= (r as any);
+		case "&":
+			return (l as number) & (r as number);
+		case "|":
+			return (l as number) | (r as number);
+		case "^":
+			return (l as number) ^ (r as number);
+		case "<<":
+			return (l as number) << (r as number);
+		case ">>":
+			return (l as number) >> (r as number);
+		case ">>>":
+			return (l as number) >>> (r as number);
+		case "in": {
+			const key = String(l);
+			if (FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
+			return r !== null && typeof r === "object" && key in (r as object);
+		}
+		case "instanceof":
+			return false;
+		default:
+			throw new SyntaxError(`Unsupported binary operator: ${operator}`);
+	}
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			promise,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					reject(new Error(`EJS template execution timed out after ${timeoutMs}ms`));
+				}, timeoutMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+/**
+ * Evaluates a JavaScript program body (array of statements) inside the pure-TS isolated interpreter
+ * and returns the value of its top-level `return` statement (or `undefined`).
+ */
+export async function evaluateSafeProgram<T = unknown>(
+	code: string,
+	env: Record<string, unknown>,
+	options: SafeInterpreterOptions = {},
+): Promise<T> {
+	const timeoutMs = options.timeoutMs ?? 2000;
+	const tokens = tokenize(code);
+	const ast = new Parser(tokens).parseProgram();
+	const builtinScope = new Scope(null, createSafeBuiltins());
+	const rootScope = new Scope(builtinScope, env);
+	const evaluator = new Evaluator(options);
+
+	const run = async (): Promise<T> => {
+		const sig = await evaluator.evalBlock(ast, rootScope, undefined);
+		return (sig?.kind === "return" ? sig.value : undefined) as T;
+	};
+
+	return withTimeout(run(), timeoutMs);
+}
+
+/**
+ * Evaluates a single JavaScript expression inside the pure-TS isolated interpreter.
+ */
+export async function evaluateSafeExpression<T = unknown>(
+	expression: string,
+	env: Record<string, unknown>,
+	options: SafeInterpreterOptions = {},
+): Promise<T> {
+	const timeoutMs = options.timeoutMs ?? 2000;
+	const tokens = tokenize(expression);
+	const ast = new Parser(tokens).parseSingleExpression();
+	const builtinScope = new Scope(null, createSafeBuiltins());
+	const rootScope = new Scope(builtinScope, env);
+	const evaluator = new Evaluator(options);
+
+	return withTimeout(evaluator.evalExpr(ast, rootScope, undefined) as Promise<T>, timeoutMs);
+}

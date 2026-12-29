@@ -14,6 +14,12 @@ export {
 	type VariablesUpdatedPayload,
 } from "./events/event-bus.ts";
 export {
+	type LorebookMatchResult,
+	type MatchLorebookOptions,
+	matchLorebookEntries,
+	matchLorebooks,
+} from "./lorebook-matcher.ts";
+export {
 	type CreateSessionInput,
 	type IncrementalReadResult,
 	JsonlChatStore,

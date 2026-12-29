@@ -115,6 +115,56 @@ async function saveParsedRisumModule(
 	};
 }
 
+async function saveParsedCharacterBundle(
+	store: FileDataStore,
+	bundle: ReturnType<typeof parseCharacterCard>,
+): Promise<ImportResult> {
+	const savedCard = await store.saveCharacter(bundle.card);
+
+	// Keep embedded characterBook character-owned; only persist standalone external lorebooks globally.
+	const embeddedBookId = bundle.card.characterBook?.id;
+	const savedLorebooks: Lorebook[] = [];
+	for (const book of bundle.lorebooks) {
+		if (embeddedBookId && book.id === embeddedBookId) {
+			continue;
+		}
+		savedLorebooks.push(await store.saveLorebook(book));
+	}
+
+	const allRegex: RegexScript[] = [...bundle.regexScripts];
+	for (const mod of bundle.modules) {
+		allRegex.push(...mod.regexScripts);
+	}
+	if (allRegex.length > 0) {
+		await store.saveRegexScripts(savedCard.id, allRegex);
+	}
+	if (bundle.triggerScripts.length > 0) {
+		await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
+	}
+
+	let assetsCount = 0;
+	for (const [assetPath, assetBytes] of bundle.assets.entries()) {
+		await store.saveAsset(savedCard.id, assetPath, assetBytes);
+		assetsCount++;
+	}
+	if (bundle.avatar) {
+		await store.saveAsset(savedCard.id, "avatar.png", bundle.avatar);
+		assetsCount++;
+	}
+
+	return {
+		kind: "character",
+		format: bundle.format,
+		id: savedCard.id,
+		name: savedCard.name,
+		character: savedCard,
+		lorebooks: savedLorebooks,
+		regexScriptsCount: allRegex.length,
+		triggerScriptsCount: bundle.triggerScripts.length,
+		assetsCount,
+	};
+}
+
 /**
  * Unified auto-detecting importer accepting `.png`, `.charx`, `.risum`, `.risup`,
  * `.risupreset`, and SillyTavern/RisuAI `.json` cards, presets, modules, and lorebooks.
@@ -159,45 +209,7 @@ export async function importArtifact(
 	// 3. `.png` or `.charx` (ZIP / JPEG polyglot) character cards
 	if (ext === ".png" || ext === ".charx" || isPngBuffer(bytes) || isZipBuffer(bytes) || hasZipEocd(bytes)) {
 		const bundle = parseCharacterCard(bytes, filename || undefined);
-		const savedCard = await store.saveCharacter(bundle.card);
-
-		const savedLorebooks: Lorebook[] = [];
-		for (const book of bundle.lorebooks) {
-			savedLorebooks.push(await store.saveLorebook(book));
-		}
-
-		const allRegex: RegexScript[] = [...bundle.regexScripts];
-		for (const mod of bundle.modules) {
-			allRegex.push(...mod.regexScripts);
-		}
-		if (allRegex.length > 0) {
-			await store.saveRegexScripts(savedCard.id, allRegex);
-		}
-		if (bundle.triggerScripts.length > 0) {
-			await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
-		}
-
-		let assetsCount = 0;
-		for (const [assetPath, assetBytes] of bundle.assets.entries()) {
-			await store.saveAsset(savedCard.id, assetPath, assetBytes);
-			assetsCount++;
-		}
-		if (bundle.avatar) {
-			await store.saveAsset(savedCard.id, "avatar.png", bundle.avatar);
-			assetsCount++;
-		}
-
-		return {
-			kind: "character",
-			format: bundle.format,
-			id: savedCard.id,
-			name: savedCard.name,
-			character: savedCard,
-			lorebooks: savedLorebooks,
-			regexScriptsCount: allRegex.length,
-			triggerScriptsCount: bundle.triggerScripts.length,
-			assetsCount,
-		};
+		return saveParsedCharacterBundle(store, bundle);
 	}
 
 	// 4. JSON payload (auto-detect RisuAI module vs preset vs lorebook vs card)
@@ -249,26 +261,5 @@ export async function importArtifact(
 
 	// Default JSON fallback: Character Card V1/V2/V3
 	const bundle = parseCharacterCard(bytes, filename || undefined);
-	const savedCard = await store.saveCharacter(bundle.card);
-	const savedLorebooks: Lorebook[] = [];
-	for (const book of bundle.lorebooks) {
-		savedLorebooks.push(await store.saveLorebook(book));
-	}
-	if (bundle.regexScripts.length > 0) {
-		await store.saveRegexScripts(savedCard.id, bundle.regexScripts);
-	}
-	if (bundle.triggerScripts.length > 0) {
-		await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
-	}
-	return {
-		kind: "character",
-		format: bundle.format,
-		id: savedCard.id,
-		name: savedCard.name,
-		character: savedCard,
-		lorebooks: savedLorebooks,
-		regexScriptsCount: bundle.regexScripts.length,
-		triggerScriptsCount: bundle.triggerScripts.length,
-		assetsCount: 0,
-	};
+	return saveParsedCharacterBundle(store, bundle);
 }

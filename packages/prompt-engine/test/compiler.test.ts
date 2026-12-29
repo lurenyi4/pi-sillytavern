@@ -305,4 +305,117 @@ describe("PromptCompiler (3-Tier Cache-First)", () => {
 		const compiled = compiler.compile({ character, history: [] });
 		expect(compiled.warnings.some((w) => w.includes("time/random macro"))).toBe(true);
 	});
+
+	it("supports recursive lorebook chains, /regex/flags keys, and composite lorebookId:uid deduplication", () => {
+		const bookA: Lorebook = {
+			id: "book-a",
+			name: "Book A",
+			recursiveScanning: true,
+			entries: [
+				{
+					uid: "1",
+					keys: ["/astral\\s+gate/i"],
+					secondaryKeys: [],
+					comment: "Gate",
+					content: "The Astral Gate leads directly to the Obsidian Citadel.",
+					constant: false,
+					selective: false,
+					insertionOrder: 10,
+					enabled: true,
+				},
+				{
+					uid: "2",
+					keys: ["Obsidian Citadel"],
+					secondaryKeys: [],
+					comment: "Citadel",
+					content: "The Obsidian Citadel floats above the void.",
+					constant: false,
+					selective: false,
+					insertionOrder: 20,
+					enabled: true,
+				},
+			],
+		};
+		const bookB: Lorebook = {
+			id: "book-b",
+			name: "Book B",
+			entries: [
+				{
+					uid: "1",
+					keys: ["astral"],
+					secondaryKeys: [],
+					comment: "Same UID in different book",
+					content: "Book B entry with uid 1 must not collide with Book A uid 1.",
+					constant: false,
+					selective: false,
+					insertionOrder: 30,
+					enabled: true,
+				},
+			],
+		};
+
+		const compiled = compiler.compile({
+			character: makeCharacter({ characterBook: bookA }),
+			lorebooks: [bookA, bookB],
+			history: [],
+			userInput: "We approach the Astral Gate.",
+		});
+
+		const tier2Text = compiled.tier2.blocks.map((b) => b.content).join("\n");
+		expect(tier2Text).toContain("The Astral Gate leads directly to the Obsidian Citadel.");
+		expect(tier2Text).toContain("The Obsidian Citadel floats above the void.");
+		expect(tier2Text).toContain("Book B entry with uid 1 must not collide with Book A uid 1.");
+		// bookA passed both as characterBook and in lorebooks must be deduplicated
+		expect(
+			compiled.tier2.blocks.filter((b) => b.content.includes("leads directly to the Obsidian Citadel")),
+		).toHaveLength(1);
+	});
+
+	it("achieves >= 80% cumulative cache hit rate over a 30-turn 8k-budget benchmark", () => {
+		const character = makeCharacter({
+			description: "Detailed world bible entry. ".repeat(180),
+			personality: "Complex character profile. ".repeat(80),
+		});
+		const history: ChatMessage[] = [];
+		const analyzer = new PromptCacheAnalyzer();
+		let checkpointIndex = 0;
+		let prevCompiled: ReturnType<PromptCompiler["compile"]> | undefined;
+		let totalInputTokens = 0;
+		let totalCachedTokens = 0;
+
+		for (let turn = 1; turn <= 30; turn++) {
+			const userText = `Turn ${turn}: Tell me what happens next in the archives. ${"detail ".repeat(15)}`;
+			const compiled = compiler.compile({
+				character,
+				history,
+				userInput: userText,
+				variables: createScopedVariables({ chat: { turn, hp: 100 - turn } }),
+				options: {
+					maxContextTokens: 8192,
+					compactToRatio: 0.7,
+					minPreservedTurns: 4,
+					previousCheckpointIndex: checkpointIndex,
+				},
+			});
+
+			checkpointIndex = compiled.tier1.checkpointIndex;
+			totalInputTokens += compiled.totalEstimatedTokens;
+
+			if (prevCompiled) {
+				const diff = analyzer.compare(prevCompiled, compiled);
+				if (diff.tier1PrefixPreserved) {
+					totalCachedTokens += prevCompiled.cacheablePrefixTokens;
+				} else if (diff.tier0Preserved) {
+					totalCachedTokens += compiled.tier0.estimatedTokens;
+				}
+			}
+			prevCompiled = compiled;
+
+			history.push(msg(`u-${turn}`, "user", userText));
+			history.push(msg(`a-${turn}`, "assistant", `Turn ${turn} reply: ${"narrative response ".repeat(20)}`));
+		}
+
+		const cumulativeHitRate = totalCachedTokens / totalInputTokens;
+		expect(cumulativeHitRate).toBeGreaterThanOrEqual(0.8);
+	});
 });

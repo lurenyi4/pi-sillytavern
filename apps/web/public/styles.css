@@ -582,11 +582,28 @@ body {
 
 /* Center Chat Pane */
 .chat-pane {
+	position: relative;
 	flex: 1;
 	min-width: 0;
 	display: flex;
 	flex-direction: column;
 	background: var(--bg-0);
+}
+
+.chat-pane > :not(.background-html-layer) {
+	position: relative;
+	z-index: 1;
+}
+
+.background-html-layer {
+	position: absolute;
+	inset: 0;
+	width: 100%;
+	height: 100%;
+	border: 0;
+	pointer-events: none;
+	z-index: 0;
+	background: transparent;
 }
 
 /* Persistent Inline Error Banner */

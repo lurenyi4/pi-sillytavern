@@ -1,7 +1,7 @@
 import { computeDeepSeekCacheStats, type DeepSeekUsageLike, formatForDeepSeek } from "@pi-sillytavern/prompt-engine";
 import OpenAI from "openai";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
-import { createEmptyUsage, normalizeUsage } from "../usage.ts";
+import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
 
 export interface OpenAICompatibleChunkLike {
 	choices?: Array<{
@@ -141,31 +141,6 @@ export class DeepSeekProvider implements LLMProvider {
 	}
 
 	async complete(request: GenerateRequest): Promise<GenerateResult> {
-		let content = "";
-		let reasoning: string | undefined;
-		let usage: UsageMetrics = createEmptyUsage();
-		let finishReason: string | undefined;
-		let cacheKey: string | undefined;
-
-		for await (const event of this.stream(request)) {
-			if (event.type === "start") {
-				cacheKey = event.cacheKey;
-			} else if (event.type === "done") {
-				content = event.content;
-				reasoning = event.reasoning;
-				usage = event.usage;
-				finishReason = event.finishReason;
-			}
-		}
-
-		return {
-			provider: this.name,
-			model: request.model,
-			content,
-			...(reasoning ? { reasoning } : {}),
-			usage,
-			...(finishReason ? { finishReason } : {}),
-			...(cacheKey ? { cacheKey } : {}),
-		};
+		return collectStreamCompletion(this.name, request.model, this.stream(request));
 	}
 }

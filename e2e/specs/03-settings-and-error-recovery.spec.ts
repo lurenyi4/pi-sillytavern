@@ -75,43 +75,53 @@ test.describe("Provider Settings modal, connection tests, key lifecycle & error 
 		chatPage,
 		settingsModal,
 	}) => {
-		// Configure DeepSeek with an unreachable loopback baseURL + dummy key so generation fails deterministically
-		await settingsModal.open();
-		await settingsModal.selectProvider("deepseek");
-		await settingsModal.fillApiKey("invalid-e2e-key");
-		await settingsModal.baseUrlInput.fill("http://127.0.0.1:1");
-		await settingsModal.save();
-
-		await chatPage.startChatFromWelcome();
-
-		const draftText = "Important unsent roleplay draft";
-		await chatPage.sendMessageWithEnter(draftText);
-
-		// Error banner appears with alert role and preserves composer draft
-		await expect(workspace.errorBanner).toBeVisible();
-		await expect(workspace.errorBanner).toHaveAttribute("role", "alert");
-		await expect(workspace.errorBannerMessage).not.toBeEmpty();
-		await expect(chatPage.composerInput).toHaveValue(draftText);
-
-		// Open Settings directly from error banner (or fallback to topbar if non-auth network message)
-		if (await workspace.errorSettingsBtn.isVisible()) {
-			await workspace.openSettingsFromError();
-		} else {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		try {
+			// Configure DeepSeek with an unreachable loopback baseURL + dummy key so generation fails deterministically
 			await settingsModal.open();
+			await settingsModal.selectProvider("deepseek");
+			await settingsModal.fillApiKey("invalid-e2e-key");
+			await settingsModal.baseUrlInput.fill("http://127.0.0.1:1");
+			await settingsModal.save();
+
+			await chatPage.startChatFromWelcome();
+
+			const draftText = "Important unsent roleplay draft";
+			await chatPage.sendMessageWithEnter(draftText);
+
+			// Error banner appears with alert role and preserves composer draft
+			await expect(workspace.errorBanner).toBeVisible();
+			await expect(workspace.errorBanner).toHaveAttribute("role", "alert");
+			await expect(workspace.errorBannerMessage).not.toBeEmpty();
+			await expect(chatPage.composerInput).toHaveValue(draftText);
+
+			// Open Settings directly from error banner (or fallback to topbar if non-auth network message)
+			if (await workspace.errorSettingsBtn.isVisible()) {
+				await workspace.openSettingsFromError();
+			} else {
+				await settingsModal.open();
+			}
+			await expect(settingsModal.modal).toBeVisible();
+
+			// Switch back to faux and save
+			await settingsModal.selectProvider("faux");
+			await settingsModal.save();
+
+			// Dismiss error banner
+			await workspace.dismissError();
+			await expect(workspace.errorBanner).toBeHidden();
+
+			// Now sending the preserved draft succeeds with faux
+			await chatPage.sendBtn.click();
+			await chatPage.waitForStreamingComplete();
+			await expect(chatPage.lastAssistantMessage()).toContainText("Archival response #1");
+		} finally {
+			if (prevAllowPrivate === undefined) {
+				delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			} else {
+				process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+			}
 		}
-		await expect(settingsModal.modal).toBeVisible();
-
-		// Switch back to faux and save
-		await settingsModal.selectProvider("faux");
-		await settingsModal.save();
-
-		// Dismiss error banner
-		await workspace.dismissError();
-		await expect(workspace.errorBanner).toBeHidden();
-
-		// Now sending the preserved draft succeeds with faux
-		await chatPage.sendBtn.click();
-		await chatPage.waitForStreamingComplete();
-		await expect(chatPage.lastAssistantMessage()).toContainText("Archival response #1");
 	});
 });

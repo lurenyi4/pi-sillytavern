@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
 import { deflateSync, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 import type { MessageRole, Preset, PromptBlock, PromptBlockTierHint } from "@pi-sillytavern/core";
 import { decodeMsgpack, encodeMsgpack } from "./binary/msgpack.ts";
+import { asNumber, asRecord, asString } from "./parse-utils.ts";
 import { decodeRPack, encodeRPack } from "./rpack.ts";
 
 const RISU_PRESET_SECRET = "risupreset";
@@ -24,24 +25,21 @@ export interface EncodeRisupOptions {
 	encrypt?: boolean;
 }
 
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-		return value as Record<string, unknown>;
-	}
-	return undefined;
-}
-
-function asNumber(value: unknown): number | undefined {
-	return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function asString(value: unknown, fallback = ""): string {
-	return typeof value === "string" ? value : fallback;
-}
-
 function normalizeRole(role: unknown): MessageRole {
-	if (role === "user" || role === "assistant" || role === "system") {
-		return role;
+	if (typeof role === "string") {
+		const lower = role.trim().toLowerCase();
+		if (lower === "user" || lower === "human") return "user";
+		if (
+			lower === "assistant" ||
+			lower === "bot" ||
+			lower === "model" ||
+			lower === "char" ||
+			lower === "character" ||
+			lower === "ai"
+		) {
+			return "assistant";
+		}
+		if (lower === "system") return "system";
 	}
 	return "system";
 }
@@ -275,30 +273,40 @@ function mapRisuPreset(raw: Record<string, unknown>, format: PresetSourceFormat)
 	let seenChatHistory = false;
 
 	const mainPrompt = asString(raw.mainPrompt);
-	if (mainPrompt.trim()) {
-		promptBlocks.push({
-			identifier: "main",
-			name: "Main Prompt",
-			role: "system",
-			content: mainPrompt,
-			enabled: true,
-			tier: 0,
-		});
-	}
+	const jailbreak = asString(raw.jailbreak);
+	const globalNote = asString(raw.globalNote);
 
-	if (Array.isArray(raw.promptTemplate)) {
+	let hasMainInTemplate = false;
+	let hasGlobalNoteInTemplate = false;
+	let hasJailbreakInTemplate = false;
+
+	if (Array.isArray(raw.promptTemplate) && raw.promptTemplate.length > 0) {
 		for (let i = 0; i < raw.promptTemplate.length; i++) {
 			const item = asRecord(raw.promptTemplate[i]);
 			if (!item) continue;
 			const type = asString(item.type);
+			const type2 = asString(item.type2);
 			if (type === "chat") {
 				seenChatHistory = true;
 				chatHistoryIndex = promptBlocks.length;
 				continue;
 			}
-			const text = asString(item.text);
+
+			let text = asString(item.text);
+			if (type === "main" || (type === "plain" && type2 === "main")) {
+				hasMainInTemplate = true;
+				if (!text.trim()) text = mainPrompt;
+			} else if (type === "globalNote" || type === "authornote" || (type === "plain" && type2 === "globalNote")) {
+				hasGlobalNoteInTemplate = true;
+				if (!text.trim()) text = globalNote;
+			} else if (type === "jailbreak" || (type === "plain" && type2 === "jailbreak")) {
+				hasJailbreakInTemplate = true;
+				if (!text.trim()) text = jailbreak;
+			}
+
 			if (!text.trim()) continue;
-			const tier: PromptBlockTierHint = seenChatHistory || type === "jailbreak" || type === "postEverything" ? 2 : 0;
+			const tier: PromptBlockTierHint =
+				seenChatHistory || type === "jailbreak" || type2 === "jailbreak" || type === "postEverything" ? 2 : 0;
 			promptBlocks.push({
 				identifier: asString(item.name, `${type || "block"}-${i}`),
 				name: asString(item.name, type || `Block ${i + 1}`),
@@ -310,9 +318,21 @@ function mapRisuPreset(raw: Record<string, unknown>, format: PresetSourceFormat)
 		}
 	}
 
-	const jailbreak = asString(raw.jailbreak);
-	const globalNote = asString(raw.globalNote);
-	if (globalNote.trim()) {
+	if (!hasMainInTemplate && mainPrompt.trim()) {
+		promptBlocks.unshift({
+			identifier: "main",
+			name: "Main Prompt",
+			role: "system",
+			content: mainPrompt,
+			enabled: true,
+			tier: 0,
+		});
+		if (chatHistoryIndex !== undefined) {
+			chatHistoryIndex += 1;
+		}
+	}
+
+	if (!hasGlobalNoteInTemplate && globalNote.trim()) {
 		promptBlocks.push({
 			identifier: "globalNote",
 			name: "Global Note",
@@ -345,7 +365,7 @@ function mapRisuPreset(raw: Record<string, unknown>, format: PresetSourceFormat)
 		...(asNumber(raw.maxResponse) !== undefined ? { maxTokens: asNumber(raw.maxResponse) } : {}),
 		...(frequencyPenalty !== undefined ? { frequencyPenalty } : {}),
 		...(presencePenalty !== undefined ? { presencePenalty } : {}),
-		...(jailbreak.trim() ? { postHistoryInstructions: jailbreak } : {}),
+		...(!hasJailbreakInTemplate && jailbreak.trim() ? { postHistoryInstructions: jailbreak } : {}),
 		promptBlocks,
 		...(Object.keys(providerSettings).length > 0 ? { providerSettings } : {}),
 	};

@@ -1,4 +1,3 @@
-import vm from "node:vm";
 import {
 	type CharacterCard,
 	type ChatMessage,
@@ -20,6 +19,7 @@ import {
 	set as pathSet,
 	unset as pathUnset,
 } from "./lodash-lite.ts";
+import { evaluateSafeExpression, evaluateSafeProgram, FORBIDDEN_IDENTIFIERS } from "./safe-interpreter.ts";
 
 export interface JsonPatchOperation {
 	op: "add" | "remove" | "replace" | "move" | "copy" | "test";
@@ -598,7 +598,7 @@ export function compileEjsToCode(template: string): { code: string; hasEjsTags: 
 	}
 
 	chunks.push('return __out.join("");');
-	const code = `(async () => {\n${chunks.join("\n")}\n})()`;
+	const code = chunks.join("\n");
 	return { code, hasEjsTags };
 }
 
@@ -631,7 +631,8 @@ export function matchKeys(text: string, keys: string | readonly string[]): boole
 }
 
 interface SandboxRuntime {
-	vmContext: vm.Context;
+	env: Record<string, unknown>;
+	readOnlyObjects: WeakSet<object>;
 	accessedScopes: Set<VariableScope>;
 	mutatedScopes: Set<VariableScope>;
 	localInjections: TemplatePromptInjection[];
@@ -941,163 +942,27 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 	const chatId = context.chatId ?? "";
 	const characterId = context.character?.id ?? "";
 
-	const SANDBOX_BLOCKED_PROPS = new Set<PropertyKey>([
-		"constructor",
-		"__proto__",
-		"prototype",
-		"caller",
-		"callee",
-		"arguments",
-		"__defineGetter__",
-		"__defineSetter__",
-		"__lookupGetter__",
-		"__lookupSetter__",
-	]);
-
 	const SANDBOX_FORBIDDEN_DEFINE_KEYS = new Set([
 		...FORBIDDEN_PATCH_KEYS,
-		"globalThis",
-		"global",
-		"Function",
+		...FORBIDDEN_IDENTIFIERS,
 		"Object",
 		"Array",
 		"Promise",
-		"eval",
 	]);
 
-	// Wrap host functions and host objects so VM code cannot reach host Function via `.constructor`
-	// or mutate host prototypes while preserving normal call/read/write behavior on variables/helpers.
-	const wrapCache = new WeakMap<object, unknown>();
-	const wrapForSandbox = <T>(value: T): T => {
-		if (value === null || (typeof value !== "object" && typeof value !== "function")) {
-			return value;
-		}
-		const obj = value as unknown as object;
-		const cached = wrapCache.get(obj);
-		if (cached !== undefined) return cached as T;
-
-		if (typeof value === "function") {
-			const fnTarget = (...callArgs: unknown[]) => {
-				const result = (value as (...a: unknown[]) => unknown)(...callArgs);
-				if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-					return Promise.resolve(result).then((resolved) => wrapForSandbox(resolved));
-				}
-				return wrapForSandbox(result);
-			};
-			const fnProxy = new Proxy(fnTarget, {
-				get(target, prop) {
-					if (SANDBOX_BLOCKED_PROPS.has(prop)) {
-						return undefined;
-					}
-					return Reflect.get(target, prop, target);
-				},
-				set() {
-					return false;
-				},
-				defineProperty() {
-					return false;
-				},
-				setPrototypeOf() {
-					return false;
-				},
-				getPrototypeOf() {
-					return null;
-				},
-			});
-			wrapCache.set(obj, fnProxy);
-			return fnProxy as unknown as T;
-		}
-
-		// Frozen objects (e.g. `lodashLite`) cannot have non-configurable properties wrapped by Proxy directly.
-		// Materialize a shallow null-prototype copy with wrapped values instead.
-		if (Object.isFrozen(obj) && !Array.isArray(obj)) {
-			const copy = Object.create(null) as Record<string, unknown>;
-			for (const [k, v] of Object.entries(obj)) {
-				if (!SANDBOX_BLOCKED_PROPS.has(k)) {
-					copy[k] = wrapForSandbox(v);
-				}
+	const readOnlyObjects = new WeakSet<object>();
+	const markReadOnlyDeep = (value: unknown): void => {
+		if (value === null || typeof value !== "object") return;
+		if (readOnlyObjects.has(value)) return;
+		readOnlyObjects.add(value);
+		if (Array.isArray(value)) {
+			for (const item of value) markReadOnlyDeep(item);
+		} else {
+			for (const val of Object.values(value as Record<string, unknown>)) {
+				markReadOnlyDeep(val);
 			}
-			Object.freeze(copy);
-			wrapCache.set(obj, copy);
-			return copy as unknown as T;
 		}
-
-		const proxy = new Proxy(obj, {
-			get(target, prop) {
-				if (SANDBOX_BLOCKED_PROPS.has(prop)) {
-					return undefined;
-				}
-				const val = Reflect.get(target, prop, target);
-				if (typeof val === "function") {
-					return wrapForSandbox((...callArgs: unknown[]) =>
-						(val as (...a: unknown[]) => unknown).apply(target, callArgs),
-					);
-				}
-				return wrapForSandbox(val);
-			},
-			set(target, prop, nextVal) {
-				if (SANDBOX_BLOCKED_PROPS.has(prop)) {
-					return false;
-				}
-				return Reflect.set(target, prop, nextVal, target);
-			},
-			defineProperty(target, prop, descriptor) {
-				if (SANDBOX_BLOCKED_PROPS.has(prop)) {
-					return false;
-				}
-				return Reflect.defineProperty(target, prop, descriptor);
-			},
-			setPrototypeOf() {
-				return false;
-			},
-			getPrototypeOf() {
-				return null;
-			},
-		});
-		wrapCache.set(obj, proxy);
-		return proxy as unknown as T;
 	};
-
-	// Read-only filtered SillyTavern proxy (never exposes $/jQuery, constructor escapes, or allows writes)
-	const createReadOnlyProxy = <T extends object>(obj: T): T =>
-		new Proxy(obj, {
-			get(target, prop, receiver) {
-				if (
-					prop === "$" ||
-					prop === "jQuery" ||
-					prop === "window" ||
-					prop === "document" ||
-					SANDBOX_BLOCKED_PROPS.has(prop)
-				) {
-					return undefined;
-				}
-				const val = Reflect.get(target, prop, receiver);
-				if (typeof val === "function") {
-					return wrapForSandbox((...callArgs: unknown[]) =>
-						createReadOnlyProxy((val as (...a: unknown[]) => unknown).apply(target, callArgs) as object),
-					);
-				}
-				if (val !== null && typeof val === "object") {
-					return createReadOnlyProxy(val as object);
-				}
-				return val;
-			},
-			set() {
-				return false;
-			},
-			deleteProperty() {
-				return false;
-			},
-			defineProperty() {
-				return false;
-			},
-			setPrototypeOf() {
-				return false;
-			},
-			getPrototypeOf() {
-				return null;
-			},
-		});
 
 	const sillyTavernContextSnapshot = {
 		name1: userName,
@@ -1110,82 +975,76 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 			variables: cloneDeep(variables.chat),
 		},
 	};
+	markReadOnlyDeep(sillyTavernContextSnapshot);
 
-	const sillyTavernProxy = createReadOnlyProxy({
-		getContext: () => createReadOnlyProxy(sillyTavernContextSnapshot),
-	});
-
-	let vmContextRef: vm.Context | undefined;
-
-	const define = (name: string, value: unknown): unknown => {
-		const key = String(name ?? "").trim();
-		if (key && !SANDBOX_FORBIDDEN_DEFINE_KEYS.has(key) && vmContextRef) {
-			(vmContextRef as Record<string, unknown>)[key] = value;
-		}
-		return value;
+	const sillyTavernObject = {
+		getContext: () => sillyTavernContextSnapshot,
 	};
+	readOnlyObjects.add(sillyTavernObject);
 
-	const evalTemplate = async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
-		const res = await evaluateEjs(String(nestedTemplate ?? ""), {
-			...context,
-			variables,
-			injections: sharedInjections ?? localInjections,
-			globals: {
-				...(context.globals ?? {}),
-				...(extraGlobals ?? {}),
-			},
-		});
-		for (const s of res.accessedScopes) accessedScopes.add(s);
-		for (const s of res.mutatedScopes) mutatedScopes.add(s);
-		return res.output;
-	};
-
-	// Use a null-prototype sandbox object and omit host JS built-ins (Object, Array, Math, Promise, etc.)
-	// so `vm.createContext` provides isolated VM-realm built-ins that cannot pollute or escape to host realm.
 	const sandboxGlobals: Record<string, unknown> = Object.assign(Object.create(null) as Record<string, unknown>, {
-		__escape: wrapForSandbox(escapeHtml),
-		__raw: wrapForSandbox(rawOutput),
-		getvar: wrapForSandbox(getvar),
-		setvar: wrapForSandbox(setvar),
-		incvar: wrapForSandbox(incvar),
-		decvar: wrapForSandbox(decvar),
-		delvar: wrapForSandbox(delvar),
-		insvar: wrapForSandbox(insvar),
-		patchVariables: wrapForSandbox(patchVariables),
-		jsonPatch: wrapForSandbox(jsonPatch),
-		parseJSON: wrapForSandbox(parseJSON),
-		getLocalVar: wrapForSandbox(getLocalVar),
-		setLocalVar: wrapForSandbox(setLocalVar),
-		incLocalVar: wrapForSandbox(incLocalVar),
-		decLocalVar: wrapForSandbox(decLocalVar),
-		delLocalVar: wrapForSandbox(delLocalVar),
-		insLocalVar: wrapForSandbox(insLocalVar),
-		getGlobalVar: wrapForSandbox(getGlobalVar),
-		setGlobalVar: wrapForSandbox(setGlobalVar),
-		incGlobalVar: wrapForSandbox(incGlobalVar),
-		decGlobalVar: wrapForSandbox(decGlobalVar),
-		delGlobalVar: wrapForSandbox(delGlobalVar),
-		insGlobalVar: wrapForSandbox(insGlobalVar),
-		getMessageVar: wrapForSandbox(getMessageVar),
-		setMessageVar: wrapForSandbox(setMessageVar),
-		incMessageVar: wrapForSandbox(incMessageVar),
-		decMessageVar: wrapForSandbox(decMessageVar),
-		delMessageVar: wrapForSandbox(delMessageVar),
-		insMessageVar: wrapForSandbox(insMessageVar),
-		variables: wrapForSandbox(variablesProxy),
-		getwi: wrapForSandbox(getwi),
-		activewi: wrapForSandbox(activateWorldInfo),
-		activateWorldInfo: wrapForSandbox(activateWorldInfo),
-		getchar: wrapForSandbox(getchar),
-		getChatMessage: wrapForSandbox(getChatMessage),
-		getChatMessages: wrapForSandbox(getChatMessages),
-		injectPrompt: wrapForSandbox(injectPrompt),
-		getPromptsInjected: wrapForSandbox(getPromptsInjected),
-		hasPromptsInjected: wrapForSandbox(hasPromptsInjected),
-		define: wrapForSandbox(define),
-		evalTemplate: wrapForSandbox(evalTemplate),
-		matchKeys: wrapForSandbox(matchKeys),
-		_: wrapForSandbox(lodashLite),
+		__escape: escapeHtml,
+		__raw: rawOutput,
+		getvar,
+		setvar,
+		incvar,
+		decvar,
+		delvar,
+		insvar,
+		patchVariables,
+		jsonPatch,
+		parseJSON,
+		getLocalVar,
+		setLocalVar,
+		incLocalVar,
+		decLocalVar,
+		delLocalVar,
+		insLocalVar,
+		getGlobalVar,
+		setGlobalVar,
+		incGlobalVar,
+		decGlobalVar,
+		delGlobalVar,
+		insGlobalVar,
+		getMessageVar,
+		setMessageVar,
+		incMessageVar,
+		decMessageVar,
+		delMessageVar,
+		insMessageVar,
+		variables: variablesProxy,
+		getwi,
+		activewi: activateWorldInfo,
+		activateWorldInfo,
+		getchar,
+		getChatMessage,
+		getChatMessages,
+		injectPrompt,
+		getPromptsInjected,
+		hasPromptsInjected,
+		define: (name: string, value: unknown): unknown => {
+			const key = String(name ?? "").trim();
+			if (key && !SANDBOX_FORBIDDEN_DEFINE_KEYS.has(key)) {
+				sandboxGlobals[key] = value;
+			}
+			return value;
+		},
+		evalTemplate: async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
+			const res = await evaluateEjs(String(nestedTemplate ?? ""), {
+				...context,
+				variables,
+				injections: sharedInjections ?? localInjections,
+				globals: {
+					...(context.globals ?? {}),
+					...(extraGlobals ?? {}),
+				},
+			});
+			for (const s of res.accessedScopes) accessedScopes.add(s);
+			for (const s of res.mutatedScopes) mutatedScopes.add(s);
+			return res.output;
+		},
+		matchKeys,
+		_: lodashLite,
 		user: userName,
 		userName,
 		char: charName,
@@ -1198,51 +1057,29 @@ function createTemplateSandbox(context: EjsEvalContext): SandboxRuntime {
 		lastCharMessage,
 		lastCharMessageId,
 		lastMessageId,
-		SillyTavern: sillyTavernProxy,
+		SillyTavern: sillyTavernObject,
 	});
 
 	if (context.globals) {
 		for (const [k, v] of Object.entries(context.globals)) {
 			if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
-				sandboxGlobals[k] = wrapForSandbox(v);
+				sandboxGlobals[k] = v;
 			}
 		}
 	}
 
-	const vmContext = vm.createContext(sandboxGlobals, {
-		codeGeneration: { strings: false, wasm: false },
-	});
-	vmContextRef = vmContext;
-
 	return {
-		vmContext,
+		env: sandboxGlobals,
+		readOnlyObjects,
 		accessedScopes,
 		mutatedScopes,
 		localInjections,
 	};
 }
 
-async function runInSandboxWithTimeout<T>(code: string, vmContext: vm.Context, timeoutMs: number): Promise<T> {
-	const script = new vm.Script(code, { filename: "st-prompt-template.ejs" });
-	const maybePromise = script.runInContext(vmContext, { timeout: timeoutMs }) as Promise<T> | T;
-
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	try {
-		return await Promise.race([
-			Promise.resolve(maybePromise),
-			new Promise<never>((_resolve, reject) => {
-				timer = setTimeout(() => {
-					reject(new Error(`EJS template execution timed out after ${timeoutMs}ms`));
-				}, timeoutMs);
-			}),
-		]);
-	} finally {
-		if (timer !== undefined) clearTimeout(timer);
-	}
-}
-
 /**
- * Evaluates an ST-Prompt-Template EJS string inside an isolated, timeout-protected `node:vm` sandbox.
+ * Evaluates an ST-Prompt-Template EJS string inside the pure-TypeScript isolated AST interpreter
+ * with zero `node:vm` / host-realm reachability and strict step/timeout/call-depth limits.
  */
 export async function evaluateEjs(template: string, context: EjsEvalContext = {}): Promise<EjsEvalResult> {
 	const timeoutMs = context.timeoutMs ?? 2000;
@@ -1263,7 +1100,10 @@ export async function evaluateEjs(template: string, context: EjsEvalContext = {}
 	ESCAPE_EJS_BLOCK_RE.lastIndex = 0;
 
 	const sandbox = createTemplateSandbox(context);
-	const output = await runInSandboxWithTimeout<string>(code, sandbox.vmContext, timeoutMs);
+	const output = await evaluateSafeProgram<string>(code, sandbox.env, {
+		timeoutMs,
+		readOnlyObjects: sandbox.readOnlyObjects,
+	});
 
 	const accessedList = Array.from(sandbox.accessedScopes);
 	const mutatedList = Array.from(sandbox.mutatedScopes);
@@ -1283,7 +1123,7 @@ export async function evaluateEjs(template: string, context: EjsEvalContext = {}
 
 /**
  * Evaluates a single JavaScript expression (e.g. from `@@if <expr>`) in the same
- * sandboxed template scope, returning both the boolean result and scope access telemetry.
+ * isolated interpreter scope, returning both the result and scope access telemetry.
  */
 export async function evaluateTemplateExpression(
 	expression: string,
@@ -1296,8 +1136,10 @@ export async function evaluateTemplateExpression(
 }> {
 	const timeoutMs = context.timeoutMs ?? 2000;
 	const sandbox = createTemplateSandbox(context);
-	const code = `(async () => (\n${expression}\n))()`;
-	const value = await runInSandboxWithTimeout<unknown>(code, sandbox.vmContext, timeoutMs);
+	const value = await evaluateSafeExpression<unknown>(expression, sandbox.env, {
+		timeoutMs,
+		readOnlyObjects: sandbox.readOnlyObjects,
+	});
 
 	const accessedScopes = Array.from(sandbox.accessedScopes);
 	const mutatedScopes = Array.from(sandbox.mutatedScopes);

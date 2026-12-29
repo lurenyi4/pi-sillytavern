@@ -12,14 +12,19 @@ import type {
 } from "@pi-sillytavern/core";
 import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern/risu-compat";
 import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
-import { cloneDeep, isPlainObject, merge, unset } from "../prompt-template/lodash-lite.ts";
+import { cloneDeep, isPlainObject, merge, get as pathGet, unset } from "../prompt-template/lodash-lite.ts";
 import { expandVariableMacros } from "../prompt-template/variable-macros.ts";
 import type {
+	AudioChannel,
+	AudioSettings,
+	AudioTrack,
+	ExtensionType,
 	GenerateConfig,
 	GenerateRawConfig,
 	ScriptButton,
 	SlashRunnerPromptInjection,
 	TavernRuntimeHost,
+	WorkerHandle,
 } from "./runtime.ts";
 
 /**
@@ -246,6 +251,22 @@ export class TavernHelper {
 	private readonly detachBeforePromptBuild: () => void;
 	private messageIdCounter = 0;
 	private currentMessageIdOverride?: number;
+	private readonly audioLists: Record<AudioChannel, AudioTrack[]> = { bgm: [], ambient: [] };
+	private readonly audioSettings: Record<AudioChannel, AudioSettings> = {
+		bgm: { enabled: true, mode: "repeat", volume: 1 },
+		ambient: { enabled: true, mode: "repeat", volume: 1 },
+	};
+	private readonly audioPlaying: Record<AudioChannel, { playing: boolean; current?: AudioTrack }> = {
+		bgm: { playing: false },
+		ambient: { playing: false },
+	};
+	private readonly workers = new Map<string, { id: string; script: string; terminated: boolean }>();
+	private workerIdCounter = 0;
+	private readonly initializedGlobals = new Map<string, unknown>();
+	private readonly globalWaiters = new Map<
+		string,
+		Array<{ resolve: (val: unknown) => void; reject: (err: Error) => void; timer?: ReturnType<typeof setTimeout> }>
+	>();
 
 	constructor(host: TavernRuntimeHost) {
 		this.host = host;
@@ -266,6 +287,16 @@ export class TavernHelper {
 	dispose(): void {
 		this.detachBeforePromptBuild();
 		this.eventClearAll();
+		for (const w of this.workers.values()) {
+			w.terminated = true;
+		}
+		this.workers.clear();
+		for (const list of this.globalWaiters.values()) {
+			for (const waiter of list) {
+				if (waiter.timer) clearTimeout(waiter.timer);
+			}
+		}
+		this.globalWaiters.clear();
 	}
 
 	// ==================== CHAT MESSAGES ====================
@@ -1328,5 +1359,233 @@ export class TavernHelper {
 		await this.eventEmit(tavern_events.GENERATION_ENDED, output);
 		await this.eventEmit(tavern_events.JS_GENERATION_ENDED, output);
 		return output;
+	}
+
+	// ==================== AUDIO ====================
+
+	playAudio(type: AudioChannel = "bgm", audio?: AudioTrack): { playing: boolean; current?: AudioTrack } {
+		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
+		const track = audio ?? this.audioPlaying[channel].current ?? this.audioLists[channel][0];
+		this.audioPlaying[channel] = { playing: Boolean(track), current: track ? { ...track } : undefined };
+		void this.eventEmit("audio_play", { type: channel, audio: track });
+		return { ...this.audioPlaying[channel] };
+	}
+
+	pauseAudio(type: AudioChannel = "bgm"): { playing: boolean; current?: AudioTrack } {
+		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
+		this.audioPlaying[channel].playing = false;
+		void this.eventEmit("audio_pause", { type: channel });
+		return { ...this.audioPlaying[channel] };
+	}
+
+	stopAudio(type: AudioChannel = "bgm"): { playing: boolean; current?: AudioTrack } {
+		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
+		this.audioPlaying[channel] = { playing: false, current: undefined };
+		void this.eventEmit("audio_stop", { type: channel });
+		return { ...this.audioPlaying[channel] };
+	}
+
+	getAudioList(type: AudioChannel = "bgm"): AudioTrack[] {
+		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
+		return this.audioLists[channel].map((t) => ({ ...t }));
+	}
+
+	insertAudioList(type: AudioChannel = "bgm", list: AudioTrack[] = []): AudioTrack[] {
+		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
+		const existingUrls = new Set(this.audioLists[channel].map((t) => t.url));
+		for (const item of list) {
+			if (item && typeof item.url === "string" && !existingUrls.has(item.url)) {
+				this.audioLists[channel].push({ url: item.url, ...(item.name ? { name: item.name } : {}) });
+				existingUrls.add(item.url);
+			}
+		}
+		return this.getAudioList(channel);
+	}
+
+	replaceAudioList(type: AudioChannel = "bgm", list: AudioTrack[] = []): AudioTrack[] {
+		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
+		this.audioLists[channel] = list
+			.filter((item) => item && typeof item.url === "string")
+			.map((item) => ({ url: item.url, ...(item.name ? { name: item.name } : {}) }));
+		return this.getAudioList(channel);
+	}
+
+	getAudioSettings(type: AudioChannel = "bgm"): AudioSettings {
+		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
+		return { ...this.audioSettings[channel] };
+	}
+
+	setAudioSettings(type: AudioChannel = "bgm", settings: Partial<AudioSettings> = {}): AudioSettings {
+		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
+		const current = this.audioSettings[channel];
+		if (typeof settings.enabled === "boolean") current.enabled = settings.enabled;
+		if (settings.mode && ["repeat", "random", "single", "stop"].includes(settings.mode)) {
+			current.mode = settings.mode;
+		}
+		if (typeof settings.volume === "number" && Number.isFinite(settings.volume)) {
+			current.volume = Math.max(0, Math.min(1, settings.volume));
+		}
+		return { ...current };
+	}
+
+	// ==================== WEB WORKER ====================
+
+	createWorker(scriptOrUrl: string): WorkerHandle {
+		const id = `worker-${++this.workerIdCounter}`;
+		this.workers.set(id, { id, script: String(scriptOrUrl ?? ""), terminated: false });
+		return { id, terminated: false };
+	}
+
+	async postWorkerMessage(workerId: string, payload: unknown): Promise<{ delivered: boolean; workerId: string }> {
+		const worker = this.workers.get(workerId);
+		if (!worker || worker.terminated) {
+			throw new Error(`Worker "${workerId}" is not active`);
+		}
+		await this.eventEmit(`worker_message_${workerId}`, payload);
+		return { delivered: true, workerId };
+	}
+
+	terminateWorker(workerId: string): boolean {
+		const worker = this.workers.get(workerId);
+		if (!worker) return false;
+		worker.terminated = true;
+		this.workers.delete(workerId);
+		return true;
+	}
+
+	// ==================== IFRAME GLOBALS & SCRIPTS/BUTTONS ====================
+
+	getIframeName(): string {
+		return this.host.iframeName ?? "TH-message--0--0";
+	}
+
+	getScriptName(): string {
+		return this.host.scriptName ?? this.host.getActiveCharacter()?.name ?? "pi-sillytavern-script";
+	}
+
+	getScriptId(): string {
+		return this.host.scriptId ?? this.host.getActiveCharacter()?.id ?? "pi-sillytavern-script";
+	}
+
+	getButtonEvent(buttonName: string): string {
+		return `button_${this.getScriptId()}_${String(buttonName ?? "").trim()}`;
+	}
+
+	appendInexistentScriptButtons(buttons: ScriptButton[]): ScriptButton[] {
+		const current = this.getScriptButtons();
+		const existingNames = new Set(current.map((b) => b.name));
+		const next = [...current];
+		for (const btn of buttons) {
+			if (btn && typeof btn.name === "string" && !existingNames.has(btn.name)) {
+				next.push({ ...btn });
+				existingNames.add(btn.name);
+			}
+		}
+		return this.replaceScriptButtons(next);
+	}
+
+	eventOnButton(buttonName: string, listener: EventListenerFn): () => void {
+		return this.eventOn(this.getButtonEvent(buttonName), listener);
+	}
+
+	initializeGlobal<T = unknown>(name: string, value: T): T {
+		const key = String(name);
+		this.initializedGlobals.set(key, value);
+		const waiters = this.globalWaiters.get(key);
+		if (waiters) {
+			this.globalWaiters.delete(key);
+			for (const w of waiters) {
+				if (w.timer) clearTimeout(w.timer);
+				w.resolve(value);
+			}
+		}
+		return value;
+	}
+
+	waitGlobalInitialized<T = unknown>(name: string, timeoutMs?: number): Promise<T> {
+		const key = String(name);
+		if (this.initializedGlobals.has(key)) {
+			return Promise.resolve(this.initializedGlobals.get(key) as T);
+		}
+		return new Promise<T>((resolve, reject) => {
+			let list = this.globalWaiters.get(key);
+			if (!list) {
+				list = [];
+				this.globalWaiters.set(key, list);
+			}
+			const waiter: {
+				resolve: (val: unknown) => void;
+				reject: (err: Error) => void;
+				timer?: ReturnType<typeof setTimeout>;
+			} = {
+				resolve: (val) => resolve(val as T),
+				reject,
+			};
+			if (typeof timeoutMs === "number" && timeoutMs > 0) {
+				waiter.timer = setTimeout(() => {
+					const cur = this.globalWaiters.get(key);
+					if (cur) {
+						const filtered = cur.filter((item) => item !== waiter);
+						if (filtered.length === 0) this.globalWaiters.delete(key);
+						else this.globalWaiters.set(key, filtered);
+					}
+					reject(new Error(`waitGlobalInitialized timeout for ${key}`));
+				}, timeoutMs);
+			}
+			list.push(waiter);
+		});
+	}
+
+	getLastValidVariable(path: string, option?: VariableOption): unknown {
+		const keyPath = String(path ?? "").trim();
+		if (!keyPath) return undefined;
+		if (option?.type && option.type !== "message") {
+			const vars = this.getVariables(option);
+			return cloneDeep(pathGet(vars, keyPath));
+		}
+		const messages = this.host.getSession().messages;
+		const startIdx =
+			typeof option?.message_id === "number"
+				? Math.min(normalizeMessageIndex(option.message_id, messages.length), messages.length - 1)
+				: messages.length - 1;
+		for (let i = startIdx; i >= 0; i--) {
+			const vars = messages[i]?.variables;
+			if (!vars) continue;
+			const val = pathGet(vars, keyPath);
+			if (val !== undefined) {
+				return cloneDeep(val);
+			}
+		}
+		const all = this.getAllVariables();
+		return cloneDeep(pathGet(all, keyPath));
+	}
+
+	// ==================== CROSS-PLUGIN ====================
+
+	getExtensionType(name: string): ExtensionType | null {
+		if (this.host.getExtensionType) {
+			return this.host.getExtensionType(name);
+		}
+		const builtIn = new Set(["JS-Slash-Runner", "ST-Prompt-Template", "TavernHelper", "pi-sillytavern"]);
+		return builtIn.has(name) ? "system" : null;
+	}
+
+	isInstalledExtension(name: string): boolean {
+		return this.getExtensionType(name) !== null;
+	}
+
+	async importRawCharacter(name: string, content: string | Record<string, unknown>): Promise<CharacterCard | null> {
+		if (!this.host.importRawCharacter) {
+			return null;
+		}
+		return this.host.importRawCharacter(name, content);
+	}
+
+	async reloadIframe(iframeName?: string): Promise<void> {
+		const target = iframeName ?? this.getIframeName();
+		if (this.host.reloadIframe) {
+			await this.host.reloadIframe(target);
+		}
+		await this.eventEmit("iframe_reload_requested", target);
 	}
 }

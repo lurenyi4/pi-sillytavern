@@ -112,13 +112,22 @@ export class PromptCompiler {
 		const variableSnapshotMode = options.variableSnapshotMode ?? "kv";
 		const stripReasoning = options.stripReasoningTagsFromHistory ?? true;
 
-		// Collect all lorebooks (character-embedded + external)
+		// Collect all lorebooks (character-embedded + external), deduplicating by id/ref
 		const allLorebooks: Lorebook[] = [];
+		const seenLorebookIds = new Set<string>();
 		if (input.character.characterBook) {
 			allLorebooks.push(input.character.characterBook);
+			if (input.character.characterBook.id) {
+				seenLorebookIds.add(input.character.characterBook.id);
+			}
 		}
 		if (input.lorebooks) {
-			allLorebooks.push(...input.lorebooks);
+			for (const book of input.lorebooks) {
+				if (book === input.character.characterBook) continue;
+				if (book.id && seenLorebookIds.has(book.id)) continue;
+				if (book.id) seenLorebookIds.add(book.id);
+				allLorebooks.push(book);
+			}
 		}
 
 		// Filter visible history messages

@@ -285,4 +285,83 @@ describe("GeminiProvider", () => {
 		const call4 = (generateContentStream.mock.calls[3] as unknown as [Record<string, any>])[0];
 		expect(call4.config.cachedContent).toBe("cachedContents/checkpoint-2");
 	});
+
+	it("isolates explicit caches per sessionId and preserves prefix hits when adjacent same-role turns merge", async () => {
+		const nowMs = 3_000_000;
+		let cacheCounter = 0;
+		const createCache = vi.fn(async () => ({
+			name: `cachedContents/session-${++cacheCounter}`,
+			expireTime: new Date(nowMs + 3600_000).toISOString(),
+			usageMetadata: { totalTokenCount: 400 },
+		}));
+		const generateContentStream = vi.fn(async () =>
+			asAsyncIterable<GeminiStreamChunkLike>([
+				{
+					text: "OK",
+					usageMetadata: { promptTokenCount: 500, cachedContentTokenCount: 420, candidatesTokenCount: 2 },
+				},
+			]),
+		);
+
+		const provider = new GeminiProvider({
+			client: {
+				models: { generateContentStream },
+				caches: { create: createCache, update: vi.fn(async () => ({})) },
+			},
+			defaultExplicitCacheMinTokens: 50,
+			explicitCacheRefreshDeltaTokens: 500,
+			now: () => nowMs,
+		});
+
+		const character = makeCharacter();
+		const makeMsg = (id: string, role: "user" | "assistant", content: string) => ({
+			id,
+			role,
+			content,
+			swipes: [{ id: `${id}-s0`, content, createdAt: 1 }],
+			swipeId: 0,
+			createdAt: 1,
+		});
+
+		// Session A turn 1 (ends on user message in Tier 1)
+		const historyA1 = [makeMsg("a1", "user", "Session A first user line")];
+		const compiledA1 = compiler.compile({ character, history: historyA1, userInput: "Followup A" });
+		await provider.complete({
+			compiledPrompt: compiledA1,
+			model: "gemini-2.5-pro",
+			cache: { sessionId: "chat-a" },
+		});
+		expect(createCache).toHaveBeenCalledTimes(1);
+
+		// Session B turn 1 (same model + character, different sessionId -> separate cache entry)
+		const historyB1 = [makeMsg("b1", "user", "Session B completely different topic")];
+		const compiledB1 = compiler.compile({ character, history: historyB1, userInput: "Followup B" });
+		await provider.complete({
+			compiledPrompt: compiledB1,
+			model: "gemini-2.5-pro",
+			cache: { sessionId: "chat-b" },
+		});
+		expect(createCache).toHaveBeenCalledTimes(2);
+		expect(provider.activeExplicitCacheCount).toBe(2);
+
+		// Session A turn 2: append another adjacent USER message in Tier 1 (merges into contents[0].parts!)
+		// Must STILL reuse Session A's cachedContent handle without busting the cache!
+		const historyA2 = [...historyA1, makeMsg("a2", "user", "Session A second consecutive user line")];
+		const compiledA2 = compiler.compile({ character, history: historyA2, userInput: "Followup A2" });
+		const resA2 = await provider.complete({
+			compiledPrompt: compiledA2,
+			model: "gemini-2.5-pro",
+			cache: { sessionId: "chat-a" },
+		});
+		expect(createCache).toHaveBeenCalledTimes(2);
+		expect(resA2.explicitCacheUsed).toBe(true);
+		expect(resA2.usage.cacheWriteTokens).toBe(0);
+
+		const callA2 = (generateContentStream.mock.calls[2] as unknown as [Record<string, any>])[0];
+		expect(callA2.config.cachedContent).toBe("cachedContents/session-1");
+		const callA2Text = JSON.stringify(callA2.contents);
+		expect(callA2Text).not.toContain("Session A first user line");
+		expect(callA2Text).toContain("Session A second consecutive user line");
+		expect(callA2Text).toContain("Followup A2");
+	});
 });

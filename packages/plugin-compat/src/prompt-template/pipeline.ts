@@ -1,5 +1,6 @@
 import {
 	type CharacterCard,
+	type ChatMessage,
 	createScopedVariables,
 	type EventBus,
 	type Lorebook,
@@ -546,14 +547,16 @@ export class PromptTemplatePlugin {
 			dynamicInjections: hookDynamicInjections,
 		});
 
-		// 8. Apply @INJECT directives (post-compile)
+		// 8. Apply @INJECT directives (post-compile) and synchronize tier0/tier1/tier2 arrays
+		// so provider formatters (Gemini & DeepSeek) preserve matched @INJECT edits and insertions.
 		if (allDirectives.length > 0) {
 			const applied = applyInjectDirectives(compiled.allMessages, allDirectives);
 			pluginWarnings.push(...applied.warnings);
-			if (applied.fallbackTier2Injections.length > 0) {
-				compiled.tier2.blocks.push(...applied.fallbackTier2Injections);
-			}
-			compiled.allMessages = [...applied.blocks, ...applied.fallbackTier2Injections];
+			const nextAllMessages = [...applied.blocks, ...applied.fallbackTier2Injections];
+			compiled.tier0.blocks = nextAllMessages.filter((b) => b.tier === 0);
+			compiled.tier1.messages = nextAllMessages.filter((b) => b.tier === 1);
+			compiled.tier2.blocks = nextAllMessages.filter((b) => b.tier === 2);
+			compiled.allMessages = nextAllMessages;
 		}
 
 		compiled.warnings.push(...pluginWarnings);
@@ -574,6 +577,16 @@ export class PromptTemplatePlugin {
 			character?: CharacterCard;
 			lorebooks?: Lorebook[];
 			preset?: Preset;
+			/** Optional chat message history exposed to `[RENDER:*]` hooks via `getChatMessage*` / `last*Message*`. */
+			messages?: readonly ChatMessage[];
+			/** Optional chat session identifier exposed as `chatId`. */
+			chatId?: string;
+			/** Optional 0-based index of the message being rendered. */
+			messageIndex?: number;
+			/** Optional active swipe index for the message being rendered. */
+			swipeId?: number;
+			/** Optional list of swipe variants for the message being rendered. */
+			swipes?: readonly string[];
 			/** Opt-in flag for explicitly trusted template bodies. Defaults to false. */
 			trustMessageTemplates?: boolean;
 		} = {},
@@ -596,22 +609,29 @@ export class PromptTemplatePlugin {
 			}
 		}
 
+		const baseGlobals = () => ({
+			message: current,
+			...(context.messageIndex !== undefined ? { messageIndex: context.messageIndex } : {}),
+			...(context.swipeId !== undefined ? { swipeId: context.swipeId } : {}),
+			...(context.swipes !== undefined ? { swipes: [...context.swipes] } : {}),
+		});
+
 		const evalCtx: EjsEvalContext = {
 			variables,
 			character: context.character,
 			lorebooks: allLorebooks,
 			userName: this.options.userName,
+			chatId: context.chatId,
+			messages: context.messages,
 			timeoutMs: this.options.timeoutMs,
-			globals: {
-				message: current,
-			},
+			globals: baseGlobals(),
 		};
 
 		const renderBeforeHooks = this.collectRenderHooks(allLorebooks, context.preset?.promptBlocks, "before");
 		for (const hook of renderBeforeHooks) {
 			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, {
 				...evalCtx,
-				globals: { message: current },
+				globals: baseGlobals(),
 			});
 			if (!res.active || !res.evaluated) continue;
 			if (res.evaluated.decorators.iframe) {
@@ -626,7 +646,7 @@ export class PromptTemplatePlugin {
 		// Never execute EJS or MVU macros embedded in untrusted chat/model message bodies by default.
 		if (trustMessageTemplates) {
 			if (containsEjsTags(current)) {
-				const res = await evaluateEjs(current, { ...evalCtx, globals: { message: current } });
+				const res = await evaluateEjs(current, { ...evalCtx, globals: baseGlobals() });
 				current = res.output;
 			}
 			current = expandVariableMacros(current, variables).text;
@@ -636,7 +656,7 @@ export class PromptTemplatePlugin {
 		for (const hook of renderAfterHooks) {
 			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, {
 				...evalCtx,
-				globals: { message: current },
+				globals: baseGlobals(),
 			});
 			if (!res.active || !res.evaluated) continue;
 			if (res.evaluated.decorators.iframe) {

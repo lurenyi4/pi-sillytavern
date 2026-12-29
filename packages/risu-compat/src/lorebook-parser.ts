@@ -1,63 +1,20 @@
-import { createHash } from "node:crypto";
-import type {
-	Lorebook,
-	LorebookEntry,
-	LorebookPosition,
-	LorebookSelectiveLogic,
-	MessageRole,
+import {
+	type Lorebook,
+	type LorebookEntry,
+	type LorebookMatchResult,
+	type LorebookPosition,
+	type LorebookSelectiveLogic,
+	type MatchLorebookOptions,
+	type MessageRole,
+	matchLorebookEntries,
 } from "@pi-sillytavern/core";
+import { asRecord, normalizeStringArray, readNumber } from "./parse-utils.ts";
+
+export { type LorebookMatchResult, type MatchLorebookOptions, matchLorebookEntries };
 
 export interface ParseLorebookOptions {
 	id?: string;
 	name?: string;
-}
-
-export interface MatchLorebookOptions {
-	/** Maximum number of recent messages to scan (0 or undefined = scan all provided messages). */
-	scanDepth?: number;
-	/** Optional token budget for dynamic entries. Constant entries are always included. */
-	tokenBudget?: number;
-	/** Enable recursive scanning of matched entry contents. */
-	recursiveScanning?: boolean;
-	/** Maximum recursion depth when recursiveScanning is true (default: 3). */
-	maxRecursionDepth?: number;
-	/** Token estimator function (default: Math.ceil(text.length / 4)). */
-	tokenEstimator?: (text: string) => number;
-	/** Deterministic seed for probability rolls (keeps results reproducible for caching). */
-	deterministicSeed?: string;
-	/** If true, ignore probability checks and treat entries with probability > 0 as 100%. */
-	ignoreProbability?: boolean;
-}
-
-export interface LorebookMatchResult {
-	/** Always-active / constant entries, deterministically ordered for Tier 0 static prefix. */
-	constantEntries: LorebookEntry[];
-	/** Keyword-triggered dynamic entries, deterministically ordered for Tier 2 volatile tail. */
-	dynamicEntries: LorebookEntry[];
-	/** Combined ordered list (constant entries first, then dynamic entries). */
-	allMatched: LorebookEntry[];
-	/** Number of recursion passes performed. */
-	recursionPasses: number;
-}
-
-function asRecord(value: unknown): Record<string, unknown> | undefined {
-	if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-		return value as Record<string, unknown>;
-	}
-	return undefined;
-}
-
-function normalizeStringArray(value: unknown): string[] {
-	if (Array.isArray(value)) {
-		return value.map((v) => (typeof v === "string" ? v.trim() : String(v ?? "").trim())).filter((v) => v.length > 0);
-	}
-	if (typeof value === "string") {
-		return value
-			.split(",")
-			.map((v) => v.trim())
-			.filter((v) => v.length > 0);
-	}
-	return [];
 }
 
 function normalizePosition(value: unknown): LorebookPosition | undefined {
@@ -125,15 +82,6 @@ function normalizeRole(value: unknown): MessageRole | undefined {
 		if (value === 0) return "system";
 		if (value === 1) return "user";
 		if (value === 2) return "assistant";
-	}
-	return undefined;
-}
-
-function readNumber(value: unknown): number | undefined {
-	if (typeof value === "number" && Number.isFinite(value)) return value;
-	if (typeof value === "string" && value.trim() !== "") {
-		const parsed = Number(value);
-		if (Number.isFinite(parsed)) return parsed;
 	}
 	return undefined;
 }
@@ -352,190 +300,5 @@ export function parseLorebook(input: unknown, options: ParseLorebookOptions = {}
 		...(tokenBudget !== undefined ? { tokenBudget } : {}),
 		...(recursiveScanning !== undefined ? { recursiveScanning } : {}),
 		...(extensions !== undefined ? { extensions } : {}),
-	};
-}
-
-function escapeRegExp(literal: string): string {
-	return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function parseRegexLiteral(key: string): { pattern: string; flags: string } | null {
-	if (!key.startsWith("/")) return null;
-	const lastSlash = key.lastIndexOf("/");
-	if (lastSlash <= 0) return null;
-	const pattern = key.slice(1, lastSlash);
-	const flags = key.slice(lastSlash + 1);
-	if (!/^[gimsuyd]*$/.test(flags)) return null;
-	return { pattern, flags };
-}
-
-function matchesKey(text: string, key: string, entry: LorebookEntry): boolean {
-	const trimmed = key.trim();
-	if (!trimmed) return false;
-
-	// Support /pattern/flags literal regex keys (SillyTavern & RisuAI convention)
-	const regexLiteral = parseRegexLiteral(trimmed);
-	if (regexLiteral) {
-		try {
-			const flags = regexLiteral.flags || (entry.caseSensitive ? "" : "i");
-			return new RegExp(regexLiteral.pattern, flags).test(text);
-		} catch {
-			return false;
-		}
-	}
-
-	const flags = entry.caseSensitive ? "" : "i";
-	if (entry.useRegex) {
-		try {
-			return new RegExp(trimmed, flags).test(text);
-		} catch {
-			return false;
-		}
-	}
-
-	const wholeWords =
-		entry.matchWholeWords ??
-		(typeof entry.extensions?.risu_fullWordMatching === "boolean"
-			? entry.extensions.risu_fullWordMatching
-			: typeof entry.extensions?.fullWordMatching === "boolean"
-				? entry.extensions.fullWordMatching
-				: false);
-	if (wholeWords) {
-		return new RegExp(`\\b${escapeRegExp(trimmed)}\\b`, flags).test(text);
-	}
-
-	if (entry.caseSensitive) {
-		return text.includes(trimmed);
-	}
-	return text.toLowerCase().includes(trimmed.toLowerCase());
-}
-
-function matchesDynamicEntry(scanText: string, entry: LorebookEntry): boolean {
-	if (entry.keys.length === 0) return false;
-	const primaryMatched = entry.keys.some((key) => matchesKey(scanText, key, entry));
-	if (!primaryMatched) return false;
-
-	if (!entry.selective || entry.secondaryKeys.length === 0) {
-		return true;
-	}
-
-	const logic = entry.selectiveLogic ?? "AND_ANY";
-	const hits = entry.secondaryKeys.map((key) => matchesKey(scanText, key, entry));
-
-	switch (logic) {
-		case "AND_ANY":
-			return hits.some(Boolean);
-		case "AND_ALL":
-			return hits.every(Boolean);
-		case "NOT_ANY":
-			return !hits.some(Boolean);
-		case "NOT_ALL":
-			return !hits.every(Boolean);
-	}
-}
-
-function passesProbability(entry: LorebookEntry, options: MatchLorebookOptions): boolean {
-	if (options.ignoreProbability) return true;
-	const prob =
-		entry.probability ?? readNumber(entry.extensions?.risu_activationPercent ?? entry.extensions?.activationPercent);
-	if (prob === undefined || prob >= 100) return true;
-	if (prob <= 0) return false;
-
-	if (options.deterministicSeed !== undefined) {
-		const digest = createHash("sha256").update(`${options.deterministicSeed}:${entry.uid}`).digest();
-		const roll = (digest.readUInt32BE(0) / 0x100000000) * 100;
-		return roll < prob;
-	}
-
-	return Math.random() * 100 < prob;
-}
-
-function compareEntriesDeterministic(a: LorebookEntry, b: LorebookEntry): number {
-	if (a.insertionOrder !== b.insertionOrder) {
-		return a.insertionOrder - b.insertionOrder;
-	}
-	return a.uid.localeCompare(b.uid);
-}
-
-const defaultTokenEstimator = (text: string): number => Math.ceil(text.length / 4);
-
-/**
- * Matches lorebook entries against recent messages, supporting keyword matching, regex keys,
- * selective secondary keys, recursive scanning, probability, token budgets, and deterministic
- * cache-friendly partitioning (constant Tier 0 entries vs. dynamic Tier 2 entries).
- */
-export function matchLorebookEntries(
-	entries: readonly LorebookEntry[],
-	recentMessages: readonly string[],
-	options: MatchLorebookOptions = {},
-): LorebookMatchResult {
-	const tokenEstimator = options.tokenEstimator ?? defaultTokenEstimator;
-	const scanDepth = options.scanDepth;
-	const windowMessages = scanDepth !== undefined && scanDepth > 0 ? recentMessages.slice(-scanDepth) : recentMessages;
-	const baseScanText = windowMessages.join("\n");
-
-	const enabled = entries.filter((e) => e.enabled && e.content.trim().length > 0);
-	enabled.sort(compareEntriesDeterministic);
-
-	const constantEntries: LorebookEntry[] = [];
-	const candidates: LorebookEntry[] = [];
-
-	for (const entry of enabled) {
-		if (entry.constant) {
-			constantEntries.push(entry);
-		} else {
-			candidates.push(entry);
-		}
-	}
-
-	const dynamicEntries: LorebookEntry[] = [];
-	const matchedUids = new Set<string>();
-	let usedTokens = 0;
-	const budget = options.tokenBudget;
-
-	const maxPasses = options.recursiveScanning ? Math.max(1, (options.maxRecursionDepth ?? 3) + 1) : 1;
-	let currentScanText = baseScanText;
-	let recursionPasses = 0;
-
-	if (currentScanText.length > 0) {
-		for (let pass = 0; pass < maxPasses; pass++) {
-			const newlyMatched: LorebookEntry[] = [];
-
-			for (const entry of candidates) {
-				if (matchedUids.has(entry.uid)) continue;
-				if (!matchesDynamicEntry(currentScanText, entry)) continue;
-				if (!passesProbability(entry, options)) continue;
-
-				const entryTokens = tokenEstimator(entry.content);
-				if (budget !== undefined && budget > 0 && usedTokens + entryTokens > budget) {
-					continue;
-				}
-
-				usedTokens += entryTokens;
-				matchedUids.add(entry.uid);
-				dynamicEntries.push(entry);
-				newlyMatched.push(entry);
-			}
-
-			if (pass > 0 && newlyMatched.length > 0) {
-				recursionPasses = pass;
-			}
-
-			if (!options.recursiveScanning || newlyMatched.length === 0) {
-				break;
-			}
-
-			currentScanText = `${currentScanText}\n${newlyMatched.map((e) => e.content).join("\n")}`;
-		}
-	}
-
-	constantEntries.sort(compareEntriesDeterministic);
-	dynamicEntries.sort(compareEntriesDeterministic);
-
-	return {
-		constantEntries,
-		dynamicEntries,
-		allMatched: [...constantEntries, ...dynamicEntries],
-		recursionPasses,
 	};
 }

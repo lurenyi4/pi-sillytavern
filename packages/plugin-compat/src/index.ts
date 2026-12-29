@@ -81,6 +81,10 @@ export {
 	wrapIframeHtml,
 } from "./slash-runner/iframe-bridge.ts";
 export {
+	type AudioChannel,
+	type AudioSettings,
+	type AudioTrack,
+	type ExtensionType,
 	type GenerateConfig,
 	type GenerateRawConfig,
 	type HostGenerateCallback,
@@ -89,6 +93,7 @@ export {
 	type ScriptButton,
 	type SlashRunnerPromptInjection,
 	type TavernRuntimeHost,
+	type WorkerHandle,
 } from "./slash-runner/runtime.ts";
 export {
 	type CreateChatMessageInput,

@@ -50,74 +50,114 @@ test.describe("Security, credential binding, and state-sync E2E regressions", ()
 		chatPage,
 		settingsModal,
 	}) => {
-		await chatPage.startChatFromWelcome();
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		try {
+			await chatPage.startChatFromWelcome();
 
-		// Configure unreachable DeepSeek endpoint so generation fails deterministically
-		await settingsModal.open();
-		await settingsModal.selectProvider("deepseek");
-		await settingsModal.fillApiKey("invalid-key");
-		await settingsModal.baseUrlInput.fill("http://127.0.0.1:1");
-		await settingsModal.save();
+			// Configure unreachable DeepSeek endpoint so generation fails deterministically
+			await settingsModal.open();
+			await settingsModal.selectProvider("deepseek");
+			await settingsModal.fillApiKey("invalid-key");
+			await settingsModal.baseUrlInput.fill("http://127.0.0.1:1");
+			await settingsModal.save();
 
-		const promptText = "Unique retry prompt without duplication";
-		await chatPage.sendMessageWithEnter(promptText);
-		await expect(workspace.errorBanner).toBeVisible();
-		await expect(workspace.errorRetryBtn).toBeVisible();
+			const promptText = "Unique retry prompt without duplication";
+			await chatPage.sendMessageWithEnter(promptText);
+			await expect(workspace.errorBanner).toBeVisible();
+			await expect(workspace.errorRetryBtn).toBeVisible();
 
-		// Failed turn must NOT leave an orphaned user message in the chat
-		await expect(page.locator('[data-testid="message-item"].role-user')).toHaveCount(0);
+			// Failed turn must NOT leave an orphaned user message in the chat
+			await expect(page.locator('[data-testid="message-item"].role-user')).toHaveCount(0);
 
-		// Switch back to faux provider, then click Retry directly on the error banner
-		await settingsModal.open();
-		await settingsModal.selectProvider("faux");
-		await settingsModal.save();
+			// Switch back to faux provider, then click Retry directly on the error banner
+			await settingsModal.open();
+			await settingsModal.selectProvider("faux");
+			await settingsModal.save();
 
-		await workspace.errorRetryBtn.click();
-		await chatPage.waitForStreamingComplete();
+			await workspace.errorRetryBtn.click();
+			await chatPage.waitForStreamingComplete();
 
-		// Exactly 1 user message and 2 assistant messages (opening greeting + 1 reply)
-		const userMessages = page.locator('[data-testid="message-item"].role-user');
-		await expect(userMessages).toHaveCount(1);
-		await expect(userMessages.first()).toContainText(promptText);
-		await expect(page.locator('[data-testid="message-item"].role-assistant')).toHaveCount(2);
+			// Exactly 1 user message and 2 assistant messages (opening greeting + 1 reply)
+			const userMessages = page.locator('[data-testid="message-item"].role-user');
+			await expect(userMessages).toHaveCount(1);
+			await expect(userMessages.first()).toContainText(promptText);
+			await expect(page.locator('[data-testid="message-item"].role-assistant')).toHaveCount(2);
 
-		// Verify persistence across full reload
-		await page.reload();
-		await page.locator("#chat-list .item-row .item-name-btn").first().click();
-		await expect(page.locator('[data-testid="message-item"].role-user')).toHaveCount(1);
+			// Verify persistence across full reload
+			await page.reload();
+			await page.locator("#chat-list .item-row .item-name-btn").first().click();
+			await expect(page.locator('[data-testid="message-item"].role-user')).toHaveCount(1);
+		} finally {
+			if (prevAllowPrivate === undefined) {
+				delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			} else {
+				process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+			}
+		}
 	});
 
 	test("scopes saved keys per provider and custom baseURL in Settings UI without leaking keys", async ({
 		settingsModal,
 	}) => {
-		await settingsModal.open();
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		try {
+			await settingsModal.open();
 
-		// Save a Gemini API key
-		await settingsModal.selectProvider("gemini");
-		await settingsModal.fillApiKey("gemini-scoped-key-e2e");
-		await settingsModal.save();
+			// Save a Gemini API key
+			await settingsModal.selectProvider("gemini");
+			await settingsModal.fillApiKey("gemini-scoped-key-e2e");
+			await settingsModal.save();
 
-		// Reopen -> Gemini shows Saved in settings
-		await settingsModal.open();
-		await expect(settingsModal.keyStatusBadge).toHaveText("Saved in settings");
-		await expect(settingsModal.clearKeyBtn).toBeVisible();
+			// Reopen -> Gemini shows Saved in settings
+			await settingsModal.open();
+			await expect(settingsModal.keyStatusBadge).toHaveText("Saved in settings");
+			await expect(settingsModal.clearKeyBtn).toBeVisible();
 
-		// Switch to DeepSeek -> must NOT inherit Gemini's saved key
-		await settingsModal.selectProvider("deepseek");
-		await expect(settingsModal.keyStatusBadge).toHaveText(
-			process.env.DEEPSEEK_API_KEY ? "Using env var" : "Not configured",
-		);
-		await expect(settingsModal.clearKeyBtn).toBeHidden();
+			// Switch to DeepSeek -> must NOT inherit Gemini's saved key
+			await settingsModal.selectProvider("deepseek");
+			await expect(settingsModal.keyStatusBadge).toHaveText(
+				process.env.DEEPSEEK_API_KEY ? "Using env var" : "Not configured",
+			);
+			await expect(settingsModal.clearKeyBtn).toBeHidden();
 
-		// Enter a custom baseURL -> must show "Not configured" (never "Using env var") and Test Connection must refuse
-		await settingsModal.baseUrlInput.fill("http://127.0.0.1:19999/v1");
-		await expect(settingsModal.keyStatusBadge).toHaveText("Not configured");
-		await expect(settingsModal.clearKeyBtn).toBeHidden();
-		await settingsModal.testConnection();
-		await expect(settingsModal.testResult).toHaveClass(/error/);
-		await expect(settingsModal.testResult).toContainText(/custom deepseek endpoint/i);
+			// Enter a custom baseURL -> must show "Not configured" (never "Using env var") and Test Connection must refuse
+			await settingsModal.baseUrlInput.fill("http://127.0.0.1:19999/v1");
+			await expect(settingsModal.keyStatusBadge).toHaveText("Not configured");
+			await expect(settingsModal.clearKeyBtn).toBeHidden();
+			await settingsModal.testConnection();
+			await expect(settingsModal.testResult).toHaveClass(/error/);
+			await expect(settingsModal.testResult).toContainText(/custom deepseek endpoint/i);
 
-		await settingsModal.close();
+			await settingsModal.close();
+		} finally {
+			if (prevAllowPrivate === undefined) {
+				delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			} else {
+				process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+			}
+		}
+	});
+
+	test("blocks private and metadata provider baseURLs by default in Settings UI (SSRF defense)", async ({
+		settingsModal,
+	}) => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		try {
+			await settingsModal.open();
+			await settingsModal.selectProvider("deepseek");
+			await settingsModal.baseUrlInput.fill("http://169.254.169.254/latest/meta-data");
+			await settingsModal.testConnection();
+			await expect(settingsModal.testResult).toHaveClass(/error/);
+			await expect(settingsModal.testResult).toContainText(/blocked|private|reserved/i);
+			await settingsModal.close();
+		} finally {
+			if (prevAllowPrivate !== undefined) {
+				process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+			}
+		}
 	});
 
 	test("isolates character regex scripts per character and cleans them up on character deletion", async ({

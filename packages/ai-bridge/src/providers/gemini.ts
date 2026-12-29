@@ -7,7 +7,7 @@ import {
 	sha256Hex,
 } from "@pi-sillytavern/prompt-engine";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
-import { createEmptyUsage, normalizeUsage } from "../usage.ts";
+import { collectStreamCompletion, normalizeUsage } from "../usage.ts";
 
 export interface GeminiStreamPartLike {
 	text?: string;
@@ -67,19 +67,60 @@ interface ExplicitCacheEntry {
 	expiresAtMs: number;
 	tokenCount: number;
 	cachedMessageCount: number;
+	lastCachedPartsCount: number;
 	cachedTier1Tokens: number;
 	cachedPrefixHash: string;
 }
 
+function sliceCachedPrefixContents(
+	contents: readonly GeminiContent[],
+	cachedMessageCount: number,
+	lastCachedPartsCount: number,
+): { prefix: GeminiContent[]; remainder: GeminiContent[] } | null {
+	if (cachedMessageCount === 0) {
+		return {
+			prefix: [],
+			remainder: contents.map((item) => ({ role: item.role, parts: [...item.parts] })),
+		};
+	}
+	if (contents.length < cachedMessageCount) {
+		return null;
+	}
+	const boundaryItem = contents[cachedMessageCount - 1];
+	if (boundaryItem.parts.length < lastCachedPartsCount) {
+		return null;
+	}
+
+	const prefix: GeminiContent[] = contents.slice(0, cachedMessageCount - 1).map((item) => ({
+		role: item.role,
+		parts: [...item.parts],
+	}));
+	prefix.push({
+		role: boundaryItem.role,
+		parts: boundaryItem.parts.slice(0, lastCachedPartsCount),
+	});
+
+	const remainder: GeminiContent[] = [];
+	if (boundaryItem.parts.length > lastCachedPartsCount) {
+		remainder.push({
+			role: boundaryItem.role,
+			parts: boundaryItem.parts.slice(lastCachedPartsCount),
+		});
+	}
+	for (let i = cachedMessageCount; i < contents.length; i++) {
+		remainder.push({ role: contents[i].role, parts: [...contents[i].parts] });
+	}
+	return { prefix, remainder };
+}
+
 function computePrefixSliceHash(
 	systemInstruction: GeminiContent | undefined,
-	contents: readonly GeminiContent[],
-	count: number,
+	prefixContents: readonly GeminiContent[],
 ): string {
 	return sha256Hex(
 		JSON.stringify({
 			systemInstruction: systemInstruction ?? null,
-			contents: contents.slice(0, count),
+			contents: prefixContents,
 		}),
 	);
 }
@@ -147,10 +188,16 @@ export class GeminiProvider implements LLMProvider {
 		model: string,
 		formatted: ReturnType<typeof formatForGemini>,
 		request: GenerateRequest,
-	): Promise<{ cacheName?: string; cacheWriteTokens: number; cacheKey: string; cachedMessageCount?: number }> {
+	): Promise<{
+		cacheName?: string;
+		cacheWriteTokens: number;
+		cacheKey: string;
+		uncachedPrefixRemainder?: GeminiContent[];
+	}> {
 		const cacheOpts = request.cache;
 		const tier0Hash = request.compiledPrompt.tier0.prefixHash;
-		const cacheKey = `${model}:${tier0Hash}`;
+		const sessionScope = cacheOpts?.sessionId?.trim() || "default";
+		const cacheKey = `${model}:${sessionScope}:${tier0Hash}`;
 
 		if (cacheOpts?.enabled === false || !this.client.caches) {
 			return { cacheWriteTokens: 0, cacheKey };
@@ -168,16 +215,18 @@ export class GeminiProvider implements LLMProvider {
 
 		const existing = this.cacheRegistry.get(cacheKey);
 		if (existing && existing.expiresAtMs > nowMs) {
+			const sliced = sliceCachedPrefixContents(
+				formatted.cacheablePrefix.contents,
+				existing.cachedMessageCount,
+				existing.lastCachedPartsCount,
+			);
 			const hasMatchingPrefix =
-				formatted.cacheablePrefix.contents.length >= existing.cachedMessageCount &&
-				computePrefixSliceHash(
-					formatted.cacheablePrefix.systemInstruction,
-					formatted.cacheablePrefix.contents,
-					existing.cachedMessageCount,
-				) === existing.cachedPrefixHash;
+				sliced !== null &&
+				computePrefixSliceHash(formatted.cacheablePrefix.systemInstruction, sliced.prefix) ===
+					existing.cachedPrefixHash;
 			const uncachedTier1Delta = Math.max(0, currentTier1Tokens - existing.cachedTier1Tokens);
 
-			if (hasMatchingPrefix && uncachedTier1Delta < refreshDeltaTokens) {
+			if (hasMatchingPrefix && sliced && uncachedTier1Delta < refreshDeltaTokens) {
 				// Refresh TTL if approaching expiry
 				if (existing.expiresAtMs - nowMs <= refreshThresholdMs) {
 					try {
@@ -194,7 +243,7 @@ export class GeminiProvider implements LLMProvider {
 					cacheName: existing.name,
 					cacheWriteTokens: 0,
 					cacheKey,
-					cachedMessageCount: existing.cachedMessageCount,
+					uncachedPrefixRemainder: sliced.remainder,
 				};
 			}
 		}
@@ -218,15 +267,18 @@ export class GeminiProvider implements LLMProvider {
 				const expiresAtMs = created.expireTime ? Date.parse(created.expireTime) : nowMs + ttlSeconds * 1000;
 				const tokenCount = created.usageMetadata?.totalTokenCount ?? formatted.cacheablePrefix.estimatedTokens;
 				const cachedMessageCount = formatted.cacheablePrefix.contents.length;
+				const lastCachedPartsCount =
+					cachedMessageCount > 0 ? formatted.cacheablePrefix.contents[cachedMessageCount - 1].parts.length : 0;
 				this.cacheRegistry.set(cacheKey, {
 					name: created.name,
 					expiresAtMs,
 					tokenCount,
 					cachedMessageCount,
+					lastCachedPartsCount,
 					cachedTier1Tokens: currentTier1Tokens,
 					cachedPrefixHash: formatted.cacheablePrefix.prefixHash,
 				});
-				return { cacheName: created.name, cacheWriteTokens: tokenCount, cacheKey, cachedMessageCount };
+				return { cacheName: created.name, cacheWriteTokens: tokenCount, cacheKey, uncachedPrefixRemainder: [] };
 			}
 		} catch {
 			// Fall back seamlessly to implicit caching
@@ -238,7 +290,7 @@ export class GeminiProvider implements LLMProvider {
 	async *stream(request: GenerateRequest): AsyncGenerator<StreamEvent, void, unknown> {
 		const minTokens = request.cache?.explicitCacheMinTokens ?? this.explicitCacheMinTokens;
 		const formatted = formatForGemini(request.compiledPrompt, { explicitCacheMinTokens: minTokens });
-		const { cacheName, cacheWriteTokens, cacheKey, cachedMessageCount } = await this.resolveExplicitCache(
+		const { cacheName, cacheWriteTokens, cacheKey, uncachedPrefixRemainder } = await this.resolveExplicitCache(
 			request.model,
 			formatted,
 			request,
@@ -269,11 +321,8 @@ export class GeminiProvider implements LLMProvider {
 		}
 
 		const contents =
-			explicitCacheUsed && cachedMessageCount !== undefined
-				? mergeAlternatingContents(
-						formatted.cacheablePrefix.contents.slice(cachedMessageCount),
-						formatted.suffixContents,
-					)
+			explicitCacheUsed && uncachedPrefixRemainder !== undefined
+				? mergeAlternatingContents(uncachedPrefixRemainder, formatted.suffixContents)
 				: formatted.contents;
 
 		let content = "";
@@ -344,34 +393,6 @@ export class GeminiProvider implements LLMProvider {
 	}
 
 	async complete(request: GenerateRequest): Promise<GenerateResult> {
-		let content = "";
-		let reasoning: string | undefined;
-		let usage: UsageMetrics = createEmptyUsage();
-		let finishReason: string | undefined;
-		let cacheKey: string | undefined;
-		let explicitCacheUsed: boolean | undefined;
-
-		for await (const event of this.stream(request)) {
-			if (event.type === "start") {
-				cacheKey = event.cacheKey;
-				explicitCacheUsed = event.explicitCacheUsed;
-			} else if (event.type === "done") {
-				content = event.content;
-				reasoning = event.reasoning;
-				usage = event.usage;
-				finishReason = event.finishReason;
-			}
-		}
-
-		return {
-			provider: this.name,
-			model: request.model,
-			content,
-			...(reasoning ? { reasoning } : {}),
-			usage,
-			...(finishReason ? { finishReason } : {}),
-			...(cacheKey ? { cacheKey } : {}),
-			...(explicitCacheUsed !== undefined ? { explicitCacheUsed } : {}),
-		};
+		return collectStreamCompletion(this.name, request.model, this.stream(request));
 	}
 }

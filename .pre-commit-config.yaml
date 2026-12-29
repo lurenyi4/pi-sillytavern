@@ -1,0 +1,19 @@
+repos:
+  - repo: local
+    hooks:
+      - id: biome-check
+        name: Biome lint & format check
+        entry: npx biome check --error-on-warnings
+        language: system
+        types_or: [javascript, jsx, ts, tsx, json, css]
+      - id: typecheck
+        name: TypeScript typecheck
+        entry: npm run typecheck
+        language: system
+        pass_filenames: false
+      - id: unit-tests
+        name: Vitest unit suite
+        entry: npm test
+        language: system
+        pass_filenames: false
+        stages: [pre-push]

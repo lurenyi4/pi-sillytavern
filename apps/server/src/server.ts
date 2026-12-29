@@ -7,7 +7,14 @@ import type { AIBridgeClient, FauxProvider } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Lorebook, Preset } from "@pi-sillytavern/core";
 import { importArtifact } from "./importer.ts";
 import { ChatOrchestrator, type GenerateOptions } from "./orchestrator.ts";
-import { DEFAULT_DEEPSEEK_BASE_URL, FileDataStore, resolveProviderCredential, type ServerSettings } from "./store.ts";
+import {
+	DEFAULT_DEEPSEEK_BASE_URL,
+	FileDataStore,
+	type ModuleScope,
+	resolveProviderCredential,
+	type ServerSettings,
+} from "./store.ts";
+import { ProviderUrlValidationError, validateProviderBaseUrl } from "./url-validator.ts";
 
 export interface CreateServerOptions {
 	port?: number;
@@ -44,6 +51,116 @@ const MIME_TYPES: Record<string, string> = {
 	".mp3": "audio/mpeg",
 	".wav": "audio/wav",
 };
+
+const ACTIVE_ASSET_EXTENSIONS = new Set([".html", ".htm", ".svg", ".js", ".mjs", ".cjs", ".xml", ".xhtml"]);
+const MUTATING_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+const ALLOWED_IMPORT_CONTENT_TYPES = [
+	"application/octet-stream",
+	"application/json",
+	"multipart/form-data",
+	"application/zip",
+	"application/x-zip-compressed",
+	"image/",
+];
+
+function decodeFilenameHeader(raw: string | string[] | undefined): string {
+	const value = Array.isArray(raw) ? raw[0] : (raw ?? "");
+	if (!value) return "";
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
+function sanitizeAttachmentFilename(assetPath: string): string {
+	const base = assetPath.split(/[\\/]/).pop() || "asset";
+	return base.replace(/["\\\r\n]/g, "_");
+}
+
+function normalizeHostHeader(hostHeader: string | undefined): string | null {
+	if (!hostHeader) return null;
+	const trimmed = hostHeader.trim().toLowerCase();
+	if (!trimmed || /[\s/@\\]/.test(trimmed)) return null;
+	try {
+		const url = new URL(`http://${trimmed}`);
+		return url.host.toLowerCase();
+	} catch {
+		return null;
+	}
+}
+
+function validateMutatingApiRequest(
+	req: IncomingMessage,
+	pathname: string,
+): { status: number; message: string } | null {
+	const method = (req.method ?? "GET").toUpperCase();
+	if (!pathname.startsWith("/api/") || !MUTATING_METHODS.has(method)) {
+		return null;
+	}
+
+	// 1. Validate Host header
+	const normalizedHost = normalizeHostHeader(req.headers.host);
+	if (req.headers.host !== undefined && !normalizedHost) {
+		return { status: 400, message: "Invalid Host header" };
+	}
+
+	// 2. Reject cross-site Sec-Fetch-Site requests (CSRF protection)
+	const secFetchSite =
+		typeof req.headers["sec-fetch-site"] === "string" ? req.headers["sec-fetch-site"].toLowerCase() : "";
+	if (secFetchSite === "cross-site") {
+		return { status: 403, message: "Cross-site mutating API requests are forbidden" };
+	}
+
+	// 3. Reject cross-origin Origin headers
+	const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+	if (originHeader) {
+		if (originHeader === "null") {
+			return { status: 403, message: "Null origin is not permitted for mutating API requests" };
+		}
+		let parsedOrigin: URL;
+		try {
+			parsedOrigin = new URL(originHeader);
+		} catch {
+			return { status: 403, message: "Invalid Origin header" };
+		}
+		if (normalizedHost && parsedOrigin.host.toLowerCase() !== normalizedHost) {
+			return { status: 403, message: `Cross-origin request from "${parsedOrigin.origin}" is forbidden` };
+		}
+	}
+
+	// 4. Enforce strict Content-Type to prevent simple-request CSRF (text/plain, form-urlencoded, etc.)
+	const contentTypeRaw = typeof req.headers["content-type"] === "string" ? req.headers["content-type"].trim() : "";
+	const mediaType = contentTypeRaw.split(";")[0]?.trim().toLowerCase() ?? "";
+	const contentLength = Number(req.headers["content-length"] ?? 0);
+	const hasBody = (Number.isFinite(contentLength) && contentLength > 0) || Boolean(req.headers["transfer-encoding"]);
+
+	if (pathname === "/api/import" || pathname === "/api/import/inspect") {
+		if (
+			mediaType &&
+			!ALLOWED_IMPORT_CONTENT_TYPES.some((prefix) => mediaType === prefix || mediaType.startsWith(prefix))
+		) {
+			return { status: 415, message: `Unsupported Content-Type "${mediaType}" for import endpoint` };
+		}
+		return null;
+	}
+
+	if (mediaType) {
+		if (mediaType !== "application/json") {
+			return {
+				status: 415,
+				message: `Unsupported Content-Type "${mediaType}": expected application/json`,
+			};
+		}
+	} else if (hasBody) {
+		return {
+			status: 415,
+			message: "Missing Content-Type header: expected application/json",
+		};
+	}
+
+	return null;
+}
 
 const MAX_BODY_BYTES = 64 * 1024 * 1024; // 64MB for .charx / PNG cards
 
@@ -159,6 +276,10 @@ async function testProviderConnection(
 					: undefined
 			: undefined;
 
+	if (provider === "deepseek" && submittedBaseURL) {
+		await validateProviderBaseUrl(submittedBaseURL);
+	}
+
 	const cred = resolveProviderCredential(saved, provider, submittedBaseURL, {
 		apiKey: submitted.apiKey,
 		clearApiKey: submitted.clearApiKey,
@@ -188,7 +309,7 @@ async function testProviderConnection(
 	try {
 		if (provider === "gemini") {
 			const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=1`;
-			const res = await fetch(url, { method: "GET", signal: controller.signal });
+			const res = await fetch(url, { method: "GET", redirect: "error", signal: controller.signal });
 			if (res.ok) {
 				return {
 					ok: true,
@@ -214,10 +335,14 @@ async function testProviderConnection(
 
 		// deepseek / OpenAI-compatible
 		const rawBase = cred.effectiveBaseURL || DEFAULT_DEEPSEEK_BASE_URL;
+		if (cred.effectiveBaseURL) {
+			await validateProviderBaseUrl(cred.effectiveBaseURL);
+		}
 		const baseURL = rawBase.replace(/\/+$/, "");
 		const res = await fetch(`${baseURL}/models`, {
 			method: "GET",
 			headers: { Authorization: `Bearer ${apiKey}` },
+			redirect: "error",
 			signal: controller.signal,
 		});
 		if (res.ok) {
@@ -287,6 +412,12 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 		const pathname = parsedUrl.pathname;
 
+		const securityViolation = validateMutatingApiRequest(req, pathname);
+		if (securityViolation) {
+			sendError(res, securityViolation.status, securityViolation.message);
+			return;
+		}
+
 		// ---- Health ----
 		if (method === "GET" && pathname === "/api/health") {
 			sendJson(res, 200, {
@@ -315,9 +446,17 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				return;
 			}
 			if (method === "POST" || method === "PUT") {
-				const body = await readJsonBody<Partial<ServerSettings> & { clearApiKey?: boolean }>(req);
+				const body = await readJsonBody<Partial<ServerSettings> & { clearApiKey?: boolean; clearKeyOnly?: boolean }>(
+					req,
+				);
+				if (typeof body.baseURL === "string" && body.baseURL.trim().length > 0) {
+					await validateProviderBaseUrl(body.baseURL);
+				}
 				const updated = await store.saveSettings(body);
 				if (body.clearApiKey || body.apiKey !== undefined || body.baseURL !== undefined) {
+					if (body.provider && body.provider !== updated.provider) {
+						orchestrator.invalidateProviderCache(body.provider);
+					}
 					orchestrator.invalidateProviderCache(updated.provider);
 				}
 				sendJson(res, 200, serializeSettings(updated));
@@ -508,6 +647,9 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					modules: modules.map((m) => ({
 						...m,
 						enabled: m.enabled !== false,
+						scope: m.scope ?? "global",
+						characterIds: m.characterIds ?? [],
+						chatIds: m.chatIds ?? [],
 						regexCount: m.regexScripts?.length ?? 0,
 						triggerCount: m.triggerScripts?.length ?? 0,
 					})),
@@ -527,6 +669,9 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					module: {
 						...mod,
 						enabled: mod.enabled !== false,
+						scope: mod.scope ?? "global",
+						characterIds: mod.characterIds ?? [],
+						chatIds: mod.chatIds ?? [],
 						regexCount: mod.regexScripts?.length ?? 0,
 						triggerCount: mod.triggerScripts?.length ?? 0,
 					},
@@ -534,11 +679,27 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				return;
 			}
 			if (method === "PATCH") {
-				const body = await readJsonBody<{ enabled?: boolean; name?: string; description?: string }>(req);
+				const body = await readJsonBody<{
+					enabled?: boolean;
+					name?: string;
+					description?: string;
+					scope?: ModuleScope;
+					characterIds?: string[];
+					chatIds?: string[];
+				}>(req);
+				const validScope =
+					body.scope === "global" || body.scope === "character" || body.scope === "chat" ? body.scope : undefined;
 				const updated = await store.updateModule(id, {
 					...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
 					...(typeof body.name === "string" ? { name: body.name } : {}),
 					...(typeof body.description === "string" ? { description: body.description } : {}),
+					...(validScope ? { scope: validScope } : {}),
+					...(Array.isArray(body.characterIds)
+						? { characterIds: body.characterIds.filter((s): s is string => typeof s === "string") }
+						: {}),
+					...(Array.isArray(body.chatIds)
+						? { chatIds: body.chatIds.filter((s): s is string => typeof s === "string") }
+						: {}),
 				});
 				if (!updated) {
 					sendError(res, 404, `Module "${id}" not found`);
@@ -548,6 +709,9 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					module: {
 						...updated,
 						enabled: updated.enabled !== false,
+						scope: updated.scope ?? "global",
+						characterIds: updated.characterIds ?? [],
+						chatIds: updated.chatIds ?? [],
 						regexCount: updated.regexScripts?.length ?? 0,
 						triggerCount: updated.triggerScripts?.length ?? 0,
 					},
@@ -563,8 +727,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 
 		// ---- Unified Import ----
 		if (method === "POST" && pathname === "/api/import") {
-			const filenameHeader = req.headers["x-filename"];
-			const filename = Array.isArray(filenameHeader) ? filenameHeader[0] : (filenameHeader ?? "");
+			const filename = decodeFilenameHeader(req.headers["x-filename"]);
 			const rawBytes = await readRawBody(req);
 			if (rawBytes.length === 0) {
 				sendError(res, 400, "Empty import payload");
@@ -726,12 +889,20 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				sendError(res, 404, "Asset not found");
 				return;
 			}
-			const mime = MIME_TYPES[extname(assetPath).toLowerCase()] ?? "application/octet-stream";
-			res.writeHead(200, {
+			const ext = extname(assetPath).toLowerCase();
+			const isActiveAsset = ACTIVE_ASSET_EXTENSIONS.has(ext);
+			const mime = isActiveAsset ? "application/octet-stream" : (MIME_TYPES[ext] ?? "application/octet-stream");
+			const headers: Record<string, string | number> = {
 				"Content-Type": mime,
 				"Content-Length": bytes.length,
 				"Cache-Control": "public, max-age=3600",
-			});
+				"X-Content-Type-Options": "nosniff",
+				"Content-Security-Policy": "sandbox; default-src 'none'",
+			};
+			if (isActiveAsset) {
+				headers["Content-Disposition"] = `attachment; filename="${sanitizeAttachmentFilename(assetPath)}"`;
+			}
+			res.writeHead(200, headers);
 			res.end(Buffer.from(bytes));
 			return;
 		}
@@ -755,7 +926,14 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		handleRequest(req, res).catch((error) => {
 			if (!res.headersSent) {
 				const message = error instanceof Error ? error.message : String(error);
-				const status = message.includes("not found") ? 404 : message.includes("Invalid") ? 400 : 500;
+				const status =
+					error instanceof ProviderUrlValidationError
+						? error.statusCode
+						: message.includes("not found")
+							? 404
+							: message.includes("Invalid")
+								? 400
+								: 500;
 				sendError(res, status, message);
 			} else if (!res.writableEnded) {
 				res.end();
