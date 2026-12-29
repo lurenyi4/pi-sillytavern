@@ -137,8 +137,10 @@ export async function syncTriggerMutations(
 	prevGlobalVarsJson?: string,
 ): Promise<void> {
 	if (JSON.stringify(chatVars) !== prevVarsJson) {
+		const now = Date.now();
 		session.variables = { ...chatVars };
-		await store.chatStore.replaceVariables(chatId, chatVars, "chat");
+		await store.chatStore.replaceVariables(chatId, chatVars, "chat", now);
+		session.updatedAt = Math.max(session.updatedAt, now);
 	}
 
 	if (globalVars && prevGlobalVarsJson !== undefined && JSON.stringify(globalVars) !== prevGlobalVarsJson) {
@@ -148,7 +150,9 @@ export async function syncTriggerMutations(
 	const currentIds = new Set(session.messages.map((m) => m.id));
 	for (const prevId of prevMessages.keys()) {
 		if (!currentIds.has(prevId)) {
-			await store.chatStore.deleteMessage(chatId, prevId);
+			const now = Date.now();
+			await store.chatStore.deleteMessage(chatId, prevId, now);
+			session.updatedAt = Math.max(session.updatedAt, now);
 		}
 	}
 
@@ -156,12 +160,20 @@ export async function syncTriggerMutations(
 		const prev = prevMessages.get(msg.id);
 		if (!prev) {
 			await store.chatStore.appendMessage(chatId, msg, msg.createdAt);
+			session.updatedAt = Math.max(session.updatedAt, msg.createdAt);
 		} else if (prev.content !== msg.content || prev.role !== msg.role) {
-			await store.chatStore.updateMessage(chatId, msg.id, {
-				content: msg.content,
-				role: msg.role,
-				swipes: msg.swipes,
-			});
+			const now = Date.now();
+			await store.chatStore.updateMessage(
+				chatId,
+				msg.id,
+				{
+					content: msg.content,
+					role: msg.role,
+					swipes: msg.swipes,
+				},
+				now,
+			);
+			session.updatedAt = Math.max(session.updatedAt, now);
 		}
 	}
 }

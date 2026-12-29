@@ -1380,7 +1380,21 @@ class Scope {
 
 type Signal = { kind: "return"; value: unknown } | { kind: "break" } | { kind: "continue" };
 
-const SAFE_OBJECT_BUILTIN = Object.freeze({
+function deepFreezeBuiltin<T>(value: T, seen = new WeakSet<object>()): T {
+	if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+		return value;
+	}
+	const obj = value as object;
+	if (seen.has(obj)) return value;
+	seen.add(obj);
+	for (const key of Object.keys(obj)) {
+		deepFreezeBuiltin((obj as Record<string, unknown>)[key], seen);
+	}
+	Object.freeze(obj);
+	return value;
+}
+
+const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 	keys: (obj: unknown) =>
 		obj && typeof obj === "object" ? Object.keys(obj as object).filter((k) => !FORBIDDEN_PROPERTY_NAMES.has(k)) : [],
 	values: (obj: unknown) =>
@@ -1415,17 +1429,18 @@ const SAFE_OBJECT_BUILTIN = Object.freeze({
 		if (typeof prop === "string" && FORBIDDEN_PROPERTY_NAMES.has(prop)) return false;
 		return obj !== null && obj !== undefined && Object.hasOwn(obj as object, prop);
 	},
-	is: Object.is,
-	freeze: Object.freeze,
+	is: (a: unknown, b: unknown) => Object.is(a, b),
+	freeze: <T>(obj: T) => Object.freeze(obj),
 });
 
-const SAFE_ARRAY_BUILTIN = Object.freeze({
-	isArray: Array.isArray,
-	from: Array.from,
-	of: Array.of,
+const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin({
+	isArray: (val: unknown): val is unknown[] => Array.isArray(val),
+	from: (items: Iterable<unknown> | ArrayLike<unknown>, mapFn?: (v: unknown, k: number) => unknown) =>
+		mapFn ? Array.from(items, mapFn) : Array.from(items),
+	of: (...items: unknown[]) => Array.of(...items),
 });
 
-const SAFE_PROMISE_BUILTIN = Object.freeze({
+const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
 	resolve: <T>(v?: T) => Promise.resolve(v),
 	reject: (e?: unknown) => Promise.reject(e),
 	all: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.all(items),
@@ -1433,39 +1448,39 @@ const SAFE_PROMISE_BUILTIN = Object.freeze({
 	race: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.race(items),
 });
 
-const SAFE_JSON_BUILTIN = Object.freeze({
+const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
 	parse: (text: string) => JSON.parse(text) as unknown,
 	stringify: (val: unknown, replacer?: unknown, space?: string | number) =>
 		JSON.stringify(val, replacer as never, space),
 });
 
-const SAFE_MATH_BUILTIN = Object.freeze({
-	abs: Math.abs,
-	acos: Math.acos,
-	asin: Math.asin,
-	atan: Math.atan,
-	atan2: Math.atan2,
-	ceil: Math.ceil,
-	clz32: Math.clz32,
-	cos: Math.cos,
-	exp: Math.exp,
-	floor: Math.floor,
-	fround: Math.fround,
-	hypot: Math.hypot,
-	imul: Math.imul,
-	log: Math.log,
-	log10: Math.log10,
-	log2: Math.log2,
-	max: Math.max,
-	min: Math.min,
-	pow: Math.pow,
-	random: Math.random,
-	round: Math.round,
-	sign: Math.sign,
-	sin: Math.sin,
-	sqrt: Math.sqrt,
-	tan: Math.tan,
-	trunc: Math.trunc,
+const SAFE_MATH_BUILTIN = deepFreezeBuiltin({
+	abs: (x: number) => Math.abs(x),
+	acos: (x: number) => Math.acos(x),
+	asin: (x: number) => Math.asin(x),
+	atan: (x: number) => Math.atan(x),
+	atan2: (y: number, x: number) => Math.atan2(y, x),
+	ceil: (x: number) => Math.ceil(x),
+	clz32: (x: number) => Math.clz32(x),
+	cos: (x: number) => Math.cos(x),
+	exp: (x: number) => Math.exp(x),
+	floor: (x: number) => Math.floor(x),
+	fround: (x: number) => Math.fround(x),
+	hypot: (...values: number[]) => Math.hypot(...values),
+	imul: (a: number, b: number) => Math.imul(a, b),
+	log: (x: number) => Math.log(x),
+	log10: (x: number) => Math.log10(x),
+	log2: (x: number) => Math.log2(x),
+	max: (...values: number[]) => Math.max(...values),
+	min: (...values: number[]) => Math.min(...values),
+	pow: (x: number, y: number) => x ** y,
+	random: () => Math.random(),
+	round: (x: number) => Math.round(x),
+	sign: (x: number) => Math.sign(x),
+	sin: (x: number) => Math.sin(x),
+	sqrt: (x: number) => Math.sqrt(x),
+	tan: (x: number) => Math.tan(x),
+	trunc: (x: number) => Math.trunc(x),
 	E: Math.E,
 	LN2: Math.LN2,
 	LN10: Math.LN10,
@@ -1473,22 +1488,24 @@ const SAFE_MATH_BUILTIN = Object.freeze({
 	SQRT2: Math.SQRT2,
 });
 
-const SAFE_NUMBER_BUILTIN = Object.assign((v: unknown) => Number(v), {
-	isFinite: Number.isFinite,
-	isInteger: Number.isInteger,
-	isNaN: Number.isNaN,
-	isSafeInteger: Number.isSafeInteger,
-	parseFloat: Number.parseFloat,
-	parseInt: Number.parseInt,
-	MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
-	MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
-	EPSILON: Number.EPSILON,
-	NaN: Number.NaN,
-	POSITIVE_INFINITY: Number.POSITIVE_INFINITY,
-	NEGATIVE_INFINITY: Number.NEGATIVE_INFINITY,
-});
+const SAFE_NUMBER_BUILTIN = deepFreezeBuiltin(
+	Object.assign((v: unknown) => Number(v), {
+		isFinite: (v: unknown) => Number.isFinite(v),
+		isInteger: (v: unknown) => Number.isInteger(v),
+		isNaN: (v: unknown) => Number.isNaN(v),
+		isSafeInteger: (v: unknown) => Number.isSafeInteger(v),
+		parseFloat: (s: string) => Number.parseFloat(s),
+		parseInt: (s: string, radix?: number) => Number.parseInt(s, radix),
+		MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
+		MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
+		EPSILON: Number.EPSILON,
+		NaN: Number.NaN,
+		POSITIVE_INFINITY: Number.POSITIVE_INFINITY,
+		NEGATIVE_INFINITY: Number.NEGATIVE_INFINITY,
+	}),
+);
 
-const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = {
+const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepFreezeBuiltin({
 	Date: (...args) => (args.length === 0 ? new Date() : new Date(...(args as [string | number | Date]))),
 	RegExp: (...args) => new RegExp(String(args[0] ?? ""), args[1] !== undefined ? String(args[1]) : undefined),
 	Map: (...args) => new Map(args[0] as Iterable<readonly [unknown, unknown]> | undefined),
@@ -1508,7 +1525,7 @@ const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = {
 			void (executor as (res: (v: unknown) => void, rej: (e: unknown) => void) => unknown)(resolve, reject);
 		});
 	},
-};
+});
 
 function createSafeBuiltins(): Record<string, unknown> {
 	const builtins: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
@@ -1523,38 +1540,39 @@ function createSafeBuiltins(): Record<string, unknown> {
 	builtins.Date = Object.assign(
 		(...args: unknown[]) => (args.length === 0 ? Date() : new Date(args[0] as string | number).toString()),
 		{
-			now: Date.now,
-			parse: Date.parse,
-			UTC: Date.UTC,
+			now: () => Date.now(),
+			parse: (s: string) => Date.parse(s),
+			UTC: (year: number, monthIndex: number, ...rest: number[]) =>
+				Date.UTC(year, monthIndex, ...(rest as [number?, number?, number?, number?, number?])),
 		},
 	);
 	builtins.RegExp = (pattern: unknown, flags?: unknown) =>
 		new RegExp(String(pattern ?? ""), flags !== undefined ? String(flags) : undefined);
-	builtins.Map = SAFE_CONSTRUCTORS.Map;
-	builtins.Set = SAFE_CONSTRUCTORS.Set;
-	builtins.Error = SAFE_CONSTRUCTORS.Error;
-	builtins.TypeError = SAFE_CONSTRUCTORS.TypeError;
-	builtins.RangeError = SAFE_CONSTRUCTORS.RangeError;
-	builtins.URLSearchParams = SAFE_CONSTRUCTORS.URLSearchParams;
-	builtins.parseInt = Number.parseInt;
-	builtins.parseFloat = Number.parseFloat;
-	builtins.isNaN = Number.isNaN;
-	builtins.isFinite = Number.isFinite;
+	builtins.Map = (...args: unknown[]) => SAFE_CONSTRUCTORS.Map(...args);
+	builtins.Set = (...args: unknown[]) => SAFE_CONSTRUCTORS.Set(...args);
+	builtins.Error = (...args: unknown[]) => SAFE_CONSTRUCTORS.Error(...args);
+	builtins.TypeError = (...args: unknown[]) => SAFE_CONSTRUCTORS.TypeError(...args);
+	builtins.RangeError = (...args: unknown[]) => SAFE_CONSTRUCTORS.RangeError(...args);
+	builtins.URLSearchParams = (...args: unknown[]) => SAFE_CONSTRUCTORS.URLSearchParams(...args);
+	builtins.parseInt = (s: string, radix?: number) => Number.parseInt(s, radix);
+	builtins.parseFloat = (s: string) => Number.parseFloat(s);
+	builtins.isNaN = (v: unknown) => Number.isNaN(v);
+	builtins.isFinite = (v: unknown) => Number.isFinite(v);
 	builtins.NaN = Number.NaN;
 	builtins.Infinity = Number.POSITIVE_INFINITY;
 	builtins.undefined = undefined;
-	builtins.encodeURIComponent = encodeURIComponent;
-	builtins.decodeURIComponent = decodeURIComponent;
-	builtins.encodeURI = encodeURI;
-	builtins.decodeURI = decodeURI;
-	builtins.console = Object.freeze({
+	builtins.encodeURIComponent = (s: string | number | boolean) => encodeURIComponent(s);
+	builtins.decodeURIComponent = (s: string) => decodeURIComponent(s);
+	builtins.encodeURI = (s: string) => encodeURI(s);
+	builtins.decodeURI = (s: string) => decodeURI(s);
+	builtins.console = {
 		log: () => {},
 		info: () => {},
 		warn: () => {},
 		error: () => {},
 		debug: () => {},
-	});
-	return builtins;
+	};
+	return deepFreezeBuiltin(builtins);
 }
 
 class Evaluator {
@@ -1621,7 +1639,10 @@ class Evaluator {
 		if (obj === null || obj === undefined || (typeof obj !== "object" && typeof obj !== "function")) {
 			throw new TypeError(`Cannot set properties of ${String(obj)} (setting '${String(prop)}')`);
 		}
-		if (typeof obj === "object" && (this.readOnlyObjects.has(obj) || Object.isFrozen(obj))) {
+		if (typeof obj === "function") {
+			throw new TypeError(`Cannot set property '${String(prop)}' on function in template sandbox`);
+		}
+		if (this.readOnlyObjects.has(obj) || Object.isFrozen(obj)) {
 			// Ignore mutations on read-only/frozen objects silently (matching non-strict JS / SillyTavern proxy)
 			return value;
 		}

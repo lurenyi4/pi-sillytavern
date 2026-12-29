@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	type CharacterCard,
 	type ChatMessage,
@@ -713,12 +714,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	const timeoutMs = context.timeoutMs ?? 2000;
 	let autoInjectCounter = 0;
 
-	let activeFrame: ActiveEvalFrame = {
-		accessedScopes: new Set<VariableScope>(),
-		mutatedScopes: new Set<VariableScope>(),
-		localInjections: [],
-		callOverlay: Object.create(null) as Record<string, unknown>,
-	};
+	const frameStorage = new AsyncLocalStorage<ActiveEvalFrame>();
 
 	const allBooks: Lorebook[] = [];
 	if (context.character?.characterBook) {
@@ -733,42 +729,42 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	}
 
 	const getvar = (path: string, options?: GetVarOptions): unknown => {
+		const frame = frameStorage.getStore();
 		const explicitScope = options?.scope;
 		if (explicitScope) {
-			activeFrame.accessedScopes.add(explicitScope);
+			frame?.accessedScopes.add(explicitScope);
 			const val = pathGet(variables[explicitScope], path);
 			return val === undefined ? options?.defaults : val;
 		}
 		for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 			const scope = VARIABLE_SCOPE_ORDER[i];
 			if (pathHas(variables[scope], path)) {
-				activeFrame.accessedScopes.add(scope);
+				frame?.accessedScopes.add(scope);
 				const val = pathGet(variables[scope], path);
 				return val === undefined ? options?.defaults : val;
 			}
 		}
 		// Reading an unset dynamic variable without explicit scope still depends on mutable chat state
-		activeFrame.accessedScopes.add("chat");
+		frame?.accessedScopes.add("chat");
 		return options?.defaults;
 	};
 
 	const setvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		activeFrame.mutatedScopes.add(scope);
+		frameStorage.getStore()?.mutatedScopes.add(scope);
 		pathSet(variables[scope], path, value);
-		if (scope === "chat") chatVarsVersion++;
 		return value;
 	};
 
 	const incvar = (path: string, amount = 1, options?: SetVarOptions): number => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		activeFrame.accessedScopes.add(scope);
-		activeFrame.mutatedScopes.add(scope);
+		const frame = frameStorage.getStore();
+		frame?.accessedScopes.add(scope);
+		frame?.mutatedScopes.add(scope);
 		const cur = Number(pathGet(variables[scope], path) ?? 0);
 		const delta = Number(amount);
 		const next = (Number.isFinite(cur) ? cur : 0) + (Number.isFinite(delta) ? delta : 1);
 		pathSet(variables[scope], path, next);
-		if (scope === "chat") chatVarsVersion++;
 		return next;
 	};
 
@@ -778,34 +774,33 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const delvar = (path: string, options?: SetVarOptions): boolean => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		activeFrame.mutatedScopes.add(scope);
-		if (scope === "chat") chatVarsVersion++;
+		frameStorage.getStore()?.mutatedScopes.add(scope);
 		return pathUnset(variables[scope], path);
 	};
 
 	const insvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		activeFrame.accessedScopes.add(scope);
+		const frame = frameStorage.getStore();
+		frame?.accessedScopes.add(scope);
 		if (pathHas(variables[scope], path)) {
 			return pathGet(variables[scope], path);
 		}
-		activeFrame.mutatedScopes.add(scope);
+		frame?.mutatedScopes.add(scope);
 		pathSet(variables[scope], path, value);
-		if (scope === "chat") chatVarsVersion++;
 		return value;
 	};
 
 	const patchVariables = (operations: readonly JsonPatchOperation[], options?: SetVarOptions): VariableMap => {
 		const scope: VariableScope = options?.scope ?? "chat";
-		activeFrame.accessedScopes.add(scope);
-		activeFrame.mutatedScopes.add(scope);
+		const frame = frameStorage.getStore();
+		frame?.accessedScopes.add(scope);
+		frame?.mutatedScopes.add(scope);
 		const patched = jsonPatch(variables[scope], operations);
 		// Update scope bag in place so references remain synchronized
 		for (const k of Object.keys(variables[scope])) {
 			delete variables[scope][k];
 		}
 		Object.assign(variables[scope], patched);
-		if (scope === "chat") chatVarsVersion++;
 		return cloneDeep(variables[scope]);
 	};
 
@@ -836,38 +831,40 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		{
 			get(_target, prop) {
 				if (typeof prop === "symbol") return undefined;
+				const frame = frameStorage.getStore();
 				for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 					const scope = VARIABLE_SCOPE_ORDER[i];
 					if (Object.hasOwn(variables[scope], prop)) {
-						activeFrame.accessedScopes.add(scope);
+						frame?.accessedScopes.add(scope);
 						return variables[scope][prop];
 					}
 				}
-				activeFrame.accessedScopes.add("chat");
+				frame?.accessedScopes.add("chat");
 				return undefined;
 			},
 			set(_target, prop, value) {
 				if (typeof prop === "symbol") return false;
-				activeFrame.mutatedScopes.add("chat");
+				frameStorage.getStore()?.mutatedScopes.add("chat");
 				variables.chat[prop] = value;
-				chatVarsVersion++;
 				return true;
 			},
 			has(_target, prop) {
 				if (typeof prop === "symbol") return false;
+				const frame = frameStorage.getStore();
 				for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 					const scope = VARIABLE_SCOPE_ORDER[i];
 					if (Object.hasOwn(variables[scope], prop)) {
-						activeFrame.accessedScopes.add(scope);
+						frame?.accessedScopes.add(scope);
 						return true;
 					}
 				}
 				return false;
 			},
 			ownKeys() {
+				const frame = frameStorage.getStore();
 				const keys = new Set<string>();
 				for (const scope of VARIABLE_SCOPE_ORDER) {
-					activeFrame.accessedScopes.add(scope);
+					frame?.accessedScopes.add(scope);
 					for (const k of Object.keys(variables[scope])) {
 						keys.add(k);
 					}
@@ -932,7 +929,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			order: options?.order ?? 100,
 			tier: options?.tier ?? 2,
 		};
-		activeFrame.localInjections.push(injection);
+		frameStorage.getStore()?.localInjections.push(injection);
 		if (sharedInjections) {
 			const existingIdx = sharedInjections.findIndex((item) => item.id === injection.id);
 			if (existingIdx >= 0) {
@@ -945,11 +942,11 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	};
 
 	const getPromptsInjected = (): TemplatePromptInjection[] => {
-		return [...(sharedInjections ?? activeFrame.localInjections)];
+		return [...(sharedInjections ?? frameStorage.getStore()?.localInjections ?? [])];
 	};
 
 	const hasPromptsInjected = (id?: string): boolean => {
-		const list = sharedInjections ?? activeFrame.localInjections;
+		const list = sharedInjections ?? frameStorage.getStore()?.localInjections ?? [];
 		if (id === undefined) return list.length > 0;
 		return list.some((item) => item.id === id);
 	};
@@ -1028,57 +1025,49 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	const characterId = context.character?.id ?? "";
 
 	const readOnlyObjects = new WeakSet<object>();
-	const markReadOnlyDeep = (value: unknown): void => {
-		if (value === null || typeof value !== "object") return;
-		if (readOnlyObjects.has(value)) return;
-		readOnlyObjects.add(value);
+	const freezeReadOnlyDeep = <T>(value: T): T => {
+		if (value === null || (typeof value !== "object" && typeof value !== "function")) return value;
+		const obj = value as object;
+		if (readOnlyObjects.has(obj)) return value;
+		readOnlyObjects.add(obj);
 		if (Array.isArray(value)) {
-			for (const item of value) markReadOnlyDeep(item);
-		} else {
+			for (const item of value) freezeReadOnlyDeep(item);
+		} else if (typeof value === "object") {
 			for (const val of Object.values(value as Record<string, unknown>)) {
-				markReadOnlyDeep(val);
+				freezeReadOnlyDeep(val);
 			}
 		}
+		Object.freeze(obj);
+		return value;
 	};
 
-	// Lazily build SillyTavern.getContext() snapshot only when actually accessed by a template.
-	let chatVarsVersion = 0;
-	let cachedSnapshotVersion = -1;
-	let cachedFormattedChat: ReturnType<typeof formatChatMsg>[] | null = null;
-	let cachedCharacters: CharacterCard[] | null = null;
-	let cachedContextSnapshot: Record<string, unknown> | null = null;
+	// Lazily build immutable SillyTavern.getContext() snapshot only when actually accessed by a template.
+	// Static portions (chat, characters) are frozen once; chatMetadata.variables is cloned & frozen fresh
+	// on every call so nested mutations (e.g. `_.set`, `variables.stats.hp = ...`) are always reflected.
+	let cachedFormattedChat: readonly ReturnType<typeof formatChatMsg>[] | null = null;
+	let cachedCharacters: readonly CharacterCard[] | null = null;
 
-	const sillyTavernObject = {
+	const sillyTavernObject = freezeReadOnlyDeep({
 		getContext: () => {
-			if (cachedContextSnapshot === null || cachedSnapshotVersion !== chatVarsVersion) {
-				if (cachedFormattedChat === null) {
-					cachedFormattedChat = messages.map((m, i) => formatChatMsg(m, i));
-					markReadOnlyDeep(cachedFormattedChat);
-				}
-				if (cachedCharacters === null) {
-					cachedCharacters = context.character ? [cloneDeep(context.character)] : [];
-					markReadOnlyDeep(cachedCharacters);
-				}
-				const chatVarsClone = cloneDeep(variables.chat);
-				markReadOnlyDeep(chatVarsClone);
-				const chatMetadata = { variables: chatVarsClone };
-				readOnlyObjects.add(chatMetadata);
-				cachedContextSnapshot = {
-					name1: userName,
-					name2: charName,
-					chatId,
-					characterId,
-					chat: cachedFormattedChat,
-					characters: cachedCharacters,
-					chatMetadata,
-				};
-				readOnlyObjects.add(cachedContextSnapshot);
-				cachedSnapshotVersion = chatVarsVersion;
+			if (cachedFormattedChat === null) {
+				cachedFormattedChat = freezeReadOnlyDeep(messages.map((m, i) => formatChatMsg(m, i)));
 			}
-			return cachedContextSnapshot;
+			if (cachedCharacters === null) {
+				cachedCharacters = freezeReadOnlyDeep(context.character ? [cloneDeep(context.character)] : []);
+			}
+			const chatVarsClone = freezeReadOnlyDeep(cloneDeep(variables.chat));
+			const chatMetadata = freezeReadOnlyDeep({ variables: chatVarsClone });
+			return freezeReadOnlyDeep({
+				name1: userName,
+				name2: charName,
+				chatId,
+				characterId,
+				chat: cachedFormattedChat,
+				characters: cachedCharacters,
+				chatMetadata,
+			});
 		},
-	};
-	readOnlyObjects.add(sillyTavernObject);
+	});
 
 	const sandboxGlobals: Record<string, unknown> = Object.assign(Object.create(null) as Record<string, unknown>, {
 		__escape: escapeHtml,
@@ -1122,15 +1111,40 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		hasPromptsInjected,
 		define: (name: string, value: unknown): unknown => {
 			const key = String(name ?? "").trim();
-			if (key && !SANDBOX_FORBIDDEN_DEFINE_KEYS.has(key)) {
-				activeFrame.callOverlay[key] = value;
+			const frame = frameStorage.getStore();
+			if (frame && key && !SANDBOX_FORBIDDEN_DEFINE_KEYS.has(key)) {
+				frame.callOverlay[key] = value;
 			}
 			return value;
 		},
 		evalTemplate: async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
-			const res = await runEjs(String(nestedTemplate ?? ""), extraGlobals);
-			for (const s of res.accessedScopes) activeFrame.accessedScopes.add(s);
-			for (const s of res.mutatedScopes) activeFrame.mutatedScopes.add(s);
+			const parentFrame = frameStorage.getStore();
+			const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+			if (parentFrame) {
+				for (const [k, v] of Object.entries(parentFrame.callOverlay)) {
+					mergedGlobals[k] = v;
+				}
+			}
+			if (extraGlobals) {
+				for (const [k, v] of Object.entries(extraGlobals)) {
+					if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+						mergedGlobals[k] = v;
+					}
+				}
+			}
+			const res = await runEjs(String(nestedTemplate ?? ""), mergedGlobals);
+			if (parentFrame) {
+				for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
+				for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
+				for (const inj of res.injections) {
+					const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
+					if (existingIdx >= 0) {
+						parentFrame.localInjections[existingIdx] = inj;
+					} else {
+						parentFrame.localInjections.push(inj);
+					}
+				}
+			}
 			return res.output;
 		},
 		matchKeys,
@@ -1198,25 +1212,20 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			};
 		}
 
-		const prevFrame = activeFrame;
 		const frame: ActiveEvalFrame = {
 			accessedScopes: new Set<VariableScope>(),
 			mutatedScopes: new Set<VariableScope>(),
 			localInjections: [],
 			callOverlay: buildCallOverlay(extraGlobals),
 		};
-		activeFrame = frame;
 
-		let output: string;
-		try {
-			output = await evaluateSafeProgram<string>(code, baseScope, {
+		const output = await frameStorage.run(frame, () =>
+			evaluateSafeProgram<string>(code, baseScope, {
 				timeoutMs,
 				readOnlyObjects,
 				callOverlay: frame.callOverlay,
-			});
-		} finally {
-			activeFrame = prevFrame;
-		}
+			}),
+		);
 
 		const accessedList = Array.from(frame.accessedScopes);
 		const mutatedList = Array.from(frame.mutatedScopes);
@@ -1238,25 +1247,20 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		expression: string,
 		extraGlobals?: Record<string, unknown>,
 	): Promise<ExpressionEvalResult> => {
-		const prevFrame = activeFrame;
 		const frame: ActiveEvalFrame = {
 			accessedScopes: new Set<VariableScope>(),
 			mutatedScopes: new Set<VariableScope>(),
 			localInjections: [],
 			callOverlay: buildCallOverlay(extraGlobals),
 		};
-		activeFrame = frame;
 
-		let value: unknown;
-		try {
-			value = await evaluateSafeExpression<unknown>(expression, baseScope, {
+		const value = await frameStorage.run(frame, () =>
+			evaluateSafeExpression<unknown>(expression, baseScope, {
 				timeoutMs,
 				readOnlyObjects,
 				callOverlay: frame.callOverlay,
-			});
-		} finally {
-			activeFrame = prevFrame;
-		}
+			}),
+		);
 
 		const accessedScopes = Array.from(frame.accessedScopes);
 		const mutatedScopes = Array.from(frame.mutatedScopes);

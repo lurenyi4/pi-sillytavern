@@ -835,6 +835,8 @@ export class ChatOrchestrator {
 	): {
 		plugin: PromptTemplatePlugin;
 		preparedRender: PreparedRenderContext;
+		variables: ScopedVariables;
+		hasRenderHooks: boolean;
 		displayCbsContext: {
 			char: string;
 			user: string;
@@ -862,6 +864,10 @@ export class ChatOrchestrator {
 			messages: session.messages,
 			chatId: session.id,
 		});
+		const hasRenderHooks =
+			preparedRender.renderBeforeHooks.length > 0 ||
+			preparedRender.renderAfterHooks.length > 0 ||
+			preparedRender.trustMessageTemplates;
 
 		const resolveAsset = createAssetResolver(context.character);
 		const displayCbsContext = {
@@ -886,6 +892,8 @@ export class ChatOrchestrator {
 		return {
 			plugin,
 			preparedRender,
+			variables: context.variables,
+			hasRenderHooks,
 			displayCbsContext,
 			displayRegexScripts,
 			triggerScripts: context.triggerScripts,
@@ -904,6 +912,11 @@ export class ChatOrchestrator {
 			swipeId: message.swipeId,
 			swipes: message.swipes.map((s) => s.content),
 		});
+
+		if (prepared.hasRenderHooks) {
+			prepared.displayCbsContext.variables = toCbsVariables(prepared.variables.chat);
+			prepared.displayCbsContext.globalVariables = toCbsVariables(prepared.variables.global);
+		}
 
 		let displayText =
 			prepared.displayRegexScripts.length > 0
@@ -1029,8 +1042,10 @@ export class ChatOrchestrator {
 		const seeded = seedInitialVariables({ lorebooks: allLorebooks, promptBlocks: preset?.promptBlocks }, variables);
 		const seededRisuDefaults = seedRisuDefaultVariables(character, variables);
 		if (seeded.changed || seededRisuDefaults) {
+			const now = Date.now();
 			session.variables = { ...variables.chat };
-			await this.store.chatStore.replaceVariables(session.id, variables.chat, "chat");
+			await this.store.chatStore.replaceVariables(session.id, variables.chat, "chat", now);
+			session.updatedAt = Math.max(session.updatedAt, now);
 		}
 
 		// Append opening greeting if present

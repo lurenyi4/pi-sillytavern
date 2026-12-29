@@ -214,11 +214,34 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
 	}
 }
 
+const MAX_FS_CONCURRENCY = 32;
+
+async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+	if (items.length === 0) return [];
+	const results = new Array<R>(items.length);
+	let nextIndex = 0;
+	const workerCount = Math.min(concurrency, items.length);
+	const workers = Array.from({ length: workerCount }, async () => {
+		while (nextIndex < items.length) {
+			const idx = nextIndex++;
+			results[idx] = await fn(items[idx]);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
 async function listJsonCollection<T>(dir: string): Promise<T[]> {
 	try {
 		const entries = (await readdir(dir)).filter((name) => name.endsWith(".json")).sort();
 		if (entries.length === 0) return [];
-		const parsedList = await Promise.all(entries.map((name) => readJsonFile<T>(join(dir, name))));
+		const parsedList = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, (name) =>
+			readJsonFile<T>(join(dir, name)),
+		);
 		const results: T[] = [];
 		for (const parsed of parsedList) {
 			if (parsed !== null) results.push(parsed);
@@ -599,7 +622,9 @@ export class FileDataStore {
 				.filter((name) => name.endsWith(".json") && !excludeOwnerIds.has(name.slice(0, -".json".length)))
 				.sort();
 			if (entries.length === 0) return [];
-			const lists = await Promise.all(entries.map((name) => readJsonFile<RegexScript[]>(join(this.regexDir, name))));
+			const lists = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, (name) =>
+				readJsonFile<RegexScript[]>(join(this.regexDir, name)),
+			);
 			const results: RegexScript[] = [];
 			for (const parsed of lists) {
 				if (parsed) results.push(...parsed);

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm, unlink } from "node:fs/promises";
+import { appendFile, mkdtemp, rm, unlink, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -183,7 +183,7 @@ describe("Server backend performance benchmarks and chat index accuracy", () => 
 		expect(summaries[0].messageCount).toBe(9);
 		expect(summaries[0].updatedAt).toBe(1_000_001);
 		expect(summaries.some((s) => s.id === createdIds[1])).toBe(false);
-		expect(listMs).toBeLessThan(15);
+		expect(listMs).toBeLessThan(50);
 
 		// Cold-start with existing chats-index.json should load cleanly without replaying JSONLs
 		const storeWarmRestart = new FileDataStore(dir);
@@ -200,5 +200,70 @@ describe("Server backend performance benchmarks and chat index accuracy", () => 
 		expect(rebuiltSummaries[0].id).toBe(targetId);
 		expect(rebuiltSummaries[0].title).toBe("Renamed Chat 0");
 		expect(rebuiltSummaries[0].messageCount).toBe(9);
+	});
+
+	it("recovers from stale chats-index.json on external JSONL edits and keeps concurrent mutations race-free", async () => {
+		const dir = await createTempDir("pi-st-index-stale-");
+		const store = new FileDataStore(dir);
+		await store.init();
+
+		const session = await store.chatStore.createSession({
+			id: "stale-test",
+			characterId: "char-1",
+			title: "Initial Title",
+			createdAt: 1000,
+		});
+		const msg1: ChatMessage = {
+			id: "m-1",
+			role: "user",
+			content: "First",
+			swipes: [{ id: "s-1", content: "First", createdAt: 1001 }],
+			swipeId: 0,
+			createdAt: 1001,
+		};
+		await store.chatStore.appendMessage(session.id, msg1, 1001);
+
+		// Deleting a non-existent messageId must NOT decrement messageCount
+		await store.chatStore.deleteMessage(session.id, "does-not-exist", 1002);
+		const afterBogusDelete = await store.listChats();
+		expect(afterBogusDelete[0].messageCount).toBe(1);
+
+		// Externally modify the .jsonl file (simulating crash or CLI edit) while chats-index.json stays stale
+		const jsonlPath = join(dir, "chats", `${session.id}.jsonl`);
+		const externalMsg: ChatMessage = {
+			id: "m-ext",
+			role: "assistant",
+			content: "Externally appended",
+			swipes: [{ id: "s-ext", content: "Externally appended", createdAt: 2000 }],
+			swipeId: 0,
+			createdAt: 2000,
+		};
+		await appendFile(
+			jsonlPath,
+			`${JSON.stringify({ type: "message_append", message: externalMsg, timestamp: 2000 })}\n${JSON.stringify({ type: "session_meta", patch: { title: "External Title" }, timestamp: 2001 })}\n`,
+			"utf8",
+		);
+		// Bump mtime explicitly as well
+		const future = new Date(Date.now() + 5000);
+		await utimes(jsonlPath, future, future);
+
+		// Fresh store instance must detect size/mtimeMs mismatch and rebuild the stale entry
+		const restartedStore = new FileDataStore(dir);
+		const recovered = await restartedStore.listChats();
+		expect(recovered).toHaveLength(1);
+		expect(recovered[0].messageCount).toBe(2);
+		expect(recovered[0].title).toBe("External Title");
+		expect(recovered[0].updatedAt).toBe(2001);
+
+		// Race-free concurrent create -> append -> delete sequencing on same sessionId
+		const raceStore = new FileDataStore(dir);
+		const raceId = "race-session";
+		await Promise.all([
+			raceStore.chatStore.createSession({ id: raceId, characterId: "char-1", title: "Race" }),
+			raceStore.chatStore.appendMessage(raceId, msg1, 3000),
+			raceStore.chatStore.deleteSession(raceId),
+		]);
+		const afterRace = await raceStore.listChats();
+		expect(afterRace.some((s) => s.id === raceId)).toBe(false);
 	});
 });

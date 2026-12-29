@@ -563,9 +563,13 @@ export class PromptTemplatePlugin {
 			? { ...input.character, characterBook: await processLorebook(input.character.characterBook) }
 			: input.character;
 
-		const processedLorebooks = input.lorebooks
-			? await Promise.all(input.lorebooks.map((book) => processLorebook(book)))
-			: undefined;
+		let processedLorebooks: Lorebook[] | undefined;
+		if (input.lorebooks) {
+			processedLorebooks = [];
+			for (const book of input.lorebooks) {
+				processedLorebooks.push(await processLorebook(book));
+			}
+		}
 
 		// 5. Run [GENERATE:<index>], [GENERATE:AFTER], [GENERATE:REGEX] hooks
 		for (const hook of afterHooks) {
@@ -686,12 +690,11 @@ export class PromptTemplatePlugin {
 			}
 		}
 
-		const swipesCopy = meta.swipes !== undefined ? [...meta.swipes] : undefined;
 		const buildGlobals = (): Record<string, unknown> => ({
 			message: current,
 			...(meta.messageIndex !== undefined ? { messageIndex: meta.messageIndex } : {}),
 			...(meta.swipeId !== undefined ? { swipeId: meta.swipeId } : {}),
-			...(swipesCopy !== undefined ? { swipes: swipesCopy } : {}),
+			...(meta.swipes !== undefined ? { swipes: [...meta.swipes] } : {}),
 		});
 
 		for (const hook of prepared.renderBeforeHooks) {
@@ -857,7 +860,8 @@ export class PromptTemplatePlugin {
 
 			if (special.kind === "generate_before" || dec.generateBefore) {
 				before.push({ label, content, role, order: -1000, decorators: dec });
-			} else if (special.kind === "generate_index") {
+			}
+			if (special.kind === "generate_index") {
 				after.push({ label, content, role, order: special.index, decorators: dec });
 			} else if (special.kind === "generate_after" || dec.generateAfter) {
 				after.push({ label, content, role, order: 1000, decorators: dec });
@@ -902,7 +906,8 @@ export class PromptTemplatePlugin {
 			if (!enabled && !dec.alwaysEnabled && !dec.activate) return;
 			if (special.kind === "render_before" || dec.renderBefore) {
 				before.push({ label, content, decorators: dec });
-			} else if (special.kind === "render_after" || dec.renderAfter) {
+			}
+			if (special.kind === "render_after" || dec.renderAfter) {
 				after.push({ label, content, decorators: dec });
 			}
 		};
