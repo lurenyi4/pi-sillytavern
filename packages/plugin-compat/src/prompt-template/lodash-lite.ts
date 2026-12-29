@@ -116,11 +116,13 @@ export function has(obj: unknown, path: PathInput): boolean {
 
 export function set<T extends object>(obj: T, path: PathInput, value: unknown): T {
 	if (obj === null || obj === undefined || typeof obj !== "object") return obj;
+	if (Object.isFrozen(obj)) throw new TypeError("Cannot mutate read-only object");
 	const segments = parsePath(path);
 	if (segments.length === 0) return obj;
 
 	let current: Record<string, unknown> = obj as Record<string, unknown>;
 	for (let i = 0; i < segments.length - 1; i++) {
+		if (Object.isFrozen(current)) throw new TypeError("Cannot mutate read-only object");
 		const seg = segments[i];
 		const nextSeg = segments[i + 1];
 		const existing = Object.hasOwn(current, seg) ? current[seg] : undefined;
@@ -129,6 +131,7 @@ export function set<T extends object>(obj: T, path: PathInput, value: unknown): 
 		}
 		current = current[seg] as Record<string, unknown>;
 	}
+	if (Object.isFrozen(current)) throw new TypeError("Cannot mutate read-only object");
 	current[segments[segments.length - 1]] = value;
 	return obj;
 }
@@ -183,6 +186,12 @@ export function cloneDeep<T>(value: T): T {
 }
 
 export function merge<T extends Record<string, unknown>>(target: T, ...sources: unknown[]): T {
+	if (target === null || target === undefined || typeof target !== "object") {
+		return target;
+	}
+	if (Object.isFrozen(target)) {
+		throw new TypeError("Cannot mutate read-only object");
+	}
 	for (const source of sources) {
 		if (!isPlainObject(source)) continue;
 		for (const key of Object.keys(source)) {

@@ -275,4 +275,100 @@ describe("ST-Prompt-Template EJS Engine", () => {
 		await expect(evaluateEjs("<%= getvar.constructor('return process')() %>", { variables })).rejects.toThrow();
 		await expect(evaluateEjs("<%= (function f() { return f(); })() %>")).rejects.toThrow(/call stack/i);
 	});
+
+	it("hardens ObjectPattern destructuring, nested evalTemplate budgets, allocation caps, getchar immutability, and Error.stack", async () => {
+		const variables = createScopedVariables({ chat: { hp: 100 } });
+		const card = structuredClone(sampleCharacter);
+
+		// 1. ObjectPattern destructuring must block forbidden properties
+		const destructured = await evaluateEjs(
+			"<% const { call, bind, constructor: ctor } = getvar; %><%= typeof call %>|<%= typeof bind %>|<%= typeof ctor %>",
+			{ variables },
+		);
+		expect(destructured.output).toBe("undefined|undefined|undefined");
+
+		// 2. Shared execution budget across nested evalTemplate() calls
+		await expect(
+			evaluateEjs(
+				"<% setvar('boom', '<' + '%- await evalTemplate(getvar(\"boom\")) %' + '>'); %><%- await evalTemplate(getvar('boom')) %>",
+				{ variables },
+			),
+		).rejects.toThrow(/call stack|step limit|nesting depth|timeout/i);
+
+		// 3. Array(N) and String.prototype.repeat / padStart / padEnd caps
+		await expect(evaluateEjs("<%= Array(1e9).length %>")).rejects.toThrow(/RangeError|exceeds sandbox limit/i);
+		await expect(evaluateEjs("<%= new Array(1e8).length %>")).rejects.toThrow(/RangeError|exceeds sandbox limit/i);
+		await expect(evaluateEjs("<%= 'a'.repeat(1e8).length %>")).rejects.toThrow(/RangeError|exceeds sandbox limit/i);
+		await expect(evaluateEjs("<%= 'a'.padStart(1e7, 'b').length %>")).rejects.toThrow(
+			/RangeError|exceeds sandbox limit/i,
+		);
+
+		// 4. getchar() returns deep-frozen clone — host CharacterCard cannot be mutated
+		await expect(
+			evaluateEjs("<% Object.assign(getchar(), { name: 'PWNED' }); %>", { character: card }),
+		).rejects.toThrow(/read-only/i);
+		await expect(evaluateEjs("<% _.set(getchar(), 'name', 'PWNED'); %>", { character: card })).rejects.toThrow(
+			/read-only/i,
+		);
+		await expect(evaluateEjs("<% _.merge(getchar(), { name: 'PWNED' }); %>", { character: card })).rejects.toThrow(
+			/read-only/i,
+		);
+		expect(card.name).toBe("Seraphina");
+
+		// 5. Error().stack must not leak host filesystem paths
+		const stackRes = await evaluateEjs("<%= String(new Error('boom').stack || '') %>");
+		expect(stackRes.output).not.toMatch(/\/app\/|node_modules|packages\/plugin-compat|\.ts:\d+/);
+	});
+
+	it("handles logical assignment short-circuiting, pre-declared for-of/for-in vars, try/finally control flow, and safe instanceof", async () => {
+		// Logical assignments must short-circuit RHS side effects
+		const logicRes = await evaluateEjs(
+			[
+				"<% let calls = 0; const bump = (v) => { calls++; return v; }; %>",
+				"<% let a = 1; a ||= bump(99); %>",
+				"<% let b = 0; b &&= bump(99); %>",
+				"<% let c = 0; c ??= bump(99); %>",
+				"<% let d = null; d ??= bump(42); %>",
+				"<%= a %>|<%= b %>|<%= c %>|<%= d %>|<%= calls %>",
+			].join(""),
+		);
+		expect(logicRes.output).toBe("1|0|0|42|1");
+
+		// Pre-declared loop variables in for-of and for-in
+		const loopRes = await evaluateEjs(
+			[
+				"<% let item; const out = []; for (item of ['x', 'y']) out.push(item); %>",
+				"<% let key; const keys = []; for (key in { p: 1, q: 2 }) keys.push(key); %>",
+				"<%= out.join(',') %>|<%= item %>|<%= keys.join(',') %>|<%= key %>",
+			].join(""),
+		);
+		expect(loopRes.output).toBe("x,y|y|p,q|q");
+
+		// try / finally control-flow semantics
+		const tryFinallyRes = await evaluateEjs(
+			[
+				"<% let log = []; %>",
+				"<% function f1() { try { return 'from-try'; } finally { log.push('fin1'); } } %>",
+				"<% function f2() { try { return 'from-try'; } finally { return 'from-finally'; } } %>",
+				"<% function f3() { for (let i = 0; i < 3; i++) { try { if (i === 1) break; } finally { log.push('b' + i); } } return log.join(','); } %>",
+				"<%= f1() %>|<%= f2() %>|<%= f3() %>",
+			].join(""),
+		);
+		expect(tryFinallyRes.output).toBe("from-try|from-finally|fin1,b0,b1");
+
+		// Safe instanceof
+		const instRes = await evaluateEjs(
+			[
+				"<%= ([] instanceof Array) %>",
+				"<%= (new Date() instanceof Date) %>",
+				"<%= (/abc/ instanceof RegExp) %>",
+				"<%= (new Error('x') instanceof Error) %>",
+				"<%= (new Map() instanceof Map) %>",
+				"<%= (new Set() instanceof Set) %>",
+				"<%= ({} instanceof Object) %>",
+				"<%= (null instanceof Object) %>",
+			].join("|"),
+		);
+		expect(instRes.output).toBe("true|true|true|true|true|true|true|false");
+	});
 });

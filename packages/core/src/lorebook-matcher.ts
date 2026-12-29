@@ -48,6 +48,8 @@ interface CompiledEntryMatchers {
 const MAX_REGEX_CACHE_SIZE = 4096;
 const REGEX_CACHE = new Map<string, RegExp | null>();
 const ENTRY_MATCHER_CACHE = new WeakMap<LorebookEntry, CompiledEntryMatchers>();
+const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
+const UNICODE_WORD_CHAR_RE = /[\p{L}\p{N}_]/u;
 
 function escapeRegExp(literal: string): string {
 	return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -131,7 +133,13 @@ function compileKeyMatcher(
 	}
 
 	if (wholeWords) {
-		const regex = getCachedRegExp(`\\b${escapeRegExp(trimmed)}\\b`, flags);
+		const chars = Array.from(trimmed);
+		const firstChar = chars[0] ?? "";
+		const lastChar = chars[chars.length - 1] ?? "";
+		const needStartBoundary = UNICODE_WORD_CHAR_RE.test(firstChar) && !CJK_CHAR_RE.test(firstChar);
+		const needEndBoundary = UNICODE_WORD_CHAR_RE.test(lastChar) && !CJK_CHAR_RE.test(lastChar);
+		const pattern = `${needStartBoundary ? "(?<![\\p{L}\\p{N}_])" : ""}${escapeRegExp(trimmed)}${needEndBoundary ? "(?![\\p{L}\\p{N}_])" : ""}`;
+		const regex = getCachedRegExp(pattern, `${flags}u`);
 		if (!regex) return { kind: "empty" };
 		return { kind: "regex", regex, sticky: regex.sticky };
 	}
@@ -364,55 +372,153 @@ export function matchLorebookEntries(
 }
 
 /**
- * Matches multiple lorebooks with per-book `scanDepth`, `tokenBudget`, and `recursiveScanning`,
- * deduplicating entries across lorebooks using composite `${lorebookId}:${uid}` keys.
+ * Matches multiple lorebooks in a unified pass with per-book `scanDepth`, shared + per-book
+ * `tokenBudget`, cross-lorebook `recursiveScanning`, and composite `${lorebookId}:${uid}`
+ * deduplication and deterministic probability seeds.
  */
 export function matchLorebooks(
 	lorebooks: readonly Lorebook[],
 	recentTexts: readonly string[],
 	options: MatchLorebookOptions = {},
 ): LorebookMatchResult {
+	const tokenEstimator = options.tokenEstimator ?? defaultTokenEstimator;
+	const sharedBudget = options.tokenBudget;
+
 	const constantEntries: LorebookEntry[] = [];
-	const dynamicEntries: LorebookEntry[] = [];
 	const seenConstant = new Set<string>();
-	const seenDynamic = new Set<string>();
-	let maxRecursionPasses = 0;
+
+	interface MultiBookCandidate {
+		bookId: string;
+		compositeId: string;
+		entry: LorebookEntry;
+		baseScanText: string;
+		baseScanTextLower: string;
+		bookBudget?: number;
+		recursiveEnabled: boolean;
+	}
+
+	const candidates: MultiBookCandidate[] = [];
+	const seenCandidate = new Set<string>();
+	let anyRecursive = false;
 
 	for (const book of lorebooks) {
 		const bookId = book.id || book.name || "lorebook";
-		const res = matchLorebookEntries(book.entries, recentTexts, {
-			...options,
-			scanDepth: options.scanDepth ?? book.scanDepth ?? 4,
-			tokenBudget: options.tokenBudget ?? book.tokenBudget,
-			recursiveScanning: options.recursiveScanning ?? book.recursiveScanning ?? false,
-		});
+		const scanDepth = options.scanDepth ?? book.scanDepth ?? 4;
+		const windowMessages = scanDepth > 0 ? recentTexts.slice(-scanDepth) : recentTexts;
+		const baseScanText = windowMessages.join("\n");
+		const baseScanTextLower = baseScanText.toLowerCase();
+		const recursiveEnabled = options.recursiveScanning ?? book.recursiveScanning ?? false;
+		if (recursiveEnabled) anyRecursive = true;
 
-		if (res.recursionPasses > maxRecursionPasses) {
-			maxRecursionPasses = res.recursionPasses;
-		}
-
-		for (const entry of res.constantEntries) {
-			const key = `${bookId}:${entry.uid}`;
-			if (seenConstant.has(key)) continue;
-			seenConstant.add(key);
-			constantEntries.push(entry);
-		}
-
-		for (const entry of res.dynamicEntries) {
-			const key = `${bookId}:${entry.uid}`;
-			if (seenDynamic.has(key)) continue;
-			seenDynamic.add(key);
-			dynamicEntries.push(entry);
+		for (const entry of book.entries) {
+			if (!entry.enabled || entry.content.trim().length === 0) continue;
+			const compositeId = `${bookId}:${entry.uid}`;
+			if (entry.constant) {
+				if (seenConstant.has(compositeId)) continue;
+				seenConstant.add(compositeId);
+				constantEntries.push(entry);
+			} else if (entry.keys.length > 0) {
+				if (seenCandidate.has(compositeId)) continue;
+				seenCandidate.add(compositeId);
+				candidates.push({
+					bookId,
+					compositeId,
+					entry,
+					baseScanText,
+					baseScanTextLower,
+					bookBudget: book.tokenBudget,
+					recursiveEnabled,
+				});
+			}
 		}
 	}
 
 	constantEntries.sort(compareEntriesDeterministic);
-	dynamicEntries.sort(compareEntriesDeterministic);
+	candidates.sort((a, b) => {
+		const cmp = compareEntriesDeterministic(a.entry, b.entry);
+		return cmp !== 0 ? cmp : a.bookId.localeCompare(b.bookId);
+	});
+
+	const dynamicEntries: LorebookEntry[] = [];
+	const matchedKeys = new Set<string>();
+	let sharedUsedTokens = 0;
+	const bookUsedTokens = new Map<string, number>();
+
+	const maxPasses = anyRecursive ? Math.max(1, (options.maxRecursionDepth ?? 3) + 1) : 1;
+	let recursiveSuffix = "";
+	let recursiveSuffixLower = "";
+	let recursionPasses = 0;
+
+	if (candidates.length > 0) {
+		for (let pass = 0; pass < maxPasses; pass++) {
+			const newlyMatched: LorebookEntry[] = [];
+
+			for (let i = 0; i < candidates.length; i++) {
+				const candidate = candidates[i];
+				if (matchedKeys.has(candidate.compositeId)) continue;
+				if (pass > 0 && !candidate.recursiveEnabled) continue;
+
+				const scanText =
+					pass === 0
+						? candidate.baseScanText
+						: candidate.baseScanText.length > 0
+							? `${candidate.baseScanText}\n${recursiveSuffix}`
+							: recursiveSuffix;
+				if (scanText.length === 0) continue;
+
+				const scanTextLower =
+					pass === 0
+						? candidate.baseScanTextLower
+						: candidate.baseScanTextLower.length > 0
+							? `${candidate.baseScanTextLower}\n${recursiveSuffixLower}`
+							: recursiveSuffixLower;
+
+				if (!matchesDynamicEntry(scanText, scanTextLower, candidate.entry)) continue;
+				if (!passesProbability(candidate.entry, options, candidate.compositeId)) continue;
+
+				const entryTokens = tokenEstimator(candidate.entry.content);
+				if (sharedBudget !== undefined && sharedBudget > 0 && sharedUsedTokens + entryTokens > sharedBudget) {
+					continue;
+				}
+				const currentBookUsed = bookUsedTokens.get(candidate.bookId) ?? 0;
+				if (
+					candidate.bookBudget !== undefined &&
+					candidate.bookBudget > 0 &&
+					currentBookUsed + entryTokens > candidate.bookBudget
+				) {
+					continue;
+				}
+
+				sharedUsedTokens += entryTokens;
+				bookUsedTokens.set(candidate.bookId, currentBookUsed + entryTokens);
+				matchedKeys.add(candidate.compositeId);
+				dynamicEntries.push(candidate.entry);
+				newlyMatched.push(candidate.entry);
+			}
+
+			if (pass > 0 && newlyMatched.length > 0) {
+				recursionPasses = pass;
+			}
+
+			if (!anyRecursive || newlyMatched.length === 0 || pass + 1 >= maxPasses) {
+				break;
+			}
+
+			const appended = newlyMatched.map((e) => e.content).join("\n");
+			recursiveSuffix = recursiveSuffix.length > 0 ? `${recursiveSuffix}\n${appended}` : appended;
+			recursiveSuffixLower =
+				recursiveSuffixLower.length > 0 ? `${recursiveSuffixLower}\n${appended.toLowerCase()}` : appended.toLowerCase();
+		}
+	}
+
+	if (recursionPasses > 0) {
+		dynamicEntries.sort(compareEntriesDeterministic);
+	}
 
 	return {
 		constantEntries,
 		dynamicEntries,
 		allMatched: [...constantEntries, ...dynamicEntries],
-		recursionPasses: maxRecursionPasses,
+		recursionPasses,
 	};
 }

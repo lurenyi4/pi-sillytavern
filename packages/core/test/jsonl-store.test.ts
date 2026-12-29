@@ -156,4 +156,21 @@ describe("JsonlChatStore", () => {
 		const afterCompact = await store.loadSession("vars-del-1");
 		expect(afterCompact.variables).toEqual({ keep: "yes", added: "ok" });
 	});
+
+	it("returns fileMtimeMs from readIncremental and keeps summaryIndex consistent across load/delete", async () => {
+		await store.createSession({ id: "summary-sync-1", characterId: "char-1", title: "Sync Test", createdAt: 10 });
+		await store.appendMessage("summary-sync-1", makeMessage("m1", "user", "Hello", 11), 11);
+
+		const inc = await store.readIncremental("summary-sync-1", 0);
+		expect(inc.fileMtimeMs).toBeGreaterThan(0);
+
+		const summariesBefore = await store.listSessionSummaries();
+		expect(summariesBefore.map((s) => s.id)).toContain("summary-sync-1");
+
+		// Load session and then delete; listSessionSummaries must not retain stale entries
+		await store.loadSession("summary-sync-1");
+		await store.deleteSession("summary-sync-1");
+		const summariesAfter = await store.listSessionSummaries();
+		expect(summariesAfter.map((s) => s.id)).not.toContain("summary-sync-1");
+	});
 });

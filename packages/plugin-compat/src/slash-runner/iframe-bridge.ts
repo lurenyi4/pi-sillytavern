@@ -341,14 +341,16 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var reqCounter = 0;
 	var TARGET_ORIGIN = ${targetOrigin};
 	var TIMEOUT_MS = ${timeoutMs};
+	var GENERATE_TIMEOUT_MS = Math.max(TIMEOUT_MS, 120000);
 
 	function callRpc(method, args) {
 		return new Promise(function (resolve, reject) {
 			var id = "rpc-" + (++reqCounter) + "-" + Date.now();
+			var effectiveTimeout = method === "generate" || method === "generateRaw" ? GENERATE_TIMEOUT_MS : TIMEOUT_MS;
 			var timer = setTimeout(function () {
 				pending.delete(id);
 				reject(new Error("TavernHelper RPC timeout for " + method));
-			}, TIMEOUT_MS);
+			}, effectiveTimeout);
 			pending.set(id, { resolve: resolve, reject: reject, timer: timer });
 			window.parent.postMessage({ __piStRpc: true, kind: "request", id: id, method: method, args: args || [] }, TARGET_ORIGIN);
 		});

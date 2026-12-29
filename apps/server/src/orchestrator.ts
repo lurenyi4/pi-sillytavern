@@ -40,9 +40,13 @@ import {
 import {
 	type CacheComparisonReport,
 	type CompiledPrompt,
+	canonicalizeMessages,
 	type DynamicInjection,
+	estimateMessagesTokens,
 	PromptCacheAnalyzer,
 	PromptCompiler,
+	type PromptMessage,
+	sha256Hex,
 } from "@pi-sillytavern/prompt-engine";
 import {
 	applyRegexScripts,
@@ -70,7 +74,7 @@ import {
 	type ServerSettings,
 	type StoredModule,
 } from "./store.ts";
-import { validateProviderBaseUrl } from "./url-validator.ts";
+import { createSsrfSafeFetch, validateProviderBaseUrl } from "./url-validator.ts";
 
 export interface RenderedIframeBlock extends ExtractedIframeBlock {
 	wrappedHtml: string;
@@ -354,6 +358,7 @@ export class ChatOrchestrator {
 				: new DeepSeekProvider({
 						apiKey: cred.apiKey,
 						baseURL: cred.effectiveBaseURL,
+						fetch: createSsrfSafeFetch(),
 					});
 		this.providerCache.set(providerName, { cacheKey, provider });
 		this.aiClient.register(provider);
@@ -987,7 +992,13 @@ export class ChatOrchestrator {
 		const prepared = this.prepareDisplayContext(session, ctx);
 		const renderedMessages: RenderedChatMessage[] = new Array(session.messages.length);
 		for (let i = 0; i < session.messages.length; i++) {
-			renderedMessages[i] = await this.renderMessageWithPreparedContext(session.messages[i], i, prepared);
+			const perMessagePrepared = prepared.hasRenderHooks
+				? this.prepareDisplayContext(session, {
+						...ctx,
+						variables: structuredClone(ctx.variables),
+					})
+				: prepared;
+			renderedMessages[i] = await this.renderMessageWithPreparedContext(session.messages[i], i, perMessagePrepared);
 		}
 		return {
 			...session,
@@ -1136,13 +1147,21 @@ export class ChatOrchestrator {
 		const allChars = await this.store.listCharacters();
 		const allPresets = await this.store.listPresets();
 
+		const runtimeLorebooks: Lorebook[] = [...ctx.lorebooks];
+		if (ctx.character.characterBook) {
+			const embeddedId = ctx.character.characterBook.id;
+			if (!runtimeLorebooks.some((lb) => lb.id === embeddedId)) {
+				runtimeLorebooks.push(ctx.character.characterBook);
+			}
+		}
+
 		const host = new InMemoryTavernHost({
 			session,
 			character: ctx.character,
 			characters: allChars,
 			preset: ctx.preset,
 			presets: allPresets,
-			lorebooks: ctx.lorebooks,
+			lorebooks: runtimeLorebooks,
 			variables: ctx.variables,
 			regexScripts: ctx.regexScripts,
 			eventBus: this.eventBus,
@@ -1160,33 +1179,6 @@ export class ChatOrchestrator {
 						: settings.provider === "deepseek"
 							? "deepseek-chat"
 							: "faux-demo");
-				const maxContextTokens = resolvePresetMaxContextTokens(ctx.preset);
-				const compiler = new PromptCompiler();
-				let historyForGen = session.messages;
-				if (mode === "normal") {
-					const normalCfg = config as GenerateConfig;
-					if (typeof normalCfg.max_chat_history === "number" && normalCfg.max_chat_history >= 0) {
-						historyForGen = session.messages.slice(-normalCfg.max_chat_history);
-					}
-				} else {
-					const rawCfg = config as GenerateRawConfig;
-					if (Array.isArray(rawCfg.ordered_prompts) && rawCfg.ordered_prompts.length > 0) {
-						const now = Date.now();
-						historyForGen = rawCfg.ordered_prompts
-							.filter(
-								(p): p is { role: MessageRole; content: string } =>
-									typeof p === "object" && p !== null && "content" in p && typeof p.content === "string",
-							)
-							.map((p) => ({
-								id: randomUUID(),
-								role: p.role,
-								content: p.content,
-								swipes: [{ id: randomUUID(), content: p.content, createdAt: now }],
-								swipeId: 0,
-								createdAt: now,
-							}));
-					}
-				}
 				const extraInjections: DynamicInjection[] = (config.injects ?? [])
 					.filter((inj) => typeof inj.content === "string" && inj.content.trim().length > 0)
 					.map((inj, idx) => ({
@@ -1194,15 +1186,121 @@ export class ChatOrchestrator {
 						content: inj.content,
 						source: `tavern-helper.generate.inject.${idx}`,
 					}));
-				const compiled = compiler.compile({
-					character: ctx.character,
-					preset: ctx.preset,
-					lorebooks: ctx.lorebooks,
-					history: historyForGen,
-					userInput: config.user_input,
-					dynamicInjections: extraInjections.length > 0 ? extraInjections : undefined,
-					...(maxContextTokens ? { options: { maxContextTokens } } : {}),
-				});
+
+				let compiled: CompiledPrompt;
+				if (mode === "raw") {
+					const rawCfg = config as GenerateRawConfig;
+					const rawBlocks: PromptMessage[] = [];
+					let includedUserInput = false;
+					if (Array.isArray(rawCfg.ordered_prompts) && rawCfg.ordered_prompts.length > 0) {
+						for (let idx = 0; idx < rawCfg.ordered_prompts.length; idx++) {
+							const item = rawCfg.ordered_prompts[idx];
+							if (typeof item === "string") {
+								if (item === "user_input") {
+									if (rawCfg.user_input?.trim()) {
+										rawBlocks.push({
+											role: "user",
+											content: rawCfg.user_input,
+											tier: 2,
+											source: "tavern-helper.generateRaw.user_input",
+										});
+										includedUserInput = true;
+									}
+								} else if (item === "chat_history") {
+									for (const msg of session.messages) {
+										rawBlocks.push({
+											role: msg.role,
+											content: msg.content,
+											tier: 2,
+											messageId: msg.id,
+											source: "tavern-helper.generateRaw.chat_history",
+										});
+									}
+								} else if (item.trim().length > 0) {
+									rawBlocks.push({
+										role: "user",
+										content: item,
+										tier: 2,
+										source: `tavern-helper.generateRaw.prompt.${idx}`,
+									});
+								}
+							} else if (item && typeof item === "object" && typeof item.content === "string") {
+								rawBlocks.push({
+									role: item.role,
+									content: item.content,
+									tier: 2,
+									source: `tavern-helper.generateRaw.prompt.${idx}`,
+								});
+							}
+						}
+					}
+					for (const inj of extraInjections) {
+						rawBlocks.push({
+							role: inj.role ?? "system",
+							content: inj.content,
+							tier: 2,
+							source: inj.source,
+						});
+					}
+					if (!includedUserInput && rawCfg.user_input?.trim()) {
+						rawBlocks.push({
+							role: "user",
+							content: rawCfg.user_input,
+							tier: 2,
+							source: "tavern-helper.generateRaw.user_input",
+						});
+					}
+					const emptyCanonical = canonicalizeMessages([]);
+					const emptyHash = sha256Hex(emptyCanonical);
+					const fullCanonical = canonicalizeMessages(rawBlocks);
+					const tier2Tokens = estimateMessagesTokens(rawBlocks);
+					compiled = {
+						tier0: {
+							blocks: [],
+							canonicalText: emptyCanonical,
+							prefixHash: emptyHash,
+							estimatedTokens: 0,
+						},
+						tier1: {
+							messages: [],
+							canonicalText: emptyCanonical,
+							historyHash: emptyHash,
+							combinedPrefixHash: emptyHash,
+							checkpointIndex: 0,
+							compacted: false,
+							estimatedTokens: 0,
+						},
+						tier2: {
+							blocks: rawBlocks,
+							triggeredLorebookIds: [],
+							estimatedTokens: tier2Tokens,
+						},
+						allMessages: rawBlocks,
+						stablePrefixCanonical: emptyCanonical,
+						stablePrefixHash: emptyHash,
+						fullCanonical,
+						cacheablePrefixTokens: 0,
+						totalEstimatedTokens: tier2Tokens,
+						warnings: [],
+					};
+				} else {
+					const maxContextTokens = resolvePresetMaxContextTokens(ctx.preset);
+					const compiler = new PromptCompiler();
+					let historyForGen = session.messages;
+					const normalCfg = config as GenerateConfig;
+					if (typeof normalCfg.max_chat_history === "number" && normalCfg.max_chat_history >= 0) {
+						historyForGen = session.messages.slice(-normalCfg.max_chat_history);
+					}
+					compiled = compiler.compile({
+						character: ctx.character,
+						preset: ctx.preset,
+						lorebooks: runtimeLorebooks,
+						history: historyForGen,
+						userInput: config.user_input,
+						dynamicInjections: extraInjections.length > 0 ? extraInjections : undefined,
+						...(maxContextTokens ? { options: { maxContextTokens } } : {}),
+					});
+				}
 				const completion = await provider.complete({
 					compiledPrompt: compiled,
 					model,
@@ -1212,7 +1310,7 @@ export class ChatOrchestrator {
 					maxTokens: ctx.preset?.maxTokens,
 					stopSequences: ctx.preset?.stopSequences,
 					cache: {
-						enabled: settings.provider === "gemini" ? settings.geminiExplicitCache : true,
+						enabled: mode === "raw" ? false : settings.provider === "gemini" ? settings.geminiExplicitCache : true,
 						sessionId: session.id,
 					},
 				});
@@ -1230,7 +1328,7 @@ export class ChatOrchestrator {
 			session,
 			character: ctx.character,
 			preset: ctx.preset,
-			lorebooks: ctx.lorebooks,
+			lorebooks: runtimeLorebooks,
 			host,
 			helper,
 			rpcHost,
@@ -1658,6 +1756,7 @@ export class ChatOrchestrator {
 		chatState.checkpointIndex = compiled.tier1.checkpointIndex;
 		if (JSON.stringify(ctx.variables.chat) !== prevChatVarsJson) {
 			await this.store.chatStore.replaceVariables(chatId, ctx.variables.chat, "chat");
+			session.variables = { ...ctx.variables.chat };
 		}
 
 		// Apply editprocess regex scripts and Lua editRequest hooks to Tier 2 blocks only (preserving Tier 0/1 immutability)

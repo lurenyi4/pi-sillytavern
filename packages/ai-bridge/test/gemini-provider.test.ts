@@ -364,4 +364,96 @@ describe("GeminiProvider", () => {
 		expect(callA2Text).toContain("Session A second consecutive user line");
 		expect(callA2Text).toContain("Followup A2");
 	});
+
+	it("evicts stale cachedContent and retries once without cachedContent on remote 404/NOT_FOUND error", async () => {
+		const nowMs = 4_000_000;
+		const createCache = vi.fn(async () => ({
+			name: "cachedContents/evicted-remotely",
+			expireTime: new Date(nowMs + 3600_000).toISOString(),
+			usageMetadata: { totalTokenCount: 400 },
+		}));
+		let callCount = 0;
+		const generateContentStream = vi.fn(async (params: Record<string, any>) => {
+			callCount++;
+			if (callCount === 1) {
+				expect(params.config.cachedContent).toBe("cachedContents/evicted-remotely");
+				const err = Object.assign(new Error("CachedContent not found (404)"), { status: 404 });
+				throw err;
+			}
+			expect(params.config.cachedContent).toBeUndefined();
+			expect(params.config.systemInstruction).toBeDefined();
+			return asAsyncIterable<GeminiStreamChunkLike>([
+				{
+					text: "Recovered without stale cache.",
+					usageMetadata: { promptTokenCount: 450, candidatesTokenCount: 8 },
+				},
+			]);
+		});
+
+		const provider = new GeminiProvider({
+			client: {
+				models: { generateContentStream },
+				caches: { create: createCache, update: vi.fn(async () => ({})) },
+			},
+			defaultExplicitCacheMinTokens: 50,
+			now: () => nowMs,
+		});
+
+		const compiled = compiler.compile({
+			character: makeCharacter(),
+			history: [],
+			userInput: "Retry test",
+		});
+
+		const result = await provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-pro" });
+		expect(result.content).toBe("Recovered without stale cache.");
+		expect(result.explicitCacheUsed).toBe(false);
+		expect(generateContentStream).toHaveBeenCalledTimes(2);
+		expect(provider.activeExplicitCacheCount).toBe(0);
+	});
+
+	it("bounds cacheRegistry size via LRU + TTL eviction", async () => {
+		let nowMs = 5_000_000;
+		let counter = 0;
+		const createCache = vi.fn(async () => ({
+			name: `cachedContents/lru-${++counter}`,
+			expireTime: new Date(nowMs + 3600_000).toISOString(),
+			usageMetadata: { totalTokenCount: 300 },
+		}));
+		const generateContentStream = vi.fn(async () =>
+			asAsyncIterable<GeminiStreamChunkLike>([
+				{ text: "OK", usageMetadata: { promptTokenCount: 350, candidatesTokenCount: 2 } },
+			]),
+		);
+
+		const provider = new GeminiProvider({
+			client: {
+				models: { generateContentStream },
+				caches: { create: createCache, update: vi.fn(async () => ({})) },
+			},
+			defaultExplicitCacheMinTokens: 50,
+			maxCacheEntries: 2,
+			now: () => nowMs,
+		});
+
+		const compiled = compiler.compile({ character: makeCharacter(), history: [], userInput: "Hi" });
+
+		await provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-pro", cache: { sessionId: "s1" } });
+		await provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-pro", cache: { sessionId: "s2" } });
+		expect(provider.activeExplicitCacheCount).toBe(2);
+
+		// Touch s1 so s2 becomes the LRU entry
+		await provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-pro", cache: { sessionId: "s1" } });
+		expect(createCache).toHaveBeenCalledTimes(2);
+
+		// Inserting s3 should evict s2, keeping activeExplicitCacheCount <= 2
+		await provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-pro", cache: { sessionId: "s3" } });
+		expect(provider.activeExplicitCacheCount).toBe(2);
+		expect(createCache).toHaveBeenCalledTimes(3);
+
+		// Advance past TTL -> expired entries are pruned on next call
+		nowMs += 4000_000;
+		await provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-pro", cache: { sessionId: "s4" } });
+		expect(provider.activeExplicitCacheCount).toBe(1);
+	});
 });

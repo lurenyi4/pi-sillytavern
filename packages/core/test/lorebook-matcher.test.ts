@@ -1,7 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { describe, expect, it } from "vitest";
-import { matchLorebookEntries } from "../src/lorebook-matcher.ts";
-import type { LorebookEntry } from "../src/types.ts";
+import { matchLorebookEntries, matchLorebooks } from "../src/lorebook-matcher.ts";
+import type { Lorebook, LorebookEntry } from "../src/types.ts";
 
 function makeEntry(overrides: Partial<LorebookEntry> & { uid: string }): LorebookEntry {
 	return {
@@ -149,5 +149,65 @@ describe("matchLorebookEntries correctness and performance", () => {
 		}
 		const avgMs = (performance.now() - start) / runs;
 		expect(avgMs).toBeLessThan(50);
+	});
+
+	it("supports CJK whole-word matching while keeping Latin word boundaries strict", () => {
+		const entries: LorebookEntry[] = [
+			makeEntry({ uid: "cjk-magic", keys: ["魔法"], matchWholeWords: true, content: "Magic lore" }),
+			makeEntry({ uid: "latin-art", keys: ["art"], matchWholeWords: true, content: "Art lore" }),
+		];
+
+		const res1 = matchLorebookEntries(entries, ["勇者使用魔法攻击了巨龙，但他的heart没有动摇。"]);
+		expect(res1.dynamicEntries.map((e) => e.uid)).toEqual(["cjk-magic"]);
+
+		const res2 = matchLorebookEntries(entries, ["She studied art at the academy."]);
+		expect(res2.dynamicEntries.map((e) => e.uid)).toEqual(["latin-art"]);
+	});
+
+	it("supports cross-book recursion, shared tokenBudget, and composite bookId:uid dedup in matchLorebooks", () => {
+		const bookA: Lorebook = {
+			id: "book-a",
+			name: "Book A",
+			recursiveScanning: true,
+			entries: [
+				makeEntry({
+					uid: "shared-uid",
+					keys: ["sigil"],
+					content: "The sigil awakens the leviathan.",
+					insertionOrder: 10,
+				}),
+			],
+		};
+		const bookB: Lorebook = {
+			id: "book-b",
+			name: "Book B",
+			recursiveScanning: true,
+			entries: [
+				makeEntry({
+					uid: "shared-uid",
+					keys: ["leviathan"],
+					content: "The ancient leviathan sleeps beneath the abyss.",
+					insertionOrder: 20,
+				}),
+			],
+		};
+
+		const res = matchLorebooks([bookA, bookB], ["We found a glowing sigil on the wall."], {
+			recursiveScanning: true,
+			maxRecursionDepth: 2,
+		});
+		// Both entries share uid "shared-uid" in different books -> must NOT collide, and bookA triggers bookB recursively!
+		expect(res.dynamicEntries).toHaveLength(2);
+		expect(res.dynamicEntries.map((e) => e.content)).toEqual([
+			"The sigil awakens the leviathan.",
+			"The ancient leviathan sleeps beneath the abyss.",
+		]);
+
+		// Shared tokenBudget caps total dynamic entries across books
+		const budgeted = matchLorebooks([bookA, bookB], ["We found a glowing sigil on the wall."], {
+			recursiveScanning: true,
+			tokenBudget: 10,
+		});
+		expect(budgeted.dynamicEntries.length).toBeLessThan(2);
 	});
 });

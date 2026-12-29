@@ -30,9 +30,20 @@ export interface DeepSeekProviderOptions {
 	baseURL?: string;
 	providerName?: string;
 	client?: OpenAICompatibleClientLike;
+	/** Optional custom fetch implementation (e.g. SSRF-safe pinned-IP fetch). */
+	fetch?: typeof fetch;
 }
 
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+
+function createNoRedirectFetch(baseFetch: typeof fetch): typeof fetch {
+	return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+		return baseFetch(input, {
+			...init,
+			redirect: "error",
+		});
+	}) as typeof fetch;
+}
 
 /**
  * DeepSeek & OpenAI-compatible streaming provider (`openai` SDK).
@@ -49,11 +60,13 @@ export class DeepSeekProvider implements LLMProvider {
 
 	constructor(options: DeepSeekProviderOptions = {}) {
 		this.name = options.providerName ?? "deepseek";
+		const wrappedFetch = createNoRedirectFetch(options.fetch ?? globalThis.fetch);
 		this.client =
 			options.client ??
 			(new OpenAI({
 				apiKey: options.apiKey ?? process.env.DEEPSEEK_API_KEY ?? "",
 				baseURL: options.baseURL ?? DEFAULT_DEEPSEEK_BASE_URL,
+				fetch: wrappedFetch as unknown as NonNullable<ConstructorParameters<typeof OpenAI>[0]>["fetch"],
 			}) as unknown as OpenAICompatibleClientLike);
 	}
 

@@ -354,10 +354,10 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 		expect(turn2.tier2.blocks.some((b) => b.content.includes("HP=45"))).toBe(true);
 	});
 
-	it("synchronizes matched @INJECT directives back into tier arrays for Gemini and DeepSeek formatters", async () => {
-		const preset: Preset = {
-			id: "preset-inject-sync",
-			name: "InjectSyncPreset",
+	it("synchronizes matched @INJECT directives back into tier arrays, hashes, tokens, and Gemini/DeepSeek formatters", async () => {
+		const basePreset: Preset = {
+			id: "preset-inject-sync-base",
+			name: "InjectSyncBasePreset",
 			promptBlocks: [
 				{
 					identifier: "base-rules",
@@ -367,13 +367,22 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 					enabled: true,
 					tier: 0,
 				},
+			],
+		};
+		const preset: Preset = {
+			id: "preset-inject-sync",
+			name: "InjectSyncPreset",
+			promptBlocks: [
+				...basePreset.promptBlocks,
 				{
 					identifier: "injector",
 					name: "Rule Injector",
 					role: "system",
-					content: ['@INJECT pos=after target="preset.base-rules" role=system', "ALWAYS_VERIFIED", "@END_INJECT"].join(
-						"\n",
-					),
+					content: [
+						'@INJECT pos=after target="preset.block.base-rules" role=system',
+						"ALWAYS_VERIFIED",
+						"@END_INJECT",
+					].join("\n"),
 					enabled: true,
 					tier: 2,
 				},
@@ -381,21 +390,92 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 		};
 
 		const plugin = new PromptTemplatePlugin();
+		const history = [{ id: "m1", role: "user" as const, content: "Hello", createdAt: 1, swipes: [], swipeId: 0 }];
+		const baseline = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset: basePreset,
+			history,
+		});
 		const compiled = await plugin.compileWithTemplates({
 			character: createTestCharacter(),
 			preset,
-			history: [{ id: "m1", role: "user", content: "Hello", createdAt: 1, swipes: [], swipeId: 0 }],
+			history,
 		});
+
+		// Matched @INJECT must inherit targetBlock.tier (Tier 0) and appear immediately after preset.block.base-rules
+		const baseIdx = compiled.tier0.blocks.findIndex((b) => b.source === "preset.block.base-rules");
+		expect(baseIdx).toBeGreaterThanOrEqual(0);
+		expect(compiled.tier0.blocks[baseIdx + 1]?.content).toContain("ALWAYS_VERIFIED");
+		expect(compiled.tier0.blocks[baseIdx + 1]?.tier).toBe(0);
+		expect(compiled.tier2.blocks.some((b) => b.content.includes("ALWAYS_VERIFIED"))).toBe(false);
+
+		// Hashes and token counts must reflect the injected Tier 0 block
+		expect(compiled.tier0.prefixHash).not.toBe(baseline.tier0.prefixHash);
+		expect(compiled.stablePrefixHash).not.toBe(baseline.stablePrefixHash);
+		expect(compiled.tier0.estimatedTokens).toBeGreaterThan(baseline.tier0.estimatedTokens);
+		expect(compiled.cacheablePrefixTokens).toBe(compiled.tier0.estimatedTokens + compiled.tier1.estimatedTokens);
+		expect(compiled.totalEstimatedTokens).toBe(
+			compiled.tier0.estimatedTokens + compiled.tier1.estimatedTokens + compiled.tier2.estimatedTokens,
+		);
 
 		const gemini = formatForGemini(compiled);
 		const deepseek = formatForDeepSeek(compiled);
 
-		const geminiText = [
-			...(gemini.systemInstruction?.parts.map((p) => p.text) ?? []),
-			...gemini.contents.flatMap((c) => c.parts.map((p) => p.text)),
-		].join("\n");
-		expect(geminiText).toContain("ALWAYS_VERIFIED");
-		expect(deepseek.messages.map((m) => m.content).join("\n")).toContain("ALWAYS_VERIFIED");
+		const geminiSysText = (gemini.systemInstruction?.parts.map((p) => p.text) ?? []).join("\n");
+		expect(geminiSysText).toContain("Follow the rules.");
+		expect(geminiSysText).toContain("ALWAYS_VERIFIED");
+		expect(geminiSysText.indexOf("Follow the rules.")).toBeLessThan(geminiSysText.indexOf("ALWAYS_VERIFIED"));
+
+		const deepseekSysText = deepseek.messages
+			.filter((m) => m.role === "system")
+			.map((m) => m.content)
+			.join("\n");
+		expect(deepseekSysText).toContain("ALWAYS_VERIFIED");
+		expect(deepseekSysText.indexOf("Follow the rules.")).toBeLessThan(deepseekSysText.indexOf("ALWAYS_VERIFIED"));
+	});
+
+	it("marks SillyTavern.getContext() access in Tier 0 templates as dynamic so Tier 0 prefixHash stays cache-safe", async () => {
+		const preset: Preset = {
+			id: "preset-st-ctx-dynamic",
+			name: "STContextDynamicPreset",
+			promptBlocks: [
+				{
+					identifier: "static-block",
+					name: "Static",
+					role: "system",
+					content: "Static world rules.",
+					enabled: true,
+					tier: 0,
+				},
+				{
+					identifier: "st-ctx-block",
+					name: "STContext",
+					role: "system",
+					content: "ChatLen=<%= SillyTavern.getContext().chat.length %>",
+					enabled: true,
+					tier: 0,
+				},
+			],
+		};
+
+		const plugin = new PromptTemplatePlugin();
+		const turn1 = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset,
+			history: [{ id: "m1", role: "user", content: "Hi", createdAt: 1, swipes: [], swipeId: 0 }],
+		});
+		const turn2 = await plugin.compileWithTemplates({
+			character: createTestCharacter(),
+			preset,
+			history: [
+				{ id: "m1", role: "user", content: "Hi", createdAt: 1, swipes: [], swipeId: 0 },
+				{ id: "m2", role: "assistant", content: "Hello", createdAt: 2, swipes: [], swipeId: 0 },
+			],
+		});
+
+		expect(turn1.tier0.prefixHash).toBe(turn2.tier0.prefixHash);
+		expect(turn1.tier2.blocks.some((b) => b.content.includes("ChatLen=1"))).toBe(true);
+		expect(turn2.tier2.blocks.some((b) => b.content.includes("ChatLen=2"))).toBe(true);
 	});
 
 	it("passes messages, chatId, messageIndex, swipeId, and swipes into EJS [RENDER:*] hooks", async () => {

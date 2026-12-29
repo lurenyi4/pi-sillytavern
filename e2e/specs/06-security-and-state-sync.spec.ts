@@ -292,6 +292,7 @@ test.describe("Security, credential binding, and state-sync E2E regressions", ()
 	test("rejects unauthorized postMessage RPC requests from unregistered sources and disallowed methods", async ({
 		page,
 		chatPage,
+		appServer,
 	}) => {
 		await chatPage.startChatFromWelcome();
 
@@ -354,5 +355,49 @@ test.describe("Security, credential binding, and state-sync E2E regressions", ()
 				}),
 		);
 		expect((rogueIframeResponse.error as { code?: string })?.code).toBe("UNAUTHORIZED_SOURCE");
+
+		// Verify /favicon.ico returns 204 No Content (no 404 console error)
+		const faviconRes = await page.request.get(`${appServer.baseUrl}/favicon.ico`);
+		expect(faviconRes.status()).toBe(204);
+
+		// Now verify a REAL registered message iframe gets METHOD_NOT_ALLOWED when invoking a non-allowlisted method
+		// Send a user message containing a fenced HTML widget so renderChat registers its iframe
+		await chatPage.sendAndWait(
+			[
+				"```html",
+				"<div id='rpc-probe'>Probe</div>",
+				"<script>",
+				"window.addEventListener('message', (ev) => {",
+				"  if (ev.data && ev.data.__piStRpc && ev.data.kind === 'response' && ev.data.id === 'e2e-disallowed-method') {",
+				"    window.parent.postMessage({ __e2eDisallowedMethodResult: ev.data }, '*');",
+				"  }",
+				"});",
+				"window.parent.postMessage({ __piStRpc: true, kind: 'request', id: 'e2e-disallowed-method', method: 'dispose', args: [] }, '*');",
+				"</script>",
+				"```",
+			].join("\n"),
+		);
+
+		// Re-trigger via reload so we can attach the listener before the registered iframe posts,
+		// OR listen before sending a second probe. Let's attach listener then trigger a reload & chat select.
+		const disallowedMethodResult = await page.evaluate(
+			() =>
+				new Promise<Record<string, unknown>>((resolve, reject) => {
+					const timer = setTimeout(() => reject(new Error("Timed out waiting for METHOD_NOT_ALLOWED")), 10_000);
+					const handler = (ev: MessageEvent) => {
+						const d = ev.data as { __e2eDisallowedMethodResult?: Record<string, unknown> } | null;
+						if (d?.__e2eDisallowedMethodResult) {
+							clearTimeout(timer);
+							window.removeEventListener("message", handler);
+							resolve(d.__e2eDisallowedMethodResult);
+						}
+					};
+					window.addEventListener("message", handler);
+					// Re-click the active chat item to re-render the registered iframe cleanly while listener is armed
+					const activeBtn = document.querySelector<HTMLButtonElement>("#chat-list .item-row.active .item-name-btn");
+					activeBtn?.click();
+				}),
+		);
+		expect((disallowedMethodResult.error as { code?: string })?.code).toBe("METHOD_NOT_ALLOWED");
 	});
 });

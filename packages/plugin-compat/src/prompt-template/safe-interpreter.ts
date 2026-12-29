@@ -38,6 +38,31 @@ export const FORBIDDEN_IDENTIFIERS: ReadonlySet<string> = new Set([
 	"WebAssembly",
 ]);
 
+export interface ExecutionBudget {
+	steps: number;
+	maxSteps: number;
+	callDepth: number;
+	maxCallDepth: number;
+	deadlineMs: number;
+	timeoutMs: number;
+}
+
+export function createExecutionBudget(options?: {
+	timeoutMs?: number;
+	maxSteps?: number;
+	maxCallDepth?: number;
+}): ExecutionBudget {
+	const timeoutMs = options?.timeoutMs ?? 2000;
+	return {
+		steps: 0,
+		maxSteps: options?.maxSteps ?? 50_000,
+		callDepth: 0,
+		maxCallDepth: options?.maxCallDepth ?? 64,
+		deadlineMs: Date.now() + timeoutMs,
+		timeoutMs,
+	};
+}
+
 export interface SafeInterpreterOptions {
 	/** Maximum wall-clock execution time in milliseconds. Default: 2000. */
 	timeoutMs?: number;
@@ -45,8 +70,22 @@ export interface SafeInterpreterOptions {
 	maxSteps?: number;
 	/** Maximum nested function call depth. Default: 64. */
 	maxCallDepth?: number;
+	/** Shared execution budget across nested template evaluations. */
+	budget?: ExecutionBudget;
 	/** Read-only object references whose properties cannot be mutated by interpreted code. */
 	readOnlyObjects?: WeakSet<object>;
+}
+
+const MAX_SANDBOX_ARRAY_LENGTH = 10_000;
+const MAX_SANDBOX_STRING_LENGTH = 1_000_000;
+
+function sanitizeSandboxError<T extends Error>(err: T): T {
+	try {
+		err.stack = `${err.name}: ${err.message}\n    at <sandbox>`;
+	} catch {
+		// Ignore non-writable stack properties
+	}
+	return err;
 }
 
 // ==================== LEXER ====================
@@ -736,7 +775,7 @@ class Parser {
 		this.next(); // for
 		this.expectPunc("(");
 
-		// Check for `for (const/let/var x of/in ...)`
+		// Check for `for (const/let/var x of/in ...)` or `for (x of/in ...)`
 		const saveIdx = this.idx;
 		if (this.isKw("const") || this.isKw("let") || this.isKw("var")) {
 			const kind = this.next().value as "const" | "let" | "var";
@@ -751,6 +790,22 @@ class Parser {
 					: { type: "ForInStatement", kind, left, right, body };
 			}
 			// Not for-of / for-in; rewind and parse as C-style for
+			this.idx = saveIdx;
+		} else if (this.peek().kind === "id" || this.isPunc("[") || this.isPunc("{")) {
+			try {
+				const left = this.parsePattern();
+				if (this.isKw("of") || this.isKw("in")) {
+					const loopKind = this.next().value as "of" | "in";
+					const right = this.parseExpression();
+					this.expectPunc(")");
+					const body = this.parseStatement();
+					return loopKind === "of"
+						? { type: "ForOfStatement", kind: null, left, right, body }
+						: { type: "ForInStatement", kind: null, left, right, body };
+				}
+			} catch {
+				// Fall through and parse as C-style for
+			}
 			this.idx = saveIdx;
 		}
 
@@ -1417,6 +1472,7 @@ const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 	},
 	assign: (target: Record<string, unknown>, ...sources: unknown[]) => {
 		if (!target || typeof target !== "object") throw new TypeError("Cannot convert undefined or null to object");
+		if (Object.isFrozen(target)) throw new TypeError("Cannot assign to read-only object");
 		for (const src of sources) {
 			if (!src || typeof src !== "object") continue;
 			for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
@@ -1433,12 +1489,44 @@ const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 	freeze: <T>(obj: T) => Object.freeze(obj),
 });
 
-const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin({
-	isArray: (val: unknown): val is unknown[] => Array.isArray(val),
-	from: (items: Iterable<unknown> | ArrayLike<unknown>, mapFn?: (v: unknown, k: number) => unknown) =>
-		mapFn ? Array.from(items, mapFn) : Array.from(items),
-	of: (...items: unknown[]) => Array.of(...items),
-});
+function createSafeArray(...args: unknown[]): unknown[] {
+	if (args.length === 1 && typeof args[0] === "number") {
+		const len = args[0];
+		if (!Number.isInteger(len) || len < 0 || len > MAX_SANDBOX_ARRAY_LENGTH) {
+			throw new RangeError(`Array length ${len} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+		}
+		return new Array(len);
+	}
+	if (args.length > MAX_SANDBOX_ARRAY_LENGTH) {
+		throw new RangeError(`Array length ${args.length} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+	}
+	return [...args];
+}
+
+const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
+	Object.assign((...args: unknown[]) => createSafeArray(...args), {
+		isArray: (val: unknown): val is unknown[] => Array.isArray(val),
+		from: (items: Iterable<unknown> | ArrayLike<unknown>, mapFn?: (v: unknown, k: number) => unknown) => {
+			if (items && typeof items === "object" && "length" in items) {
+				const rawLen = Number((items as ArrayLike<unknown>).length);
+				if (Number.isFinite(rawLen) && rawLen > MAX_SANDBOX_ARRAY_LENGTH) {
+					throw new RangeError(`Array.from length ${rawLen} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+				}
+			}
+			const arr = mapFn ? Array.from(items, mapFn) : Array.from(items);
+			if (arr.length > MAX_SANDBOX_ARRAY_LENGTH) {
+				throw new RangeError(`Array.from length ${arr.length} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+			}
+			return arr;
+		},
+		of: (...items: unknown[]) => {
+			if (items.length > MAX_SANDBOX_ARRAY_LENGTH) {
+				throw new RangeError(`Array.of length ${items.length} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+			}
+			return Array.of(...items);
+		},
+	}),
+);
 
 const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
 	resolve: <T>(v?: T) => Promise.resolve(v),
@@ -1510,11 +1598,11 @@ const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepF
 	RegExp: (...args) => new RegExp(String(args[0] ?? ""), args[1] !== undefined ? String(args[1]) : undefined),
 	Map: (...args) => new Map(args[0] as Iterable<readonly [unknown, unknown]> | undefined),
 	Set: (...args) => new Set(args[0] as Iterable<unknown> | undefined),
-	Array: (...args) => (args.length === 1 && typeof args[0] === "number" ? new Array(args[0]) : [...args]),
+	Array: (...args) => createSafeArray(...args),
 	Object: (...args) => (args.length === 0 ? {} : Object(args[0])),
-	Error: (...args) => new Error(args[0] !== undefined ? String(args[0]) : undefined),
-	TypeError: (...args) => new TypeError(args[0] !== undefined ? String(args[0]) : undefined),
-	RangeError: (...args) => new RangeError(args[0] !== undefined ? String(args[0]) : undefined),
+	Error: (...args) => sanitizeSandboxError(new Error(args[0] !== undefined ? String(args[0]) : undefined)),
+	TypeError: (...args) => sanitizeSandboxError(new TypeError(args[0] !== undefined ? String(args[0]) : undefined)),
+	RangeError: (...args) => sanitizeSandboxError(new RangeError(args[0] !== undefined ? String(args[0]) : undefined)),
 	URLSearchParams: (...args) => new URLSearchParams(args[0] as string | Record<string, string> | undefined),
 	Promise: (...args) => {
 		const executor = args[0];
@@ -1526,6 +1614,8 @@ const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepF
 		});
 	},
 });
+
+const SAFE_INSTANCEOF_CHECKERS = new WeakMap<object, (val: unknown) => boolean>();
 
 function createSafeBuiltins(): Record<string, unknown> {
 	const builtins: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
@@ -1554,6 +1644,20 @@ function createSafeBuiltins(): Record<string, unknown> {
 	builtins.TypeError = (...args: unknown[]) => SAFE_CONSTRUCTORS.TypeError(...args);
 	builtins.RangeError = (...args: unknown[]) => SAFE_CONSTRUCTORS.RangeError(...args);
 	builtins.URLSearchParams = (...args: unknown[]) => SAFE_CONSTRUCTORS.URLSearchParams(...args);
+	SAFE_INSTANCEOF_CHECKERS.set(
+		SAFE_OBJECT_BUILTIN,
+		(v) => v !== null && (typeof v === "object" || typeof v === "function"),
+	);
+	SAFE_INSTANCEOF_CHECKERS.set(SAFE_ARRAY_BUILTIN, (v) => Array.isArray(v));
+	SAFE_INSTANCEOF_CHECKERS.set(SAFE_PROMISE_BUILTIN, (v) => v instanceof Promise);
+	SAFE_INSTANCEOF_CHECKERS.set(builtins.Date as object, (v) => v instanceof Date);
+	SAFE_INSTANCEOF_CHECKERS.set(builtins.RegExp as object, (v) => v instanceof RegExp);
+	SAFE_INSTANCEOF_CHECKERS.set(builtins.Map as object, (v) => v instanceof Map);
+	SAFE_INSTANCEOF_CHECKERS.set(builtins.Set as object, (v) => v instanceof Set);
+	SAFE_INSTANCEOF_CHECKERS.set(builtins.Error as object, (v) => v instanceof Error);
+	SAFE_INSTANCEOF_CHECKERS.set(builtins.TypeError as object, (v) => v instanceof TypeError);
+	SAFE_INSTANCEOF_CHECKERS.set(builtins.RangeError as object, (v) => v instanceof RangeError);
+	SAFE_INSTANCEOF_CHECKERS.set(builtins.URLSearchParams as object, (v) => v instanceof URLSearchParams);
 	builtins.parseInt = (s: string, radix?: number) => Number.parseInt(s, radix);
 	builtins.parseFloat = (s: string) => Number.parseFloat(s);
 	builtins.isNaN = (v: unknown) => Number.isNaN(v);
@@ -1576,29 +1680,21 @@ function createSafeBuiltins(): Record<string, unknown> {
 }
 
 class Evaluator {
-	private steps = 0;
-	private callDepth = 0;
-	private readonly maxSteps: number;
-	private readonly maxCallDepth: number;
-	private readonly deadlineMs: number;
-	private readonly timeoutMs: number;
+	private readonly budget: ExecutionBudget;
 	private readonly readOnlyObjects: WeakSet<object>;
 
 	constructor(options: SafeInterpreterOptions) {
-		this.timeoutMs = options.timeoutMs ?? 2000;
-		this.maxSteps = options.maxSteps ?? 50_000;
-		this.maxCallDepth = options.maxCallDepth ?? 64;
-		this.deadlineMs = Date.now() + this.timeoutMs;
+		this.budget = options.budget ?? createExecutionBudget(options);
 		this.readOnlyObjects = options.readOnlyObjects ?? new WeakSet();
 	}
 
 	private tick(): void {
-		this.steps++;
-		if (this.steps > this.maxSteps) {
-			throw new Error(`EJS template execution exceeded maximum step limit (${this.maxSteps})`);
+		this.budget.steps++;
+		if (this.budget.steps > this.budget.maxSteps) {
+			throw new Error(`EJS template execution exceeded maximum step limit (${this.budget.maxSteps})`);
 		}
-		if ((this.steps & 63) === 0 && Date.now() > this.deadlineMs) {
-			throw new Error(`EJS template execution timed out after ${this.timeoutMs}ms`);
+		if ((this.budget.steps & 63) === 0 && Date.now() > this.budget.deadlineMs) {
+			throw new Error(`EJS template execution timed out after ${this.budget.timeoutMs}ms`);
 		}
 	}
 
@@ -1679,25 +1775,86 @@ class Evaluator {
 				return;
 			}
 			case "ObjectPattern": {
-				const obj = (value ?? {}) as Record<string, unknown>;
+				if (value === null || value === undefined) {
+					throw new TypeError(`Cannot destructure properties of ${String(value)}`);
+				}
 				const usedKeys = new Set<string>();
 				for (const prop of pattern.properties) {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
-						for (const [k, v] of Object.entries(obj)) {
-							if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) {
-								rest[k] = v;
+						if (typeof value === "object") {
+							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) {
+									rest[k] = v;
+								}
 							}
 						}
 						await this.bindPattern(prop.argument, rest, scope, isConst);
 						break;
 					}
 					usedKeys.add(prop.key);
-					let propVal = this.isForbiddenProperty(prop.key) ? undefined : obj[prop.key];
+					let propVal = this.safeGetProperty(value, prop.key);
 					if (propVal === undefined && prop.defaultValue) {
 						propVal = await this.evalExpr(prop.defaultValue, scope, undefined);
 					}
 					await this.bindPattern(prop.value, propVal, scope, isConst);
+				}
+				return;
+			}
+		}
+	}
+
+	private async assignPattern(pattern: Pattern, value: unknown, scope: Scope): Promise<void> {
+		switch (pattern.type) {
+			case "Identifier":
+				scope.set(pattern.name, value);
+				return;
+			case "AssignmentPattern": {
+				const resolved = value === undefined ? await this.evalExpr(pattern.right, scope, undefined) : value;
+				await this.assignPattern(pattern.left, resolved, scope);
+				return;
+			}
+			case "ArrayPattern": {
+				const arr = Array.isArray(value)
+					? value
+					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
+						? Array.from(value as Iterable<unknown>)
+						: [];
+				for (let i = 0; i < pattern.elements.length; i++) {
+					const el = pattern.elements[i];
+					if (!el) continue;
+					if (el.type === "RestElement") {
+						await this.assignPattern(el.argument, arr.slice(i), scope);
+						break;
+					}
+					await this.assignPattern(el, arr[i], scope);
+				}
+				return;
+			}
+			case "ObjectPattern": {
+				if (value === null || value === undefined) {
+					throw new TypeError(`Cannot destructure properties of ${String(value)}`);
+				}
+				const usedKeys = new Set<string>();
+				for (const prop of pattern.properties) {
+					if (prop.type === "RestElement") {
+						const rest: Record<string, unknown> = {};
+						if (typeof value === "object") {
+							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) {
+									rest[k] = v;
+								}
+							}
+						}
+						await this.assignPattern(prop.argument, rest, scope);
+						break;
+					}
+					usedKeys.add(prop.key);
+					let propVal = this.safeGetProperty(value, prop.key);
+					if (propVal === undefined && prop.defaultValue) {
+						propVal = await this.evalExpr(prop.defaultValue, scope, undefined);
+					}
+					await this.assignPattern(prop.value, propVal, scope);
 				}
 				return;
 			}
@@ -1713,10 +1870,10 @@ class Evaluator {
 	): (...args: unknown[]) => unknown {
 		let selfRef: ((...args: unknown[]) => unknown) | undefined;
 		const invoke = async (...args: unknown[]): Promise<unknown> => {
-			this.callDepth++;
-			if (this.callDepth > this.maxCallDepth) {
-				this.callDepth--;
-				throw new RangeError(`Maximum call stack size exceeded (${this.maxCallDepth})`);
+			this.budget.callDepth++;
+			if (this.budget.callDepth > this.budget.maxCallDepth) {
+				this.budget.callDepth--;
+				throw new RangeError(`Maximum call stack size exceeded (${this.budget.maxCallDepth})`);
 			}
 			try {
 				const fnScope = new Scope(closureScope);
@@ -1737,7 +1894,7 @@ class Evaluator {
 				}
 				return await this.evalExpr(body, fnScope, undefined);
 			} finally {
-				this.callDepth--;
+				this.budget.callDepth--;
 			}
 		};
 
@@ -1748,10 +1905,10 @@ class Evaluator {
 		// Sync-looking closures used inside callbacks like Array.prototype.map / filter / sort
 		// Provide a synchronous fast-path for non-async closures.
 		selfRef = (...args: unknown[]) => {
-			this.callDepth++;
-			if (this.callDepth > this.maxCallDepth) {
-				this.callDepth--;
-				throw new RangeError(`Maximum call stack size exceeded (${this.maxCallDepth})`);
+			this.budget.callDepth++;
+			if (this.budget.callDepth > this.budget.maxCallDepth) {
+				this.budget.callDepth--;
+				throw new RangeError(`Maximum call stack size exceeded (${this.budget.maxCallDepth})`);
 			}
 			try {
 				const fnScope = new Scope(closureScope);
@@ -1772,7 +1929,7 @@ class Evaluator {
 				}
 				return this.evalExprSync(body, fnScope, undefined);
 			} finally {
-				this.callDepth--;
+				this.budget.callDepth--;
 			}
 		};
 		return selfRef;
@@ -1864,7 +2021,11 @@ class Evaluator {
 					for (const item of iterable) {
 						this.tick();
 						const iterScope = new Scope(scope);
-						await this.bindPattern(stmt.left, item, iterScope, stmt.kind === "const");
+						if (stmt.kind === null) {
+							await this.assignPattern(stmt.left, item, scope);
+						} else {
+							await this.bindPattern(stmt.left, item, iterScope, stmt.kind === "const");
+						}
 						const sig = await this.evalStmt(stmt.body, iterScope, thisVal);
 						if (sig?.kind === "break") break;
 						if (sig?.kind === "return") return sig;
@@ -1879,7 +2040,11 @@ class Evaluator {
 						if (FORBIDDEN_PROPERTY_NAMES.has(key)) continue;
 						this.tick();
 						const iterScope = new Scope(scope);
-						await this.bindPattern(stmt.left, key, iterScope, stmt.kind === "const");
+						if (stmt.kind === null) {
+							await this.assignPattern(stmt.left, key, scope);
+						} else {
+							await this.bindPattern(stmt.left, key, iterScope, stmt.kind === "const");
+						}
 						const sig = await this.evalStmt(stmt.body, iterScope, thisVal);
 						if (sig?.kind === "break") break;
 						if (sig?.kind === "return") return sig;
@@ -1934,22 +2099,36 @@ class Evaluator {
 			}
 			case "TryStatement": {
 				let result: Signal | undefined;
+				let caughtError: unknown;
+				let hasThrown = false;
 				try {
 					result = await this.evalStmt(stmt.block, scope, thisVal);
 				} catch (err) {
 					if (stmt.handler) {
 						const catchScope = new Scope(scope);
 						if (stmt.handler.param) {
-							await this.bindPattern(stmt.handler.param, err, catchScope, false);
+							const safeErr = err instanceof Error ? sanitizeSandboxError(err) : err;
+							await this.bindPattern(stmt.handler.param, safeErr, catchScope, false);
 						}
-						result = await this.evalStmt(stmt.handler.body, catchScope, thisVal);
+						try {
+							result = await this.evalStmt(stmt.handler.body, catchScope, thisVal);
+						} catch (handlerErr) {
+							caughtError = handlerErr;
+							hasThrown = true;
+						}
 					} else {
-						throw err;
+						caughtError = err;
+						hasThrown = true;
 					}
-				} finally {
-					if (stmt.finalizer) {
-						await this.evalStmt(stmt.finalizer, scope, thisVal);
+				}
+				if (stmt.finalizer) {
+					const finResult = await this.evalStmt(stmt.finalizer, scope, thisVal);
+					if (finResult) {
+						return finResult;
 					}
+				}
+				if (hasThrown) {
+					throw caughtError;
 				}
 				return result;
 			}
@@ -2110,18 +2289,24 @@ class Evaluator {
 							return (cur as number) % (next as number);
 						case "**=":
 							return (cur as number) ** (next as number);
-						case "&&=":
-							return cur ? next : cur;
-						case "||=":
-							return cur ? cur : next;
-						case "??=":
-							return cur !== null && cur !== undefined ? cur : next;
 						default:
 							throw new SyntaxError(`Unsupported assignment operator: ${expr.operator}`);
 					}
 				};
+				const isLogicalAssign = expr.operator === "&&=" || expr.operator === "||=" || expr.operator === "??=";
+				const shouldShortCircuit = (cur: unknown): boolean => {
+					if (expr.operator === "&&=") return !cur;
+					if (expr.operator === "||=") return Boolean(cur);
+					return cur !== null && cur !== undefined;
+				};
 
 				if (expr.left.type === "Identifier") {
+					if (isLogicalAssign) {
+						const cur = scope.get(expr.left.name);
+						if (shouldShortCircuit(cur)) return cur;
+						const next = await this.evalExpr(expr.right, scope, thisVal);
+						return scope.set(expr.left.name, next);
+					}
 					const val =
 						expr.operator === "="
 							? await this.evalExpr(expr.right, scope, thisVal)
@@ -2133,6 +2318,12 @@ class Evaluator {
 					const prop = expr.left.computed
 						? await this.evalExpr(expr.left.property, scope, thisVal)
 						: (expr.left.property as { type: "Literal"; value: unknown }).value;
+					if (isLogicalAssign) {
+						const cur = this.safeGetProperty(obj, prop);
+						if (shouldShortCircuit(cur)) return cur;
+						const next = await this.evalExpr(expr.right, scope, thisVal);
+						return this.safeSetProperty(obj, prop, next);
+					}
 					const val =
 						expr.operator === "="
 							? await this.evalExpr(expr.right, scope, thisVal)
@@ -2182,6 +2373,7 @@ class Evaluator {
 						evalArgs.push(await this.evalExpr(a, scope, thisVal));
 					}
 				}
+				this.guardSafeCall(calleeFn, callThis, evalArgs);
 				return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, evalArgs);
 			}
 			case "NewExpression": {
@@ -2240,25 +2432,106 @@ class Evaluator {
 				return;
 			}
 			case "ObjectPattern": {
-				const obj = (value ?? {}) as Record<string, unknown>;
+				if (value === null || value === undefined) {
+					throw new TypeError(`Cannot destructure properties of ${String(value)}`);
+				}
 				const usedKeys = new Set<string>();
 				for (const prop of pattern.properties) {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
-						for (const [k, v] of Object.entries(obj)) {
-							if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) rest[k] = v;
+						if (typeof value === "object") {
+							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) rest[k] = v;
+							}
 						}
 						this.bindPatternSync(prop.argument, rest, scope, isConst);
 						break;
 					}
 					usedKeys.add(prop.key);
-					let propVal = this.isForbiddenProperty(prop.key) ? undefined : obj[prop.key];
+					let propVal = this.safeGetProperty(value, prop.key);
 					if (propVal === undefined && prop.defaultValue) {
 						propVal = this.evalExprSync(prop.defaultValue, scope, undefined);
 					}
 					this.bindPatternSync(prop.value, propVal, scope, isConst);
 				}
 				return;
+			}
+		}
+	}
+
+	private assignPatternSync(pattern: Pattern, value: unknown, scope: Scope): void {
+		switch (pattern.type) {
+			case "Identifier":
+				scope.set(pattern.name, value);
+				return;
+			case "AssignmentPattern": {
+				const resolved = value === undefined ? this.evalExprSync(pattern.right, scope, undefined) : value;
+				this.assignPatternSync(pattern.left, resolved, scope);
+				return;
+			}
+			case "ArrayPattern": {
+				const arr = Array.isArray(value)
+					? value
+					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
+						? Array.from(value as Iterable<unknown>)
+						: [];
+				for (let i = 0; i < pattern.elements.length; i++) {
+					const el = pattern.elements[i];
+					if (!el) continue;
+					if (el.type === "RestElement") {
+						this.assignPatternSync(el.argument, arr.slice(i), scope);
+						break;
+					}
+					this.assignPatternSync(el, arr[i], scope);
+				}
+				return;
+			}
+			case "ObjectPattern": {
+				if (value === null || value === undefined) {
+					throw new TypeError(`Cannot destructure properties of ${String(value)}`);
+				}
+				const usedKeys = new Set<string>();
+				for (const prop of pattern.properties) {
+					if (prop.type === "RestElement") {
+						const rest: Record<string, unknown> = {};
+						if (typeof value === "object") {
+							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) rest[k] = v;
+							}
+						}
+						this.assignPatternSync(prop.argument, rest, scope);
+						break;
+					}
+					usedKeys.add(prop.key);
+					let propVal = this.safeGetProperty(value, prop.key);
+					if (propVal === undefined && prop.defaultValue) {
+						propVal = this.evalExprSync(prop.defaultValue, scope, undefined);
+					}
+					this.assignPatternSync(prop.value, propVal, scope);
+				}
+				return;
+			}
+		}
+	}
+
+	private guardSafeCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): void {
+		if (typeof callThis === "string") {
+			if (calleeFn === String.prototype.repeat) {
+				const count = Number(evalArgs[0]);
+				if (Number.isFinite(count) && count > 0 && callThis.length * count > MAX_SANDBOX_STRING_LENGTH) {
+					throw new RangeError(`String.repeat result exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`);
+				}
+			} else if (calleeFn === String.prototype.padStart || calleeFn === String.prototype.padEnd) {
+				const targetLen = Number(evalArgs[0]);
+				if (Number.isFinite(targetLen) && targetLen > MAX_SANDBOX_STRING_LENGTH) {
+					throw new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`);
+				}
+			}
+		}
+		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && evalArgs.length > 0) {
+			const target = evalArgs[0];
+			if (target && typeof target === "object" && this.readOnlyObjects.has(target)) {
+				throw new TypeError("Cannot assign to read-only object");
 			}
 		}
 	}
@@ -2342,7 +2615,11 @@ class Evaluator {
 					for (const item of iterable) {
 						this.tick();
 						const iterScope = new Scope(scope);
-						this.bindPatternSync(stmt.left, item, iterScope, stmt.kind === "const");
+						if (stmt.kind === null) {
+							this.assignPatternSync(stmt.left, item, scope);
+						} else {
+							this.bindPatternSync(stmt.left, item, iterScope, stmt.kind === "const");
+						}
 						const sig = this.evalStmtSync(stmt.body, iterScope, thisVal);
 						if (sig?.kind === "break") break;
 						if (sig?.kind === "return") return sig;
@@ -2357,7 +2634,11 @@ class Evaluator {
 						if (FORBIDDEN_PROPERTY_NAMES.has(key)) continue;
 						this.tick();
 						const iterScope = new Scope(scope);
-						this.bindPatternSync(stmt.left, key, iterScope, stmt.kind === "const");
+						if (stmt.kind === null) {
+							this.assignPatternSync(stmt.left, key, scope);
+						} else {
+							this.bindPatternSync(stmt.left, key, iterScope, stmt.kind === "const");
+						}
 						const sig = this.evalStmtSync(stmt.body, iterScope, thisVal);
 						if (sig?.kind === "break") break;
 						if (sig?.kind === "return") return sig;
@@ -2375,19 +2656,33 @@ class Evaluator {
 				throw this.evalExprSync(stmt.argument, scope, thisVal);
 			case "TryStatement": {
 				let result: Signal | undefined;
+				let caughtError: unknown;
+				let hasThrown = false;
 				try {
 					result = this.evalStmtSync(stmt.block, scope, thisVal);
 				} catch (err) {
 					if (stmt.handler) {
 						const catchScope = new Scope(scope);
-						if (stmt.handler.param) this.bindPatternSync(stmt.handler.param, err, catchScope, false);
-						result = this.evalStmtSync(stmt.handler.body, catchScope, thisVal);
+						if (stmt.handler.param) {
+							const safeErr = err instanceof Error ? sanitizeSandboxError(err) : err;
+							this.bindPatternSync(stmt.handler.param, safeErr, catchScope, false);
+						}
+						try {
+							result = this.evalStmtSync(stmt.handler.body, catchScope, thisVal);
+						} catch (handlerErr) {
+							caughtError = handlerErr;
+							hasThrown = true;
+						}
 					} else {
-						throw err;
+						caughtError = err;
+						hasThrown = true;
 					}
-				} finally {
-					if (stmt.finalizer) this.evalStmtSync(stmt.finalizer, scope, thisVal);
 				}
+				if (stmt.finalizer) {
+					const finResult = this.evalStmtSync(stmt.finalizer, scope, thisVal);
+					if (finResult) return finResult;
+				}
+				if (hasThrown) throw caughtError;
 				return result;
 			}
 			case "SwitchStatement": {
@@ -2545,8 +2840,7 @@ class Evaluator {
 					? this.evalExprSync(expr.consequent, scope, thisVal)
 					: this.evalExprSync(expr.alternate, scope, thisVal);
 			case "AssignmentExpression": {
-				const rVal = this.evalExprSync(expr.right, scope, thisVal);
-				const combine = (cur: unknown) => {
+				const combine = (cur: unknown, rVal: unknown) => {
 					if (expr.operator === "=") return rVal;
 					if (expr.operator === "+=") return (cur as any) + (rVal as any);
 					if (expr.operator === "-=") return (cur as number) - (rVal as number);
@@ -2554,12 +2848,25 @@ class Evaluator {
 					if (expr.operator === "/=") return (cur as number) / (rVal as number);
 					if (expr.operator === "%=") return (cur as number) % (rVal as number);
 					if (expr.operator === "**=") return (cur as number) ** (rVal as number);
-					if (expr.operator === "&&=") return cur ? rVal : cur;
-					if (expr.operator === "||=") return cur ? cur : rVal;
-					return cur !== null && cur !== undefined ? cur : rVal;
+					throw new SyntaxError(`Unsupported assignment operator: ${expr.operator}`);
+				};
+				const isLogicalAssign = expr.operator === "&&=" || expr.operator === "||=" || expr.operator === "??=";
+				const shouldShortCircuit = (cur: unknown): boolean => {
+					if (expr.operator === "&&=") return !cur;
+					if (expr.operator === "||=") return Boolean(cur);
+					return cur !== null && cur !== undefined;
 				};
 				if (expr.left.type === "Identifier") {
-					const val = expr.operator === "=" ? rVal : combine(scope.get(expr.left.name));
+					if (isLogicalAssign) {
+						const cur = scope.get(expr.left.name);
+						if (shouldShortCircuit(cur)) return cur;
+						const next = this.evalExprSync(expr.right, scope, thisVal);
+						return scope.set(expr.left.name, next);
+					}
+					const val =
+						expr.operator === "="
+							? this.evalExprSync(expr.right, scope, thisVal)
+							: combine(scope.get(expr.left.name), this.evalExprSync(expr.right, scope, thisVal));
 					return scope.set(expr.left.name, val);
 				}
 				if (expr.left.type === "MemberExpression") {
@@ -2567,7 +2874,16 @@ class Evaluator {
 					const prop = expr.left.computed
 						? this.evalExprSync(expr.left.property, scope, thisVal)
 						: (expr.left.property as { type: "Literal"; value: unknown }).value;
-					const val = expr.operator === "=" ? rVal : combine(this.safeGetProperty(obj, prop));
+					if (isLogicalAssign) {
+						const cur = this.safeGetProperty(obj, prop);
+						if (shouldShortCircuit(cur)) return cur;
+						const next = this.evalExprSync(expr.right, scope, thisVal);
+						return this.safeSetProperty(obj, prop, next);
+					}
+					const val =
+						expr.operator === "="
+							? this.evalExprSync(expr.right, scope, thisVal)
+							: combine(this.safeGetProperty(obj, prop), this.evalExprSync(expr.right, scope, thisVal));
 					return this.safeSetProperty(obj, prop, val);
 				}
 				throw new SyntaxError("Invalid assignment target");
@@ -2602,6 +2918,7 @@ class Evaluator {
 						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
 					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
 				}
+				this.guardSafeCall(calleeFn, callThis, evalArgs);
 				return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, evalArgs);
 			}
 			case "NewExpression": {
@@ -2674,8 +2991,13 @@ function applyBinaryOp(operator: string, l: unknown, r: unknown): unknown {
 			if (FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
 			return r !== null && typeof r === "object" && key in (r as object);
 		}
-		case "instanceof":
+		case "instanceof": {
+			if (r !== null && (typeof r === "function" || typeof r === "object")) {
+				const checker = SAFE_INSTANCEOF_CHECKERS.get(r as object);
+				if (checker) return checker(l);
+			}
 			return false;
+		}
 		default:
 			throw new SyntaxError(`Unsupported binary operator: ${operator}`);
 	}
@@ -2763,20 +3085,21 @@ export async function evaluateSafeProgram<T = unknown>(
 	env: Record<string, unknown> | PreparedSafeScope,
 	options: SafeInterpreterOptions & { callOverlay?: Record<string, unknown> } = {},
 ): Promise<T> {
-	const timeoutMs = options.timeoutMs ?? 2000;
+	const budget = options.budget ?? createExecutionBudget(options);
+	const remainingMs = Math.max(1, budget.deadlineMs - Date.now());
 	const ast = parseProgramCached(code);
 	const rootScope =
 		"scope" in env && env.scope instanceof Scope
 			? new Scope(env.scope, options.callOverlay)
 			: new Scope(SHARED_BUILTIN_SCOPE, env as Record<string, unknown>);
-	const evaluator = new Evaluator(options);
+	const evaluator = new Evaluator({ ...options, budget });
 
 	const run = async (): Promise<T> => {
 		const sig = await evaluator.evalBlock(ast, rootScope, undefined);
 		return (sig?.kind === "return" ? sig.value : undefined) as T;
 	};
 
-	return withTimeout(run(), timeoutMs);
+	return withTimeout(run(), remainingMs);
 }
 
 /**
@@ -2787,13 +3110,14 @@ export async function evaluateSafeExpression<T = unknown>(
 	env: Record<string, unknown> | PreparedSafeScope,
 	options: SafeInterpreterOptions & { callOverlay?: Record<string, unknown> } = {},
 ): Promise<T> {
-	const timeoutMs = options.timeoutMs ?? 2000;
+	const budget = options.budget ?? createExecutionBudget(options);
+	const remainingMs = Math.max(1, budget.deadlineMs - Date.now());
 	const ast = parseExpressionCached(expression);
 	const rootScope =
 		"scope" in env && env.scope instanceof Scope
 			? new Scope(env.scope, options.callOverlay)
 			: new Scope(SHARED_BUILTIN_SCOPE, env as Record<string, unknown>);
-	const evaluator = new Evaluator(options);
+	const evaluator = new Evaluator({ ...options, budget });
 
-	return withTimeout(evaluator.evalExpr(ast, rootScope, undefined) as Promise<T>, timeoutMs);
+	return withTimeout(evaluator.evalExpr(ast, rootScope, undefined) as Promise<T>, remainingMs);
 }

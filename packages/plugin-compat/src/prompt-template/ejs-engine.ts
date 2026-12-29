@@ -21,7 +21,9 @@ import {
 	unset as pathUnset,
 } from "./lodash-lite.ts";
 import {
+	createExecutionBudget,
 	createPreparedSafeScope,
+	type ExecutionBudget,
 	evaluateSafeExpression,
 	evaluateSafeProgram,
 	FORBIDDEN_IDENTIFIERS,
@@ -702,6 +704,7 @@ interface ActiveEvalFrame {
 	mutatedScopes: Set<VariableScope>;
 	localInjections: TemplatePromptInjection[];
 	callOverlay: Record<string, unknown>;
+	budget: ExecutionBudget;
 }
 
 /**
@@ -910,12 +913,12 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	const getchar = (field?: string): unknown => {
 		const char = context.character;
 		if (!char) return undefined;
-		if (!field) return { ...char };
+		if (!field) return freezeReadOnlyDeep(cloneDeep(char));
 		const alias = CHARACTER_FIELD_ALIASES[field];
 		if (alias && Object.hasOwn(char, alias)) {
-			return char[alias];
+			return freezeReadOnlyDeep(cloneDeep(char[alias]));
 		}
-		return pathGet(char, field);
+		return freezeReadOnlyDeep(cloneDeep(pathGet(char, field)));
 	};
 
 	const injectPrompt = (content: string, options?: InjectPromptOptions): TemplatePromptInjection => {
@@ -1049,6 +1052,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const sillyTavernObject = freezeReadOnlyDeep({
 		getContext: () => {
+			frameStorage.getStore()?.accessedScopes.add("chat");
 			if (cachedFormattedChat === null) {
 				cachedFormattedChat = freezeReadOnlyDeep(messages.map((m, i) => formatChatMsg(m, i)));
 			}
@@ -1119,33 +1123,46 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		},
 		evalTemplate: async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
 			const parentFrame = frameStorage.getStore();
-			const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 			if (parentFrame) {
-				for (const [k, v] of Object.entries(parentFrame.callOverlay)) {
-					mergedGlobals[k] = v;
+				parentFrame.budget.callDepth++;
+				if (parentFrame.budget.callDepth > parentFrame.budget.maxCallDepth) {
+					parentFrame.budget.callDepth--;
+					throw new RangeError(`Maximum call stack size exceeded (${parentFrame.budget.maxCallDepth})`);
 				}
 			}
-			if (extraGlobals) {
-				for (const [k, v] of Object.entries(extraGlobals)) {
-					if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+			try {
+				const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+				if (parentFrame) {
+					for (const [k, v] of Object.entries(parentFrame.callOverlay)) {
 						mergedGlobals[k] = v;
 					}
 				}
-			}
-			const res = await runEjs(String(nestedTemplate ?? ""), mergedGlobals);
-			if (parentFrame) {
-				for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
-				for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
-				for (const inj of res.injections) {
-					const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
-					if (existingIdx >= 0) {
-						parentFrame.localInjections[existingIdx] = inj;
-					} else {
-						parentFrame.localInjections.push(inj);
+				if (extraGlobals) {
+					for (const [k, v] of Object.entries(extraGlobals)) {
+						if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+							mergedGlobals[k] = v;
+						}
 					}
 				}
+				const res = await runEjs(String(nestedTemplate ?? ""), mergedGlobals, parentFrame?.budget);
+				if (parentFrame) {
+					for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
+					for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
+					for (const inj of res.injections) {
+						const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
+						if (existingIdx >= 0) {
+							parentFrame.localInjections[existingIdx] = inj;
+						} else {
+							parentFrame.localInjections.push(inj);
+						}
+					}
+				}
+				return res.output;
+			} finally {
+				if (parentFrame) {
+					parentFrame.budget.callDepth--;
+				}
 			}
-			return res.output;
 		},
 		matchKeys,
 		_: lodashLite,
@@ -1186,7 +1203,11 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		return overlay;
 	};
 
-	const runEjs = async (template: string, extraGlobals?: Record<string, unknown>): Promise<EjsEvalResult> => {
+	const runEjs = async (
+		template: string,
+		extraGlobals?: Record<string, unknown>,
+		inheritedBudget?: ExecutionBudget,
+	): Promise<EjsEvalResult> => {
 		// Fast path: plain text with no EJS tags and no <#escape-ejs> wrappers
 		if (!template.includes("<%") && !template.includes("<#escape-ejs")) {
 			return {
@@ -1212,16 +1233,19 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			};
 		}
 
+		const budget = inheritedBudget ?? createExecutionBudget({ timeoutMs });
 		const frame: ActiveEvalFrame = {
 			accessedScopes: new Set<VariableScope>(),
 			mutatedScopes: new Set<VariableScope>(),
 			localInjections: [],
 			callOverlay: buildCallOverlay(extraGlobals),
+			budget,
 		};
 
 		const output = await frameStorage.run(frame, () =>
 			evaluateSafeProgram<string>(code, baseScope, {
 				timeoutMs,
+				budget,
 				readOnlyObjects,
 				callOverlay: frame.callOverlay,
 			}),
@@ -1247,16 +1271,19 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		expression: string,
 		extraGlobals?: Record<string, unknown>,
 	): Promise<ExpressionEvalResult> => {
+		const budget = createExecutionBudget({ timeoutMs });
 		const frame: ActiveEvalFrame = {
 			accessedScopes: new Set<VariableScope>(),
 			mutatedScopes: new Set<VariableScope>(),
 			localInjections: [],
 			callOverlay: buildCallOverlay(extraGlobals),
+			budget,
 		};
 
 		const value = await frameStorage.run(frame, () =>
 			evaluateSafeExpression<unknown>(expression, baseScope, {
 				timeoutMs,
+				budget,
 				readOnlyObjects,
 				callOverlay: frame.callOverlay,
 			}),
