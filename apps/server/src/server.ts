@@ -741,18 +741,8 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		// ---- Chats Collection ----
 		if (pathname === "/api/chats") {
 			if (method === "GET") {
-				const sessions = await store.listChats();
-				sendJson(res, 200, {
-					chats: sessions.map((s) => ({
-						id: s.id,
-						characterId: s.characterId,
-						presetId: s.presetId,
-						title: s.title,
-						createdAt: s.createdAt,
-						updatedAt: s.updatedAt,
-						messageCount: s.messages.length,
-					})),
-				});
+				const chats = await store.listChats();
+				sendJson(res, 200, { chats });
 				return;
 			}
 			if (method === "POST") {

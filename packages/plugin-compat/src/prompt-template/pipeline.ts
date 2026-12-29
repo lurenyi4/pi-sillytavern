@@ -28,9 +28,9 @@ import {
 } from "./decorators.ts";
 import {
 	containsEjsTags,
+	createPreparedEjsSandbox,
 	type EjsEvalContext,
-	evaluateEjs,
-	evaluateTemplateExpression,
+	type PreparedEjsSandbox,
 	type TemplatePromptInjection,
 } from "./ejs-engine.ts";
 import { cloneDeep, isPlainObject } from "./lodash-lite.ts";
@@ -200,6 +200,36 @@ interface EvaluatedTemplateBlock {
 	warnings: string[];
 }
 
+export interface RenderMessageContext {
+	variables?: ScopedVariables;
+	character?: CharacterCard;
+	lorebooks?: Lorebook[];
+	preset?: Preset;
+	/** Optional chat message history exposed to `[RENDER:*]` hooks via `getChatMessage*` / `last*Message*`. */
+	messages?: readonly ChatMessage[];
+	/** Optional chat session identifier exposed as `chatId`. */
+	chatId?: string;
+	/** Opt-in flag for explicitly trusted template bodies. Defaults to false. */
+	trustMessageTemplates?: boolean;
+}
+
+export interface RenderMessageMeta {
+	/** Optional 0-based index of the message being rendered. */
+	messageIndex?: number;
+	/** Optional active swipe index for the message being rendered. */
+	swipeId?: number;
+	/** Optional list of swipe variants for the message being rendered. */
+	swipes?: readonly string[];
+}
+
+export interface PreparedRenderContext {
+	readonly variables: ScopedVariables;
+	readonly trustMessageTemplates: boolean;
+	readonly renderBeforeHooks: ReadonlyArray<{ label: string; content: string; decorators: ParsedDecorators }>;
+	readonly renderAfterHooks: ReadonlyArray<{ label: string; content: string; decorators: ParsedDecorators }>;
+	readonly sandbox: PreparedEjsSandbox | null;
+}
+
 /**
  * Evaluates a single entry/block's `@@` decorators, `@@if` conditions, EJS tags, and `@INJECT` directives
  * while enforcing pi-sillytavern's cache-first Tier 0 / Tier 2 classification rules.
@@ -208,9 +238,12 @@ async function evaluateEntryOrBlock(
 	label: string,
 	rawContent: string,
 	defaultTier: PromptTier,
-	evalCtx: EjsEvalContext,
+	sandbox: PreparedEjsSandbox,
+	variables: ScopedVariables | undefined,
+	preParsedDecorators?: ParsedDecorators,
+	extraGlobals?: Record<string, unknown>,
 ): Promise<{ active: boolean; evaluated?: EvaluatedTemplateBlock }> {
-	const decorators = parseDecorators(rawContent);
+	const decorators = preParsedDecorators ?? parseDecorators(rawContent);
 	const warnings: string[] = [];
 
 	if (decorators.dontActivate) {
@@ -219,7 +252,7 @@ async function evaluateEntryOrBlock(
 
 	let conditionUsedDynamic = false;
 	for (const cond of decorators.conditions) {
-		const condResult = await evaluateTemplateExpression(cond, evalCtx);
+		const condResult = await sandbox.evaluateExpression(cond, extraGlobals);
 		if (condResult.usedDynamicFeatures) {
 			conditionUsedDynamic = true;
 		}
@@ -228,9 +261,9 @@ async function evaluateEntryOrBlock(
 		}
 	}
 
-	const ejsResult = await evaluateEjs(decorators.cleanContent, evalCtx);
-	const varMacroResult = evalCtx.variables
-		? expandVariableMacros(ejsResult.output, evalCtx.variables)
+	const ejsResult = await sandbox.evaluateEjs(decorators.cleanContent, extraGlobals);
+	const varMacroResult = variables
+		? expandVariableMacros(ejsResult.output, variables)
 		: { text: ejsResult.output, accessedScopes: [], usedMutableScope: false };
 	const { directives, contentWithoutDirectives } = parseInjectDirectives(varMacroResult.text);
 
@@ -302,23 +335,33 @@ export class PromptTemplatePlugin {
 			};
 
 			const hooks = this.collectGenerateHooks(lorebooks, preset?.promptBlocks);
-			for (const hook of hooks) {
-				const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, evalCtx);
-				if (!res.active || !res.evaluated) continue;
-				if (res.evaluated.content.trim()) {
-					payload.dynamicInjections.push({
-						role: hook.role,
-						content: res.evaluated.content,
-						source: `prompt-template.${hook.label}`,
-					});
-				}
-				for (const dir of res.evaluated.directives) {
-					if (dir.content.trim()) {
+			if (hooks.length > 0) {
+				const sandbox = createPreparedEjsSandbox(evalCtx);
+				for (const hook of hooks) {
+					const res = await evaluateEntryOrBlock(
+						hook.label,
+						hook.content,
+						2,
+						sandbox,
+						payload.variables,
+						hook.decorators,
+					);
+					if (!res.active || !res.evaluated) continue;
+					if (res.evaluated.content.trim()) {
 						payload.dynamicInjections.push({
-							role: dir.role,
-							content: dir.content,
-							source: `prompt-template.inject.${hook.label}`,
+							role: hook.role,
+							content: res.evaluated.content,
+							source: `prompt-template.${hook.label}`,
 						});
+					}
+					for (const dir of res.evaluated.directives) {
+						if (dir.content.trim()) {
+							payload.dynamicInjections.push({
+								role: dir.role,
+								content: dir.content,
+								source: `prompt-template.inject.${hook.label}`,
+							});
+						}
 					}
 				}
 			}
@@ -390,12 +433,17 @@ export class PromptTemplatePlugin {
 			},
 		};
 
-		// 2. Run [GENERATE:BEFORE] hooks first so they can mutate variables before blocks render
-		const beforeHooks = this.collectGenerateHooksByPhase(allLorebooks, input.preset?.promptBlocks, "before");
+		const sandbox = createPreparedEjsSandbox(evalCtx);
+
+		// 2. Collect all [GENERATE:*] hooks in a single pass and run [GENERATE:BEFORE] hooks first
+		const { before: beforeHooks, after: afterHooks } = this.collectGenerateHooksSplit(
+			allLorebooks,
+			input.preset?.promptBlocks,
+		);
 		const hookDynamicInjections: DynamicInjection[] = [...(input.dynamicInjections ?? [])];
 
 		for (const hook of beforeHooks) {
-			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, evalCtx);
+			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, sandbox, variables, hook.decorators);
 			if (!res.active || !res.evaluated) continue;
 			pluginWarnings.push(...res.evaluated.warnings);
 			allDirectives.push(...res.evaluated.directives);
@@ -428,7 +476,14 @@ export class PromptTemplatePlugin {
 				}
 
 				const defaultTier: PromptTier = block.tier === 2 ? 2 : 0;
-				const res = await evaluateEntryOrBlock(block.name || block.identifier, block.content, defaultTier, evalCtx);
+				const res = await evaluateEntryOrBlock(
+					block.name || block.identifier,
+					block.content,
+					defaultTier,
+					sandbox,
+					variables,
+					decorators,
+				);
 				if (!res.active || !res.evaluated) continue;
 
 				pluginWarnings.push(...res.evaluated.warnings);
@@ -452,9 +507,9 @@ export class PromptTemplatePlugin {
 		const processLorebook = async (book: Lorebook): Promise<Lorebook> => {
 			const processedEntries: LorebookEntry[] = [];
 			for (const entry of book.entries) {
-				const decorators = parseDecorators(entry.content);
 				const special = classifySpecialEntryTitle(entry.comment);
 				if (special.kind !== "normal") continue;
+				const decorators = parseDecorators(entry.content);
 				if (
 					decorators.generateBefore ||
 					decorators.generateAfter ||
@@ -466,7 +521,14 @@ export class PromptTemplatePlugin {
 				if (!entry.enabled && !decorators.alwaysEnabled && !decorators.activate) continue;
 
 				const defaultTier: PromptTier = entry.constant ? 0 : 2;
-				const res = await evaluateEntryOrBlock(entry.comment || entry.uid, entry.content, defaultTier, evalCtx);
+				const res = await evaluateEntryOrBlock(
+					entry.comment || entry.uid,
+					entry.content,
+					defaultTier,
+					sandbox,
+					variables,
+					decorators,
+				);
 				if (!res.active || !res.evaluated) continue;
 
 				pluginWarnings.push(...res.evaluated.warnings);
@@ -501,14 +563,17 @@ export class PromptTemplatePlugin {
 			? { ...input.character, characterBook: await processLorebook(input.character.characterBook) }
 			: input.character;
 
-		const processedLorebooks = input.lorebooks
-			? await Promise.all(input.lorebooks.map((book) => processLorebook(book)))
-			: undefined;
+		let processedLorebooks: Lorebook[] | undefined;
+		if (input.lorebooks) {
+			processedLorebooks = [];
+			for (const book of input.lorebooks) {
+				processedLorebooks.push(await processLorebook(book));
+			}
+		}
 
 		// 5. Run [GENERATE:<index>], [GENERATE:AFTER], [GENERATE:REGEX] hooks
-		const afterHooks = this.collectGenerateHooksByPhase(allLorebooks, input.preset?.promptBlocks, "after");
 		for (const hook of afterHooks) {
-			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, evalCtx);
+			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, sandbox, variables, hook.decorators);
 			if (!res.active || !res.evaluated) continue;
 			pluginWarnings.push(...res.evaluated.warnings);
 			allDirectives.push(...res.evaluated.directives);
@@ -564,43 +629,59 @@ export class PromptTemplatePlugin {
 	}
 
 	/**
-	 * Runs `[RENDER:BEFORE]` and `[RENDER:AFTER]` hooks when rendering a message for UI display.
-	 *
-	 * Ordinary user/assistant chat message bodies are treated as untrusted data by default:
-	 * server-side EJS tags, MVU variable macros, and `@@iframe` decorators inside message bodies
-	 * are NOT executed unless `context.trustMessageTemplates === true`.
+	 * Pre-collects `[RENDER:BEFORE]` / `[RENDER:AFTER]` hooks and builds a reusable EJS sandbox
+	 * once for rendering multiple messages in a chat view.
 	 */
-	async renderMessage(
-		content: string,
-		context: {
-			variables?: ScopedVariables;
-			character?: CharacterCard;
-			lorebooks?: Lorebook[];
-			preset?: Preset;
-			/** Optional chat message history exposed to `[RENDER:*]` hooks via `getChatMessage*` / `last*Message*`. */
-			messages?: readonly ChatMessage[];
-			/** Optional chat session identifier exposed as `chatId`. */
-			chatId?: string;
-			/** Optional 0-based index of the message being rendered. */
-			messageIndex?: number;
-			/** Optional active swipe index for the message being rendered. */
-			swipeId?: number;
-			/** Optional list of swipe variants for the message being rendered. */
-			swipes?: readonly string[];
-			/** Opt-in flag for explicitly trusted template bodies. Defaults to false. */
-			trustMessageTemplates?: boolean;
-		} = {},
-	): Promise<RenderMessageResult> {
+	prepareRenderContext(context: RenderMessageContext = {}): PreparedRenderContext {
 		const variables = context.variables ?? createScopedVariables();
 		const allLorebooks = this.collectAllLorebooks(context.character, context.lorebooks);
-		const warnings: string[] = [];
 		const trustMessageTemplates = context.trustMessageTemplates === true;
+		const { before: renderBeforeHooks, after: renderAfterHooks } = this.collectRenderHooksSplit(
+			allLorebooks,
+			context.preset?.promptBlocks,
+		);
 
+		const needsSandbox = renderBeforeHooks.length > 0 || renderAfterHooks.length > 0 || trustMessageTemplates;
+		const sandbox = needsSandbox
+			? createPreparedEjsSandbox({
+					variables,
+					character: context.character,
+					lorebooks: allLorebooks,
+					userName: this.options.userName,
+					chatId: context.chatId,
+					messages: context.messages,
+					timeoutMs: this.options.timeoutMs,
+				})
+			: null;
+
+		return {
+			variables,
+			trustMessageTemplates,
+			renderBeforeHooks,
+			renderAfterHooks,
+			sandbox,
+		};
+	}
+
+	/**
+	 * Renders a single message using a pre-built `PreparedRenderContext` without re-scanning lorebooks
+	 * or rebuilding the EJS sandbox.
+	 */
+	async renderPreparedMessage(
+		prepared: PreparedRenderContext,
+		content: string,
+		meta: RenderMessageMeta = {},
+	): Promise<RenderMessageResult> {
+		if (!prepared.sandbox) {
+			return { content, isIframe: false, warnings: [] };
+		}
+
+		const warnings: string[] = [];
 		let current = content;
 		let isIframe = false;
 		let iframeOptions: string | undefined;
 
-		if (trustMessageTemplates) {
+		if (prepared.trustMessageTemplates) {
 			const messageDecorators = parseDecorators(current);
 			if (messageDecorators.iframe) {
 				isIframe = true;
@@ -609,30 +690,23 @@ export class PromptTemplatePlugin {
 			}
 		}
 
-		const baseGlobals = () => ({
+		const buildGlobals = (): Record<string, unknown> => ({
 			message: current,
-			...(context.messageIndex !== undefined ? { messageIndex: context.messageIndex } : {}),
-			...(context.swipeId !== undefined ? { swipeId: context.swipeId } : {}),
-			...(context.swipes !== undefined ? { swipes: [...context.swipes] } : {}),
+			...(meta.messageIndex !== undefined ? { messageIndex: meta.messageIndex } : {}),
+			...(meta.swipeId !== undefined ? { swipeId: meta.swipeId } : {}),
+			...(meta.swipes !== undefined ? { swipes: [...meta.swipes] } : {}),
 		});
 
-		const evalCtx: EjsEvalContext = {
-			variables,
-			character: context.character,
-			lorebooks: allLorebooks,
-			userName: this.options.userName,
-			chatId: context.chatId,
-			messages: context.messages,
-			timeoutMs: this.options.timeoutMs,
-			globals: baseGlobals(),
-		};
-
-		const renderBeforeHooks = this.collectRenderHooks(allLorebooks, context.preset?.promptBlocks, "before");
-		for (const hook of renderBeforeHooks) {
-			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, {
-				...evalCtx,
-				globals: baseGlobals(),
-			});
+		for (const hook of prepared.renderBeforeHooks) {
+			const res = await evaluateEntryOrBlock(
+				hook.label,
+				hook.content,
+				2,
+				prepared.sandbox,
+				prepared.variables,
+				hook.decorators,
+				buildGlobals(),
+			);
 			if (!res.active || !res.evaluated) continue;
 			if (res.evaluated.decorators.iframe) {
 				isIframe = true;
@@ -644,20 +718,24 @@ export class PromptTemplatePlugin {
 		}
 
 		// Never execute EJS or MVU macros embedded in untrusted chat/model message bodies by default.
-		if (trustMessageTemplates) {
+		if (prepared.trustMessageTemplates) {
 			if (containsEjsTags(current)) {
-				const res = await evaluateEjs(current, { ...evalCtx, globals: baseGlobals() });
+				const res = await prepared.sandbox.evaluateEjs(current, buildGlobals());
 				current = res.output;
 			}
-			current = expandVariableMacros(current, variables).text;
+			current = expandVariableMacros(current, prepared.variables).text;
 		}
 
-		const renderAfterHooks = this.collectRenderHooks(allLorebooks, context.preset?.promptBlocks, "after");
-		for (const hook of renderAfterHooks) {
-			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, {
-				...evalCtx,
-				globals: baseGlobals(),
-			});
+		for (const hook of prepared.renderAfterHooks) {
+			const res = await evaluateEntryOrBlock(
+				hook.label,
+				hook.content,
+				2,
+				prepared.sandbox,
+				prepared.variables,
+				hook.decorators,
+				buildGlobals(),
+			);
 			if (!res.active || !res.evaluated) continue;
 			if (res.evaluated.decorators.iframe) {
 				isIframe = true;
@@ -674,6 +752,25 @@ export class PromptTemplatePlugin {
 			...(iframeOptions ? { iframeOptions } : {}),
 			warnings,
 		};
+	}
+
+	/**
+	 * Runs `[RENDER:BEFORE]` and `[RENDER:AFTER]` hooks when rendering a message for UI display.
+	 *
+	 * Ordinary user/assistant chat message bodies are treated as untrusted data by default:
+	 * server-side EJS tags, MVU variable macros, and `@@iframe` decorators inside message bodies
+	 * are NOT executed unless `context.trustMessageTemplates === true`.
+	 */
+	async renderMessage(
+		content: string,
+		context: RenderMessageContext & RenderMessageMeta = {},
+	): Promise<RenderMessageResult> {
+		const prepared = this.prepareRenderContext(context);
+		return this.renderPreparedMessage(prepared, content, {
+			messageIndex: context.messageIndex,
+			swipeId: context.swipeId,
+			swipes: context.swipes,
+		});
 	}
 
 	private collectAllLorebooks(character?: CharacterCard, external?: Lorebook[]): Lorebook[] {
@@ -701,37 +798,75 @@ export class PromptTemplatePlugin {
 	private collectGenerateHooks(
 		lorebooks: Lorebook[],
 		promptBlocks?: PromptBlock[],
-	): Array<{ label: string; content: string; role: "system" | "user" | "assistant"; order: number }> {
-		return [
-			...this.collectGenerateHooksByPhase(lorebooks, promptBlocks, "before"),
-			...this.collectGenerateHooksByPhase(lorebooks, promptBlocks, "after"),
-		];
+	): Array<{
+		label: string;
+		content: string;
+		role: "system" | "user" | "assistant";
+		order: number;
+		decorators: ParsedDecorators;
+	}> {
+		const { before, after } = this.collectGenerateHooksSplit(lorebooks, promptBlocks);
+		return [...before, ...after];
 	}
 
-	private collectGenerateHooksByPhase(
+	private collectGenerateHooksSplit(
 		lorebooks: Lorebook[],
 		promptBlocks: PromptBlock[] | undefined,
-		phase: "before" | "after",
-	): Array<{ label: string; content: string; role: "system" | "user" | "assistant"; order: number }> {
-		const hooks: Array<{ label: string; content: string; role: "system" | "user" | "assistant"; order: number }> = [];
+	): {
+		before: Array<{
+			label: string;
+			content: string;
+			role: "system" | "user" | "assistant";
+			order: number;
+			decorators: ParsedDecorators;
+		}>;
+		after: Array<{
+			label: string;
+			content: string;
+			role: "system" | "user" | "assistant";
+			order: number;
+			decorators: ParsedDecorators;
+		}>;
+	} {
+		const before: Array<{
+			label: string;
+			content: string;
+			role: "system" | "user" | "assistant";
+			order: number;
+			decorators: ParsedDecorators;
+		}> = [];
+		const after: Array<{
+			label: string;
+			content: string;
+			role: "system" | "user" | "assistant";
+			order: number;
+			decorators: ParsedDecorators;
+		}> = [];
 
 		const consider = (label: string, content: string, role: "system" | "user" | "assistant", enabled: boolean) => {
+			const special = classifySpecialEntryTitle(label);
+			const hasDecoratorHint = content.includes("@@");
+			if (
+				!hasDecoratorHint &&
+				special.kind !== "generate_before" &&
+				special.kind !== "generate_after" &&
+				special.kind !== "generate_index" &&
+				special.kind !== "generate_regex"
+			) {
+				return;
+			}
 			const dec = parseDecorators(content);
 			if (!enabled && !dec.alwaysEnabled && !dec.activate) return;
-			const special = classifySpecialEntryTitle(label);
 
-			if (phase === "before") {
-				if (special.kind === "generate_before" || dec.generateBefore) {
-					hooks.push({ label, content, role, order: -1000 });
-				}
-			} else {
-				if (special.kind === "generate_index") {
-					hooks.push({ label, content, role, order: special.index });
-				} else if (special.kind === "generate_after" || dec.generateAfter) {
-					hooks.push({ label, content, role, order: 1000 });
-				} else if (special.kind === "generate_regex") {
-					hooks.push({ label, content, role, order: 2000 });
-				}
+			if (special.kind === "generate_before" || dec.generateBefore) {
+				before.push({ label, content, role, order: -1000, decorators: dec });
+			}
+			if (special.kind === "generate_index") {
+				after.push({ label, content, role, order: special.index, decorators: dec });
+			} else if (special.kind === "generate_after" || dec.generateAfter) {
+				after.push({ label, content, role, order: 1000, decorators: dec });
+			} else if (special.kind === "generate_regex") {
+				after.push({ label, content, role, order: 2000, decorators: dec });
 			}
 		};
 
@@ -746,25 +881,34 @@ export class PromptTemplatePlugin {
 			}
 		}
 
-		hooks.sort((a, b) => a.order - b.order);
-		return hooks;
+		before.sort((a, b) => a.order - b.order);
+		after.sort((a, b) => a.order - b.order);
+		return { before, after };
 	}
 
-	private collectRenderHooks(
+	private collectRenderHooksSplit(
 		lorebooks: Lorebook[],
 		promptBlocks: PromptBlock[] | undefined,
-		phase: "before" | "after",
-	): Array<{ label: string; content: string }> {
-		const hooks: Array<{ label: string; content: string }> = [];
+	): {
+		before: Array<{ label: string; content: string; decorators: ParsedDecorators }>;
+		after: Array<{ label: string; content: string; decorators: ParsedDecorators }>;
+	} {
+		const before: Array<{ label: string; content: string; decorators: ParsedDecorators }> = [];
+		const after: Array<{ label: string; content: string; decorators: ParsedDecorators }> = [];
 
 		const consider = (label: string, content: string, enabled: boolean) => {
+			const special = classifySpecialEntryTitle(label);
+			const hasDecoratorHint = content.includes("@@");
+			if (!hasDecoratorHint && special.kind !== "render_before" && special.kind !== "render_after") {
+				return;
+			}
 			const dec = parseDecorators(content);
 			if (!enabled && !dec.alwaysEnabled && !dec.activate) return;
-			const special = classifySpecialEntryTitle(label);
-			if (phase === "before" && (special.kind === "render_before" || dec.renderBefore)) {
-				hooks.push({ label, content });
-			} else if (phase === "after" && (special.kind === "render_after" || dec.renderAfter)) {
-				hooks.push({ label, content });
+			if (special.kind === "render_before" || dec.renderBefore) {
+				before.push({ label, content, decorators: dec });
+			}
+			if (special.kind === "render_after" || dec.renderAfter) {
+				after.push({ label, content, decorators: dec });
 			}
 		};
 
@@ -778,6 +922,6 @@ export class PromptTemplatePlugin {
 				consider(block.name || block.identifier, block.content, block.enabled);
 			}
 		}
-		return hooks;
+		return { before, after };
 	}
 }

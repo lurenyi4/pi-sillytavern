@@ -29,6 +29,26 @@ export interface LorebookMatchResult {
 	recursionPasses: number;
 }
 
+type CompiledKeyMatcher =
+	| { kind: "empty" }
+	| { kind: "regex"; regex: RegExp; sticky: boolean }
+	| { kind: "literal_cs"; needle: string }
+	| { kind: "literal_ci"; needleLower: string };
+
+interface CompiledEntryMatchers {
+	primaryRaw: readonly string[];
+	secondaryRaw: readonly string[];
+	caseSensitive: boolean;
+	useRegex: boolean;
+	wholeWords: boolean;
+	primaryMatchers: readonly CompiledKeyMatcher[];
+	secondaryMatchers: readonly CompiledKeyMatcher[];
+}
+
+const MAX_REGEX_CACHE_SIZE = 4096;
+const REGEX_CACHE = new Map<string, RegExp | null>();
+const ENTRY_MATCHER_CACHE = new WeakMap<LorebookEntry, CompiledEntryMatchers>();
+
 function escapeRegExp(literal: string): string {
 	return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
@@ -52,75 +72,187 @@ function parseRegexLiteral(key: string): { pattern: string; flags: string } | nu
 	return { pattern, flags };
 }
 
-function matchesKey(text: string, key: string, entry: LorebookEntry): boolean {
+function getCachedRegExp(pattern: string, flags: string): RegExp | null {
+	// Strip global flag since `.test()` only needs existence and `g` makes `lastIndex` stateful.
+	const normalizedFlags = flags.includes("g") ? flags.replace(/g/g, "") : flags;
+	const cacheKey = `${normalizedFlags}\0${pattern}`;
+	const cached = REGEX_CACHE.get(cacheKey);
+	if (cached !== undefined) {
+		return cached;
+	}
+	let compiled: RegExp | null;
+	try {
+		compiled = new RegExp(pattern, normalizedFlags);
+	} catch {
+		compiled = null;
+	}
+	if (REGEX_CACHE.size >= MAX_REGEX_CACHE_SIZE) {
+		const oldestKey = REGEX_CACHE.keys().next().value;
+		if (oldestKey !== undefined) {
+			REGEX_CACHE.delete(oldestKey);
+		}
+	}
+	REGEX_CACHE.set(cacheKey, compiled);
+	return compiled;
+}
+
+function resolveWholeWords(entry: LorebookEntry): boolean {
+	if (entry.matchWholeWords !== undefined) return entry.matchWholeWords;
+	const ext = entry.extensions;
+	if (!ext) return false;
+	if (typeof ext.risu_fullWordMatching === "boolean") return ext.risu_fullWordMatching;
+	if (typeof ext.fullWordMatching === "boolean") return ext.fullWordMatching;
+	return false;
+}
+
+function compileKeyMatcher(
+	key: string,
+	caseSensitive: boolean,
+	useRegex: boolean,
+	wholeWords: boolean,
+): CompiledKeyMatcher {
 	const trimmed = key.trim();
-	if (!trimmed) return false;
+	if (!trimmed) return { kind: "empty" };
 
 	// Support /pattern/flags literal regex keys (SillyTavern & RisuAI convention)
 	const regexLiteral = parseRegexLiteral(trimmed);
 	if (regexLiteral) {
-		try {
-			const flags = regexLiteral.flags || (entry.caseSensitive ? "" : "i");
-			return new RegExp(regexLiteral.pattern, flags).test(text);
-		} catch {
-			return false;
-		}
+		const flags = regexLiteral.flags || (caseSensitive ? "" : "i");
+		const regex = getCachedRegExp(regexLiteral.pattern, flags);
+		if (!regex) return { kind: "empty" };
+		return { kind: "regex", regex, sticky: regex.sticky };
 	}
 
-	const flags = entry.caseSensitive ? "" : "i";
-	if (entry.useRegex) {
-		try {
-			return new RegExp(trimmed, flags).test(text);
-		} catch {
-			return false;
-		}
+	const flags = caseSensitive ? "" : "i";
+	if (useRegex) {
+		const regex = getCachedRegExp(trimmed, flags);
+		if (!regex) return { kind: "empty" };
+		return { kind: "regex", regex, sticky: regex.sticky };
 	}
 
-	const wholeWords =
-		entry.matchWholeWords ??
-		(typeof entry.extensions?.risu_fullWordMatching === "boolean"
-			? entry.extensions.risu_fullWordMatching
-			: typeof entry.extensions?.fullWordMatching === "boolean"
-				? entry.extensions.fullWordMatching
-				: false);
 	if (wholeWords) {
-		return new RegExp(`\\b${escapeRegExp(trimmed)}\\b`, flags).test(text);
+		const regex = getCachedRegExp(`\\b${escapeRegExp(trimmed)}\\b`, flags);
+		if (!regex) return { kind: "empty" };
+		return { kind: "regex", regex, sticky: regex.sticky };
 	}
 
-	if (entry.caseSensitive) {
-		return text.includes(trimmed);
+	if (caseSensitive) {
+		return { kind: "literal_cs", needle: trimmed };
 	}
-	return text.toLowerCase().includes(trimmed.toLowerCase());
+	return { kind: "literal_ci", needleLower: trimmed.toLowerCase() };
 }
 
-function matchesDynamicEntry(scanText: string, entry: LorebookEntry): boolean {
+function sameStringArray(a: readonly string[], b: readonly string[]): boolean {
+	if (a.length !== b.length) return false;
+	for (let i = 0; i < a.length; i++) {
+		if (a[i] !== b[i]) return false;
+	}
+	return true;
+}
+
+function getCompiledEntryMatchers(entry: LorebookEntry): CompiledEntryMatchers {
+	const caseSensitive = Boolean(entry.caseSensitive);
+	const useRegex = Boolean(entry.useRegex);
+	const wholeWords = resolveWholeWords(entry);
+
+	const cached = ENTRY_MATCHER_CACHE.get(entry);
+	if (
+		cached &&
+		cached.caseSensitive === caseSensitive &&
+		cached.useRegex === useRegex &&
+		cached.wholeWords === wholeWords &&
+		sameStringArray(cached.primaryRaw, entry.keys) &&
+		sameStringArray(cached.secondaryRaw, entry.secondaryKeys)
+	) {
+		return cached;
+	}
+
+	const primaryMatchers = entry.keys.map((key) => compileKeyMatcher(key, caseSensitive, useRegex, wholeWords));
+	const secondaryMatchers = entry.secondaryKeys.map((key) =>
+		compileKeyMatcher(key, caseSensitive, useRegex, wholeWords),
+	);
+	const compiled: CompiledEntryMatchers = {
+		primaryRaw: [...entry.keys],
+		secondaryRaw: [...entry.secondaryKeys],
+		caseSensitive,
+		useRegex,
+		wholeWords,
+		primaryMatchers,
+		secondaryMatchers,
+	};
+	ENTRY_MATCHER_CACHE.set(entry, compiled);
+	return compiled;
+}
+
+function matchesCompiledKey(scanText: string, scanTextLower: string, matcher: CompiledKeyMatcher): boolean {
+	switch (matcher.kind) {
+		case "literal_ci":
+			return scanTextLower.includes(matcher.needleLower);
+		case "literal_cs":
+			return scanText.includes(matcher.needle);
+		case "regex":
+			if (matcher.sticky) matcher.regex.lastIndex = 0;
+			return matcher.regex.test(scanText);
+		case "empty":
+			return false;
+	}
+}
+
+function matchesDynamicEntry(scanText: string, scanTextLower: string, entry: LorebookEntry): boolean {
 	if (entry.keys.length === 0) return false;
-	const primaryMatched = entry.keys.some((key) => matchesKey(scanText, key, entry));
+	const compiled = getCompiledEntryMatchers(entry);
+
+	let primaryMatched = false;
+	for (let i = 0; i < compiled.primaryMatchers.length; i++) {
+		if (matchesCompiledKey(scanText, scanTextLower, compiled.primaryMatchers[i])) {
+			primaryMatched = true;
+			break;
+		}
+	}
 	if (!primaryMatched) return false;
 
-	if (!entry.selective || entry.secondaryKeys.length === 0) {
+	if (!entry.selective || compiled.secondaryMatchers.length === 0) {
 		return true;
 	}
 
+	const secondary = compiled.secondaryMatchers;
 	const logic = entry.selectiveLogic ?? "AND_ANY";
-	const hits = entry.secondaryKeys.map((key) => matchesKey(scanText, key, entry));
 
 	switch (logic) {
-		case "AND_ANY":
-			return hits.some(Boolean);
-		case "AND_ALL":
-			return hits.every(Boolean);
-		case "NOT_ANY":
-			return !hits.some(Boolean);
-		case "NOT_ALL":
-			return !hits.every(Boolean);
+		case "AND_ANY": {
+			for (let i = 0; i < secondary.length; i++) {
+				if (matchesCompiledKey(scanText, scanTextLower, secondary[i])) return true;
+			}
+			return false;
+		}
+		case "AND_ALL": {
+			for (let i = 0; i < secondary.length; i++) {
+				if (!matchesCompiledKey(scanText, scanTextLower, secondary[i])) return false;
+			}
+			return true;
+		}
+		case "NOT_ANY": {
+			for (let i = 0; i < secondary.length; i++) {
+				if (matchesCompiledKey(scanText, scanTextLower, secondary[i])) return false;
+			}
+			return true;
+		}
+		case "NOT_ALL": {
+			for (let i = 0; i < secondary.length; i++) {
+				if (!matchesCompiledKey(scanText, scanTextLower, secondary[i])) return true;
+			}
+			return false;
+		}
 	}
 }
 
 function passesProbability(entry: LorebookEntry, options: MatchLorebookOptions, compositeId: string): boolean {
 	if (options.ignoreProbability) return true;
 	const prob =
-		entry.probability ?? readNumber(entry.extensions?.risu_activationPercent ?? entry.extensions?.activationPercent);
+		entry.probability ??
+		(entry.extensions
+			? readNumber(entry.extensions.risu_activationPercent ?? entry.extensions.activationPercent)
+			: undefined);
 	if (prob === undefined || prob >= 100) return true;
 	if (prob <= 0) return false;
 
@@ -157,19 +289,21 @@ export function matchLorebookEntries(
 	const windowMessages = scanDepth !== undefined && scanDepth > 0 ? recentMessages.slice(-scanDepth) : recentMessages;
 	const baseScanText = windowMessages.join("\n");
 
-	const enabled = entries.filter((e) => e.enabled && e.content.trim().length > 0);
-	enabled.sort(compareEntriesDeterministic);
-
 	const constantEntries: LorebookEntry[] = [];
 	const candidates: LorebookEntry[] = [];
 
-	for (const entry of enabled) {
+	for (let i = 0; i < entries.length; i++) {
+		const entry = entries[i];
+		if (!entry.enabled || entry.content.trim().length === 0) continue;
 		if (entry.constant) {
 			constantEntries.push(entry);
-		} else {
+		} else if (entry.keys.length > 0) {
 			candidates.push(entry);
 		}
 	}
+
+	constantEntries.sort(compareEntriesDeterministic);
+	candidates.sort(compareEntriesDeterministic);
 
 	const dynamicEntries: LorebookEntry[] = [];
 	const matchedUids = new Set<string>();
@@ -180,13 +314,16 @@ export function matchLorebookEntries(
 	let currentScanText = baseScanText;
 	let recursionPasses = 0;
 
-	if (currentScanText.length > 0) {
+	if (currentScanText.length > 0 && candidates.length > 0) {
+		let currentScanTextLower = currentScanText.toLowerCase();
+
 		for (let pass = 0; pass < maxPasses; pass++) {
 			const newlyMatched: LorebookEntry[] = [];
 
-			for (const entry of candidates) {
+			for (let i = 0; i < candidates.length; i++) {
+				const entry = candidates[i];
 				if (matchedUids.has(entry.uid)) continue;
-				if (!matchesDynamicEntry(currentScanText, entry)) continue;
+				if (!matchesDynamicEntry(currentScanText, currentScanTextLower, entry)) continue;
 				if (!passesProbability(entry, options, entry.uid)) continue;
 
 				const entryTokens = tokenEstimator(entry.content);
@@ -204,16 +341,19 @@ export function matchLorebookEntries(
 				recursionPasses = pass;
 			}
 
-			if (!options.recursiveScanning || newlyMatched.length === 0) {
+			if (!options.recursiveScanning || newlyMatched.length === 0 || pass + 1 >= maxPasses) {
 				break;
 			}
 
-			currentScanText = `${currentScanText}\n${newlyMatched.map((e) => e.content).join("\n")}`;
+			const appended = newlyMatched.map((e) => e.content).join("\n");
+			currentScanText = `${currentScanText}\n${appended}`;
+			currentScanTextLower = `${currentScanTextLower}\n${appended.toLowerCase()}`;
 		}
 	}
 
-	constantEntries.sort(compareEntriesDeterministic);
-	dynamicEntries.sort(compareEntriesDeterministic);
+	if (recursionPasses > 0) {
+		dynamicEntries.sort(compareEntriesDeterministic);
+	}
 
 	return {
 		constantEntries,

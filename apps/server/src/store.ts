@@ -4,6 +4,7 @@ import { dirname, join, normalize, resolve } from "node:path";
 import {
 	type CharacterCard,
 	type ChatSession,
+	type ChatSessionSummary,
 	JsonlChatStore,
 	type Lorebook,
 	type Preset,
@@ -213,13 +214,36 @@ async function readJsonFile<T>(filePath: string): Promise<T | null> {
 	}
 }
 
+const MAX_FS_CONCURRENCY = 32;
+
+async function mapWithConcurrency<T, R>(
+	items: readonly T[],
+	concurrency: number,
+	fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+	if (items.length === 0) return [];
+	const results = new Array<R>(items.length);
+	let nextIndex = 0;
+	const workerCount = Math.min(concurrency, items.length);
+	const workers = Array.from({ length: workerCount }, async () => {
+		while (nextIndex < items.length) {
+			const idx = nextIndex++;
+			results[idx] = await fn(items[idx]);
+		}
+	});
+	await Promise.all(workers);
+	return results;
+}
+
 async function listJsonCollection<T>(dir: string): Promise<T[]> {
 	try {
-		const entries = await readdir(dir);
+		const entries = (await readdir(dir)).filter((name) => name.endsWith(".json")).sort();
+		if (entries.length === 0) return [];
+		const parsedList = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, (name) =>
+			readJsonFile<T>(join(dir, name)),
+		);
 		const results: T[] = [];
-		for (const name of entries.sort()) {
-			if (!name.endsWith(".json")) continue;
-			const parsed = await readJsonFile<T>(join(dir, name));
+		for (const parsed of parsedList) {
 			if (parsed !== null) results.push(parsed);
 		}
 		return results;
@@ -566,12 +590,18 @@ export class FileDataStore {
 		disabledModuleIds?: ReadonlySet<string>,
 	): Promise<RegexScript[]> {
 		assertSafeId(characterId);
-		const characters = await this.listCharacters();
 		const excludeOwnerIds = new Set<string>(disabledModuleIds ?? []);
-		for (const char of characters) {
-			if (char.id !== characterId) {
-				excludeOwnerIds.add(char.id);
+		try {
+			const charFiles = await readdir(this.charactersDir);
+			for (const name of charFiles) {
+				if (!name.endsWith(".json")) continue;
+				const otherId = name.slice(0, -".json".length);
+				if (otherId !== characterId) {
+					excludeOwnerIds.add(otherId);
+				}
 			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
 		return this.listRegexScripts(undefined, excludeOwnerIds);
 	}
@@ -588,13 +618,15 @@ export class FileDataStore {
 			return allLists.flat();
 		}
 		try {
-			const entries = await readdir(this.regexDir);
+			const entries = (await readdir(this.regexDir))
+				.filter((name) => name.endsWith(".json") && !excludeOwnerIds.has(name.slice(0, -".json".length)))
+				.sort();
+			if (entries.length === 0) return [];
+			const lists = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, (name) =>
+				readJsonFile<RegexScript[]>(join(this.regexDir, name)),
+			);
 			const results: RegexScript[] = [];
-			for (const name of entries.sort()) {
-				if (!name.endsWith(".json")) continue;
-				const fileOwnerId = name.slice(0, -".json".length);
-				if (excludeOwnerIds.has(fileOwnerId)) continue;
-				const parsed = await readJsonFile<RegexScript[]>(join(this.regexDir, name));
+			for (const parsed of lists) {
 				if (parsed) results.push(...parsed);
 			}
 			return results;
@@ -723,17 +755,8 @@ export class FileDataStore {
 
 	// ---- Chats (via JsonlChatStore) ----
 
-	async listChats(): Promise<ChatSession[]> {
-		const ids = await this.chatStore.listSessions();
-		const sessions: ChatSession[] = [];
-		for (const id of ids) {
-			try {
-				sessions.push(await this.chatStore.loadSession(id));
-			} catch {
-				// Skip corrupt session files cleanly
-			}
-		}
-		return sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+	async listChats(): Promise<ChatSessionSummary[]> {
+		return this.chatStore.listSessionSummaries();
 	}
 
 	async getChat(id: string): Promise<ChatSession | null> {

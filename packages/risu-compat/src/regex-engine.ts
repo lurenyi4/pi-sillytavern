@@ -210,8 +210,17 @@ function escapeRegExp(literal: string): string {
 	return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const MAX_COMPILED_REGEX_CACHE = 2048;
+const COMPILED_REGEX_CACHE = new Map<string, RegExp | null>();
+
 function compileRegex(rawPattern: string): RegExp | null {
 	if (!rawPattern) return null;
+	const cached = COMPILED_REGEX_CACHE.get(rawPattern);
+	if (cached !== undefined) {
+		if (cached) cached.lastIndex = 0;
+		return cached;
+	}
+	let compiled: RegExp | null = null;
 	try {
 		if (rawPattern.startsWith("/")) {
 			const lastSlash = rawPattern.lastIndexOf("/");
@@ -219,14 +228,24 @@ function compileRegex(rawPattern: string): RegExp | null {
 				const body = rawPattern.slice(1, lastSlash);
 				const flags = rawPattern.slice(lastSlash + 1);
 				if (/^[gimsuyd]*$/.test(flags)) {
-					return new RegExp(body, flags);
+					compiled = new RegExp(body, flags);
 				}
 			}
 		}
-		return new RegExp(rawPattern, "g");
+		if (compiled === null) {
+			compiled = new RegExp(rawPattern, "g");
+		}
 	} catch {
-		return null;
+		compiled = null;
 	}
+	if (COMPILED_REGEX_CACHE.size >= MAX_COMPILED_REGEX_CACHE) {
+		const oldestKey = COMPILED_REGEX_CACHE.keys().next().value;
+		if (oldestKey !== undefined) {
+			COMPILED_REGEX_CACHE.delete(oldestKey);
+		}
+	}
+	COMPILED_REGEX_CACHE.set(rawPattern, compiled);
+	return compiled;
 }
 
 function resolveFilterContext(options: ApplyRegexOptions): {
@@ -392,6 +411,7 @@ export function applyRegexScripts(
 	scripts: readonly RegexScript[],
 	options: ApplyRegexOptions = {},
 ): string {
+	if (scripts.length === 0) return text;
 	const filter = resolveFilterContext(options);
 	let current = text;
 

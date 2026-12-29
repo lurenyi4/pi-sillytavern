@@ -20,6 +20,7 @@ export {
 	matchLorebooks,
 } from "./lorebook-matcher.ts";
 export {
+	type ChatSessionSummary,
 	type CreateSessionInput,
 	type IncrementalReadResult,
 	JsonlChatStore,
