@@ -114,6 +114,7 @@ export interface CacheTurnDiagnostic {
 	tier1Tokens: number;
 	tier2Tokens: number;
 	totalTokens: number;
+	maxContextTokens?: number;
 	cacheReadTokens: number;
 	cacheHitRate: number;
 	tier0Preserved: boolean;
@@ -132,6 +133,7 @@ export type GenerateSseEvent =
 				tier1Tokens: number;
 				tier2Tokens: number;
 				totalEstimatedTokens: number;
+				maxContextTokens: number;
 				prefixHash: string;
 				stablePrefixHash: string;
 				tier0Preserved?: boolean;
@@ -197,6 +199,15 @@ export interface GenerateOptions {
 	model?: string;
 	regenerate?: boolean;
 	swipeMessageId?: string;
+	/** When true, continues the latest (or specified) assistant message in place. */
+	continue?: boolean;
+	continueMessageId?: string;
+	/** Optional per-request sampling overrides. */
+	temperature?: number;
+	topP?: number;
+	maxTokens?: number;
+	/** Optional context budget override for diagnostics/compaction. */
+	maxContextTokens?: number;
 	/** Optional one-shot steering feedback ("带意见重写") injected into Tier 2 on retry/regenerate. */
 	steeringInstruction?: string;
 	/** Override per-request background MVU settlement & suggested options generation. */
@@ -1070,10 +1081,18 @@ export class ChatOrchestrator {
 		const preset = loadedPreset ?? undefined;
 		const presetVars = preset ? initialPresetVars : {};
 
+		let resolvedTitle = input.title?.trim();
+		if (!resolvedTitle) {
+			const existingChats = await this.store.listChats();
+			const baseTitle = `${character.name} Chat`;
+			const sameCharCount = existingChats.filter((c) => c.characterId === character.id).length;
+			resolvedTitle = sameCharCount === 0 ? baseTitle : `${baseTitle} #${sameCharCount + 1}`;
+		}
+
 		const session = await this.store.chatStore.createSession({
 			characterId: character.id,
 			presetId: preset?.id,
-			title: input.title ?? `${character.name} Chat`,
+			title: resolvedTitle,
 		});
 
 		const { disabledModuleIds, disabledLorebookIds, backgroundHtml } = this.computeModuleContextFilters(modules, {
@@ -1157,6 +1176,122 @@ export class ChatOrchestrator {
 		if (!session) return null;
 		const ctx = await this.loadContextForSession(session);
 		return this.renderSessionView(session, ctx);
+	}
+
+	async updateChatMeta(chatId: string, patch: { title?: string; presetId?: string }): Promise<RenderedChatView | null> {
+		const session = await this.store.getChat(chatId);
+		if (!session) return null;
+		const metaPatch: Partial<Pick<ChatSession, "title" | "presetId">> = {};
+		if (typeof patch.title === "string") {
+			metaPatch.title = patch.title.trim() || session.title;
+		}
+		if (typeof patch.presetId === "string") {
+			metaPatch.presetId = patch.presetId;
+		}
+		await this.store.chatStore.updateSessionMeta(chatId, metaPatch);
+		return this.getChatView(chatId);
+	}
+
+	async forkChat(chatId: string, upToMessageId?: string): Promise<RenderedChatView> {
+		const source = await this.store.getChat(chatId);
+		if (!source) {
+			throw new Error(`Chat "${chatId}" not found`);
+		}
+		let cutIndex = source.messages.length;
+		if (upToMessageId) {
+			const idx = source.messages.findIndex((m) => m.id === upToMessageId);
+			if (idx < 0) {
+				throw new Error(`Message "${upToMessageId}" not found in chat "${chatId}"`);
+			}
+			cutIndex = idx + 1;
+		}
+		const baseTitle = source.title || `Chat ${source.id.slice(0, 8)}`;
+		const forked = await this.store.chatStore.createSession({
+			characterId: source.characterId,
+			presetId: source.presetId,
+			title: `${baseTitle} (Fork)`,
+		});
+		if (source.guide?.trim()) {
+			await this.store.chatStore.setGuide(forked.id, source.guide);
+		}
+		if (Object.keys(source.variables).length > 0) {
+			await this.store.chatStore.replaceVariables(forked.id, structuredClone(source.variables), "chat");
+		}
+		for (const msg of source.messages.slice(0, cutIndex)) {
+			const clonedMsg: ChatMessage = {
+				...structuredClone(msg),
+				id: randomUUID(),
+			};
+			await this.store.chatStore.appendMessage(forked.id, clonedMsg, msg.createdAt);
+		}
+		const view = await this.getChatView(forked.id);
+		if (!view) {
+			throw new Error("Failed to load forked chat");
+		}
+		return view;
+	}
+
+	async searchChats(query: string): Promise<
+		Array<{
+			chatId: string;
+			chatTitle: string;
+			characterId: string;
+			messageId?: string;
+			role?: MessageRole;
+			messageIndex?: number;
+			snippet: string;
+		}>
+	> {
+		const q = query.trim().toLowerCase();
+		if (!q) return [];
+		const summaries = await this.store.listChats();
+		const results: Array<{
+			chatId: string;
+			chatTitle: string;
+			characterId: string;
+			messageId?: string;
+			role?: MessageRole;
+			messageIndex?: number;
+			snippet: string;
+		}> = [];
+		for (const summary of summaries) {
+			const session = await this.store.getChat(summary.id);
+			if (!session) continue;
+			const chatTitle = session.title || `Chat ${session.id.slice(0, 8)}`;
+			let matchedInMessages = false;
+			for (let i = 0; i < session.messages.length; i++) {
+				const msg = session.messages[i];
+				const lower = msg.content.toLowerCase();
+				const hitIdx = lower.indexOf(q);
+				if (hitIdx >= 0) {
+					matchedInMessages = true;
+					const start = Math.max(0, hitIdx - 40);
+					const end = Math.min(msg.content.length, hitIdx + q.length + 80);
+					const prefix = start > 0 ? "..." : "";
+					const suffix = end < msg.content.length ? "..." : "";
+					results.push({
+						chatId: session.id,
+						chatTitle,
+						characterId: session.characterId,
+						messageId: msg.id,
+						role: msg.role,
+						messageIndex: i,
+						snippet: `${prefix}${msg.content.slice(start, end).replace(/\s+/g, " ")}${suffix}`,
+					});
+					if (results.length >= 50) return results;
+				}
+			}
+			if (!matchedInMessages && chatTitle.toLowerCase().includes(q)) {
+				results.push({
+					chatId: session.id,
+					chatTitle,
+					characterId: session.characterId,
+					snippet: `Title match (${session.messages.length} messages)`,
+				});
+				if (results.length >= 50) return results;
+			}
+		}
+		return results;
 	}
 
 	/**
@@ -1802,6 +1937,8 @@ export class ChatOrchestrator {
 		}
 
 		const settings = await this.store.getSettings();
+		const activeUserName = settings.userName?.trim() || this.userName;
+		const activeUserPersona = settings.userPersona?.trim() || "";
 		const providerName = options.provider ?? settings.provider;
 		const model =
 			options.model ??
@@ -1821,10 +1958,31 @@ export class ChatOrchestrator {
 			cacheHitRate: 0,
 		};
 
-		// Resolve regenerate / new swipe target before mutating anything
-		const isRegenerate = Boolean(options.regenerate || options.swipeMessageId);
+		// Resolve regenerate / continue target before mutating anything
+		const isContinue = Boolean(options.continue || options.continueMessageId);
+		const isRegenerate = !isContinue && Boolean(options.regenerate || options.swipeMessageId);
 		let regenerateTargetIndex = -1;
-		if (isRegenerate) {
+		let continueTargetIndex = -1;
+		if (isContinue) {
+			if (options.continueMessageId) {
+				continueTargetIndex = session.messages.findIndex((m) => m.id === options.continueMessageId);
+				if (continueTargetIndex < 0) {
+					yield { event: "error", data: { message: `Message "${options.continueMessageId}" not found` } };
+					return;
+				}
+			} else {
+				for (let i = session.messages.length - 1; i >= 0; i--) {
+					if (session.messages[i].role === "assistant") {
+						continueTargetIndex = i;
+						break;
+					}
+				}
+				if (continueTargetIndex < 0) {
+					yield { event: "error", data: { message: "No assistant message available to continue" } };
+					return;
+				}
+			}
+		} else if (isRegenerate) {
 			if (options.swipeMessageId) {
 				regenerateTargetIndex = session.messages.findIndex((m) => m.id === options.swipeMessageId);
 				if (regenerateTargetIndex < 0) {
@@ -1888,15 +2046,15 @@ export class ChatOrchestrator {
 
 		const cbsVars = toCbsVariables(ctx.variables.chat);
 
-		// 1. Apply editinput regex + Lua editInput hooks, then append user message if provided (skipped on regenerate)
+		// 1. Apply editinput regex + Lua editInput hooks, then append user message if provided (skipped on regenerate/continue)
 		let appendedUserMsgId: string | undefined;
-		let processedUserInput = isRegenerate ? "" : (options.userInput?.trim() ?? "");
+		let processedUserInput = isRegenerate || isContinue ? "" : (options.userInput?.trim() ?? "");
 		if (processedUserInput) {
 			processedUserInput = applyRegexScripts(processedUserInput, ctx.regexScripts, {
 				stage: "editinput",
 				cbsContext: {
 					char: ctx.character.name,
-					user: this.userName,
+					user: activeUserName,
 					variables: cbsVars,
 				},
 			});
@@ -1917,7 +2075,7 @@ export class ChatOrchestrator {
 			const userMsg: ChatMessage = {
 				id: randomUUID(),
 				role: "user",
-				name: this.userName,
+				name: activeUserName,
 				content: processedUserInput,
 				swipes: [{ id: randomUUID(), content: processedUserInput, createdAt: now }],
 				swipeId: 0,
@@ -1940,7 +2098,7 @@ export class ChatOrchestrator {
 		};
 
 		// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput) and persist mutations
-		if (ctx.triggerScripts.length > 0 && !isRegenerate) {
+		if (ctx.triggerScripts.length > 0 && !isRegenerate && !isContinue) {
 			const inputRes = await this.runTriggersWithSync(session, ctx, "input");
 			triggerWarnings.push(...inputRes.warnings);
 			for (const inj of inputRes.promptInjections) {
@@ -1983,7 +2141,7 @@ export class ChatOrchestrator {
 			if (!text?.includes("{{")) return text;
 			const res = evaluateCbs(text, {
 				char: ctx.character.name,
-				user: this.userName,
+				user: activeUserName,
 				description: ctx.character.description,
 				personality: ctx.character.personality,
 				scenario: ctx.character.scenario,
@@ -2010,7 +2168,10 @@ export class ChatOrchestrator {
 		// History up to before the current user turn (or before the regenerated assistant message)
 		let historyForCompile: ChatMessage[];
 		let effectiveUserInput: string | undefined = processedUserInput || undefined;
-		if (isRegenerate) {
+		if (isContinue) {
+			historyForCompile = session.messages.slice(0, continueTargetIndex + 1);
+			effectiveUserInput = undefined;
+		} else if (isRegenerate) {
 			if (regenerateTargetIndex > 0 && session.messages[regenerateTargetIndex - 1]?.role === "user") {
 				historyForCompile = session.messages.slice(0, regenerateTargetIndex - 1);
 				effectiveUserInput = session.messages[regenerateTargetIndex - 1].content;
@@ -2038,16 +2199,35 @@ export class ChatOrchestrator {
 				})),
 			...triggerDynamicInjections,
 		];
+		if (activeUserPersona) {
+			persistedDynamicInjections.push({
+				role: "system",
+				content: `[User Persona — ${activeUserName}]\n${activeUserPersona}`,
+				source: "user.persona",
+			});
+		}
+		if (isContinue) {
+			persistedDynamicInjections.push({
+				role: "system",
+				content:
+					"Continue the previous assistant message seamlessly from where it left off without repeating earlier text.",
+				source: "continue.instruction",
+			});
+		}
 
 		// 4. Compile 3-Tier Prompt via PromptTemplatePlugin
 		const templatePlugin = new PromptTemplatePlugin({
-			userName: this.userName,
+			userName: activeUserName,
 			getCharacter: () => cbsCharacter,
 			getPreset: () => ctx.preset,
 			getLorebooks: () => ctx.lorebooks,
 		});
 
-		const maxContextTokens = resolvePresetMaxContextTokens(ctx.preset);
+		const configuredMaxContextTokens =
+			(typeof options.maxContextTokens === "number" && options.maxContextTokens > 0
+				? Math.floor(options.maxContextTokens)
+				: undefined) ?? resolvePresetMaxContextTokens(ctx.preset);
+		const hudMaxContextTokens = configuredMaxContextTokens ?? 8192;
 		const prevChatVarsJson = JSON.stringify(ctx.variables.chat);
 		const prevGlobalVarsJson = JSON.stringify(ctx.variables.global);
 		const prevCharacterVarsJson = JSON.stringify(ctx.variables.character);
@@ -2066,7 +2246,7 @@ export class ChatOrchestrator {
 			postHistoryInstructions: ctx.preset?.postHistoryInstructions || cbsCharacter.postHistoryInstructions || undefined,
 			options: {
 				previousCheckpointIndex: chatState.checkpointIndex,
-				...(maxContextTokens ? { maxContextTokens } : {}),
+				...(configuredMaxContextTokens ? { maxContextTokens: configuredMaxContextTokens } : {}),
 			},
 		});
 
@@ -2129,6 +2309,7 @@ export class ChatOrchestrator {
 				tier1Tokens: compiled.tier1.estimatedTokens,
 				tier2Tokens: compiled.tier2.estimatedTokens,
 				totalEstimatedTokens: compiled.totalEstimatedTokens,
+				maxContextTokens: hudMaxContextTokens,
 				prefixHash: compiled.tier0.prefixHash,
 				stablePrefixHash: compiled.stablePrefixHash,
 				...(cacheReport
@@ -2158,10 +2339,10 @@ export class ChatOrchestrator {
 			for await (const evt of provider.stream({
 				compiledPrompt: compiled,
 				model,
-				temperature: ctx.preset?.temperature,
-				topP: ctx.preset?.topP,
+				temperature: options.temperature ?? settings.temperature ?? ctx.preset?.temperature,
+				topP: options.topP ?? settings.topP ?? ctx.preset?.topP,
 				topK: ctx.preset?.topK,
-				maxTokens: ctx.preset?.maxTokens,
+				maxTokens: options.maxTokens ?? settings.maxTokens ?? ctx.preset?.maxTokens,
 				stopSequences: ctx.preset?.stopSequences,
 				signal: options.signal,
 				cache: {
@@ -2233,7 +2414,50 @@ export class ChatOrchestrator {
 		};
 
 		let assistantMsg: ChatMessage;
-		if (isRegenerate) {
+		if (isContinue) {
+			const targetMsg = session.messages[continueTargetIndex];
+			const separator =
+				targetMsg.content.length > 0 && !/\s$/.test(targetMsg.content) && !/^\s/.test(outputContent) ? "\n\n" : "";
+			const continuedContent = `${targetMsg.content}${separator}${outputContent}`;
+			const updatedSwipes: ChatSwipe[] =
+				targetMsg.swipes.length > 0
+					? targetMsg.swipes.map((sw, idx) =>
+							idx === targetMsg.swipeId
+								? {
+										...sw,
+										content: continuedContent,
+										...(rawReasoning ? { reasoning: [sw.reasoning, rawReasoning].filter(Boolean).join("\n") } : {}),
+									}
+								: sw,
+						)
+					: [
+							{
+								id: randomUUID(),
+								content: continuedContent,
+								...(rawReasoning ? { reasoning: rawReasoning } : {}),
+								createdAt: now,
+							},
+						];
+			targetMsg.content = continuedContent;
+			if (rawReasoning) {
+				targetMsg.reasoning = [targetMsg.reasoning, rawReasoning].filter(Boolean).join("\n");
+			}
+			targetMsg.swipes = updatedSwipes;
+			targetMsg.updatedAt = now;
+
+			await this.store.chatStore.updateMessage(
+				chatId,
+				targetMsg.id,
+				{
+					content: continuedContent,
+					...(targetMsg.reasoning ? { reasoning: targetMsg.reasoning } : {}),
+					swipes: updatedSwipes,
+					swipeId: targetMsg.swipeId,
+				},
+				now,
+			);
+			assistantMsg = targetMsg;
+		} else if (isRegenerate) {
 			const targetMsg = session.messages[regenerateTargetIndex];
 			const existingSwipes: ChatSwipe[] =
 				targetMsg.swipes.length > 0
@@ -2306,6 +2530,7 @@ export class ChatOrchestrator {
 			tier1Tokens: compiled.tier1.estimatedTokens,
 			tier2Tokens: compiled.tier2.estimatedTokens,
 			totalTokens: finalUsage.inputTokens || compiled.totalEstimatedTokens,
+			maxContextTokens: hudMaxContextTokens,
 			cacheReadTokens: finalUsage.cacheReadTokens,
 			cacheHitRate: effectiveHitRate,
 			tier0Preserved: cacheReport?.tier0Preserved ?? true,

@@ -285,6 +285,12 @@ function serializeSettings(settings: ServerSettings) {
 		baseURL: settings.baseURL,
 		geminiExplicitCache: settings.geminiExplicitCache,
 		backgroundSettlement: Boolean(settings.backgroundSettlement),
+		userName: settings.userName ?? "User",
+		userPersona: settings.userPersona ?? "",
+		...(settings.temperature !== undefined ? { temperature: settings.temperature } : {}),
+		...(settings.topP !== undefined ? { topP: settings.topP } : {}),
+		...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
+		activePresetId: settings.activePresetId ?? "",
 		hasApiKey: activeCred.keySource !== "none",
 		keySource: activeCred.keySource,
 		savedScopes,
@@ -539,16 +545,31 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			return { deleted, id, deletedChatIds };
 		};
 
+		const attachAvatarUrl = async (char: CharacterCard) => {
+			const assetPaths = await store.listAssets(char.id);
+			const avatarPath = assetPaths.find((p) => /\.(png|jpe?g|webp|gif)$/i.test(p));
+			return {
+				...char,
+				...(avatarPath
+					? {
+							avatarUrl: `/api/assets/${encodeURIComponent(char.id)}/${avatarPath.split("/").map(encodeURIComponent).join("/")}`,
+						}
+					: {}),
+				assetPaths,
+			};
+		};
+
 		if (pathname === "/api/characters") {
 			if (method === "GET") {
 				const characters = await store.listCharacters();
-				sendJson(res, 200, { characters });
+				const enriched = await Promise.all(characters.map((c) => attachAvatarUrl(c)));
+				sendJson(res, 200, { characters: enriched });
 				return;
 			}
 			if (method === "POST") {
 				const body = await readJsonBody<CharacterCard>(req);
 				const saved = await store.saveCharacter(body);
-				sendJson(res, 201, { character: saved });
+				sendJson(res, 201, { character: await attachAvatarUrl(saved) });
 				return;
 			}
 			if (method === "DELETE") {
@@ -563,17 +584,60 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			}
 		}
 		if (pathname.startsWith("/api/characters/")) {
-			const id = decodeURIComponent(pathname.slice("/api/characters/".length));
-			if (method === "GET") {
+			const rest = pathname.slice("/api/characters/".length);
+			const parts = rest.split("/").filter(Boolean);
+			const id = decodeURIComponent(parts[0] ?? "");
+			const sub = parts[1];
+			if (sub === "assets" && method === "GET") {
 				const character = await store.getCharacter(id);
 				if (!character) {
 					sendError(res, 404, `Character "${id}" not found`);
 					return;
 				}
-				sendJson(res, 200, { character });
+				const assetPaths = await store.listAssets(id);
+				sendJson(res, 200, {
+					characterId: id,
+					assets: assetPaths.map((assetPath) => ({
+						path: assetPath,
+						url: `/api/assets/${encodeURIComponent(id)}/${assetPath.split("/").map(encodeURIComponent).join("/")}`,
+					})),
+				});
 				return;
 			}
-			if (method === "DELETE") {
+			if (!sub && method === "GET") {
+				const character = await store.getCharacter(id);
+				if (!character) {
+					sendError(res, 404, `Character "${id}" not found`);
+					return;
+				}
+				sendJson(res, 200, { character: await attachAvatarUrl(character) });
+				return;
+			}
+			if (!sub && (method === "PUT" || method === "PATCH")) {
+				const body = await readJsonBody<Partial<CharacterCard>>(req);
+				const updated = await store.updateCharacter(id, {
+					...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
+					...(typeof body.nickname === "string" ? { nickname: body.nickname } : {}),
+					...(typeof body.description === "string" ? { description: body.description } : {}),
+					...(typeof body.personality === "string" ? { personality: body.personality } : {}),
+					...(typeof body.scenario === "string" ? { scenario: body.scenario } : {}),
+					...(typeof body.firstMes === "string" ? { firstMes: body.firstMes } : {}),
+					...(typeof body.mesExample === "string" ? { mesExample: body.mesExample } : {}),
+					...(typeof body.creatorNotes === "string" ? { creatorNotes: body.creatorNotes } : {}),
+					...(typeof body.systemPrompt === "string" ? { systemPrompt: body.systemPrompt } : {}),
+					...(typeof body.postHistoryInstructions === "string"
+						? { postHistoryInstructions: body.postHistoryInstructions }
+						: {}),
+					...(Array.isArray(body.tags) ? { tags: body.tags.filter((t): t is string => typeof t === "string") } : {}),
+				});
+				if (!updated) {
+					sendError(res, 404, `Character "${id}" not found`);
+					return;
+				}
+				sendJson(res, 200, { character: await attachAvatarUrl(updated) });
+				return;
+			}
+			if (!sub && method === "DELETE") {
 				const result = await deleteCharacterAndOrphanedChats(id);
 				sendJson(res, result.deleted ? 200 : 404, result);
 				return;
@@ -663,12 +727,43 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				sendJson(res, 200, { lorebook: { ...lorebook, enabled: lorebook.enabled !== false } });
 				return;
 			}
-			if (method === "PATCH") {
-				const body = await readJsonBody<{ enabled?: boolean; name?: string; description?: string }>(req);
+			if (method === "PATCH" || method === "PUT") {
+				const body = await readJsonBody<{
+					enabled?: boolean;
+					name?: string;
+					description?: string;
+					entries?: Lorebook["entries"];
+				}>(req);
+				const normalizedEntries = Array.isArray(body.entries)
+					? body.entries.map((entry, idx) => ({
+							uid: typeof entry.uid === "string" && entry.uid.trim() ? entry.uid.trim() : `entry-${idx + 1}`,
+							keys: Array.isArray(entry.keys) ? entry.keys.map((k) => String(k).trim()).filter(Boolean) : [],
+							secondaryKeys: Array.isArray(entry.secondaryKeys)
+								? entry.secondaryKeys.map((k) => String(k).trim()).filter(Boolean)
+								: [],
+							comment: typeof entry.comment === "string" ? entry.comment : "",
+							content: typeof entry.content === "string" ? entry.content : "",
+							constant: Boolean(entry.constant),
+							selective: Boolean(entry.selective),
+							insertionOrder:
+								typeof entry.insertionOrder === "number" && Number.isFinite(entry.insertionOrder)
+									? entry.insertionOrder
+									: 100,
+							enabled: entry.enabled !== false,
+							...(entry.position ? { position: entry.position } : {}),
+							...(typeof entry.depth === "number" ? { depth: entry.depth } : {}),
+							...(entry.role ? { role: entry.role } : {}),
+							...(typeof entry.caseSensitive === "boolean" ? { caseSensitive: entry.caseSensitive } : {}),
+							...(typeof entry.matchWholeWords === "boolean" ? { matchWholeWords: entry.matchWholeWords } : {}),
+							...(typeof entry.useRegex === "boolean" ? { useRegex: entry.useRegex } : {}),
+							...(typeof entry.probability === "number" ? { probability: entry.probability } : {}),
+						}))
+					: undefined;
 				const updated = await store.updateLorebook(id, {
 					...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
-					...(typeof body.name === "string" ? { name: body.name } : {}),
+					...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
 					...(typeof body.description === "string" ? { description: body.description } : {}),
+					...(normalizedEntries !== undefined ? { entries: normalizedEntries } : {}),
 				});
 				if (!updated) {
 					sendError(res, 404, `Lorebook "${id}" not found`);
@@ -804,6 +899,14 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			}
 		}
 
+		// ---- Global Chat Search ----
+		if (method === "GET" && pathname === "/api/chats/search") {
+			const q = parsedUrl.searchParams.get("q") ?? "";
+			const results = await orchestrator.searchChats(q);
+			sendJson(res, 200, { query: q, results });
+			return;
+		}
+
 		// ---- Chat Sub-routes (/api/chats/:id/...) ----
 		if (pathname.startsWith("/api/chats/")) {
 			const rest = pathname.slice("/api/chats/".length);
@@ -826,12 +929,29 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					sendJson(res, 200, view);
 					return;
 				}
+				if (method === "PATCH") {
+					const body = await readJsonBody<{ title?: string; presetId?: string }>(req);
+					const updated = await orchestrator.updateChatMeta(chatId, body);
+					if (!updated) {
+						sendError(res, 404, `Chat "${chatId}" not found`);
+						return;
+					}
+					sendJson(res, 200, updated);
+					return;
+				}
 				if (method === "DELETE") {
 					orchestrator.disposeChat(chatId);
 					await store.deleteChat(chatId);
 					sendJson(res, 200, { deleted: true, id: chatId });
 					return;
 				}
+			}
+
+			if (sub === "fork" && method === "POST") {
+				const body = await readJsonBody<{ messageId?: string }>(req);
+				const forked = await orchestrator.forkChat(chatId, body.messageId);
+				sendJson(res, 201, forked);
+				return;
 			}
 
 			if (sub === "messages" && !parts[2] && method === "POST") {
@@ -989,6 +1109,12 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				return;
 			}
 
+			if (sub === "continue" && method === "POST") {
+				const body = await readJsonBody<GenerateOptions>(req);
+				await streamGeneration({ ...body, continue: true });
+				return;
+			}
+
 			if (sub === "messages" && parts[2] && parts[3] === "retry" && method === "POST") {
 				const messageId = decodeURIComponent(parts[2]);
 				const body = await readJsonBody<GenerateOptions>(req);
@@ -1042,7 +1168,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				if (await tryServeFile(res, join(webDir, "public", "index.html"), headOnly)) return;
 			} else if (pathname === "/styles.css") {
 				if (await tryServeFile(res, join(webDir, "public", "styles.css"), headOnly)) return;
-			} else if (pathname === "/app.js" || pathname === "/app.js.map") {
+			} else if (/^\/[a-zA-Z0-9._-]+\.(?:js|js\.map)$/.test(pathname)) {
 				if (await tryServeFile(res, join(webDir, "dist", pathname.slice(1)), headOnly)) return;
 			}
 		}

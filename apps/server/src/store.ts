@@ -62,6 +62,16 @@ export interface ServerSettings {
 	geminiExplicitCache: boolean;
 	/** When true, runs decoupled post-turn MVU settlement & suggested option generation after foreground prose. */
 	backgroundSettlement?: boolean;
+	/** Custom user display name for chat messages and {{user}} macros. */
+	userName?: string;
+	/** Custom user persona description injected into prompt compilation. */
+	userPersona?: string;
+	/** Optional sampling parameter overrides (forwarded to generation). */
+	temperature?: number;
+	topP?: number;
+	maxTokens?: number;
+	/** Persisted active preset ID (empty string means Default Preset). */
+	activePresetId?: string;
 }
 
 export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
@@ -176,6 +186,9 @@ const DEFAULT_SETTINGS: ServerSettings = {
 	apiKeys: {},
 	geminiExplicitCache: true,
 	backgroundSettlement: false,
+	userName: "User",
+	userPersona: "",
+	activePresetId: "",
 };
 
 const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
@@ -323,6 +336,16 @@ export class FileDataStore {
 				typeof saved?.backgroundSettlement === "boolean"
 					? saved.backgroundSettlement
 					: DEFAULT_SETTINGS.backgroundSettlement,
+			userName: typeof saved?.userName === "string" && saved.userName.trim() ? saved.userName.trim() : "User",
+			userPersona: typeof saved?.userPersona === "string" ? saved.userPersona : "",
+			...(typeof saved?.temperature === "number" && Number.isFinite(saved.temperature)
+				? { temperature: saved.temperature }
+				: {}),
+			...(typeof saved?.topP === "number" && Number.isFinite(saved.topP) ? { topP: saved.topP } : {}),
+			...(typeof saved?.maxTokens === "number" && Number.isFinite(saved.maxTokens)
+				? { maxTokens: saved.maxTokens }
+				: {}),
+			activePresetId: typeof saved?.activePresetId === "string" ? saved.activePresetId : "",
 		};
 	}
 
@@ -384,6 +407,33 @@ export class FileDataStore {
 			nextApiKeys[scopeKey] = apiKey.trim();
 		}
 
+		const resolveOptionalNumber = (
+			incoming: unknown,
+			existing: number | undefined,
+			min: number,
+			max: number,
+		): number | undefined => {
+			if (incoming === null || incoming === "") return undefined;
+			if (typeof incoming === "number" && Number.isFinite(incoming)) {
+				return Math.min(max, Math.max(min, incoming));
+			}
+			return existing;
+		};
+
+		const nextTemperature = resolveOptionalNumber(
+			(rest as Record<string, unknown>).temperature,
+			current.temperature,
+			0,
+			2,
+		);
+		const nextTopP = resolveOptionalNumber((rest as Record<string, unknown>).topP, current.topP, 0, 1);
+		const nextMaxTokens = resolveOptionalNumber(
+			(rest as Record<string, unknown>).maxTokens,
+			current.maxTokens,
+			1,
+			131072,
+		);
+
 		const next: ServerSettings = {
 			provider: targetProvider,
 			model: typeof rest.model === "string" && rest.model.trim() ? rest.model.trim() : current.model,
@@ -393,6 +443,12 @@ export class FileDataStore {
 				typeof rest.geminiExplicitCache === "boolean" ? rest.geminiExplicitCache : current.geminiExplicitCache,
 			backgroundSettlement:
 				typeof rest.backgroundSettlement === "boolean" ? rest.backgroundSettlement : current.backgroundSettlement,
+			userName: typeof rest.userName === "string" ? rest.userName.trim() || "User" : (current.userName ?? "User"),
+			userPersona: typeof rest.userPersona === "string" ? rest.userPersona : (current.userPersona ?? ""),
+			...(nextTemperature !== undefined ? { temperature: nextTemperature } : {}),
+			...(nextTopP !== undefined ? { topP: nextTopP } : {}),
+			...(nextMaxTokens !== undefined ? { maxTokens: Math.floor(nextMaxTokens) } : {}),
+			activePresetId: typeof rest.activePresetId === "string" ? rest.activePresetId : (current.activePresetId ?? ""),
 		};
 		await atomicWriteJson(this.settingsPath, next);
 		return next;
@@ -414,6 +470,38 @@ export class FileDataStore {
 		const normalized: CharacterCard = { ...card, id };
 		await atomicWriteJson(join(this.charactersDir, `${id}.json`), normalized);
 		return normalized;
+	}
+
+	async updateCharacter(
+		id: string,
+		patch: Partial<
+			Pick<
+				CharacterCard,
+				| "name"
+				| "nickname"
+				| "description"
+				| "personality"
+				| "scenario"
+				| "firstMes"
+				| "mesExample"
+				| "creatorNotes"
+				| "systemPrompt"
+				| "postHistoryInstructions"
+				| "tags"
+			>
+		>,
+	): Promise<CharacterCard | null> {
+		assertSafeId(id);
+		const existing = await this.getCharacter(id);
+		if (!existing) return null;
+		const updated: CharacterCard = {
+			...existing,
+			...patch,
+			id: existing.id,
+			modificationDate: Math.floor(Date.now() / 1000),
+		};
+		await atomicWriteJson(join(this.charactersDir, `${id}.json`), updated);
+		return updated;
 	}
 
 	async deleteCharacter(id: string): Promise<boolean> {
@@ -506,7 +594,7 @@ export class FileDataStore {
 
 	async updateLorebook(
 		id: string,
-		patch: Partial<Pick<Lorebook, "enabled" | "name" | "description">>,
+		patch: Partial<Pick<Lorebook, "enabled" | "name" | "description" | "entries">>,
 	): Promise<Lorebook | null> {
 		assertSafeId(id);
 		const existing = await this.getLorebook(id);
@@ -721,6 +809,30 @@ export class FileDataStore {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
 			throw error;
 		}
+	}
+
+	async listAssets(ownerId: string): Promise<string[]> {
+		assertSafeId(ownerId);
+		const ownerRoot = resolve(this.assetsDir, ownerId);
+		const results: string[] = [];
+		const walk = async (dir: string, prefix: string): Promise<void> => {
+			try {
+				const entries = await readdir(dir, { withFileTypes: true });
+				for (const entry of entries) {
+					const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+					if (entry.isDirectory()) {
+						await walk(join(dir, entry.name), rel);
+					} else if (entry.isFile()) {
+						results.push(rel);
+					}
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+				throw error;
+			}
+		};
+		await walk(ownerRoot, "");
+		return results.sort();
 	}
 
 	async deleteAssets(ownerId: string): Promise<void> {

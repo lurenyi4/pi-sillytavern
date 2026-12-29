@@ -1,8 +1,21 @@
+import { escapeHtml, renderRichMarkdown } from "./markdown.js";
+import { ModalFocusManager } from "./modal.js";
+import { SlashAutocompleteController } from "./slash-commands.js";
+import { VirtualMessageList } from "./virtual-list.js";
+
 interface CharacterSummary {
 	id: string;
 	name: string;
 	spec?: string;
+	description?: string;
+	personality?: string;
+	scenario?: string;
+	systemPrompt?: string;
 	firstMes?: string;
+	creatorNotes?: string;
+	tags?: string[];
+	avatarUrl?: string;
+	assetPaths?: string[];
 }
 
 interface PresetSummary {
@@ -10,11 +23,25 @@ interface PresetSummary {
 	name: string;
 }
 
+interface LorebookEntryData {
+	uid: string;
+	keys: string[];
+	secondaryKeys?: string[];
+	comment?: string;
+	content: string;
+	constant: boolean;
+	selective?: boolean;
+	insertionOrder: number;
+	enabled: boolean;
+}
+
 interface LorebookSummary {
 	id: string;
 	name: string;
+	description?: string;
 	enabled?: boolean;
 	entryCount?: number;
+	entries?: LorebookEntryData[];
 }
 
 interface ModuleSummary {
@@ -64,6 +91,8 @@ interface ChatDetail {
 	characterId: string;
 	presetId?: string;
 	title?: string;
+	guide?: string;
+	suggestedOptions?: string[];
 	messages: RenderedMessage[];
 	backgroundHtml?: string;
 }
@@ -75,6 +104,7 @@ interface CacheMetaPayload {
 	tier1Tokens: number;
 	tier2Tokens: number;
 	totalEstimatedTokens: number;
+	maxContextTokens?: number;
 	prefixHash: string;
 	stablePrefixHash: string;
 	tier0Preserved?: boolean;
@@ -102,6 +132,13 @@ interface ProviderSettings {
 	model: string;
 	baseURL?: string;
 	geminiExplicitCache: boolean;
+	backgroundSettlement?: boolean;
+	userName?: string;
+	userPersona?: string;
+	temperature?: number;
+	topP?: number;
+	maxTokens?: number;
+	activePresetId?: string;
 	hasApiKey?: boolean;
 	keySource?: KeySource;
 	savedScopes?: string[];
@@ -111,8 +148,31 @@ interface ProviderSettings {
 	};
 }
 
+interface OriginalTurnItem {
+	index: number;
+	turnNumber: number;
+	messageId: string;
+	role: string;
+	name?: string;
+	content: string;
+	timestamp: number;
+	swipeId: number;
+	swipeCount: number;
+}
+
+interface GlobalSearchResult {
+	chatId: string;
+	chatTitle: string;
+	characterId: string;
+	messageId?: string;
+	role?: string;
+	messageIndex?: number;
+	snippet: string;
+}
+
 const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+const DEFAULT_MAX_CONTEXT_TOKENS = 8192;
 
 function normalizeClientEndpointOrigin(provider: ProviderKind, baseURL?: string): string {
 	if (provider === "faux") return "default";
@@ -139,7 +199,6 @@ function resolveClientKeySource(provider: ProviderKind, baseURL?: string): KeySo
 	if (!isCustomClientEndpoint(provider, baseURL) && state.settings.envProviders?.[provider]) {
 		return "env";
 	}
-	// Backwards-compatible fallback when server response lacks savedScopes
 	if (
 		!state.settings.savedScopes &&
 		provider === state.settings.provider &&
@@ -168,6 +227,7 @@ interface CacheDiagnosticsResponse {
 		tier1Tokens: number;
 		tier2Tokens: number;
 		totalTokens: number;
+		maxContextTokens?: number;
 		cacheReadTokens: number;
 		cacheHitRate: number;
 		tier0Preserved: boolean;
@@ -194,9 +254,15 @@ const state: {
 	searchQuery: string;
 	settings: ProviderSettings;
 	abortController: AbortController | null;
+	streamingChatId: string | null;
+	navigationSeq: number;
 	editingMessageId: string | null;
+	steeringMessageId: string | null;
+	autoScrollPaused: boolean;
 	retryAction: (() => Promise<void>) | null;
-	lastFocusedBeforeModal: HTMLElement | null;
+	editingCharacterId: string | null;
+	editingLorebookId: string | null;
+	editingLorebookEntries: LorebookEntryData[];
 } = {
 	characters: [],
 	presets: [],
@@ -212,14 +278,28 @@ const state: {
 		provider: "faux",
 		model: "faux-demo",
 		geminiExplicitCache: true,
+		backgroundSettlement: false,
+		userName: "User",
+		userPersona: "",
+		activePresetId: "",
 		hasApiKey: false,
 		keySource: "none",
 	},
 	abortController: null,
+	streamingChatId: null,
+	navigationSeq: 0,
 	editingMessageId: null,
+	steeringMessageId: null,
+	autoScrollPaused: false,
 	retryAction: null,
-	lastFocusedBeforeModal: null,
+	editingCharacterId: null,
+	editingLorebookId: null,
+	editingLorebookEntries: [],
 };
+
+const modalManager = new ModalFocusManager();
+let virtualList: VirtualMessageList<RenderedMessage> | null = null;
+let slashAutocomplete: SlashAutocompleteController | null = null;
 
 function el<T extends HTMLElement>(id: string): T {
 	const found = document.getElementById(id);
@@ -231,6 +311,36 @@ function el<T extends HTMLElement>(id: string): T {
 
 function isMobileViewport(): boolean {
 	return window.matchMedia("(max-width: 960px)").matches;
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+	if (!(target instanceof HTMLElement)) return false;
+	const tag = target.tagName;
+	return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+	try {
+		if (navigator.clipboard?.writeText) {
+			await navigator.clipboard.writeText(text);
+			return true;
+		}
+	} catch {
+		// Fall through to execCommand fallback
+	}
+	try {
+		const ta = document.createElement("textarea");
+		ta.value = text;
+		ta.style.position = "fixed";
+		ta.style.opacity = "0";
+		document.body.appendChild(ta);
+		ta.select();
+		const ok = document.execCommand("copy");
+		ta.remove();
+		return ok;
+	} catch {
+		return false;
+	}
 }
 
 async function extractErrorMessage(res: Response): Promise<string> {
@@ -320,6 +430,43 @@ function announceStreamStatus(text: string): void {
 	el("stream-status").textContent = text;
 }
 
+function announceHudStatus(text: string): void {
+	el("hud-live-region").textContent = text;
+}
+
+// ---- Avatars & Character Identity ----
+
+function getInitials(name: string): string {
+	const parts = name.trim().split(/\s+/).filter(Boolean);
+	if (parts.length === 0) return "?";
+	if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+	return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+}
+
+function createAvatarElement(name: string, avatarUrl?: string, size: "sm" | "md" | "lg" = "md"): HTMLSpanElement {
+	const wrap = document.createElement("span");
+	wrap.className = `avatar${size === "sm" ? " avatar-sm" : size === "lg" ? " avatar-lg" : ""}`;
+	wrap.setAttribute("aria-hidden", "true");
+	if (avatarUrl) {
+		const img = document.createElement("img");
+		img.src = avatarUrl;
+		img.alt = "";
+		img.addEventListener("error", () => {
+			img.remove();
+			wrap.textContent = getInitials(name);
+		});
+		wrap.appendChild(img);
+	} else {
+		wrap.textContent = getInitials(name);
+	}
+	return wrap;
+}
+
+function findActiveCharacter(): CharacterSummary | undefined {
+	if (!state.activeChat) return undefined;
+	return state.characters.find((c) => c.id === state.activeChat?.characterId);
+}
+
 // ---- Accessible Confirmation Modal ----
 
 let pendingConfirmResolve: ((confirmed: boolean) => void) | null = null;
@@ -331,12 +478,14 @@ function confirmAction(options: { title: string; description: string; confirmLab
 	const confirmBtn = el<HTMLButtonElement>("confirm-modal-confirm");
 	const cancelBtn = el<HTMLButtonElement>("confirm-modal-cancel");
 
-	state.lastFocusedBeforeModal = document.activeElement as HTMLElement | null;
 	titleEl.textContent = options.title;
 	descEl.textContent = options.description;
 	confirmBtn.textContent = options.confirmLabel ?? "Delete";
-	modal.classList.remove("hidden");
-	cancelBtn.focus();
+
+	modalManager.open(modal, {
+		initialFocus: cancelBtn,
+		onClose: () => resolveConfirmModal(false),
+	});
 
 	return new Promise<boolean>((resolve) => {
 		pendingConfirmResolve = resolve;
@@ -345,11 +494,9 @@ function confirmAction(options: { title: string; description: string; confirmLab
 
 function resolveConfirmModal(confirmed: boolean): void {
 	const modal = el<HTMLDivElement>("confirm-modal");
-	modal.classList.add("hidden");
+	modalManager.close(modal);
 	const resolver = pendingConfirmResolve;
 	pendingConfirmResolve = null;
-	state.lastFocusedBeforeModal?.focus();
-	state.lastFocusedBeforeModal = null;
 	resolver?.(confirmed);
 }
 
@@ -395,20 +542,8 @@ function initResponsiveDrawers(): void {
 	});
 }
 
-// ---- Markdown & Safe HTML Rendering ----
+// ---- Plugin Iframe RPC Allowlist (1:1 with IFRAME_RPC_ALLOWED_METHODS) ----
 
-function escapeHtml(text: string): string {
-	return text
-		.replaceAll("&", "&amp;")
-		.replaceAll("<", "&lt;")
-		.replaceAll(">", "&gt;")
-		.replaceAll('"', "&quot;")
-		.replaceAll("'", "&#39;");
-}
-
-const RISU_BUTTON_TAG_RE =
-	/<button\s+type="button"\s+class="risu-trigger-btn"\s+data-risu-trigger="([^"]*)">([^<]*)<\/button>/g;
-const RISU_ASSET_IMG_RE = /<img\s+src="(\/api\/assets\/[^"]*)"\s+alt="([^"]*)"\s+class="risu-asset-img"\s*\/>/g;
 const MESSAGE_MUTATING_RPC_METHODS = new Set([
 	"setChatMessages",
 	"createChatMessages",
@@ -425,6 +560,8 @@ const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
 	"rotateChatMessages",
 	"getLastMessageId",
 	"getCurrentMessageId",
+	"getOriginalTurn",
+	"lookupOriginalTurns",
 	"formatAsTavernRegexedString",
 	// Regexes & Script buttons
 	"getTavernRegexes",
@@ -535,7 +672,6 @@ const BACKGROUND_HTML_CSP_META =
 	"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: https: http:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';\">";
 
 function wrapBackgroundHtmlWithCsp(rawHtml: string): string {
-	// Skip HTML comments (e.g. `<!-- <head> -->`) so commented-out tags cannot bypass CSP injection.
 	const tokenRe = /<!--[\s\S]*?-->|<head\b[^>]*>/gi;
 	for (let match = tokenRe.exec(rawHtml); match !== null; match = tokenRe.exec(rawHtml)) {
 		if (match[0].startsWith("<!--")) {
@@ -590,54 +726,78 @@ function registerMessageIframes(card: HTMLElement, chatId: string, messageId: st
 	}
 }
 
-function unescapeBasicEntities(text: string): string {
-	return text
-		.replaceAll("&quot;", '"')
-		.replaceAll("&#39;", "'")
-		.replaceAll("&lt;", "<")
-		.replaceAll("&gt;", ">")
-		.replaceAll("&amp;", "&");
-}
+// ---- Provider Topbar, Inline Model Switcher & HUD Sync ----
 
-function renderBasicMarkdown(text: string): string {
-	const preservedTokens: string[] = [];
-	const tokenized = text
-		.replace(RISU_BUTTON_TAG_RE, (_match, rawData: string, rawLabel: string) => {
-			const safeData = escapeHtml(unescapeBasicEntities(rawData));
-			const safeLabel = escapeHtml(unescapeBasicEntities(rawLabel));
-			const idx = preservedTokens.length;
-			preservedTokens.push(
-				`<button type="button" class="risu-trigger-btn" data-risu-trigger="${safeData}">${safeLabel}</button>`,
-			);
-			return `\uE000RISU_TOKEN_${idx}\uE001`;
-		})
-		.replace(RISU_ASSET_IMG_RE, (_match, rawSrc: string, rawAlt: string) => {
-			const safeSrc = escapeHtml(unescapeBasicEntities(rawSrc));
-			const safeAlt = escapeHtml(unescapeBasicEntities(rawAlt));
-			const idx = preservedTokens.length;
-			preservedTokens.push(`<img src="${safeSrc}" alt="${safeAlt}" class="risu-asset-img" />`);
-			return `\uE000RISU_TOKEN_${idx}\uE001`;
-		});
+function syncHeaderModelSwitcher(): void {
+	const select = el<HTMLSelectElement>("header-model-switcher");
+	const currentVal = `${state.settings.provider}::${state.settings.model}`;
+	select.innerHTML = "";
 
-	let html = escapeHtml(tokenized)
-		.replace(/```([\s\S]*?)```/g, "<pre><code>$1</code></pre>")
-		.replace(/`([^`]+)`/g, "<code>$1</code>")
-		.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-		.replace(/\*([^*]+)\*/g, "<em>$1</em>");
-
-	for (let i = 0; i < preservedTokens.length; i++) {
-		html = html.replace(`\uE000RISU_TOKEN_${i}\uE001`, preservedTokens[i]);
+	const allOptions: Array<{ provider: ProviderKind; model: string }> = [];
+	for (const prov of ["faux", "gemini", "deepseek"] as const) {
+		for (const m of PROVIDER_MODELS[prov]) {
+			allOptions.push({ provider: prov, model: m });
+		}
 	}
-	return html;
-}
+	if (!allOptions.some((o) => `${o.provider}::${o.model}` === currentVal)) {
+		allOptions.unshift({ provider: state.settings.provider, model: state.settings.model });
+	}
 
-// ---- Provider Topbar & HUD Sync ----
+	for (const optItem of allOptions) {
+		const opt = document.createElement("option");
+		opt.value = `${optItem.provider}::${optItem.model}`;
+		opt.textContent = `${optItem.provider} · ${optItem.model}`;
+		if (opt.value === currentVal) {
+			opt.selected = true;
+		}
+		select.appendChild(opt);
+	}
+}
 
 function syncProviderIndicators(): void {
 	el("hud-provider").textContent = state.settings.provider;
 	el("hud-provider-pill").textContent = state.settings.provider;
 	el("topbar-model-name").textContent = state.settings.model;
 	el("hud-model").textContent = state.settings.model;
+	syncHeaderModelSwitcher();
+}
+
+// ---- Suggested Option Chips (Wave 2C) ----
+
+function renderSuggestedOptions(options?: string[]): void {
+	const bar = el<HTMLDivElement>("suggested-options");
+	bar.innerHTML = "";
+	const list = (options ?? []).map((o) => o.trim()).filter(Boolean);
+	if (!state.activeChat || list.length === 0) {
+		bar.classList.add("hidden");
+		return;
+	}
+	for (const optText of list) {
+		const btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "option-chip";
+		btn.setAttribute("data-testid", "option-chip");
+		btn.textContent = optText;
+		btn.addEventListener("click", () => {
+			void sendPrompt(optText);
+		});
+		bar.appendChild(btn);
+	}
+	bar.classList.remove("hidden");
+}
+
+async function fetchSessionOptions(chatId: string): Promise<void> {
+	try {
+		const res = await apiJson<{ chatId: string; suggestedOptions?: string[] }>(
+			`/api/chats/${encodeURIComponent(chatId)}/options`,
+		);
+		if (state.activeChat?.id === chatId) {
+			state.activeChat.suggestedOptions = res.suggestedOptions ?? [];
+			renderSuggestedOptions(state.activeChat.suggestedOptions);
+		}
+	} catch {
+		// Ignore transient options lookup failures
+	}
 }
 
 // ---- Tabbed Library Sidebar ----
@@ -688,6 +848,30 @@ function createToggleSwitch(
 	return label;
 }
 
+async function persistPresetSelection(presetId: string): Promise<void> {
+	state.activePresetId = presetId;
+	renderSidebar();
+	try {
+		state.settings = await apiJson<ProviderSettings>("/api/settings", {
+			method: "PUT",
+			body: JSON.stringify({ activePresetId: presetId }),
+		});
+		if (state.activeChat) {
+			const updated = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(state.activeChat.id)}`, {
+				method: "PATCH",
+				body: JSON.stringify({ presetId }),
+			});
+			state.activeChat = updated;
+			const summary = state.chats.find((c) => c.id === updated.id);
+			if (summary) summary.presetId = presetId;
+		}
+		const presetName = presetId ? (state.presets.find((p) => p.id === presetId)?.name ?? presetId) : "Default Preset";
+		showToast(`Active preset: ${presetName}`, "info");
+	} catch (error) {
+		showToast(`Failed to persist preset: ${(error as Error).message}`, "error");
+	}
+}
+
 function renderSidebar(): void {
 	el("tab-count-chats").textContent = String(state.chats.length);
 	el("tab-count-characters").textContent = String(state.characters.length);
@@ -708,16 +892,29 @@ function renderSidebar(): void {
 			li.className = `item-row clickable${state.activeChat?.id === chat.id ? " active" : ""}`;
 			li.setAttribute("data-testid", `chat-item-${chat.id}`);
 
+			const char = state.characters.find((c) => c.id === chat.characterId);
+			const identity = document.createElement("div");
+			identity.className = "item-row-identity";
+			identity.appendChild(createAvatarElement(char?.name ?? chat.title ?? "C", char?.avatarUrl, "sm"));
+
 			const main = document.createElement("div");
 			main.className = "item-main";
 			const nameBtn = document.createElement("button");
 			nameBtn.type = "button";
 			nameBtn.className = "item-name-btn";
 			nameBtn.textContent = chat.title || `Chat ${chat.id.slice(0, 8)}`;
-			nameBtn.addEventListener("click", async () => {
+			const openThisChat = async () => {
 				clearErrorBanner();
 				await openChat(chat.id);
 				closeAllMobileDrawers();
+			};
+			nameBtn.addEventListener("click", async (ev) => {
+				ev.stopPropagation();
+				await openThisChat();
+			});
+			li.addEventListener("click", async (ev) => {
+				if ((ev.target as HTMLElement | null)?.closest("button")) return;
+				await openThisChat();
 			});
 			main.appendChild(nameBtn);
 
@@ -730,6 +927,8 @@ function renderSidebar(): void {
 				badges.appendChild(countBadge);
 				main.appendChild(badges);
 			}
+
+			identity.appendChild(main);
 
 			const delBtn = document.createElement("button");
 			delBtn.type = "button";
@@ -745,6 +944,9 @@ function renderSidebar(): void {
 					confirmLabel: "Delete Chat",
 				});
 				if (!confirmed) return;
+				if (state.streamingChatId === chat.id && state.abortController) {
+					state.abortController.abort();
+				}
 				try {
 					await apiJson(`/api/chats/${encodeURIComponent(chat.id)}`, { method: "DELETE" });
 					if (state.activeChat?.id === chat.id) {
@@ -757,7 +959,7 @@ function renderSidebar(): void {
 				}
 			});
 
-			li.append(main, delBtn);
+			li.append(identity, delBtn);
 			chatList.appendChild(li);
 		}
 	}
@@ -780,6 +982,10 @@ function renderSidebar(): void {
 			li.className = `item-row clickable${char.id === state.activeCharacterId ? " active" : ""}`;
 			li.setAttribute("data-testid", `character-item-${char.id}`);
 
+			const identity = document.createElement("div");
+			identity.className = "item-row-identity";
+			identity.appendChild(createAvatarElement(char.name, char.avatarUrl, "sm"));
+
 			const main = document.createElement("div");
 			main.className = "item-main";
 			const nameBtn = document.createElement("button");
@@ -791,9 +997,21 @@ function renderSidebar(): void {
 				renderSidebar();
 			});
 			main.appendChild(nameBtn);
+			identity.appendChild(main);
 
 			const controls = document.createElement("div");
 			controls.className = "item-controls";
+
+			const editBtn = document.createElement("button");
+			editBtn.type = "button";
+			editBtn.className = "btn btn-xs btn-ghost";
+			editBtn.textContent = "Edit";
+			editBtn.setAttribute("aria-label", `Edit character ${char.name}`);
+			editBtn.setAttribute("data-testid", `edit-character-${char.id}`);
+			editBtn.addEventListener("click", (ev) => {
+				ev.stopPropagation();
+				void openCharacterEditor(char.id);
+			});
 
 			const startBtn = document.createElement("button");
 			startBtn.type = "button";
@@ -842,8 +1060,8 @@ function renderSidebar(): void {
 				}
 			});
 
-			controls.append(startBtn, delBtn);
-			li.append(main, controls);
+			controls.append(editBtn, startBtn, delBtn);
+			li.append(identity, controls);
 			charList.appendChild(li);
 		}
 	}
@@ -883,9 +1101,7 @@ function renderSidebar(): void {
 			nameBtn.className = "item-name-btn";
 			nameBtn.textContent = preset.name;
 			nameBtn.addEventListener("click", () => {
-				state.activePresetId = preset.id;
-				renderSidebar();
-				showToast(`Active preset: ${preset.name}`, "info");
+				void persistPresetSelection(preset.id);
 			});
 			main.appendChild(nameBtn);
 
@@ -945,11 +1161,24 @@ function renderSidebar(): void {
 			const countBadge = document.createElement("span");
 			countBadge.className = "badge";
 			countBadge.textContent = `${book.entryCount ?? 0} entries`;
-			badges.appendChild(countBadge);
+			const statusBadge = document.createElement("span");
+			statusBadge.className = `badge${enabled ? " badge-active" : ""}`;
+			statusBadge.textContent = enabled ? "On" : "Off";
+			badges.append(countBadge, statusBadge);
 			main.append(name, badges);
 
 			const controls = document.createElement("div");
 			controls.className = "item-controls";
+
+			const editBtn = document.createElement("button");
+			editBtn.type = "button";
+			editBtn.className = "btn btn-xs btn-ghost";
+			editBtn.textContent = "Edit";
+			editBtn.setAttribute("aria-label", `Edit lorebook ${book.name}`);
+			editBtn.setAttribute("data-testid", `edit-lorebook-${book.id}`);
+			editBtn.addEventListener("click", () => {
+				void openLorebookEditor(book.id);
+			});
 
 			const toggle = createToggleSwitch(
 				enabled,
@@ -993,7 +1222,7 @@ function renderSidebar(): void {
 				}
 			});
 
-			controls.append(toggle, delBtn);
+			controls.append(editBtn, toggle, delBtn);
 			li.append(main, controls);
 			loreList.appendChild(li);
 		}
@@ -1022,6 +1251,10 @@ function renderSidebar(): void {
 			name.textContent = mod.name;
 			const badges = document.createElement("div");
 			badges.className = "item-badges";
+			const statusBadge = document.createElement("span");
+			statusBadge.className = `badge${enabled ? " badge-active" : ""}`;
+			statusBadge.textContent = enabled ? "On" : "Off";
+			badges.appendChild(statusBadge);
 			if ((mod.regexCount ?? 0) > 0) {
 				const b = document.createElement("span");
 				b.className = "badge";
@@ -1038,12 +1271,6 @@ function renderSidebar(): void {
 				const b = document.createElement("span");
 				b.className = "badge";
 				b.textContent = "lorebook";
-				badges.appendChild(b);
-			}
-			if (badges.childElementCount === 0) {
-				const b = document.createElement("span");
-				b.className = "badge";
-				b.textContent = "module";
 				badges.appendChild(b);
 			}
 			main.append(name, badges);
@@ -1100,7 +1327,7 @@ function renderSidebar(): void {
 	}
 }
 
-// ---- Message Rendering & Inline Multi-Line Editor ----
+// ---- Message Rendering, Steered Retry, Copy, Fork, Continue & Inline Editor ----
 
 function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: boolean } = {}): HTMLDivElement {
 	const card = document.createElement("div");
@@ -1111,10 +1338,20 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 	const header = document.createElement("div");
 	header.className = "message-header";
 
+	const authorWrap = document.createElement("div");
+	authorWrap.className = "message-author-wrap";
+	const displayAuthor =
+		msg.name ||
+		(msg.role === "user" ? state.settings.userName || "You" : msg.role === "assistant" ? "Assistant" : "System");
+	const activeChar = findActiveCharacter();
+	const avatarUrl = msg.role === "assistant" ? activeChar?.avatarUrl : undefined;
+	authorWrap.appendChild(createAvatarElement(displayAuthor, avatarUrl, "sm"));
+
 	const author = document.createElement("span");
 	author.className = "message-author";
-	author.textContent = msg.name || (msg.role === "user" ? "You" : msg.role === "assistant" ? "Assistant" : "System");
-	header.appendChild(author);
+	author.textContent = displayAuthor;
+	authorWrap.appendChild(author);
+	header.appendChild(authorWrap);
 
 	const actions = document.createElement("div");
 	actions.className = "message-actions";
@@ -1147,7 +1384,17 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		actions.append(prevSwipe, swipeLabel, nextSwipe);
 	}
 
-	if (options.isLastAssistant) {
+	if (options.isLastAssistant && !msg.id.startsWith("pending-")) {
+		const continueBtn = document.createElement("button");
+		continueBtn.type = "button";
+		continueBtn.className = "msg-btn";
+		continueBtn.textContent = "▸ Continue";
+		continueBtn.title = "Continue this assistant response";
+		continueBtn.setAttribute("data-testid", "msg-continue-btn");
+		continueBtn.addEventListener("click", () => {
+			void continueLastAssistant(msg.id);
+		});
+
 		const regenBtn = document.createElement("button");
 		regenBtn.type = "button";
 		regenBtn.className = "msg-btn regen-btn";
@@ -1157,46 +1404,137 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		regenBtn.addEventListener("click", () => {
 			void regenerateLastAssistant(msg.id);
 		});
-		actions.appendChild(regenBtn);
+
+		actions.append(continueBtn, regenBtn);
+	}
+
+	if (msg.role === "assistant" && !msg.id.startsWith("pending-")) {
+		const steerBtn = document.createElement("button");
+		steerBtn.type = "button";
+		steerBtn.className = "msg-btn";
+		steerBtn.textContent = "✎ Steer";
+		steerBtn.title = "Steered retry (带意见重写)";
+		steerBtn.setAttribute("data-testid", "msg-steer-btn");
+		steerBtn.addEventListener("click", () => {
+			state.steeringMessageId = state.steeringMessageId === msg.id ? null : msg.id;
+			renderChat({ preserveScroll: true });
+			if (state.steeringMessageId === msg.id) {
+				const input = document.querySelector<HTMLInputElement>(
+					`.message[data-message-id="${CSS.escape(msg.id)}"] [data-testid="steer-retry-input"]`,
+				);
+				input?.focus();
+			}
+		});
+		actions.appendChild(steerBtn);
 	}
 
 	const isEditing = state.editingMessageId === msg.id;
 
 	if (!isEditing) {
-		const editBtn = document.createElement("button");
-		editBtn.type = "button";
-		editBtn.className = "msg-btn";
-		editBtn.textContent = "Edit";
-		editBtn.setAttribute("data-testid", "msg-edit-btn");
-		editBtn.addEventListener("click", () => {
-			state.editingMessageId = msg.id;
-			renderChat({ preserveScroll: true });
-			const textarea = document.querySelector<HTMLTextAreaElement>(
-				`.message[data-message-id="${CSS.escape(msg.id)}"] [data-testid="msg-edit-textarea"]`,
-			);
-			textarea?.focus();
+		const copyBtn = document.createElement("button");
+		copyBtn.type = "button";
+		copyBtn.className = "msg-btn";
+		copyBtn.textContent = "Copy";
+		copyBtn.setAttribute("aria-label", `Copy message from ${displayAuthor}`);
+		copyBtn.setAttribute("data-testid", "msg-copy-btn");
+		copyBtn.addEventListener("click", async () => {
+			await copyTextToClipboard(msg.content);
+			copyBtn.textContent = "Copied ✓";
+			announceStreamStatus("Message copied to clipboard.");
+			window.setTimeout(() => {
+				if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+			}, 1500);
 		});
+		actions.appendChild(copyBtn);
 
-		const delBtn = document.createElement("button");
-		delBtn.type = "button";
-		delBtn.className = "msg-btn msg-btn-danger";
-		delBtn.textContent = "Delete";
-		delBtn.setAttribute("data-testid", "msg-delete-btn");
-		delBtn.addEventListener("click", async () => {
-			const confirmed = await confirmAction({
-				title: "Delete Message",
-				description: "Delete this message from the conversation?",
-				confirmLabel: "Delete Message",
+		if (!msg.id.startsWith("pending-")) {
+			const forkBtn = document.createElement("button");
+			forkBtn.type = "button";
+			forkBtn.className = "msg-btn";
+			forkBtn.textContent = "Fork";
+			forkBtn.title = "Fork conversation from this message";
+			forkBtn.setAttribute("data-testid", "msg-fork-btn");
+			forkBtn.addEventListener("click", () => void forkCurrentChat(msg.id));
+
+			const editBtn = document.createElement("button");
+			editBtn.type = "button";
+			editBtn.className = "msg-btn";
+			editBtn.textContent = "Edit";
+			editBtn.setAttribute("data-testid", "msg-edit-btn");
+			editBtn.addEventListener("click", () => {
+				state.editingMessageId = msg.id;
+				renderChat({ preserveScroll: true });
+				const textarea = document.querySelector<HTMLTextAreaElement>(
+					`.message[data-message-id="${CSS.escape(msg.id)}"] [data-testid="msg-edit-textarea"]`,
+				);
+				textarea?.focus();
 			});
-			if (!confirmed) return;
-			await mutateMessage({ action: "delete", messageId: msg.id });
-		});
 
-		actions.append(editBtn, delBtn);
+			const delBtn = document.createElement("button");
+			delBtn.type = "button";
+			delBtn.className = "msg-btn msg-btn-danger";
+			delBtn.textContent = "Delete";
+			delBtn.setAttribute("data-testid", "msg-delete-btn");
+			delBtn.addEventListener("click", async () => {
+				const confirmed = await confirmAction({
+					title: "Delete Message",
+					description: "Delete this message from the conversation?",
+					confirmLabel: "Delete Message",
+				});
+				if (!confirmed) return;
+				await mutateMessage({ action: "delete", messageId: msg.id });
+			});
+
+			actions.append(forkBtn, editBtn, delBtn);
+		}
 	}
 
 	header.appendChild(actions);
 	card.appendChild(header);
+
+	// Steered Retry Popover ("带意见重写")
+	if (state.steeringMessageId === msg.id) {
+		const steerPanel = document.createElement("form");
+		steerPanel.className = "steer-retry-panel";
+		steerPanel.setAttribute("data-testid", "steer-retry-panel");
+
+		const row = document.createElement("div");
+		row.className = "steer-retry-row";
+
+		const steerInput = document.createElement("input");
+		steerInput.type = "text";
+		steerInput.className = "text-input";
+		steerInput.placeholder = "Steering instruction (e.g. 'Make the tone warmer and shorter')...";
+		steerInput.setAttribute("aria-label", "Steering instruction for retry");
+		steerInput.setAttribute("data-testid", "steer-retry-input");
+
+		const submitBtn = document.createElement("button");
+		submitBtn.type = "submit";
+		submitBtn.className = "btn btn-xs btn-primary";
+		submitBtn.textContent = "Steered Retry";
+		submitBtn.setAttribute("data-testid", "steer-retry-submit");
+
+		const cancelBtn = document.createElement("button");
+		cancelBtn.type = "button";
+		cancelBtn.className = "btn btn-xs btn-ghost";
+		cancelBtn.textContent = "Cancel";
+		cancelBtn.addEventListener("click", () => {
+			state.steeringMessageId = null;
+			renderChat({ preserveScroll: true });
+		});
+
+		steerPanel.addEventListener("submit", (ev) => {
+			ev.preventDefault();
+			const instruction = steerInput.value.trim();
+			if (!instruction) return;
+			state.steeringMessageId = null;
+			void steeredRetryMessage(msg.id, instruction);
+		});
+
+		row.append(steerInput, submitBtn, cancelBtn);
+		steerPanel.appendChild(row);
+		card.appendChild(steerPanel);
+	}
 
 	if (msg.reasoning) {
 		const details = document.createElement("details");
@@ -1278,7 +1616,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const body = document.createElement("div");
 		body.className = "message-body";
 		const displayText = (msg.displayContent ?? msg.content).replace(/<!--PI_ST_IFRAME:[^>]+-->/g, "").trim();
-		body.innerHTML = renderBasicMarkdown(displayText);
+		body.innerHTML = renderRichMarkdown(displayText);
 		card.appendChild(body);
 	}
 
@@ -1370,16 +1708,56 @@ function buildWelcomeElement(): HTMLDivElement {
 	return wrap;
 }
 
+function initVirtualList(): void {
+	const container = el<HTMLDivElement>("messages-container");
+	virtualList = new VirtualMessageList<RenderedMessage>({
+		container,
+		estimatedItemHeight: 118,
+		overscan: 6,
+		virtualizeThreshold: 30,
+		renderItem: (msg, index) => {
+			let lastAssistantIndex = -1;
+			if (state.activeChat) {
+				for (let i = state.activeChat.messages.length - 1; i >= 0; i--) {
+					if (state.activeChat.messages[i].role === "assistant") {
+						lastAssistantIndex = i;
+						break;
+					}
+				}
+			}
+			return buildMessageElement(msg, { isLastAssistant: index === lastAssistantIndex });
+		},
+		onItemMounted: (card, msg) => {
+			if (state.activeChat) {
+				registerMessageIframes(card, state.activeChat.id, msg.id);
+			}
+		},
+		onBeforeUnmount: () => {
+			revokeIframeBindings();
+		},
+		onScrollStateChange: (isAtBottom) => {
+			state.autoScrollPaused = !isAtBottom;
+			const jumpBtn = el("jump-to-bottom-btn");
+			jumpBtn.classList.toggle("hidden", isAtBottom || !state.activeChat);
+		},
+	});
+}
+
 function renderChat(options: { preserveScroll?: boolean } = {}): void {
 	const titleEl = el<HTMLSpanElement>("active-chat-title");
 	const container = el<HTMLDivElement>("messages-container");
-	const prevScroll = container.scrollTop;
-
-	// Revoke all previously mounted plugin iframe bindings before clearing/re-rendering DOM
-	revokeIframeBindings();
+	const toolbar = el("chat-toolbar");
+	const guidePanel = el("session-guide-panel");
 
 	if (!state.activeChat) {
+		virtualList?.clear();
+		revokeIframeBindings();
 		titleEl.textContent = "No active chat";
+		toolbar.classList.add("hidden");
+		guidePanel.classList.add("hidden");
+		el("session-guide-toggle").setAttribute("aria-expanded", "false");
+		el("jump-to-bottom-btn").classList.add("hidden");
+		renderSuggestedOptions([]);
 		container.innerHTML = "";
 		container.appendChild(buildWelcomeElement());
 		renderBackgroundHtmlLayer(undefined);
@@ -1387,32 +1765,31 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 		return;
 	}
 
+	toolbar.classList.remove("hidden");
+	el<HTMLTextAreaElement>("session-guide-input").value = state.activeChat.guide ?? "";
 	renderBackgroundHtmlLayer(state.activeChat.backgroundHtml);
 	titleEl.textContent = state.activeChat.title || `Chat ${state.activeChat.id.slice(0, 8)}`;
-	container.innerHTML = "";
+	renderSuggestedOptions(state.activeChat.suggestedOptions);
 
-	let lastAssistantIndex = -1;
-	for (let i = state.activeChat.messages.length - 1; i >= 0; i--) {
-		if (state.activeChat.messages[i].role === "assistant") {
-			lastAssistantIndex = i;
-			break;
-		}
+	if (!virtualList) {
+		initVirtualList();
 	}
-
-	const activeChatId = state.activeChat.id;
-	for (let i = 0; i < state.activeChat.messages.length; i++) {
-		const msg = state.activeChat.messages[i];
-		const card = buildMessageElement(msg, { isLastAssistant: i === lastAssistantIndex });
-		container.appendChild(card);
-		registerMessageIframes(card, activeChatId, msg.id);
-	}
-	container.scrollTop = options.preserveScroll ? prevScroll : container.scrollHeight;
+	virtualList?.setItems(state.activeChat.messages, {
+		preserveScroll: options.preserveScroll,
+		scrollToBottom: !options.preserveScroll,
+	});
 }
 
-// ---- Cache HUD ----
+// ---- Live Cache HUD (with Per-Tier Budget & Red-Strip Overflow) ----
+
+function setHudStreamingState(streaming: boolean): void {
+	el("hud-status-dot").className = streaming ? "status-dot status-streaming" : "status-dot status-idle";
+	el("hud-status-text").textContent = streaming ? "Streaming" : "Idle";
+}
 
 function resetCacheHud(): void {
 	syncProviderIndicators();
+	setHudStreamingState(false);
 	el("hud-hit-rate").textContent = "--%";
 	el("hud-hit-badge").textContent = "Cache: --";
 	el("hud-cached-tokens").textContent = "0 / 0 prompt tokens cached";
@@ -1420,15 +1797,67 @@ function resetCacheHud(): void {
 	const stableEl = el("hud-prefix-stable");
 	stableEl.textContent = "--";
 	stableEl.style.color = "";
-	el<HTMLDivElement>("tier0-bar").style.width = "0%";
-	el<HTMLDivElement>("tier1-bar").style.width = "0%";
-	el<HTMLDivElement>("tier2-bar").style.width = "0%";
-	el("tier0-tokens").textContent = "0";
-	el("tier1-tokens").textContent = "0";
-	el("tier2-tokens").textContent = "0";
+	updateTierBudgetBar(0, 0, 0, DEFAULT_MAX_CONTEXT_TOKENS);
 	const warnList = el<HTMLUListElement>("hud-warnings");
-	warnList.innerHTML = '<li class="warning-ok">No cache leaks detected</li>';
+	warnList.innerHTML = '<li class="warning-ok">✓ No cache leaks detected</li>';
 	el<HTMLUListElement>("hud-history").innerHTML = "";
+}
+
+function updateTierBudgetBar(t0: number, t1: number, t2: number, maxContextTokens: number): void {
+	const budget = Math.max(1, maxContextTokens || DEFAULT_MAX_CONTEXT_TOKENS);
+	const total = Math.max(0, t0 + t1 + t2);
+	const overflow = Math.max(0, total - budget);
+	const isOverflow = overflow > 0;
+	const scaleBase = Math.max(budget, total, 1);
+
+	const tierBar = el("tier-bar");
+	const t0Bar = el<HTMLDivElement>("tier0-bar");
+	const t1Bar = el<HTMLDivElement>("tier1-bar");
+	const t2Bar = el<HTMLDivElement>("tier2-bar");
+	const overflowBar = el<HTMLDivElement>("tier-overflow-bar");
+	const overflowBadge = el("tier-overflow-badge");
+	const overflowLegend = el("tier-overflow-legend");
+
+	if (isOverflow) {
+		const budgetPct = (budget / scaleBase) * 100;
+		const tSum = Math.max(1, total);
+		t0Bar.style.width = `${(t0 / tSum) * budgetPct}%`;
+		t1Bar.style.width = `${(t1 / tSum) * budgetPct}%`;
+		t2Bar.style.width = `${(t2 / tSum) * budgetPct}%`;
+		overflowBar.style.width = `${(overflow / scaleBase) * 100}%`;
+		overflowBar.classList.remove("hidden");
+		tierBar.classList.add("is-overflow");
+		overflowBadge.classList.remove("hidden");
+		overflowLegend.classList.remove("hidden");
+		el("tier-overflow-tokens").textContent = `+${overflow.toLocaleString()}`;
+	} else {
+		t0Bar.style.width = `${(t0 / scaleBase) * 100}%`;
+		t1Bar.style.width = `${(t1 / scaleBase) * 100}%`;
+		t2Bar.style.width = `${(t2 / scaleBase) * 100}%`;
+		overflowBar.style.width = "0%";
+		overflowBar.classList.add("hidden");
+		tierBar.classList.remove("is-overflow");
+		overflowBadge.classList.add("hidden");
+		overflowLegend.classList.add("hidden");
+		el("tier-overflow-tokens").textContent = "0";
+	}
+
+	el("tier0-tokens").textContent = String(t0);
+	el("tier1-tokens").textContent = String(t1);
+	el("tier2-tokens").textContent = String(t2);
+
+	const pct = Math.round((total / budget) * 100);
+	const summaryText = isOverflow
+		? `${total.toLocaleString()} / ${budget.toLocaleString()} tokens (${pct}% — OVERFLOW +${overflow.toLocaleString()})`
+		: `${total.toLocaleString()} / ${budget.toLocaleString()} tokens (${pct}%)`;
+	el("tier-budget-summary").textContent = summaryText;
+
+	tierBar.setAttribute("aria-valuemax", String(budget));
+	tierBar.setAttribute("aria-valuenow", String(total));
+	tierBar.setAttribute(
+		"aria-valuetext",
+		`Tier 0 static ${t0}, Tier 1 history ${t1}, Tier 2 volatile ${t2}. ${summaryText}`,
+	);
 }
 
 function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload): void {
@@ -1450,32 +1879,32 @@ function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload): void {
 		stableEl.style.color = "var(--danger)";
 	}
 
-	const total = Math.max(1, meta.tier0Tokens + meta.tier1Tokens + meta.tier2Tokens);
-	el<HTMLDivElement>("tier0-bar").style.width = `${(meta.tier0Tokens / total) * 100}%`;
-	el<HTMLDivElement>("tier1-bar").style.width = `${(meta.tier1Tokens / total) * 100}%`;
-	el<HTMLDivElement>("tier2-bar").style.width = `${(meta.tier2Tokens / total) * 100}%`;
-	el("tier0-tokens").textContent = String(meta.tier0Tokens);
-	el("tier1-tokens").textContent = String(meta.tier1Tokens);
-	el("tier2-tokens").textContent = String(meta.tier2Tokens);
+	const maxCtx = meta.maxContextTokens ?? DEFAULT_MAX_CONTEXT_TOKENS;
+	updateTierBudgetBar(meta.tier0Tokens, meta.tier1Tokens, meta.tier2Tokens, maxCtx);
 
 	const warnList = el<HTMLUListElement>("hud-warnings");
 	warnList.innerHTML = "";
 	if (!meta.warnings || meta.warnings.length === 0) {
 		const li = document.createElement("li");
 		li.className = "warning-ok";
-		li.textContent = "No cache leaks detected";
+		li.textContent = "✓ No cache leaks detected";
 		warnList.appendChild(li);
 	} else {
 		for (const warning of meta.warnings) {
 			const li = document.createElement("li");
 			li.className = "warning-item";
-			li.textContent = warning;
+			li.textContent = `⚠ ${warning}`;
 			warnList.appendChild(li);
 		}
 	}
 
 	if (usage) {
 		updateHudUsage(usage);
+	}
+
+	const total = meta.tier0Tokens + meta.tier1Tokens + meta.tier2Tokens;
+	if (total > maxCtx) {
+		announceHudStatus(`Context budget overflow: ${total} of ${maxCtx} tokens.`);
 	}
 }
 
@@ -1484,11 +1913,13 @@ function updateHudUsage(usage: UsagePayload): void {
 	el("hud-hit-rate").textContent = `${pct}%`;
 	el("hud-hit-badge").textContent = `Cache: ${pct}%`;
 	el("hud-cached-tokens").textContent = `${usage.cacheReadTokens} / ${usage.inputTokens} prompt tokens cached`;
+	announceHudStatus(`Cache hit rate updated: ${pct} percent.`);
 }
 
 async function refreshDiagnostics(chatId: string): Promise<void> {
 	try {
 		const diag = await apiJson<CacheDiagnosticsResponse>(`/api/chats/${encodeURIComponent(chatId)}/cache-diagnostics`);
+		if (state.activeChat?.id !== chatId) return;
 		const histList = el<HTMLUListElement>("hud-history");
 		histList.innerHTML = "";
 		for (const turn of diag.turns.slice(-8).reverse()) {
@@ -1507,6 +1938,7 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 					tier1Tokens: latest.tier1Tokens,
 					tier2Tokens: latest.tier2Tokens,
 					totalEstimatedTokens: latest.totalTokens,
+					maxContextTokens: latest.maxContextTokens ?? DEFAULT_MAX_CONTEXT_TOKENS,
 					prefixHash: latest.prefixHash,
 					stablePrefixHash: latest.prefixHash,
 					tier0Preserved: diag.turns.length > 1 ? latest.tier0Preserved : undefined,
@@ -1535,6 +1967,7 @@ function syncActiveChatSummary(): void {
 	if (!state.activeChat) return;
 	const existing = state.chats.find((c) => c.id === state.activeChat?.id);
 	if (existing) {
+		existing.title = state.activeChat.title;
 		existing.messageCount = state.activeChat.messages.length;
 		existing.updatedAt = Date.now();
 		renderSidebar();
@@ -1551,25 +1984,39 @@ async function refreshChatsList(): Promise<void> {
 	}
 }
 
-async function openChat(chatId: string): Promise<void> {
+async function openChat(chatId: string, options: { highlightMessageId?: string } = {}): Promise<void> {
+	// Product Excellence: switching chats during an active stream cleanly aborts the old stream
+	if (state.abortController && state.streamingChatId && state.streamingChatId !== chatId) {
+		state.abortController.abort();
+	}
+	const navToken = ++state.navigationSeq;
 	try {
 		const detail = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`);
+		if (navToken !== state.navigationSeq) return;
 		state.activeChat = detail;
 		state.activeCharacterId = detail.characterId;
 		state.editingMessageId = null;
-		if (detail.presetId && state.presets.some((p) => p.id === detail.presetId)) {
-			state.activePresetId = detail.presetId;
+		state.steeringMessageId = null;
+		state.autoScrollPaused = false;
+		if (detail.presetId !== undefined) {
+			state.activePresetId = state.presets.some((p) => p.id === detail.presetId) ? detail.presetId : "";
 		}
 		const summary = state.chats.find((c) => c.id === detail.id);
 		if (summary) {
 			summary.messageCount = detail.messages.length;
+			summary.title = detail.title;
 		}
 		renderSidebar();
 		renderChat();
+		if (options.highlightMessageId) {
+			virtualList?.scrollToMessage(options.highlightMessageId);
+		}
 		broadcastIframeEvent("chat_id_changed", [chatId]);
-		await refreshDiagnostics(chatId);
+		await Promise.all([refreshDiagnostics(chatId), fetchSessionOptions(chatId)]);
 	} catch (error) {
-		showErrorBanner({ message: `Failed to load chat: ${(error as Error).message}` });
+		if (navToken === state.navigationSeq) {
+			showErrorBanner({ message: `Failed to load chat: ${(error as Error).message}` });
+		}
 	}
 }
 
@@ -1589,6 +2036,9 @@ async function refreshAll(): Promise<void> {
 		state.modules = modules.modules;
 		state.chats = chats.chats;
 		state.settings = settings;
+		if (settings.activePresetId !== undefined) {
+			state.activePresetId = state.presets.some((p) => p.id === settings.activePresetId) ? settings.activePresetId : "";
+		}
 
 		if (!state.activeCharacterId || !state.characters.some((c) => c.id === state.activeCharacterId)) {
 			state.activeCharacterId = state.characters[0]?.id ?? null;
@@ -1616,6 +2066,9 @@ async function refreshAll(): Promise<void> {
 async function createNewChat(characterIdOverride?: string): Promise<void> {
 	try {
 		clearErrorBanner();
+		if (state.abortController) {
+			state.abortController.abort();
+		}
 		const res = await apiJson<ChatDetail>("/api/chats", {
 			method: "POST",
 			body: JSON.stringify({
@@ -1632,19 +2085,69 @@ async function createNewChat(characterIdOverride?: string): Promise<void> {
 	}
 }
 
-async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
+async function forkCurrentChat(upToMessageId?: string): Promise<void> {
 	if (!state.activeChat) return;
 	try {
+		const forked = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(state.activeChat.id)}/fork`, {
+			method: "POST",
+			body: JSON.stringify(upToMessageId ? { messageId: upToMessageId } : {}),
+		});
+		showToast(`Forked chat: ${forked.title ?? forked.id}`, "success");
+		await refreshChatsList();
+		await openChat(forked.id);
+	} catch (error) {
+		showErrorBanner({ message: `Failed to fork chat: ${(error as Error).message}` });
+	}
+}
+
+function downloadFile(filename: string, content: string, mimeType: string): void {
+	const blob = new Blob([content], { type: mimeType });
+	const url = URL.createObjectURL(blob);
+	const a = document.createElement("a");
+	a.href = url;
+	a.download = filename;
+	document.body.appendChild(a);
+	a.click();
+	a.remove();
+	window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportActiveChat(format: "json" | "md"): void {
+	if (!state.activeChat) return;
+	const safeName = (state.activeChat.title || state.activeChat.id).replace(/[^a-zA-Z0-9._-]+/g, "_");
+	if (format === "json") {
+		const payload = JSON.stringify(state.activeChat, null, 2);
+		downloadFile(`${safeName}.json`, payload, "application/json;charset=utf-8");
+		showToast("Exported chat as JSON", "success");
+	} else {
+		const lines: string[] = [`# ${state.activeChat.title || state.activeChat.id}`, ""];
+		if (state.activeChat.guide?.trim()) {
+			lines.push(`> **Session Guide:** ${state.activeChat.guide.trim()}`, "");
+		}
+		for (const msg of state.activeChat.messages) {
+			const speaker = msg.name || msg.role;
+			lines.push(`### ${speaker}`, "", msg.content, "");
+		}
+		downloadFile(`${safeName}.md`, lines.join("\n"), "text/markdown;charset=utf-8");
+		showToast("Exported chat as Markdown", "success");
+	}
+}
+
+async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
+	if (!state.activeChat) return;
+	const chatId = state.activeChat.id;
+	try {
 		const updated = await apiJson<ChatDetail & { slashResult?: string }>(
-			`/api/chats/${encodeURIComponent(state.activeChat.id)}/messages`,
+			`/api/chats/${encodeURIComponent(chatId)}/messages`,
 			{
 				method: "POST",
 				body: JSON.stringify(payload),
 			},
 		);
+		if (state.activeChat?.id !== chatId) return;
 		state.activeChat = updated;
 		syncActiveChatSummary();
-		renderChat();
+		renderChat({ preserveScroll: true });
 		if (payload.action === "edit") {
 			broadcastIframeEvent("message_edited", [payload.messageId]);
 		} else if (payload.action === "delete") {
@@ -1672,6 +2175,7 @@ async function runManualTrigger(triggerData: string, buttonEl?: HTMLButtonElemen
 				triggerData,
 			}),
 		});
+		if (state.activeChat?.id !== chatId) return;
 		state.activeChat = res.chat;
 		syncActiveChatSummary();
 		renderChat();
@@ -1685,13 +2189,19 @@ async function runManualTrigger(triggerData: string, buttonEl?: HTMLButtonElemen
 	}
 }
 
-// ---- Streaming & Error Resilience ----
+// ---- Streaming & Error Resilience (with Navigation Safety & Auto-Scroll Pause) ----
 
 async function streamGeneration(
 	chatId: string,
+	endpoint: string,
 	payload: Record<string, unknown>,
 	targetCard: HTMLDivElement,
-	options: { onAccepted?: () => void; draftToRestore?: string; retryAction?: () => Promise<void> } = {},
+	options: {
+		onAccepted?: () => void;
+		draftToRestore?: string;
+		retryAction?: () => Promise<void>;
+		initialContent?: string;
+	} = {},
 ): Promise<boolean> {
 	const container = el<HTMLDivElement>("messages-container");
 	let reasoningDetails = targetCard.querySelector(".reasoning-block") as HTMLDetailsElement | null;
@@ -1710,23 +2220,34 @@ async function streamGeneration(
 	const textBody = targetCard.querySelector(".message-body") as HTMLDivElement;
 
 	const abortController = new AbortController();
+	const streamNavSeq = state.navigationSeq;
 	state.abortController = abortController;
+	state.streamingChatId = chatId;
 	el("stop-btn").classList.remove("hidden");
 	el("send-btn").setAttribute("disabled", "true");
-	el("hud-status-dot").className = "status-dot status-streaming";
+	setHudStreamingState(true);
 	announceStreamStatus("Generating response...");
 
-	let streamedText = "";
+	let streamedText = options.initialContent ?? "";
 	let streamedReasoning = "";
 	let hadError = false;
 	let errorMessage = "";
-	textBody.innerHTML = "";
+	let wasAbortedByNav = false;
+	if (!options.initialContent) {
+		textBody.innerHTML = "";
+	}
 	reasoningBody.textContent = "";
 	reasoningDetails.classList.add("hidden");
 	broadcastIframeEvent("generation_started", [chatId]);
 
+	const maybeScrollToBottom = () => {
+		if (!state.autoScrollPaused && state.activeChat?.id === chatId) {
+			container.scrollTop = container.scrollHeight;
+		}
+	};
+
 	try {
-		const response = await fetch(`/api/chats/${encodeURIComponent(chatId)}/generate`, {
+		const response = await fetch(endpoint, {
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(payload),
@@ -1737,7 +2258,6 @@ async function streamGeneration(
 			throw new Error(await extractErrorMessage(response));
 		}
 
-		// Request accepted — safe to clear composer draft now
 		options.onAccepted?.();
 
 		const reader = response.body.getReader();
@@ -1747,6 +2267,11 @@ async function streamGeneration(
 		while (true) {
 			const { value, done } = await reader.read();
 			if (done) break;
+			if (state.navigationSeq !== streamNavSeq || state.activeChat?.id !== chatId) {
+				wasAbortedByNav = true;
+				abortController.abort();
+				break;
+			}
 			buffer += decoder.decode(value, { stream: true });
 
 			let sepIdx = buffer.indexOf("\n\n");
@@ -1768,20 +2293,29 @@ async function streamGeneration(
 				const parsed = JSON.parse(dataLines.join("\n")) as Record<string, any>;
 
 				if (eventType === "meta") {
-					updateHudFromMeta(parsed as CacheMetaPayload);
+					if (state.activeChat?.id === chatId) {
+						updateHudFromMeta(parsed as CacheMetaPayload);
+					}
 				} else if (eventType === "thinking") {
 					streamedReasoning += String(parsed.text ?? "");
 					reasoningDetails.classList.remove("hidden");
 					reasoningBody.textContent = streamedReasoning;
-					container.scrollTop = container.scrollHeight;
+					maybeScrollToBottom();
 				} else if (eventType === "token") {
 					const delta = String(parsed.text ?? "");
 					streamedText += delta;
-					textBody.innerHTML = renderBasicMarkdown(streamedText);
-					container.scrollTop = container.scrollHeight;
+					textBody.innerHTML = renderRichMarkdown(streamedText);
+					maybeScrollToBottom();
 					broadcastIframeEvent("js_stream_token_received_incrementally", [delta, streamedText]);
 				} else if (eventType === "usage") {
-					updateHudUsage(parsed as UsagePayload);
+					if (state.activeChat?.id === chatId) {
+						updateHudUsage(parsed as UsagePayload);
+					}
+				} else if (eventType === "settlement_complete" || eventType === "options_updated") {
+					if (state.activeChat?.id === chatId && Array.isArray(parsed.suggestedOptions)) {
+						state.activeChat.suggestedOptions = parsed.suggestedOptions as string[];
+						renderSuggestedOptions(state.activeChat.suggestedOptions);
+					}
 				} else if (eventType === "error") {
 					hadError = true;
 					errorMessage = String(parsed.message ?? "Generation failed");
@@ -1791,28 +2325,40 @@ async function streamGeneration(
 	} catch (error) {
 		const err = error as Error;
 		if (err.name === "AbortError") {
-			showToast("Generation stopped", "info");
-			announceStreamStatus("Generation stopped.");
+			if (state.navigationSeq !== streamNavSeq || state.activeChat?.id !== chatId) {
+				wasAbortedByNav = true;
+			} else {
+				showToast("Generation stopped", "info");
+				announceStreamStatus("Generation stopped.");
+			}
 		} else {
 			hadError = true;
 			errorMessage = err.message || "Network error during generation";
 		}
 	} finally {
-		state.abortController = null;
-		el("stop-btn").classList.add("hidden");
-		el("send-btn").removeAttribute("disabled");
-		el("hud-status-dot").className = "status-dot status-idle";
+		if (state.abortController === abortController) {
+			state.abortController = null;
+			state.streamingChatId = null;
+			el("stop-btn").classList.add("hidden");
+			el("send-btn").removeAttribute("disabled");
+			setHudStreamingState(false);
+		}
 		announceStreamStatus(hadError ? "Generation failed." : "Response complete.");
 
-		await openChat(chatId);
+		// Product Excellence: never hijack navigation if user switched chats during streaming!
+		const stillOnOriginChat =
+			!wasAbortedByNav && state.navigationSeq === streamNavSeq && state.activeChat?.id === chatId;
+		if (stillOnOriginChat) {
+			await openChat(chatId);
+		}
 		await refreshChatsList();
-		if (!hadError) {
+		if (!hadError && !wasAbortedByNav) {
 			broadcastIframeEvent("js_stream_token_received_fully", [streamedText]);
 			broadcastIframeEvent("message_received", [chatId]);
 		}
 		broadcastIframeEvent("generation_ended", [chatId]);
 
-		if (hadError) {
+		if (hadError && stillOnOriginChat) {
 			const composerInput = el<HTMLTextAreaElement>("composer-input");
 			if (options.draftToRestore && !composerInput.value.trim()) {
 				composerInput.value = options.draftToRestore;
@@ -1827,10 +2373,7 @@ async function streamGeneration(
 	return !hadError;
 }
 
-async function regenerateLastAssistant(messageId: string): Promise<void> {
-	if (!state.activeChat || state.abortController) return;
-	clearErrorBanner();
-	const chatId = state.activeChat.id;
+function findOrCreateStreamTargetCard(messageId: string): HTMLDivElement {
 	const container = el<HTMLDivElement>("messages-container");
 	let targetCard = container.querySelector(
 		`.message[data-message-id="${CSS.escape(messageId)}"]`,
@@ -1846,8 +2389,17 @@ async function regenerateLastAssistant(messageId: string): Promise<void> {
 		`;
 		container.appendChild(targetCard);
 	}
+	return targetCard;
+}
+
+async function regenerateLastAssistant(messageId: string): Promise<void> {
+	if (!state.activeChat || state.abortController) return;
+	clearErrorBanner();
+	const chatId = state.activeChat.id;
+	const targetCard = findOrCreateStreamTargetCard(messageId);
 	await streamGeneration(
 		chatId,
+		`/api/chats/${encodeURIComponent(chatId)}/generate`,
 		{
 			regenerate: true,
 			swipeMessageId: messageId,
@@ -1860,11 +2412,54 @@ async function regenerateLastAssistant(messageId: string): Promise<void> {
 	);
 }
 
+async function steeredRetryMessage(messageId: string, steeringInstruction: string): Promise<void> {
+	if (!state.activeChat || state.abortController) return;
+	clearErrorBanner();
+	const chatId = state.activeChat.id;
+	const targetCard = findOrCreateStreamTargetCard(messageId);
+	await streamGeneration(
+		chatId,
+		`/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/retry`,
+		{
+			steeringInstruction,
+			presetId: state.activePresetId || undefined,
+		},
+		targetCard,
+		{
+			retryAction: () => steeredRetryMessage(messageId, steeringInstruction),
+		},
+	);
+}
+
+async function continueLastAssistant(messageId: string): Promise<void> {
+	if (!state.activeChat || state.abortController) return;
+	clearErrorBanner();
+	const chatId = state.activeChat.id;
+	const existing = state.activeChat.messages.find((m) => m.id === messageId);
+	const targetCard = findOrCreateStreamTargetCard(messageId);
+	const initialContent = existing ? `${existing.content}\n\n` : "";
+	await streamGeneration(
+		chatId,
+		`/api/chats/${encodeURIComponent(chatId)}/continue`,
+		{
+			continue: true,
+			continueMessageId: messageId,
+			presetId: state.activePresetId || undefined,
+		},
+		targetCard,
+		{
+			initialContent,
+			retryAction: () => continueLastAssistant(messageId),
+		},
+	);
+}
+
 async function sendPrompt(inputText: string): Promise<void> {
 	const trimmed = inputText.trim();
 	if (!trimmed || state.abortController) return;
 
 	const composerInput = el<HTMLTextAreaElement>("composer-input");
+	slashAutocomplete?.hide();
 	clearErrorBanner();
 
 	if (!state.activeChat) {
@@ -1897,31 +2492,36 @@ async function sendPrompt(inputText: string): Promise<void> {
 
 	const chatId = state.activeChat.id;
 	const container = el<HTMLDivElement>("messages-container");
+	state.autoScrollPaused = false;
+	el("jump-to-bottom-btn").classList.add("hidden");
 
 	const optimisticUser: RenderedMessage = {
 		id: `pending-user-${Date.now()}`,
 		role: "user",
-		name: "You",
+		name: state.settings.userName || "You",
 		content: trimmed,
 		swipes: [],
 		swipeId: 0,
 	};
-	container.appendChild(buildMessageElement(optimisticUser));
+	const appendTarget = container.querySelector<HTMLDivElement>(".virtual-items-host") ?? container;
+	appendTarget.appendChild(buildMessageElement(optimisticUser));
 
 	const assistantCard = document.createElement("div");
 	assistantCard.className = "message role-assistant";
 	assistantCard.setAttribute("data-testid", "message-item");
+	const activeChar = findActiveCharacter();
 	assistantCard.innerHTML = `
-		<div class="message-header"><span class="message-author">Assistant</span></div>
+		<div class="message-header"><div class="message-author-wrap"><span class="message-author">${escapeHtml(activeChar?.name ?? "Assistant")}</span></div></div>
 		<details class="reasoning-block hidden"><summary>Thought Process</summary><div class="reasoning-content"></div></details>
 		<div class="message-body"></div>
 	`;
-	container.appendChild(assistantCard);
+	appendTarget.appendChild(assistantCard);
 	container.scrollTop = container.scrollHeight;
 	broadcastIframeEvent("message_sent", [trimmed]);
 
 	await streamGeneration(
 		chatId,
+		`/api/chats/${encodeURIComponent(chatId)}/generate`,
 		{
 			userInput: trimmed,
 			presetId: state.activePresetId || undefined,
@@ -2034,7 +2634,6 @@ function showTestResult(result: { ok: boolean; message: string } | null): void {
 }
 
 function openSettingsModal(): void {
-	state.lastFocusedBeforeModal = document.activeElement as HTMLElement | null;
 	const providerSelect = el<HTMLSelectElement>("setting-provider");
 	const modelInput = el<HTMLInputElement>("setting-model");
 
@@ -2043,19 +2642,329 @@ function openSettingsModal(): void {
 	el<HTMLInputElement>("setting-api-key").value = "";
 	el<HTMLInputElement>("setting-base-url").value = state.settings.baseURL ?? "";
 	el<HTMLInputElement>("setting-gemini-explicit").checked = state.settings.geminiExplicitCache;
+	el<HTMLInputElement>("setting-background-settlement").checked = Boolean(state.settings.backgroundSettlement);
+	el<HTMLInputElement>("setting-temperature").value =
+		state.settings.temperature !== undefined ? String(state.settings.temperature) : "";
+	el<HTMLInputElement>("setting-top-p").value = state.settings.topP !== undefined ? String(state.settings.topP) : "";
+	el<HTMLInputElement>("setting-max-tokens").value =
+		state.settings.maxTokens !== undefined ? String(state.settings.maxTokens) : "";
+	el<HTMLInputElement>("setting-user-name").value = state.settings.userName ?? "User";
+	el<HTMLTextAreaElement>("setting-user-persona").value = state.settings.userPersona ?? "";
 
 	renderModelPresets(state.settings.provider, state.settings.model);
 	updateSettingsFieldVisibility(state.settings.provider);
 	showTestResult(null);
 
-	el("settings-modal").classList.remove("hidden");
-	providerSelect.focus();
+	modalManager.open(el("settings-modal"), {
+		initialFocus: providerSelect,
+		onClose: closeSettingsModal,
+	});
 }
 
 function closeSettingsModal(): void {
-	el("settings-modal").classList.add("hidden");
-	state.lastFocusedBeforeModal?.focus();
-	state.lastFocusedBeforeModal = null;
+	modalManager.close(el("settings-modal"));
+}
+
+// ---- Modals: Shortcuts, Global Search, Original Turns, Character Editor, Lorebook Editor ----
+
+function openShortcutsModal(): void {
+	modalManager.open(el("shortcuts-modal"), {
+		initialFocus: el("shortcuts-done-btn"),
+	});
+}
+
+function openGlobalSearchModal(): void {
+	const input = el<HTMLInputElement>("global-search-input");
+	el("global-search-status").textContent = "Enter a keyword to search across all chat sessions.";
+	el("global-search-results").innerHTML = "";
+	modalManager.open(el("global-search-modal"), { initialFocus: input });
+}
+
+async function runGlobalSearch(query: string): Promise<void> {
+	const status = el("global-search-status");
+	const list = el<HTMLUListElement>("global-search-results");
+	const q = query.trim();
+	if (!q) {
+		status.textContent = "Enter a search query.";
+		list.innerHTML = "";
+		return;
+	}
+	status.textContent = "Searching...";
+	try {
+		const res = await apiJson<{ results: GlobalSearchResult[] }>(`/api/chats/search?q=${encodeURIComponent(q)}`);
+		list.innerHTML = "";
+		status.textContent = `${res.results.length} match${res.results.length === 1 ? "" : "es"} found.`;
+		if (res.results.length === 0) {
+			const empty = document.createElement("li");
+			empty.className = "item-empty";
+			empty.textContent = `No messages matching "${q}".`;
+			list.appendChild(empty);
+			return;
+		}
+		for (const item of res.results) {
+			const li = document.createElement("li");
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "search-result-btn";
+			btn.setAttribute("data-testid", "global-search-result-item");
+
+			const title = document.createElement("span");
+			title.className = "search-result-title";
+			title.textContent = `${item.chatTitle}${item.role ? ` · ${item.role}` : ""}`;
+
+			const snippet = document.createElement("span");
+			snippet.className = "search-result-snippet";
+			snippet.textContent = item.snippet;
+
+			btn.append(title, snippet);
+			btn.addEventListener("click", async () => {
+				modalManager.close(el("global-search-modal"));
+				await openChat(item.chatId, { highlightMessageId: item.messageId });
+			});
+			li.appendChild(btn);
+			list.appendChild(li);
+		}
+	} catch (error) {
+		status.textContent = `Search failed: ${(error as Error).message}`;
+	}
+}
+
+async function openOriginalTurnsModal(): Promise<void> {
+	if (!state.activeChat) return;
+	el<HTMLInputElement>("turns-query-input").value = "";
+	el<HTMLInputElement>("turns-from-input").value = "";
+	el<HTMLInputElement>("turns-to-input").value = "";
+	el("turn-detail").innerHTML = '<div class="item-empty">Select a turn to inspect its verbatim record.</div>';
+	modalManager.open(el("original-turns-modal"), {
+		initialFocus: el("turns-query-input"),
+	});
+	await queryOriginalTurns();
+}
+
+async function queryOriginalTurns(): Promise<void> {
+	if (!state.activeChat) return;
+	const chatId = state.activeChat.id;
+	const q = el<HTMLInputElement>("turns-query-input").value.trim();
+	const fromVal = el<HTMLInputElement>("turns-from-input").value.trim();
+	const toVal = el<HTMLInputElement>("turns-to-input").value.trim();
+
+	const params = new URLSearchParams();
+	if (q) params.set("q", q);
+	if (fromVal) params.set("from", fromVal);
+	if (toVal) params.set("to", toVal);
+
+	const summaryEl = el("turns-summary");
+	const list = el<HTMLUListElement>("turns-list");
+	summaryEl.textContent = "Loading verbatim turns...";
+	try {
+		const res = await apiJson<{ totalTurns: number; turns: OriginalTurnItem[] }>(
+			`/api/chats/${encodeURIComponent(chatId)}/turns${params.toString() ? `?${params.toString()}` : ""}`,
+		);
+		summaryEl.textContent = `Showing ${res.turns.length} of ${res.totalTurns} verbatim turns.`;
+		list.innerHTML = "";
+		if (res.turns.length === 0) {
+			const empty = document.createElement("li");
+			empty.className = "item-empty";
+			empty.textContent = "No matching turns.";
+			list.appendChild(empty);
+			return;
+		}
+		for (const turn of res.turns) {
+			const li = document.createElement("li");
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "turn-list-btn";
+			btn.setAttribute("data-testid", `turn-item-${turn.index}`);
+			btn.innerHTML = `<strong>#${turn.turnNumber} (${escapeHtml(turn.role)})</strong><span>${escapeHtml(turn.content.slice(0, 56))}</span>`;
+			btn.addEventListener("click", () => {
+				for (const other of list.querySelectorAll(".turn-list-btn.active")) {
+					other.classList.remove("active");
+				}
+				btn.classList.add("active");
+				void inspectSingleOriginalTurn(chatId, turn.index);
+			});
+			li.appendChild(btn);
+			list.appendChild(li);
+		}
+	} catch (error) {
+		summaryEl.textContent = `Failed to load turns: ${(error as Error).message}`;
+	}
+}
+
+async function inspectSingleOriginalTurn(chatId: string, index: number): Promise<void> {
+	const detail = el("turn-detail");
+	detail.textContent = "Loading turn...";
+	try {
+		const res = await apiJson<{ turn: OriginalTurnItem; totalTurns: number }>(
+			`/api/chats/${encodeURIComponent(chatId)}/turns/${index}`,
+		);
+		const t = res.turn;
+		detail.innerHTML = `
+			<div class="turn-detail-meta">Turn #${t.turnNumber} (index ${t.index}) · ${escapeHtml(t.role)}${t.name ? ` · ${escapeHtml(t.name)}` : ""} · Swipe ${t.swipeId + 1}/${t.swipeCount}</div>
+			<div class="turn-detail-content">${escapeHtml(t.content)}</div>
+		`;
+	} catch (error) {
+		detail.textContent = `Failed to inspect turn: ${(error as Error).message}`;
+	}
+}
+
+async function openCharacterEditor(charId: string): Promise<void> {
+	try {
+		const [{ character }, assetsRes] = await Promise.all([
+			apiJson<{ character: CharacterSummary }>(`/api/characters/${encodeURIComponent(charId)}`),
+			apiJson<{ assets: Array<{ path: string; url: string }> }>(`/api/characters/${encodeURIComponent(charId)}/assets`),
+		]);
+		state.editingCharacterId = character.id;
+
+		const identity = el("char-editor-identity");
+		identity.innerHTML = "";
+		identity.appendChild(createAvatarElement(character.name, character.avatarUrl, "lg"));
+		const metaDiv = document.createElement("div");
+		metaDiv.innerHTML = `<strong>${escapeHtml(character.name)}</strong><div class="search-status">${escapeHtml(character.spec ?? "chara_card_v3")} · ID: ${escapeHtml(character.id)}</div>`;
+		identity.appendChild(metaDiv);
+
+		el<HTMLInputElement>("char-edit-name").value = character.name ?? "";
+		el<HTMLTextAreaElement>("char-edit-description").value = character.description ?? "";
+		el<HTMLTextAreaElement>("char-edit-personality").value = character.personality ?? "";
+		el<HTMLTextAreaElement>("char-edit-scenario").value = character.scenario ?? "";
+		el<HTMLTextAreaElement>("char-edit-system-prompt").value = character.systemPrompt ?? "";
+		el<HTMLTextAreaElement>("char-edit-first-mes").value = character.firstMes ?? "";
+
+		const assetsGrid = el("char-editor-assets");
+		assetsGrid.innerHTML = "";
+		if (assetsRes.assets.length === 0) {
+			assetsGrid.innerHTML = '<div class="search-status">No bundled binary assets on this card.</div>';
+		} else {
+			for (const asset of assetsRes.assets) {
+				const card = document.createElement("div");
+				card.className = "char-asset-card";
+				if (/\.(png|jpe?g|webp|gif)$/i.test(asset.path)) {
+					const img = document.createElement("img");
+					img.src = asset.url;
+					img.alt = asset.path;
+					card.appendChild(img);
+				}
+				const label = document.createElement("span");
+				label.textContent = asset.path;
+				card.appendChild(label);
+				assetsGrid.appendChild(card);
+			}
+		}
+
+		modalManager.open(el("character-editor-modal"), {
+			initialFocus: el("char-edit-name"),
+		});
+	} catch (error) {
+		showToast(`Failed to load character: ${(error as Error).message}`, "error");
+	}
+}
+
+function renderLorebookEditorEntries(): void {
+	const list = el("lore-entries-list");
+	list.innerHTML = "";
+	if (state.editingLorebookEntries.length === 0) {
+		list.innerHTML = '<div class="item-empty">No entries yet. Click + Add Entry.</div>';
+		return;
+	}
+	state.editingLorebookEntries.forEach((entry, idx) => {
+		const card = document.createElement("div");
+		card.className = "lore-entry-card";
+		card.setAttribute("data-testid", `lore-entry-card-${idx}`);
+
+		const row1 = document.createElement("div");
+		row1.className = "lore-entry-row";
+
+		const keysInput = document.createElement("input");
+		keysInput.type = "text";
+		keysInput.className = "text-input";
+		keysInput.placeholder = "Trigger keys (comma-separated)";
+		keysInput.value = entry.keys.join(", ");
+		keysInput.setAttribute("aria-label", `Entry ${idx + 1} keys`);
+		keysInput.setAttribute("data-testid", `lore-entry-keys-${idx}`);
+		keysInput.addEventListener("input", () => {
+			entry.keys = keysInput.value
+				.split(",")
+				.map((k) => k.trim())
+				.filter(Boolean);
+		});
+
+		const orderInput = document.createElement("input");
+		orderInput.type = "number";
+		orderInput.className = "text-input lore-order-input";
+		orderInput.value = String(entry.insertionOrder);
+		orderInput.title = "Insertion order";
+		orderInput.setAttribute("aria-label", `Entry ${idx + 1} order`);
+		orderInput.setAttribute("data-testid", `lore-entry-order-${idx}`);
+		orderInput.addEventListener("input", () => {
+			entry.insertionOrder = Number.parseInt(orderInput.value, 10) || 100;
+		});
+
+		const removeBtn = document.createElement("button");
+		removeBtn.type = "button";
+		removeBtn.className = "btn btn-xs btn-ghost";
+		removeBtn.textContent = "Remove";
+		removeBtn.addEventListener("click", () => {
+			state.editingLorebookEntries.splice(idx, 1);
+			renderLorebookEditorEntries();
+		});
+
+		row1.append(keysInput, orderInput, removeBtn);
+
+		const contentArea = document.createElement("textarea");
+		contentArea.className = "text-input";
+		contentArea.rows = 2;
+		contentArea.placeholder = "Lorebook entry content...";
+		contentArea.value = entry.content;
+		contentArea.setAttribute("aria-label", `Entry ${idx + 1} content`);
+		contentArea.setAttribute("data-testid", `lore-entry-content-${idx}`);
+		contentArea.addEventListener("input", () => {
+			entry.content = contentArea.value;
+		});
+
+		const flags = document.createElement("div");
+		flags.className = "lore-entry-flags";
+
+		const enabledLbl = document.createElement("label");
+		const enabledCb = document.createElement("input");
+		enabledCb.type = "checkbox";
+		enabledCb.checked = entry.enabled !== false;
+		enabledCb.addEventListener("change", () => {
+			entry.enabled = enabledCb.checked;
+		});
+		enabledLbl.append(enabledCb, " Enabled");
+
+		const constantLbl = document.createElement("label");
+		const constantCb = document.createElement("input");
+		constantCb.type = "checkbox";
+		constantCb.checked = Boolean(entry.constant);
+		constantCb.addEventListener("change", () => {
+			entry.constant = constantCb.checked;
+		});
+		constantLbl.append(constantCb, " Constant (Tier 0)");
+
+		flags.append(enabledLbl, constantLbl);
+		card.append(row1, contentArea, flags);
+		list.appendChild(card);
+	});
+}
+
+async function openLorebookEditor(bookId: string): Promise<void> {
+	try {
+		const { lorebook } = await apiJson<{ lorebook: LorebookSummary }>(`/api/lorebooks/${encodeURIComponent(bookId)}`);
+		state.editingLorebookId = lorebook.id;
+		state.editingLorebookEntries = (lorebook.entries ?? []).map((e) => ({
+			...e,
+			keys: [...(e.keys ?? [])],
+			secondaryKeys: [...(e.secondaryKeys ?? [])],
+		}));
+		el<HTMLInputElement>("lore-edit-name").value = lorebook.name;
+		renderLorebookEditorEntries();
+		modalManager.open(el("lorebook-editor-modal"), {
+			initialFocus: el("lore-edit-name"),
+		});
+	} catch (error) {
+		showToast(`Failed to load lorebook: ${(error as Error).message}`, "error");
+	}
 }
 
 // ---- Iframe RPC Relay ----
@@ -2162,6 +3071,27 @@ function setupEvents(): void {
 	el("close-hud-btn").addEventListener("click", closeAllMobileDrawers);
 	el("drawer-backdrop").addEventListener("click", closeAllMobileDrawers);
 
+	// Header inline model switcher, Global Search, Shortcuts Help
+	el<HTMLSelectElement>("header-model-switcher").addEventListener("change", async (ev) => {
+		const raw = (ev.target as HTMLSelectElement).value;
+		const [provider, ...modelParts] = raw.split("::");
+		const model = modelParts.join("::");
+		if (!provider || !model) return;
+		try {
+			state.settings = await apiJson<ProviderSettings>("/api/settings", {
+				method: "PUT",
+				body: JSON.stringify({ provider, model }),
+			});
+			syncProviderIndicators();
+			showToast(`Switched to ${state.settings.provider} · ${state.settings.model}`, "success");
+		} catch (error) {
+			showToast(`Model switch failed: ${(error as Error).message}`, "error");
+			syncProviderIndicators();
+		}
+	});
+	el("global-search-btn").addEventListener("click", openGlobalSearchModal);
+	el("shortcuts-help-btn").addEventListener("click", openShortcutsModal);
+
 	// Sidebar tabs & search
 	el("tab-chats").addEventListener("click", () => setActiveTab("chats"));
 	el("tab-characters").addEventListener("click", () => setActiveTab("characters"));
@@ -2176,16 +3106,129 @@ function setupEvents(): void {
 		closeAllMobileDrawers();
 	});
 
+	// Chat Toolbar: Rename, Session Guide, Original Turns, Settle Turn, Fork, Export
+	el("rename-chat-btn").addEventListener("click", () => {
+		if (!state.activeChat) return;
+		const form = el("rename-chat-form");
+		const input = el<HTMLInputElement>("rename-chat-input");
+		input.value = state.activeChat.title || "";
+		form.classList.remove("hidden");
+		el("rename-chat-btn").classList.add("hidden");
+		input.focus();
+		input.select();
+	});
+	el("rename-chat-cancel").addEventListener("click", () => {
+		el("rename-chat-form").classList.add("hidden");
+		el("rename-chat-btn").classList.remove("hidden");
+	});
+	el<HTMLFormElement>("rename-chat-form").addEventListener("submit", async (ev) => {
+		ev.preventDefault();
+		if (!state.activeChat) return;
+		const nextTitle = el<HTMLInputElement>("rename-chat-input").value.trim();
+		if (!nextTitle) return;
+		try {
+			const updated = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(state.activeChat.id)}`, {
+				method: "PATCH",
+				body: JSON.stringify({ title: nextTitle }),
+			});
+			state.activeChat.title = updated.title;
+			el("active-chat-title").textContent = updated.title || nextTitle;
+			syncActiveChatSummary();
+			el("rename-chat-form").classList.add("hidden");
+			el("rename-chat-btn").classList.remove("hidden");
+			showToast("Chat renamed", "success");
+		} catch (error) {
+			showToast(`Rename failed: ${(error as Error).message}`, "error");
+		}
+	});
+
+	el("session-guide-toggle").addEventListener("click", () => {
+		const panel = el("session-guide-panel");
+		const willOpen = panel.classList.contains("hidden");
+		panel.classList.toggle("hidden", !willOpen);
+		el("session-guide-toggle").setAttribute("aria-expanded", String(willOpen));
+		if (willOpen) {
+			el<HTMLTextAreaElement>("session-guide-input").focus();
+		}
+	});
+	el("session-guide-close").addEventListener("click", () => {
+		el("session-guide-panel").classList.add("hidden");
+		el("session-guide-toggle").setAttribute("aria-expanded", "false");
+	});
+	el("session-guide-save").addEventListener("click", async () => {
+		if (!state.activeChat) return;
+		const guide = el<HTMLTextAreaElement>("session-guide-input").value;
+		try {
+			await apiJson(`/api/chats/${encodeURIComponent(state.activeChat.id)}/guide`, {
+				method: "PUT",
+				body: JSON.stringify({ guide }),
+			});
+			state.activeChat.guide = guide;
+			showToast("Session Guide saved", "success");
+		} catch (error) {
+			showToast(`Failed to save guide: ${(error as Error).message}`, "error");
+		}
+	});
+
+	el("original-turns-btn").addEventListener("click", () => void openOriginalTurnsModal());
+	el("settle-turn-btn").addEventListener("click", async () => {
+		if (!state.activeChat) return;
+		const btn = el<HTMLButtonElement>("settle-turn-btn");
+		btn.disabled = true;
+		btn.textContent = "Settling...";
+		try {
+			const res = await apiJson<{ suggestedOptions?: string[] }>(
+				`/api/chats/${encodeURIComponent(state.activeChat.id)}/settle`,
+				{ method: "POST", body: JSON.stringify({}) },
+			);
+			state.activeChat.suggestedOptions = res.suggestedOptions ?? [];
+			renderSuggestedOptions(state.activeChat.suggestedOptions);
+			showToast("Turn settled & options updated", "success");
+		} catch (error) {
+			showToast(`Settlement failed: ${(error as Error).message}`, "error");
+		} finally {
+			btn.disabled = false;
+			btn.textContent = "Settle Turn";
+		}
+	});
+	el("fork-chat-btn").addEventListener("click", () => void forkCurrentChat());
+	el("export-chat-json-btn").addEventListener("click", () => exportActiveChat("json"));
+	el("export-chat-md-btn").addEventListener("click", () => exportActiveChat("md"));
+
+	// Jump to bottom
+	el("jump-to-bottom-btn").addEventListener("click", () => {
+		state.autoScrollPaused = false;
+		virtualList?.scrollToBottom(true);
+		el("jump-to-bottom-btn").classList.add("hidden");
+	});
+
+	// Messages container delegated events (Risu triggers & fenced code block copy buttons)
 	el("messages-container").addEventListener("click", (ev) => {
-		const target = (ev.target as HTMLElement | null)?.closest(".risu-trigger-btn") as HTMLButtonElement | null;
-		if (!target || !state.activeChat) return;
-		const triggerData = target.dataset.risuTrigger ?? "";
-		void runManualTrigger(triggerData, target);
+		const targetEl = ev.target as HTMLElement | null;
+		const codeCopyBtn = targetEl?.closest<HTMLButtonElement>(".md-code-copy-btn");
+		if (codeCopyBtn) {
+			const rawEncoded = codeCopyBtn.dataset.codeRaw ?? "";
+			const decoded = rawEncoded ? decodeURIComponent(rawEncoded) : "";
+			void copyTextToClipboard(decoded).then(() => {
+				codeCopyBtn.textContent = "Copied ✓";
+				announceStreamStatus("Code copied to clipboard.");
+				window.setTimeout(() => {
+					if (codeCopyBtn.isConnected) codeCopyBtn.textContent = "Copy";
+				}, 1500);
+			});
+			return;
+		}
+
+		const triggerBtn = targetEl?.closest<HTMLButtonElement>(".risu-trigger-btn");
+		if (triggerBtn && state.activeChat) {
+			const triggerData = triggerBtn.dataset.risuTrigger ?? "";
+			void runManualTrigger(triggerData, triggerBtn);
+		}
 	});
 
 	el<HTMLSelectElement>("preset-select").addEventListener("change", (ev) => {
-		state.activePresetId = (ev.target as HTMLSelectElement).value;
-		renderSidebar();
+		const nextPresetId = (ev.target as HTMLSelectElement).value;
+		void persistPresetSelection(nextPresetId);
 	});
 
 	// Error banner actions
@@ -2196,9 +3239,7 @@ function setupEvents(): void {
 			void action();
 		}
 	});
-	el("error-settings-btn").addEventListener("click", () => {
-		openSettingsModal();
-	});
+	el("error-settings-btn").addEventListener("click", openSettingsModal);
 	el("error-dismiss-btn").addEventListener("click", clearErrorBanner);
 
 	// Drag-and-drop importer
@@ -2226,13 +3267,17 @@ function setupEvents(): void {
 		}
 	});
 
-	// Composer
+	// Composer & Slash Command Autocomplete
 	const composerInput = el<HTMLTextAreaElement>("composer-input");
+	slashAutocomplete = new SlashAutocompleteController(composerInput, el<HTMLDivElement>("slash-autocomplete"));
 	el<HTMLFormElement>("composer-form").addEventListener("submit", (ev) => {
 		ev.preventDefault();
 		void sendPrompt(composerInput.value);
 	});
 	composerInput.addEventListener("keydown", (ev) => {
+		if (slashAutocomplete?.handleKeyDown(ev)) {
+			return;
+		}
 		if (ev.key === "Enter" && !ev.shiftKey) {
 			ev.preventDefault();
 			void sendPrompt(composerInput.value);
@@ -2242,27 +3287,60 @@ function setupEvents(): void {
 		state.abortController?.abort();
 	});
 
-	// Global Escape key handler (Modals > Streaming > Mobile Drawers)
+	// Global Keyboard Shortcuts & Escape Priority (Modals > Streaming > Mobile Drawers)
 	document.addEventListener("keydown", (ev) => {
-		if (ev.key !== "Escape") return;
-		if (!el("confirm-modal").classList.contains("hidden")) {
-			ev.preventDefault();
-			resolveConfirmModal(false);
+		if (ev.key === "Escape") {
+			if (modalManager.hasOpenModal) {
+				ev.preventDefault();
+				modalManager.closeTop();
+				return;
+			}
+			if (state.abortController) {
+				ev.preventDefault();
+				state.abortController.abort();
+				return;
+			}
+			if (isMobileViewport() && !el("drawer-backdrop").classList.contains("hidden")) {
+				ev.preventDefault();
+				closeAllMobileDrawers();
+			}
 			return;
 		}
-		if (!el("settings-modal").classList.contains("hidden")) {
+
+		// Do not fire global shortcuts while typing in an input/textarea/select
+		if (isTypingTarget(ev.target)) return;
+		if (modalManager.hasOpenModal) return;
+
+		const mod = ev.ctrlKey || ev.metaKey;
+		if (mod && ev.key.toLowerCase() === "b") {
 			ev.preventDefault();
-			closeSettingsModal();
-			return;
-		}
-		if (state.abortController) {
+			el("toggle-sidebar-btn").click();
+		} else if (mod && ev.key === ",") {
 			ev.preventDefault();
-			state.abortController.abort();
-			return;
-		}
-		if (isMobileViewport() && !el("drawer-backdrop").classList.contains("hidden")) {
+			openSettingsModal();
+		} else if (mod && ev.key.toLowerCase() === "k") {
 			ev.preventDefault();
-			closeAllMobileDrawers();
+			openGlobalSearchModal();
+		} else if (mod && ev.shiftKey && ev.key.toLowerCase() === "r") {
+			ev.preventDefault();
+			const lastAssistant = [...(state.activeChat?.messages ?? [])].reverse().find((m) => m.role === "assistant");
+			if (lastAssistant) {
+				void regenerateLastAssistant(lastAssistant.id);
+			}
+		} else if (ev.altKey && ev.key.toLowerCase() === "n") {
+			ev.preventDefault();
+			void createNewChat();
+		} else if (ev.key === "?" && !mod && !ev.altKey) {
+			ev.preventDefault();
+			openShortcutsModal();
+		} else if (ev.key === "/" && !mod && !ev.altKey) {
+			ev.preventDefault();
+			const sidebar = el("sidebar");
+			if (sidebar.classList.contains("collapsed")) {
+				sidebar.classList.remove("collapsed");
+				syncDrawerBackdrop();
+			}
+			el<HTMLInputElement>("sidebar-search").focus();
 		}
 	});
 
@@ -2271,6 +3349,96 @@ function setupEvents(): void {
 	el("confirm-close-btn").addEventListener("click", () => resolveConfirmModal(false));
 	el("confirm-backdrop").addEventListener("click", () => resolveConfirmModal(false));
 	el("confirm-modal-confirm").addEventListener("click", () => resolveConfirmModal(true));
+
+	// Shortcuts modal
+	el("close-shortcuts-btn").addEventListener("click", () => modalManager.close(el("shortcuts-modal")));
+	el("shortcuts-done-btn").addEventListener("click", () => modalManager.close(el("shortcuts-modal")));
+	el("shortcuts-backdrop").addEventListener("click", () => modalManager.close(el("shortcuts-modal")));
+
+	// Global Search modal
+	el("close-global-search-btn").addEventListener("click", () => modalManager.close(el("global-search-modal")));
+	el("global-search-backdrop").addEventListener("click", () => modalManager.close(el("global-search-modal")));
+	el("global-search-submit").addEventListener("click", () => {
+		void runGlobalSearch(el<HTMLInputElement>("global-search-input").value);
+	});
+	el<HTMLInputElement>("global-search-input").addEventListener("keydown", (ev) => {
+		if (ev.key === "Enter") {
+			ev.preventDefault();
+			void runGlobalSearch(el<HTMLInputElement>("global-search-input").value);
+		}
+	});
+
+	// Original Turns modal
+	el("close-original-turns-btn").addEventListener("click", () => modalManager.close(el("original-turns-modal")));
+	el("original-turns-backdrop").addEventListener("click", () => modalManager.close(el("original-turns-modal")));
+	el<HTMLFormElement>("original-turns-filter-form").addEventListener("submit", (ev) => {
+		ev.preventDefault();
+		void queryOriginalTurns();
+	});
+
+	// Character Editor modal
+	el("close-character-editor-btn").addEventListener("click", () => modalManager.close(el("character-editor-modal")));
+	el("cancel-character-editor-btn").addEventListener("click", () => modalManager.close(el("character-editor-modal")));
+	el("character-editor-backdrop").addEventListener("click", () => modalManager.close(el("character-editor-modal")));
+	el<HTMLFormElement>("character-editor-form").addEventListener("submit", async (ev) => {
+		ev.preventDefault();
+		if (!state.editingCharacterId) return;
+		try {
+			await apiJson(`/api/characters/${encodeURIComponent(state.editingCharacterId)}`, {
+				method: "PUT",
+				body: JSON.stringify({
+					name: el<HTMLInputElement>("char-edit-name").value.trim(),
+					description: el<HTMLTextAreaElement>("char-edit-description").value,
+					personality: el<HTMLTextAreaElement>("char-edit-personality").value,
+					scenario: el<HTMLTextAreaElement>("char-edit-scenario").value,
+					systemPrompt: el<HTMLTextAreaElement>("char-edit-system-prompt").value,
+					firstMes: el<HTMLTextAreaElement>("char-edit-first-mes").value,
+				}),
+			});
+			modalManager.close(el("character-editor-modal"));
+			showToast("Character saved", "success");
+			await refreshAll();
+		} catch (error) {
+			showToast(`Failed to save character: ${(error as Error).message}`, "error");
+		}
+	});
+
+	// Lorebook Editor modal
+	el("close-lorebook-editor-btn").addEventListener("click", () => modalManager.close(el("lorebook-editor-modal")));
+	el("cancel-lorebook-editor-btn").addEventListener("click", () => modalManager.close(el("lorebook-editor-modal")));
+	el("lorebook-editor-backdrop").addEventListener("click", () => modalManager.close(el("lorebook-editor-modal")));
+	el("lore-add-entry-btn").addEventListener("click", () => {
+		state.editingLorebookEntries.push({
+			uid: `entry-${Date.now()}`,
+			keys: [],
+			secondaryKeys: [],
+			comment: "",
+			content: "",
+			constant: false,
+			selective: false,
+			insertionOrder: 100,
+			enabled: true,
+		});
+		renderLorebookEditorEntries();
+	});
+	el<HTMLFormElement>("lorebook-editor-form").addEventListener("submit", async (ev) => {
+		ev.preventDefault();
+		if (!state.editingLorebookId) return;
+		try {
+			await apiJson(`/api/lorebooks/${encodeURIComponent(state.editingLorebookId)}`, {
+				method: "PUT",
+				body: JSON.stringify({
+					name: el<HTMLInputElement>("lore-edit-name").value.trim(),
+					entries: state.editingLorebookEntries,
+				}),
+			});
+			modalManager.close(el("lorebook-editor-modal"));
+			showToast("Lorebook saved", "success");
+			await refreshAll();
+		} catch (error) {
+			showToast(`Failed to save lorebook: ${(error as Error).message}`, "error");
+		}
+	});
 
 	// Settings modal
 	el("open-settings-btn").addEventListener("click", openSettingsModal);
@@ -2362,11 +3530,23 @@ function setupEvents(): void {
 		const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
 		const baseURL = el<HTMLInputElement>("setting-base-url").value.trim();
 		const geminiExplicitCache = el<HTMLInputElement>("setting-gemini-explicit").checked;
+		const backgroundSettlement = el<HTMLInputElement>("setting-background-settlement").checked;
+		const tempRaw = el<HTMLInputElement>("setting-temperature").value.trim();
+		const topPRaw = el<HTMLInputElement>("setting-top-p").value.trim();
+		const maxTokensRaw = el<HTMLInputElement>("setting-max-tokens").value.trim();
+		const userName = el<HTMLInputElement>("setting-user-name").value.trim() || "User";
+		const userPersona = el<HTMLTextAreaElement>("setting-user-persona").value;
 
 		const payload: Record<string, unknown> = {
 			provider,
 			model,
 			geminiExplicitCache,
+			backgroundSettlement,
+			userName,
+			userPersona,
+			temperature: tempRaw === "" ? null : Number(tempRaw),
+			topP: topPRaw === "" ? null : Number(topPRaw),
+			maxTokens: maxTokensRaw === "" ? null : Number(maxTokensRaw),
 		};
 		if (apiKey) payload.apiKey = apiKey;
 		if (provider === "deepseek") {
@@ -2388,6 +3568,7 @@ function setupEvents(): void {
 }
 
 initResponsiveDrawers();
+initVirtualList();
 setupEvents();
 setupIframeRpcRelay();
 void refreshAll();
