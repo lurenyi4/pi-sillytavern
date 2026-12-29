@@ -1,0 +1,287 @@
+export interface VirtualItem {
+	id: string;
+}
+
+export interface VirtualListOptions<T extends VirtualItem> {
+	container: HTMLElement;
+	estimatedItemHeight?: number;
+	overscan?: number;
+	/** Minimum item count before windowing kicks in (keeps small chats simple while bounding long sessions). */
+	virtualizeThreshold?: number;
+	renderItem: (item: T, index: number) => HTMLElement;
+	onItemMounted?: (el: HTMLElement, item: T, index: number) => void;
+	onBeforeUnmount?: () => void;
+	onScrollStateChange?: (isAtBottom: boolean) => void;
+}
+
+/**
+ * Clean-room virtualized/windowed list renderer for ultra-long chat sessions.
+ * Measures mounted item heights dynamically, maintains an overscan buffer,
+ * keeps DOM node count bounded at 60fps, and tracks bottom-lock state for streaming.
+ */
+export class VirtualMessageList<T extends VirtualItem> {
+	private readonly container: HTMLElement;
+	private readonly estimatedHeight: number;
+	private readonly overscan: number;
+	private readonly threshold: number;
+	private readonly renderItem: (item: T, index: number) => HTMLElement;
+	private readonly onItemMounted?: (el: HTMLElement, item: T, index: number) => void;
+	private readonly onBeforeUnmount?: () => void;
+	private readonly onScrollStateChange?: (isAtBottom: boolean) => void;
+
+	private items: T[] = [];
+	private readonly heightCache = new Map<string, number>();
+	private topSpacer: HTMLDivElement | null = null;
+	private itemsHost: HTMLDivElement | null = null;
+	private bottomSpacer: HTMLDivElement | null = null;
+	private renderedStart = -1;
+	private renderedEnd = -1;
+	private rafId: number | null = null;
+	private active = false;
+	private lastAtBottom = true;
+
+	constructor(options: VirtualListOptions<T>) {
+		this.container = options.container;
+		this.estimatedHeight = options.estimatedItemHeight ?? 118;
+		this.overscan = options.overscan ?? 6;
+		this.threshold = options.virtualizeThreshold ?? 30;
+		this.renderItem = options.renderItem;
+		this.onItemMounted = options.onItemMounted;
+		this.onBeforeUnmount = options.onBeforeUnmount;
+		this.onScrollStateChange = options.onScrollStateChange;
+
+		this.container.addEventListener("scroll", this.handleScroll, { passive: true });
+	}
+
+	private readonly handleScroll = (): void => {
+		const atBottom = this.isNearBottom();
+		if (atBottom !== this.lastAtBottom) {
+			this.lastAtBottom = atBottom;
+			this.onScrollStateChange?.(atBottom);
+		}
+		if (!this.active) return;
+		if (this.rafId !== null) return;
+		this.rafId = window.requestAnimationFrame(() => {
+			this.rafId = null;
+			this.renderVisibleWindow(false);
+		});
+	};
+
+	isNearBottom(thresholdPx = 72): boolean {
+		const remaining = this.container.scrollHeight - (this.container.scrollTop + this.container.clientHeight);
+		return remaining <= thresholdPx;
+	}
+
+	clear(): void {
+		this.items = [];
+		this.heightCache.clear();
+		this.active = false;
+		this.renderedStart = -1;
+		this.renderedEnd = -1;
+		this.topSpacer = null;
+		this.itemsHost = null;
+		this.bottomSpacer = null;
+		if (this.rafId !== null) {
+			window.cancelAnimationFrame(this.rafId);
+			this.rafId = null;
+		}
+	}
+
+	get isVirtualized(): boolean {
+		return this.active && this.items.length >= this.threshold;
+	}
+
+	get totalCount(): number {
+		return this.items.length;
+	}
+
+	setItems(items: T[], options: { preserveScroll?: boolean; scrollToBottom?: boolean } = {}): void {
+		const prevScrollTop = this.container.scrollTop;
+		this.items = items;
+		this.active = true;
+		this.renderedStart = -1;
+		this.renderedEnd = -1;
+
+		this.onBeforeUnmount?.();
+		this.container.innerHTML = "";
+
+		if (items.length < this.threshold) {
+			// Direct render for short chats
+			const frag = document.createDocumentFragment();
+			const mounted: Array<{ el: HTMLElement; item: T; index: number }> = [];
+			for (let i = 0; i < items.length; i++) {
+				const node = this.renderItem(items[i], i);
+				frag.appendChild(node);
+				mounted.push({ el: node, item: items[i], index: i });
+			}
+			this.container.appendChild(frag);
+			for (const entry of mounted) {
+				this.onItemMounted?.(entry.el, entry.item, entry.index);
+				this.measureElement(entry.item.id, entry.el);
+			}
+		} else {
+			// Windowed virtualized render for long sessions
+			this.topSpacer = document.createElement("div");
+			this.topSpacer.className = "virtual-spacer virtual-spacer-top";
+			this.topSpacer.setAttribute("aria-hidden", "true");
+
+			this.itemsHost = document.createElement("div");
+			this.itemsHost.className = "virtual-items-host";
+
+			this.bottomSpacer = document.createElement("div");
+			this.bottomSpacer.className = "virtual-spacer virtual-spacer-bottom";
+			this.bottomSpacer.setAttribute("aria-hidden", "true");
+
+			this.container.append(this.topSpacer, this.itemsHost, this.bottomSpacer);
+
+			if (options.scrollToBottom) {
+				// Position near bottom before computing initial window
+				const totalEst = this.getTotalEstimatedHeight();
+				this.topSpacer.style.height = `${totalEst}px`;
+				this.container.scrollTop = totalEst;
+			} else if (options.preserveScroll) {
+				this.container.scrollTop = prevScrollTop;
+			}
+			this.renderVisibleWindow(true);
+		}
+
+		if (options.scrollToBottom) {
+			this.container.scrollTop = this.container.scrollHeight;
+			this.lastAtBottom = true;
+			this.onScrollStateChange?.(true);
+		} else if (options.preserveScroll) {
+			this.container.scrollTop = prevScrollTop;
+			const atBottom = this.isNearBottom();
+			this.lastAtBottom = atBottom;
+			this.onScrollStateChange?.(atBottom);
+		}
+	}
+
+	scrollToBottom(smooth = false): void {
+		if (this.items.length >= this.threshold && this.topSpacer) {
+			const totalEst = this.getTotalEstimatedHeight();
+			this.container.scrollTop = totalEst;
+			this.renderVisibleWindow(true);
+		}
+		if (smooth && typeof this.container.scrollTo === "function") {
+			this.container.scrollTo({ top: this.container.scrollHeight, behavior: "smooth" });
+		} else {
+			this.container.scrollTop = this.container.scrollHeight;
+		}
+		this.lastAtBottom = true;
+		this.onScrollStateChange?.(true);
+	}
+
+	scrollToMessage(messageId: string): HTMLElement | null {
+		const idx = this.items.findIndex((item) => item.id === messageId);
+		if (idx < 0) return null;
+
+		if (this.items.length >= this.threshold) {
+			const offset = this.getOffsetForIndex(idx);
+			this.container.scrollTop = Math.max(0, offset - 40);
+			this.renderVisibleWindow(true);
+		}
+		const target = this.container.querySelector<HTMLElement>(`.message[data-message-id="${CSS.escape(messageId)}"]`);
+		if (target) {
+			target.scrollIntoView({ block: "center", behavior: "smooth" });
+			target.classList.add("message-highlight");
+			window.setTimeout(() => target.classList.remove("message-highlight"), 2000);
+		}
+		return target;
+	}
+
+	private getItemHeight(item: T): number {
+		return this.heightCache.get(item.id) ?? this.estimatedHeight;
+	}
+
+	private measureElement(id: string, node: HTMLElement): void {
+		const rectHeight = node.getBoundingClientRect().height;
+		if (rectHeight > 0) {
+			// Include flex gap (14px)
+			this.heightCache.set(id, Math.ceil(rectHeight) + 14);
+		}
+	}
+
+	private getTotalEstimatedHeight(): number {
+		let sum = 0;
+		for (const item of this.items) {
+			sum += this.getItemHeight(item);
+		}
+		return sum;
+	}
+
+	private getOffsetForIndex(index: number): number {
+		let sum = 0;
+		for (let i = 0; i < index && i < this.items.length; i++) {
+			sum += this.getItemHeight(this.items[i]);
+		}
+		return sum;
+	}
+
+	private renderVisibleWindow(force: boolean): void {
+		if (
+			!this.active ||
+			this.items.length < this.threshold ||
+			!this.topSpacer ||
+			!this.itemsHost ||
+			!this.bottomSpacer
+		) {
+			return;
+		}
+
+		const scrollTop = this.container.scrollTop;
+		const viewportHeight = this.container.clientHeight || 600;
+		const viewBottom = scrollTop + viewportHeight;
+
+		let acc = 0;
+		let startIdx = 0;
+		while (startIdx < this.items.length) {
+			const h = this.getItemHeight(this.items[startIdx]);
+			if (acc + h >= scrollTop) break;
+			acc += h;
+			startIdx++;
+		}
+
+		let endIdx = startIdx;
+		let endAcc = acc;
+		while (endIdx < this.items.length && endAcc < viewBottom) {
+			endAcc += this.getItemHeight(this.items[endIdx]);
+			endIdx++;
+		}
+
+		const windowStart = Math.max(0, startIdx - this.overscan);
+		const windowEnd = Math.min(this.items.length, endIdx + this.overscan);
+
+		if (!force && windowStart === this.renderedStart && windowEnd === this.renderedEnd) {
+			return;
+		}
+
+		const topHeight = this.getOffsetForIndex(windowStart);
+		let bottomHeight = 0;
+		for (let i = windowEnd; i < this.items.length; i++) {
+			bottomHeight += this.getItemHeight(this.items[i]);
+		}
+
+		this.onBeforeUnmount?.();
+		this.itemsHost.innerHTML = "";
+		this.topSpacer.style.height = `${topHeight}px`;
+		this.bottomSpacer.style.height = `${bottomHeight}px`;
+
+		const frag = document.createDocumentFragment();
+		const mounted: Array<{ el: HTMLElement; item: T; index: number }> = [];
+		for (let i = windowStart; i < windowEnd; i++) {
+			const item = this.items[i];
+			const node = this.renderItem(item, i);
+			frag.appendChild(node);
+			mounted.push({ el: node, item, index: i });
+		}
+		this.itemsHost.appendChild(frag);
+		for (const entry of mounted) {
+			this.onItemMounted?.(entry.el, entry.item, entry.index);
+			this.measureElement(entry.item.id, entry.el);
+		}
+
+		this.renderedStart = windowStart;
+		this.renderedEnd = windowEnd;
+	}
+}
