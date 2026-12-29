@@ -46,6 +46,10 @@ export interface PromptCompileInput {
 	userInput?: string;
 	variables?: ScopedVariables;
 	authorsNote?: string;
+	/** Persistent per-session steering guide injected into Tier 2 volatile tail. */
+	sessionGuide?: string;
+	/** One-shot per-step retry steering instruction ("带意见重写") injected into Tier 2 volatile tail. */
+	steeringInstruction?: string;
 	postHistoryInstructions?: string;
 	dynamicInjections?: DynamicInjection[];
 	options?: PromptCompileOptions;

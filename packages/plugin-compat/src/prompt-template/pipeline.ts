@@ -621,7 +621,8 @@ export class PromptTemplatePlugin {
 		if (allDirectives.length > 0) {
 			const applied = applyInjectDirectives(compiled.allMessages, allDirectives);
 			pluginWarnings.push(...applied.warnings);
-			const combined = [...applied.blocks, ...applied.fallbackTier2Injections];
+			const safeFallbacks = applied.fallbackTier2Injections.map((b) => (b.tier === 2 ? b : { ...b, tier: 2 as const }));
+			const combined = [...applied.blocks, ...safeFallbacks];
 			const estimator = input.options?.tokenEstimator;
 
 			const tier0Blocks = combined.filter((b) => b.tier === 0);

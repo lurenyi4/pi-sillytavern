@@ -1743,6 +1743,19 @@ class Evaluator {
 			return value;
 		}
 		const key = this.assertSafeProperty(prop);
+		if (Array.isArray(obj)) {
+			if (key === "length") {
+				const nextLen = Number(value);
+				if (!Number.isInteger(nextLen) || nextLen < 0 || nextLen > MAX_SANDBOX_ARRAY_LENGTH) {
+					throw new RangeError(`Array length exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+				}
+			} else if (typeof key === "number" || (typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key))) {
+				const idx = Number(key);
+				if (idx < 0 || idx >= MAX_SANDBOX_ARRAY_LENGTH) {
+					throw new RangeError(`Array index exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+				}
+			}
+		}
 		(obj as Record<PropertyKey, unknown>)[key] = value;
 		return value;
 	}
@@ -2106,11 +2119,11 @@ class Evaluator {
 				} catch (err) {
 					if (stmt.handler) {
 						const catchScope = new Scope(scope);
-						if (stmt.handler.param) {
-							const safeErr = err instanceof Error ? sanitizeSandboxError(err) : err;
-							await this.bindPattern(stmt.handler.param, safeErr, catchScope, false);
-						}
 						try {
+							if (stmt.handler.param) {
+								const safeErr = err instanceof Error ? sanitizeSandboxError(err) : err;
+								await this.bindPattern(stmt.handler.param, safeErr, catchScope, false);
+							}
 							result = await this.evalStmt(stmt.handler.body, catchScope, thisVal);
 						} catch (handlerErr) {
 							caughtError = handlerErr;
@@ -2663,11 +2676,11 @@ class Evaluator {
 				} catch (err) {
 					if (stmt.handler) {
 						const catchScope = new Scope(scope);
-						if (stmt.handler.param) {
-							const safeErr = err instanceof Error ? sanitizeSandboxError(err) : err;
-							this.bindPatternSync(stmt.handler.param, safeErr, catchScope, false);
-						}
 						try {
+							if (stmt.handler.param) {
+								const safeErr = err instanceof Error ? sanitizeSandboxError(err) : err;
+								this.bindPatternSync(stmt.handler.param, safeErr, catchScope, false);
+							}
 							result = this.evalStmtSync(stmt.handler.body, catchScope, thisVal);
 						} catch (handlerErr) {
 							caughtError = handlerErr;

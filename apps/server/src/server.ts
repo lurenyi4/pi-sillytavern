@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import type { AIBridgeClient, FauxProvider } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Lorebook, Preset } from "@pi-sillytavern/core";
 import { importArtifact } from "./importer.ts";
-import { ChatOrchestrator, type GenerateOptions } from "./orchestrator.ts";
+import { ChatOrchestrator, type GenerateOptions, type SettleTurnOptions } from "./orchestrator.ts";
 import {
 	DEFAULT_DEEPSEEK_BASE_URL,
 	FileDataStore,
@@ -85,15 +85,24 @@ function buildAttachmentContentDisposition(assetPath: string): string {
 function normalizeHostHeader(hostHeader: string | undefined): { host: string; hostname: string } | null {
 	if (!hostHeader) return null;
 	const trimmed = hostHeader.trim().toLowerCase();
-	if (!trimmed || /[\s/@\\]/.test(trimmed)) return null;
+	if (!trimmed || /[\s/@\\?#]/.test(trimmed)) return null;
 	try {
 		const url = new URL(`http://${trimmed}`);
+		if (url.pathname !== "/" || url.search || url.hash) return null;
 		return {
 			host: url.host.toLowerCase(),
 			hostname: url.hostname.toLowerCase().replace(/^\[|\]$/g, ""),
 		};
 	} catch {
 		return null;
+	}
+}
+
+function normalizeHostForProtocol(rawHost: string, protocol: string): string {
+	try {
+		return new URL(`${protocol}//${rawHost}`).host.toLowerCase();
+	} catch {
+		return rawHost.toLowerCase();
 	}
 }
 
@@ -161,7 +170,8 @@ function validateMutatingApiRequest(
 		} catch {
 			return { status: 403, message: "Invalid Origin header" };
 		}
-		if (normalizedHost && parsedOrigin.host.toLowerCase() !== normalizedHost) {
+		const expectedHost = normalizeHostForProtocol(normalizedHost, parsedOrigin.protocol);
+		if (expectedHost && parsedOrigin.host.toLowerCase() !== expectedHost) {
 			return { status: 403, message: `Cross-origin request from "${parsedOrigin.origin}" is forbidden` };
 		}
 	}
@@ -274,6 +284,7 @@ function serializeSettings(settings: ServerSettings) {
 		model: settings.model,
 		baseURL: settings.baseURL,
 		geminiExplicitCache: settings.geminiExplicitCache,
+		backgroundSettlement: Boolean(settings.backgroundSettlement),
 		hasApiKey: activeCred.keySource !== "none",
 		keySource: activeCred.keySource,
 		savedScopes,
@@ -346,7 +357,8 @@ async function testProviderConnection(
 	try {
 		if (provider === "gemini") {
 			const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=1`;
-			const res = await fetch(url, { method: "GET", redirect: "error", signal: controller.signal });
+			const safeFetch = createSsrfSafeFetch();
+			const res = await safeFetch(url, { method: "GET", redirect: "error", signal: controller.signal });
 			if (res.ok) {
 				return {
 					ok: true,
@@ -822,7 +834,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				}
 			}
 
-			if (sub === "messages" && method === "POST") {
+			if (sub === "messages" && !parts[2] && method === "POST") {
 				const body = await readJsonBody<{
 					action: "edit" | "delete" | "swipe" | "slash";
 					messageId?: string;
@@ -863,8 +875,72 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				return;
 			}
 
-			if (sub === "generate" && method === "POST") {
-				const body = await readJsonBody<GenerateOptions>(req);
+			if (sub === "guide" && method === "PUT") {
+				const body = await readJsonBody<{ guide?: unknown }>(req);
+				if (typeof body.guide !== "string") {
+					sendError(res, 400, "guide must be a string");
+					return;
+				}
+				const result = await orchestrator.setSessionGuide(chatId, body.guide);
+				sendJson(res, 200, result);
+				return;
+			}
+
+			if (sub === "options" && method === "GET") {
+				const result = await orchestrator.getSessionOptions(chatId);
+				sendJson(res, 200, result);
+				return;
+			}
+
+			if (sub === "settle" && method === "POST") {
+				const body = await readJsonBody<SettleTurnOptions>(req);
+				const settlement = await orchestrator.settleTurn(chatId, body);
+				const updated = await store.getChat(chatId);
+				sendJson(res, 200, {
+					settlement,
+					suggestedOptions: settlement.suggestedOptions,
+					variables: updated?.variables ?? {},
+				});
+				return;
+			}
+
+			if (sub === "turns" && method === "GET") {
+				const turnIndexRaw = parts[2];
+				if (turnIndexRaw !== undefined) {
+					if (!/^-?\d+$/.test(turnIndexRaw)) {
+						sendError(res, 400, `Invalid turn index "${turnIndexRaw}"`);
+						return;
+					}
+					const index = Number.parseInt(turnIndexRaw, 10);
+					const result = await orchestrator.getOriginalTurn(chatId, index);
+					if (!result.turn) {
+						sendError(res, 404, `Turn index ${index} out of range (totalTurns=${result.totalTurns})`);
+						return;
+					}
+					sendJson(res, 200, result);
+					return;
+				}
+				const fromRaw = parsedUrl.searchParams.get("from");
+				const toRaw = parsedUrl.searchParams.get("to");
+				const q = parsedUrl.searchParams.get("q") ?? undefined;
+				if (fromRaw !== null && fromRaw !== "" && !/^-?\d+$/.test(fromRaw)) {
+					sendError(res, 400, `Invalid "from" query parameter: "${fromRaw}"`);
+					return;
+				}
+				if (toRaw !== null && toRaw !== "" && !/^-?\d+$/.test(toRaw)) {
+					sendError(res, 400, `Invalid "to" query parameter: "${toRaw}"`);
+					return;
+				}
+				const result = await orchestrator.lookupOriginalTurns(chatId, {
+					...(fromRaw !== null && fromRaw !== "" ? { from: Number.parseInt(fromRaw, 10) } : {}),
+					...(toRaw !== null && toRaw !== "" ? { to: Number.parseInt(toRaw, 10) } : {}),
+					...(q ? { q } : {}),
+				});
+				sendJson(res, 200, result);
+				return;
+			}
+
+			const streamGeneration = async (genOptions: GenerateOptions): Promise<void> => {
 				const abortController = new AbortController();
 
 				res.on("close", () => {
@@ -887,7 +963,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 
 				try {
 					for await (const sse of orchestrator.generateStream(chatId, {
-						...body,
+						...genOptions,
 						signal: abortController.signal,
 					})) {
 						writeSse(sse.event, sse.data);
@@ -899,6 +975,24 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 						res.end();
 					}
 				}
+			};
+
+			if (sub === "generate" && method === "POST") {
+				const body = await readJsonBody<GenerateOptions>(req);
+				await streamGeneration(body);
+				return;
+			}
+
+			if (sub === "regenerate" && method === "POST") {
+				const body = await readJsonBody<GenerateOptions>(req);
+				await streamGeneration({ ...body, regenerate: true });
+				return;
+			}
+
+			if (sub === "messages" && parts[2] && parts[3] === "retry" && method === "POST") {
+				const messageId = decodeURIComponent(parts[2]);
+				const body = await readJsonBody<GenerateOptions>(req);
+				await streamGeneration({ ...body, regenerate: true, swipeMessageId: messageId });
 				return;
 			}
 		}

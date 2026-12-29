@@ -16,10 +16,12 @@ import {
 	EventBus,
 	type Lorebook,
 	type MessageRole,
+	type OriginalTurnRecord,
 	type Preset,
 	type RegexScript,
 	type ScopedVariables,
 	type TriggerScript,
+	type TurnSettlement,
 	type VariableMap,
 } from "@pi-sillytavern/core";
 import {
@@ -32,6 +34,7 @@ import {
 	InMemoryTavernHost,
 	type PreparedRenderContext,
 	PromptTemplatePlugin,
+	parseJSON,
 	type SlashRunnerPromptInjection,
 	seedInitialVariables,
 	TavernHelper,
@@ -150,12 +153,26 @@ export type GenerateSseEvent =
 			data: UsageMetrics;
 	  }
 	| {
+			event: "settlement_complete";
+			data: TurnSettlement;
+	  }
+	| {
+			event: "options_updated";
+			data: {
+				chatId: string;
+				turnMessageId: string;
+				suggestedOptions: string[];
+			};
+	  }
+	| {
 			event: "done";
 			data: {
 				message?: RenderedChatMessage;
 				iframeBlocks: RenderedIframeBlock[];
 				usage: UsageMetrics;
 				cacheReport?: CacheComparisonReport;
+				settlement?: TurnSettlement;
+				suggestedOptions?: string[];
 				stoppedByTrigger?: boolean;
 				warnings?: string[];
 				alerts?: LuaAlertRecord[];
@@ -166,6 +183,13 @@ export type GenerateSseEvent =
 			data: { message: string };
 	  };
 
+export interface SettleTurnOptions {
+	messageId?: string;
+	provider?: "faux" | "gemini" | "deepseek";
+	model?: string;
+	signal?: AbortSignal;
+}
+
 export interface GenerateOptions {
 	userInput?: string;
 	presetId?: string;
@@ -173,6 +197,14 @@ export interface GenerateOptions {
 	model?: string;
 	regenerate?: boolean;
 	swipeMessageId?: string;
+	/** Optional one-shot steering feedback ("带意见重写") injected into Tier 2 on retry/regenerate. */
+	steeringInstruction?: string;
+	/** Override per-request background MVU settlement & suggested options generation. */
+	backgroundSettlement?: boolean;
+	/** Optional provider override for background settlement step. */
+	settlementProvider?: "faux" | "gemini" | "deepseek";
+	/** Optional model override for background settlement step. */
+	settlementModel?: string;
 	signal?: AbortSignal;
 }
 
@@ -245,11 +277,26 @@ export class ChatOrchestrator {
 				defaultChunkSize: 18,
 				responses: [
 					(req, idx) => {
+						const isSettlement = req.compiledPrompt.allMessages.some((m) => m.source === "settlement.system");
+						if (isSettlement) {
+							return {
+								content: JSON.stringify({
+									mvuUpdates: { last_settled_turn: idx + 1 },
+									suggestedOptions: [
+										"Continue the scene",
+										"Ask Aria a follow-up question",
+										"Inspect the memory archive",
+									],
+								}),
+							};
+						}
 						const lastUser = [...req.compiledPrompt.allMessages].reverse().find((m) => m.role === "user");
 						const snippet = (lastUser?.content ?? "").slice(0, 80).replace(/\s+/g, " ").trim();
+						const steeringBlock = req.compiledPrompt.tier2.blocks.find((b) => b.source === "retry.steering");
+						const steeringNote = steeringBlock ? " (steered)" : "";
 						return {
 							reasoning: `Analyzing turn ${idx + 1} with Tier 0 prefix ${req.compiledPrompt.tier0.prefixHash.slice(0, 8)} (${req.compiledPrompt.tier0.estimatedTokens} static tokens).`,
-							content: `*[Turn ${idx + 1} · Faux Demo]* I received your message: "${snippet || "hello"}".\n\nPrefix hash \`${req.compiledPrompt.tier0.prefixHash.slice(0, 12)}\` remains locked in Tier 0 for high KV cache reuse.`,
+							content: `*[Turn ${idx + 1} · Faux Demo${steeringNote}]* I received your message: "${snippet || "hello"}".\n\nPrefix hash \`${req.compiledPrompt.tier0.prefixHash.slice(0, 12)}\` remains locked in Tier 0 for high KV cache reuse.`,
 						};
 					},
 				],
@@ -1289,7 +1336,7 @@ export class ChatOrchestrator {
 					let historyForGen = session.messages;
 					const normalCfg = config as GenerateConfig;
 					if (typeof normalCfg.max_chat_history === "number" && normalCfg.max_chat_history >= 0) {
-						historyForGen = session.messages.slice(-normalCfg.max_chat_history);
+						historyForGen = normalCfg.max_chat_history === 0 ? [] : session.messages.slice(-normalCfg.max_chat_history);
 					}
 					compiled = compiler.compile({
 						character: ctx.character,
@@ -1478,6 +1525,270 @@ export class ChatOrchestrator {
 			turns: [...state.diagnostics],
 			latest: state.diagnostics[state.diagnostics.length - 1],
 		};
+	}
+
+	/**
+	 * Persists the session's persistent steering `guide` string via a `session_guide` JSONL record.
+	 */
+	async setSessionGuide(chatId: string, guide: string): Promise<{ chatId: string; guide: string }> {
+		const session = await this.store.getChat(chatId);
+		if (!session) {
+			throw new Error(`Chat "${chatId}" not found`);
+		}
+		await this.store.chatStore.setGuide(chatId, guide);
+		return { chatId, guide };
+	}
+
+	/**
+	 * Returns the latest suggested follow-up options and settlement metadata for a chat session.
+	 */
+	async getSessionOptions(chatId: string): Promise<{
+		chatId: string;
+		suggestedOptions: string[];
+		latestSettlement: TurnSettlement | null;
+	}> {
+		const session = await this.store.getChat(chatId);
+		if (!session) {
+			throw new Error(`Chat "${chatId}" not found`);
+		}
+		return {
+			chatId,
+			suggestedOptions: session.suggestedOptions ? [...session.suggestedOptions] : [],
+			latestSettlement: session.latestSettlement ? structuredClone(session.latestSettlement) : null,
+		};
+	}
+
+	private formatOriginalTurn(msg: ChatMessage, index: number): OriginalTurnRecord {
+		const activeSwipe =
+			msg.swipes.length > 0 && msg.swipeId >= 0 && msg.swipeId < msg.swipes.length
+				? structuredClone(msg.swipes[msg.swipeId])
+				: undefined;
+		return {
+			index,
+			turnNumber: index + 1,
+			messageId: msg.id,
+			role: msg.role,
+			...(msg.name ? { name: msg.name } : {}),
+			content: activeSwipe ? activeSwipe.content : msg.content,
+			timestamp: msg.createdAt,
+			swipeId: msg.swipeId,
+			swipeCount: msg.swipes.length,
+			...(activeSwipe ? { activeSwipe } : {}),
+			...(msg.isHidden ? { isHidden: true } : {}),
+		};
+	}
+
+	/**
+	 * On-demand verbatim original-turn lookup by 0-based index (supports negative indices),
+	 * backed directly by durable JSONL history so compacted earlier turns remain verbatim-accessible.
+	 */
+	async getOriginalTurn(
+		chatId: string,
+		index: number,
+	): Promise<{ chatId: string; totalTurns: number; turn: OriginalTurnRecord | null }> {
+		const session = await this.store.getChat(chatId);
+		if (!session) {
+			throw new Error(`Chat "${chatId}" not found`);
+		}
+		const totalTurns = session.messages.length;
+		if (!Number.isInteger(index) || totalTurns === 0) {
+			return { chatId, totalTurns, turn: null };
+		}
+		const resolved = index < 0 ? totalTurns + index : index;
+		if (resolved < 0 || resolved >= totalTurns) {
+			return { chatId, totalTurns, turn: null };
+		}
+		return {
+			chatId,
+			totalTurns,
+			turn: this.formatOriginalTurn(session.messages[resolved], resolved),
+		};
+	}
+
+	/**
+	 * On-demand verbatim original-turn range and substring search across full JSONL history.
+	 */
+	async lookupOriginalTurns(
+		chatId: string,
+		query: { from?: number; to?: number; q?: string } = {},
+	): Promise<{ chatId: string; totalTurns: number; turns: OriginalTurnRecord[] }> {
+		const session = await this.store.getChat(chatId);
+		if (!session) {
+			throw new Error(`Chat "${chatId}" not found`);
+		}
+		const totalTurns = session.messages.length;
+		if (totalTurns === 0) {
+			return { chatId, totalTurns: 0, turns: [] };
+		}
+		const start =
+			query.from !== undefined && Number.isInteger(query.from)
+				? Math.max(0, query.from < 0 ? totalTurns + query.from : query.from)
+				: 0;
+		const end =
+			query.to !== undefined && Number.isInteger(query.to)
+				? Math.min(totalTurns - 1, query.to < 0 ? totalTurns + query.to : query.to)
+				: totalTurns - 1;
+		if (start > end) {
+			return { chatId, totalTurns, turns: [] };
+		}
+		const needle = query.q?.trim().toLowerCase() ?? "";
+		const turns: OriginalTurnRecord[] = [];
+		for (let i = start; i <= end; i++) {
+			const record = this.formatOriginalTurn(session.messages[i], i);
+			if (needle && !record.content.toLowerCase().includes(needle)) continue;
+			turns.push(record);
+		}
+		return { chatId, totalTurns, turns };
+	}
+
+	/**
+	 * Clean-room decoupled background MVU settlement & suggested follow-up option generator.
+	 * Uses a lightweight independent prompt (never appended to Tier 1 history), computes structured
+	 * variable deltas (`mvuUpdates`) and `suggestedOptions`, persists them to the session/turn, and
+	 * returns the `TurnSettlement` record.
+	 */
+	async settleTurn(chatId: string, options: SettleTurnOptions = {}): Promise<TurnSettlement> {
+		const session = await this.store.getChat(chatId);
+		if (!session) {
+			throw new Error(`Chat "${chatId}" not found`);
+		}
+
+		const targetMsg = options.messageId
+			? session.messages.find((m) => m.id === options.messageId)
+			: ([...session.messages].reverse().find((m) => m.role === "assistant") ??
+				session.messages[session.messages.length - 1]);
+		if (!targetMsg) {
+			throw new Error(`Chat "${chatId}" has no messages to settle`);
+		}
+
+		const settings = await this.store.getSettings();
+		const providerName = options.provider ?? settings.provider;
+		const model =
+			options.model ??
+			settings.model ??
+			(providerName === "gemini" ? "gemini-2.5-flash" : providerName === "deepseek" ? "deepseek-chat" : "faux-demo");
+
+		if (providerName === "deepseek" && settings.baseURL?.trim()) {
+			await validateProviderBaseUrl(settings.baseURL);
+		}
+		const provider = this.resolveProvider(providerName, settings);
+
+		const targetIdx = session.messages.findIndex((m) => m.id === targetMsg.id);
+		const recentTurns = session.messages.slice(Math.max(0, targetIdx - 3), targetIdx + 1);
+		const transcript = recentTurns
+			.map((m, offset) => `[Turn ${Math.max(0, targetIdx - 3) + offset + 1} · ${m.role}]\n${m.content}`)
+			.join("\n\n");
+
+		const settlementBlocks: PromptMessage[] = [
+			{
+				role: "system",
+				content:
+					"You are a background roleplay state settlement engine. Analyze the latest turn and current state variables, then return ONLY a valid JSON object with keys `mvuUpdates` (an object of updated state variables) and `suggestedOptions` (an array of 2-4 concise suggested next player actions). Do not include prose outside JSON.",
+				tier: 2,
+				source: "settlement.system",
+			},
+			{
+				role: "user",
+				content: [
+					`Current Chat Variables:\n${JSON.stringify(session.variables)}`,
+					...(session.guide?.trim() ? [`Session Guide:\n${session.guide.trim()}`] : []),
+					`Recent Verbatim Turns:\n${transcript}`,
+				].join("\n\n"),
+				tier: 2,
+				source: "settlement.input",
+			},
+		];
+
+		const emptyCanonical = canonicalizeMessages([]);
+		const emptyHash = sha256Hex(emptyCanonical);
+		const fullCanonical = canonicalizeMessages(settlementBlocks);
+		const tier2Tokens = estimateMessagesTokens(settlementBlocks);
+		const compiledSettlement: CompiledPrompt = {
+			tier0: {
+				blocks: [],
+				canonicalText: emptyCanonical,
+				prefixHash: emptyHash,
+				estimatedTokens: 0,
+			},
+			tier1: {
+				messages: [],
+				canonicalText: emptyCanonical,
+				historyHash: emptyHash,
+				combinedPrefixHash: emptyHash,
+				checkpointIndex: 0,
+				compacted: false,
+				estimatedTokens: 0,
+			},
+			tier2: {
+				blocks: settlementBlocks,
+				triggeredLorebookIds: [],
+				estimatedTokens: tier2Tokens,
+			},
+			allMessages: settlementBlocks,
+			stablePrefixCanonical: emptyCanonical,
+			stablePrefixHash: emptyHash,
+			fullCanonical,
+			cacheablePrefixTokens: 0,
+			totalEstimatedTokens: tier2Tokens,
+			warnings: [],
+		};
+
+		const completion = await provider.complete({
+			compiledPrompt: compiledSettlement,
+			model,
+			temperature: 0.2,
+			maxTokens: 512,
+			signal: options.signal,
+			cache: { enabled: false },
+		});
+
+		const parsed = parseJSON<Record<string, unknown>>(completion.content, undefined);
+		const mvuUpdates: VariableMap = {};
+		const rawMvu = parsed?.mvuUpdates;
+		if (rawMvu && typeof rawMvu === "object" && !Array.isArray(rawMvu)) {
+			for (const [k, v] of Object.entries(rawMvu as Record<string, unknown>)) {
+				if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+				mvuUpdates[k] = v;
+			}
+		}
+
+		const suggestedOptions: string[] = [];
+		if (Array.isArray(parsed?.suggestedOptions)) {
+			for (const item of parsed.suggestedOptions) {
+				if (typeof item === "string" && item.trim().length > 0) {
+					suggestedOptions.push(item.trim());
+				}
+			}
+		}
+
+		const settledAt = Date.now();
+		const settlement: TurnSettlement = {
+			turnMessageId: targetMsg.id,
+			settledAt,
+			mvuUpdates,
+			suggestedOptions,
+			rawOutput: completion.content,
+			provider: providerName,
+			model,
+		};
+
+		if (Object.keys(mvuUpdates).length > 0) {
+			await this.store.chatStore.patchVariables(chatId, mvuUpdates, "chat", settledAt);
+		}
+		await this.store.chatStore.updateMessage(
+			chatId,
+			targetMsg.id,
+			{
+				metadata: {
+					...(targetMsg.metadata ?? {}),
+					settlement,
+				},
+			},
+			settledAt,
+		);
+		await this.store.chatStore.recordSettlement(chatId, settlement, settledAt);
+
+		return settlement;
 	}
 
 	async *generateStream(
@@ -1738,6 +2049,10 @@ export class ChatOrchestrator {
 
 		const maxContextTokens = resolvePresetMaxContextTokens(ctx.preset);
 		const prevChatVarsJson = JSON.stringify(ctx.variables.chat);
+		const prevGlobalVarsJson = JSON.stringify(ctx.variables.global);
+		const prevCharacterVarsJson = JSON.stringify(ctx.variables.character);
+		const prevPresetVarsJson = JSON.stringify(ctx.variables.preset);
+		const steeringInstruction = isRegenerate ? options.steeringInstruction?.trim() || undefined : undefined;
 		const compiled = await templatePlugin.compileWithTemplates({
 			character: cbsCharacter,
 			preset: ctx.preset,
@@ -1745,6 +2060,8 @@ export class ChatOrchestrator {
 			history: historyForCompile,
 			userInput: effectiveUserInput,
 			variables: ctx.variables,
+			sessionGuide: session.guide?.trim() || undefined,
+			steeringInstruction,
 			dynamicInjections: persistedDynamicInjections.length > 0 ? persistedDynamicInjections : undefined,
 			postHistoryInstructions: ctx.preset?.postHistoryInstructions || cbsCharacter.postHistoryInstructions || undefined,
 			options: {
@@ -1757,6 +2074,15 @@ export class ChatOrchestrator {
 		if (JSON.stringify(ctx.variables.chat) !== prevChatVarsJson) {
 			await this.store.chatStore.replaceVariables(chatId, ctx.variables.chat, "chat");
 			session.variables = { ...ctx.variables.chat };
+		}
+		if (JSON.stringify(ctx.variables.global) !== prevGlobalVarsJson) {
+			await this.store.saveGlobalVariables(ctx.variables.global);
+		}
+		if (JSON.stringify(ctx.variables.character) !== prevCharacterVarsJson) {
+			await this.store.saveScopedVariables("character", ctx.character.id, ctx.variables.character);
+		}
+		if (ctx.preset?.id && JSON.stringify(ctx.variables.preset) !== prevPresetVarsJson) {
+			await this.store.saveScopedVariables("preset", ctx.preset.id, ctx.variables.preset);
 		}
 
 		// Apply editprocess regex scripts and Lua editRequest hooks to Tier 2 blocks only (preserving Tier 0/1 immutability)
@@ -1896,11 +2222,13 @@ export class ChatOrchestrator {
 		const now = Date.now();
 		const swipeVariables =
 			Object.keys(ctx.variables.message).length > 0 ? structuredClone(ctx.variables.message) : undefined;
+		const swipeMetadata = steeringInstruction ? { steeringInstruction } : undefined;
 		const newSwipe: ChatSwipe = {
 			id: randomUUID(),
 			content: outputContent,
 			...(rawReasoning ? { reasoning: rawReasoning } : {}),
 			...(swipeVariables ? { variables: structuredClone(swipeVariables) } : {}),
+			...(swipeMetadata ? { metadata: swipeMetadata } : {}),
 			createdAt: now,
 		};
 
@@ -1992,6 +2320,31 @@ export class ChatOrchestrator {
 			character: cbsCharacter,
 		});
 
+		// 10. Optional decoupled background MVU settlement & suggested option generation
+		let settlement: TurnSettlement | undefined;
+		const runBackgroundSettlement = options.backgroundSettlement ?? settings.backgroundSettlement ?? false;
+		if (runBackgroundSettlement && !options.signal?.aborted) {
+			try {
+				settlement = await this.settleTurn(chatId, {
+					messageId: assistantMsg.id,
+					provider: options.settlementProvider ?? providerName,
+					model: options.settlementModel ?? model,
+					signal: options.signal,
+				});
+				yield { event: "settlement_complete", data: settlement };
+				yield {
+					event: "options_updated",
+					data: {
+						chatId,
+						turnMessageId: settlement.turnMessageId,
+						suggestedOptions: settlement.suggestedOptions,
+					},
+				};
+			} catch (err) {
+				combinedWarnings.push(`Background settlement failed: ${(err as Error).message}`);
+			}
+		}
+
 		yield {
 			event: "done",
 			data: {
@@ -1999,6 +2352,7 @@ export class ChatOrchestrator {
 				iframeBlocks: rendered.iframeBlocks,
 				usage: finalUsage,
 				...(cacheReport ? { cacheReport } : {}),
+				...(settlement ? { settlement, suggestedOptions: settlement.suggestedOptions } : {}),
 			},
 		};
 	}

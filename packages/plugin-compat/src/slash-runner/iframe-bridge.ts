@@ -37,6 +37,8 @@ export interface PostMessageTarget {
 export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
 	// Chat messages
 	"getChatMessages",
+	"getOriginalTurn",
+	"lookupOriginalTurns",
 	"setChatMessages",
 	"createChatMessages",
 	"deleteChatMessages",

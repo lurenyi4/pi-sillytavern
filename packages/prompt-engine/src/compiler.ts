@@ -261,6 +261,15 @@ export class PromptCompiler {
 			});
 		}
 
+		if (input.sessionGuide?.trim()) {
+			tier2Blocks.push({
+				role: "system",
+				content: `[Session Guide]\n${normalizeText(input.sessionGuide)}`,
+				tier: 2,
+				source: "session.guide",
+			});
+		}
+
 		tier2Blocks.push(...tier2PresetBlocks);
 
 		const postHistory =
@@ -295,6 +304,15 @@ export class PromptCompiler {
 				content: normalizeText(input.userInput),
 				tier: 2,
 				source: "userInput",
+			});
+		}
+
+		if (input.steeringInstruction?.trim()) {
+			tier2Blocks.push({
+				role: "system",
+				content: `[User Steering Instruction]\n${normalizeText(input.steeringInstruction)}`,
+				tier: 2,
+				source: "retry.steering",
 			});
 		}
 

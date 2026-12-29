@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { appendFile, mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { mapWithConcurrency } from "../async-utils.ts";
-import type { ChatMessage, ChatSession, VariableMap, VariableScope } from "../types.ts";
+import type { ChatMessage, ChatSession, TurnSettlement, VariableMap, VariableScope } from "../types.ts";
 
 export interface ChatSessionSummary {
 	id: string;
@@ -72,6 +72,18 @@ export interface SessionMetaRecord {
 	timestamp: number;
 }
 
+export interface SessionGuideRecord {
+	type: "session_guide";
+	guide: string;
+	timestamp: number;
+}
+
+export interface TurnSettlementRecord {
+	type: "turn_settlement";
+	settlement: TurnSettlement;
+	timestamp: number;
+}
+
 export type JsonlSessionRecord =
 	| SessionHeaderRecord
 	| MessageAppendRecord
@@ -79,7 +91,9 @@ export type JsonlSessionRecord =
 	| MessageDeleteRecord
 	| VariablesPatchRecord
 	| VariablesReplaceRecord
-	| SessionMetaRecord;
+	| SessionMetaRecord
+	| SessionGuideRecord
+	| TurnSettlementRecord;
 
 export interface IncrementalReadResult {
 	records: JsonlSessionRecord[];
@@ -320,6 +334,8 @@ export class JsonlChatStore {
 			case "message_update":
 			case "variables_patch":
 			case "variables_replace":
+			case "session_guide":
+			case "turn_settlement":
 				summary.updatedAt = Math.max(summary.updatedAt, record.timestamp);
 				break;
 			case "session_meta":
@@ -401,6 +417,7 @@ export class JsonlChatStore {
 			updatedAt: createdAt,
 			messages: [],
 			variables: {},
+			guide: "",
 			metadata: input.metadata ? { ...input.metadata } : undefined,
 		};
 
@@ -509,6 +526,22 @@ export class JsonlChatStore {
 		});
 	}
 
+	async setGuide(sessionId: string, guide: string, timestamp = Date.now()): Promise<void> {
+		await this.appendRecord(sessionId, {
+			type: "session_guide",
+			guide,
+			timestamp,
+		});
+	}
+
+	async recordSettlement(sessionId: string, settlement: TurnSettlement, timestamp = Date.now()): Promise<void> {
+		await this.appendRecord(sessionId, {
+			type: "turn_settlement",
+			settlement: structuredClone(settlement),
+			timestamp,
+		});
+	}
+
 	/**
 	 * Reads only complete JSONL records written at or after `fromByteOffset`.
 	 * Returns the exact next byte offset so subsequent calls perform O(delta) reads.
@@ -591,6 +624,7 @@ export class JsonlChatStore {
 			updatedAt: header.createdAt,
 			messages: [],
 			variables: {},
+			guide: "",
 			metadata: header.metadata ? { ...header.metadata } : undefined,
 		};
 
@@ -657,6 +691,18 @@ export class JsonlChatStore {
 					session.updatedAt = Math.max(session.updatedAt, record.timestamp);
 					break;
 				}
+				case "session_guide": {
+					session.guide = record.guide;
+					session.updatedAt = Math.max(session.updatedAt, record.timestamp);
+					break;
+				}
+				case "turn_settlement": {
+					const cloned = structuredClone(record.settlement);
+					session.latestSettlement = cloned;
+					session.suggestedOptions = [...cloned.suggestedOptions];
+					session.updatedAt = Math.max(session.updatedAt, record.timestamp);
+					break;
+				}
 				case "session_header": {
 					// Ignore duplicate headers if ever encountered.
 					break;
@@ -710,16 +756,35 @@ export class JsonlChatStore {
 				);
 			}
 
+			if (session.guide && session.guide.length > 0) {
+				lines.push(
+					serializeRecord({
+						type: "session_guide",
+						guide: session.guide,
+						timestamp: session.updatedAt,
+					}),
+				);
+			}
+
+			if (session.latestSettlement) {
+				lines.push(
+					serializeRecord({
+						type: "turn_settlement",
+						settlement: session.latestSettlement,
+						timestamp: session.latestSettlement.settledAt,
+					}),
+				);
+			}
+
 			await this.atomicWrite(filePath, lines.join(""));
 			try {
-				if (this.summaryIndex !== null) {
-					const fileStats = await this.statSessionFile(sessionId);
-					this.summaryIndex.set(session.id, {
-						...this.toSummary(session),
-						...(fileStats ?? {}),
-					});
-					await this.persistIndex(this.summaryIndex);
-				}
+				const index = await this.ensureSummaryIndex();
+				const fileStats = await this.statSessionFile(sessionId);
+				index.set(session.id, {
+					...this.toSummary(session),
+					...(fileStats ?? {}),
+				});
+				await this.persistIndex(index);
 			} catch {
 				// Best-effort index maintenance; never fail durable compaction
 			}
