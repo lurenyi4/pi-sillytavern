@@ -1,10 +1,18 @@
 export {
 	assertSafeRegex,
 	createSafeRegExp,
+	DEFAULT_SAFE_REGEX_MAX_OUTPUT_LENGTH,
+	DEFAULT_SAFE_REGEX_TIMEOUT_MS,
+	execSafeRegExpWithTimeout,
 	MAX_REGEX_GROUP_DEPTH,
 	MAX_REGEX_INPUT_LENGTH,
 	MAX_REGEX_PATTERN_LENGTH,
 	MAX_REGEX_QUANTIFIER_BOUND,
+	replaceSafeRegExpWithTimeout,
+	type SafeRegexReplaceOptions,
+	type SafeRegexReplacer,
+	SafeRegexTimeoutError,
 	type SafeRegexValidationResult,
+	testSafeRegExpWithTimeout,
 	validateSafeRegex,
 } from "@pi-sillytavern/core";

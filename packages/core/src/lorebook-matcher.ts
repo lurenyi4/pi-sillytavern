@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { validateSafeRegex } from "./safe-regex.ts";
+import { MAX_REGEX_INPUT_LENGTH, validateSafeRegex } from "./safe-regex.ts";
+import { testSafeRegExpWithTimeout } from "./safe-regex-exec.ts";
 import type { Lorebook, LorebookEntry } from "./types.ts";
 
 export interface MatchLorebookOptions {
@@ -32,7 +33,7 @@ export interface LorebookMatchResult {
 
 type CompiledKeyMatcher =
 	| { kind: "empty" }
-	| { kind: "regex"; regex: RegExp; sticky: boolean }
+	| { kind: "regex"; regex: RegExp; sticky: boolean; trusted?: boolean }
 	| { kind: "literal_cs"; needle: string }
 	| { kind: "literal_ci"; needleLower: string };
 
@@ -144,7 +145,7 @@ function compileKeyMatcher(
 		const pattern = `${needStartBoundary ? "(?<![\\p{L}\\p{N}_])" : ""}${escapeRegExp(trimmed)}${needEndBoundary ? "(?![\\p{L}\\p{N}_])" : ""}`;
 		const regex = getCachedRegExp(pattern, `${flags}u`, true);
 		if (!regex) return { kind: "empty" };
-		return { kind: "regex", regex, sticky: regex.sticky };
+		return { kind: "regex", regex, sticky: regex.sticky, trusted: true };
 	}
 
 	if (caseSensitive) {
@@ -203,7 +204,17 @@ function matchesCompiledKey(scanText: string, scanTextLower: string, matcher: Co
 			return scanText.includes(matcher.needle);
 		case "regex":
 			if (matcher.sticky) matcher.regex.lastIndex = 0;
-			return matcher.regex.test(scanText);
+			if (matcher.trusted) {
+				return matcher.regex.test(scanText);
+			}
+			if (scanText.length > MAX_REGEX_INPUT_LENGTH) {
+				return false;
+			}
+			try {
+				return testSafeRegExpWithTimeout(matcher.regex, scanText);
+			} catch {
+				return false;
+			}
 		case "empty":
 			return false;
 	}

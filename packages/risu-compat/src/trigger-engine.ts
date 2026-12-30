@@ -11,7 +11,7 @@ import type {
 } from "@pi-sillytavern/core";
 import { evaluateCbs } from "./cbs.ts";
 import { type LuaAlertRecord, type LuaEditType, RisuLuaEngine, type TriggerRuntimeHost } from "./lua-engine.ts";
-import { createSafeRegExp } from "./safe-regex.ts";
+import { createSafeRegExp, MAX_REGEX_INPUT_LENGTH, testSafeRegExpWithTimeout } from "./safe-regex.ts";
 
 export type TriggerRunMode = "start" | "input" | "output" | "manual" | "display" | "request";
 
@@ -364,13 +364,16 @@ export class TriggerEngine {
 							break;
 						}
 					} else if (mode === "regex") {
-						try {
-							if (createSafeRegExp(target, "i").test(msg.data)) {
-								matched = true;
-								break;
+						if (msg.data.length <= MAX_REGEX_INPUT_LENGTH) {
+							try {
+								const rx = createSafeRegExp(target, "i");
+								if (testSafeRegExpWithTimeout(rx, msg.data)) {
+									matched = true;
+									break;
+								}
+							} catch {
+								// Invalid, unsafe, or timed-out regex evaluates to false
 							}
-						} catch {
-							// Invalid or unsafe regex evaluates to false
 						}
 					} else {
 						// loose: case-insensitive substring

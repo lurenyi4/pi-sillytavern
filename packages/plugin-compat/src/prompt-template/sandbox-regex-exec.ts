@@ -15,7 +15,7 @@
  * all temporary VM context properties are cleared in `finally`.
  */
 
-import vm from "node:vm";
+import { execSafeRegExpWithTimeout, SafeRegexTimeoutError, testSafeRegExpWithTimeout } from "@pi-sillytavern/core";
 import {
 	assertSafeArrayLength,
 	assertSafeRegExpArg,
@@ -33,73 +33,7 @@ import {
 } from "./sandbox-coercion.ts";
 import { createBoundedIterator } from "./sandbox-iterator-guards.ts";
 
-const VM_FAST_PATH_LENGTH = 128;
 const DEFAULT_REGEX_TIMEOUT_MS = 2_000;
-
-interface RegexVmContext {
-	__source: string;
-	__flags: string;
-	__lastIndex: number;
-	__input: string;
-	__matched: boolean;
-	__nextLastIndex: number;
-	__index: number;
-	__len: number;
-	__captures: Record<number, unknown> | null;
-	__groups: Record<string, unknown> | null | undefined;
-	__indices: (Record<number, unknown> & { groups?: Record<string, unknown> | null }) | null | undefined;
-}
-
-const REGEX_VM_CTX = vm.createContext(Object.create(null) as Record<string, unknown>) as unknown as RegexVmContext;
-
-const REGEX_TEST_SCRIPT = new vm.Script(
-	`{
-	const rx = new RegExp(__source, __flags);
-	rx.lastIndex = __lastIndex;
-	__matched = rx.test(__input);
-	__nextLastIndex = rx.lastIndex;
-}`,
-	{ filename: "sandbox-regex-test.vm" },
-);
-
-const REGEX_EXEC_SCRIPT = new vm.Script(
-	`{
-	const rx = new RegExp(__source, __flags);
-	rx.lastIndex = __lastIndex;
-	const m = rx.exec(__input);
-	__nextLastIndex = rx.lastIndex;
-	if (m === null) {
-		__matched = false;
-		__index = 0;
-		__len = 0;
-		__captures = null;
-		__groups = undefined;
-		__indices = undefined;
-	} else {
-		__matched = true;
-		__index = m.index;
-		__len = m.length;
-		__captures = m;
-		__groups = m.groups;
-		__indices = m.indices;
-	}
-}`,
-	{ filename: "sandbox-regex-exec.vm" },
-);
-
-function clearVmContext(): void {
-	REGEX_VM_CTX.__source = "";
-	REGEX_VM_CTX.__flags = "";
-	REGEX_VM_CTX.__lastIndex = 0;
-	REGEX_VM_CTX.__input = "";
-	REGEX_VM_CTX.__matched = false;
-	REGEX_VM_CTX.__nextLastIndex = 0;
-	REGEX_VM_CTX.__index = 0;
-	REGEX_VM_CTX.__len = 0;
-	REGEX_VM_CTX.__captures = null;
-	REGEX_VM_CTX.__groups = undefined;
-	REGEX_VM_CTX.__indices = undefined;
-}
 
 function resolveVmTimeoutMs(): number {
 	const remainingMs = getActiveExecutionRemainingMs();
@@ -114,15 +48,11 @@ function resolveVmTimeoutMs(): number {
 }
 
 function handleVmError(err: unknown): never {
-	const code = typeof err === "object" && err !== null ? (err as { code?: unknown }).code : undefined;
-	const msg =
-		typeof err === "object" && err !== null && typeof (err as { message?: unknown }).message === "string"
-			? (err as { message: string }).message
-			: String(err);
-	if (code === "ERR_SCRIPT_EXECUTION_TIMEOUT" || msg.includes("Script execution timed out")) {
+	if (err instanceof SafeRegexTimeoutError) {
 		tickActiveExecution();
 		throw sanitizeSandboxError(new Error("Regex execution timed out"));
 	}
+	const msg = err instanceof Error ? err.message : String(err);
 	throw sanitizeSandboxError(err instanceof Error ? err : new Error(msg));
 }
 
@@ -135,138 +65,21 @@ function advanceStringIndex(str: string, index: number, unicode: boolean): numbe
 	return index + 2;
 }
 
-function marshalVmExecResult(input: string): RegExpExecArray {
-	const len = Number(REGEX_VM_CTX.__len);
-	const vmCaptures = REGEX_VM_CTX.__captures;
-	const rawOut = new Array<string | undefined>(len);
-	for (let i = 0; i < len; i++) {
-		const val = vmCaptures ? vmCaptures[i] : undefined;
-		rawOut[i] = val === undefined ? undefined : String(val);
-	}
-	const out = rawOut as RegExpExecArray;
-	out.index = Number(REGEX_VM_CTX.__index);
-	out.input = input;
-
-	const vmGroups = REGEX_VM_CTX.__groups;
-	if (vmGroups !== undefined && vmGroups !== null) {
-		const hostGroups: Record<string, string> = Object.create(null);
-		for (const key of Object.keys(vmGroups)) {
-			const val = vmGroups[key];
-			hostGroups[key] = (val === undefined ? undefined : String(val)) as string;
-		}
-		out.groups = hostGroups;
-	} else {
-		out.groups = undefined;
-	}
-
-	const vmIndices = REGEX_VM_CTX.__indices;
-	if (vmIndices !== undefined && vmIndices !== null) {
-		const rawIndices = new Array<[number, number] | undefined>(len);
-		for (let i = 0; i < len; i++) {
-			const pair = vmIndices[i] as Record<number, unknown> | undefined;
-			rawIndices[i] = pair === undefined ? undefined : [Number(pair[0]), Number(pair[1])];
-		}
-		const hostIndices = rawIndices as RegExpIndicesArray;
-		if (vmIndices.groups !== undefined && vmIndices.groups !== null) {
-			const hostIdxGroups: Record<string, [number, number]> = Object.create(null);
-			for (const key of Object.keys(vmIndices.groups)) {
-				const pair = vmIndices.groups[key] as Record<number, unknown> | undefined;
-				hostIdxGroups[key] = (pair === undefined ? undefined : [Number(pair[0]), Number(pair[1])]) as [number, number];
-			}
-			hostIndices.groups = hostIdxGroups;
-		} else {
-			hostIndices.groups = undefined;
-		}
-		out.indices = hostIndices;
-	}
-
-	return out;
-}
-
-function isTrivialLinearRegex(source: string): boolean {
-	let inCharClass = false;
-	for (let i = 0; i < source.length; i++) {
-		const ch = source[i];
-		if (ch === "\\") {
-			i++;
-			continue;
-		}
-		if (inCharClass) {
-			if (ch === "]") inCharClass = false;
-			continue;
-		}
-		if (ch === "[") {
-			inCharClass = true;
-			continue;
-		}
-		if (ch === "*" || ch === "+" || ch === "{" || ch === "|") {
-			return false;
-		}
-		if (ch === "?" && (i === 0 || source[i - 1] !== "(")) {
-			return false;
-		}
-	}
-	return true;
-}
-
 export function timedRegexTest(rx: RegExp, input: string): boolean {
 	const timeoutMs = resolveVmTimeoutMs();
-	if (input.length < VM_FAST_PATH_LENGTH || isTrivialLinearRegex(rx.source)) {
-		return RegExp.prototype.test.call(rx, input);
-	}
-	const stateful = rx.global || rx.sticky;
-	const startLastIndex = stateful && typeof rx.lastIndex === "number" ? rx.lastIndex : 0;
-	if (stateful && startLastIndex > input.length) {
-		rx.lastIndex = 0;
-		return false;
-	}
-	REGEX_VM_CTX.__source = rx.source;
-	REGEX_VM_CTX.__flags = rx.flags;
-	REGEX_VM_CTX.__lastIndex = startLastIndex;
-	REGEX_VM_CTX.__input = input;
 	try {
-		REGEX_TEST_SCRIPT.runInContext(REGEX_VM_CTX as unknown as vm.Context, { timeout: timeoutMs });
-		const matched = Boolean(REGEX_VM_CTX.__matched);
-		const nextLastIndex = Number(REGEX_VM_CTX.__nextLastIndex);
-		if (stateful) {
-			rx.lastIndex = nextLastIndex;
-		}
-		return matched;
+		return testSafeRegExpWithTimeout(rx, input, timeoutMs);
 	} catch (err) {
 		handleVmError(err);
-	} finally {
-		clearVmContext();
 	}
 }
 
 export function timedRegexExec(rx: RegExp, input: string): RegExpExecArray | null {
 	const timeoutMs = resolveVmTimeoutMs();
-	if (input.length < VM_FAST_PATH_LENGTH || isTrivialLinearRegex(rx.source)) {
-		return RegExp.prototype.exec.call(rx, input);
-	}
-	const stateful = rx.global || rx.sticky;
-	const startLastIndex = stateful && typeof rx.lastIndex === "number" ? rx.lastIndex : 0;
-	if (stateful && startLastIndex > input.length) {
-		rx.lastIndex = 0;
-		return null;
-	}
-	REGEX_VM_CTX.__source = rx.source;
-	REGEX_VM_CTX.__flags = rx.flags;
-	REGEX_VM_CTX.__lastIndex = startLastIndex;
-	REGEX_VM_CTX.__input = input;
 	try {
-		REGEX_EXEC_SCRIPT.runInContext(REGEX_VM_CTX as unknown as vm.Context, { timeout: timeoutMs });
-		const matched = Boolean(REGEX_VM_CTX.__matched);
-		const nextLastIndex = Number(REGEX_VM_CTX.__nextLastIndex);
-		const result = matched ? marshalVmExecResult(input) : null;
-		if (stateful) {
-			rx.lastIndex = nextLastIndex;
-		}
-		return result;
+		return execSafeRegExpWithTimeout(rx, input, timeoutMs);
 	} catch (err) {
 		handleVmError(err);
-	} finally {
-		clearVmContext();
 	}
 }
 

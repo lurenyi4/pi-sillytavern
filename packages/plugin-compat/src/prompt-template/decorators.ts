@@ -1,4 +1,10 @@
-import { createSafeRegExp, type MessageRole } from "@pi-sillytavern/core";
+import {
+	createSafeRegExp,
+	MAX_REGEX_INPUT_LENGTH,
+	type MessageRole,
+	replaceSafeRegExpWithTimeout,
+	testSafeRegExpWithTimeout,
+} from "@pi-sillytavern/core";
 import type { PromptMessage, PromptTier } from "@pi-sillytavern/prompt-engine";
 
 export interface ParsedDecorators {
@@ -324,10 +330,16 @@ export function applyInjectDirectives(
 				if (directive.regex) {
 					const re = parseRegexLiteral(directive.regex);
 					if (re) {
-						out[idx] = {
-							...targetBlock,
-							content: targetBlock.content.replace(re, directive.content),
-						};
+						if (targetBlock.content.length <= MAX_REGEX_INPUT_LENGTH) {
+							try {
+								out[idx] = {
+									...targetBlock,
+									content: replaceSafeRegExpWithTimeout(targetBlock.content, re, directive.content),
+								};
+							} catch {
+								// Timed-out or oversized untrusted regex leaves target block unchanged
+							}
+						}
 						continue;
 					}
 				}
@@ -369,10 +381,19 @@ export function applyInjectDirectives(
 			if (re) {
 				let matched = false;
 				for (let i = 0; i < out.length; i++) {
-					if (out[i].tier === 2 && re.test(out[i].content)) {
+					if (out[i].tier !== 2 || out[i].content.length > MAX_REGEX_INPUT_LENGTH) continue;
+					try {
 						re.lastIndex = 0;
-						out[i] = { ...out[i], content: out[i].content.replace(re, directive.content) };
-						matched = true;
+						if (testSafeRegExpWithTimeout(re, out[i].content)) {
+							re.lastIndex = 0;
+							out[i] = {
+								...out[i],
+								content: replaceSafeRegExpWithTimeout(out[i].content, re, directive.content),
+							};
+							matched = true;
+						}
+					} catch {
+						// Timed-out or oversized untrusted regex skips this block safely
 					}
 				}
 				if (matched) continue;

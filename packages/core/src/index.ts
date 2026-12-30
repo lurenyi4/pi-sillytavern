@@ -38,6 +38,16 @@ export {
 	validateSafeRegex,
 } from "./safe-regex.ts";
 export {
+	DEFAULT_SAFE_REGEX_MAX_OUTPUT_LENGTH,
+	DEFAULT_SAFE_REGEX_TIMEOUT_MS,
+	execSafeRegExpWithTimeout,
+	replaceSafeRegExpWithTimeout,
+	type SafeRegexReplaceOptions,
+	type SafeRegexReplacer,
+	SafeRegexTimeoutError,
+	testSafeRegExpWithTimeout,
+} from "./safe-regex-exec.ts";
+export {
 	type ChatSessionSummary,
 	type CreateSessionInput,
 	type IncrementalReadResult,
