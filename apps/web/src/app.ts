@@ -2683,6 +2683,18 @@ async function streamGeneration(
 						state.activeChat.suggestedOptions = parsed.suggestedOptions as string[];
 						renderSuggestedOptions(state.activeChat.suggestedOptions);
 					}
+				} else if (eventType === "done") {
+					if (
+						state.activeChat?.id === chatId &&
+						!parsed.stoppedByTrigger &&
+						parsed.usage &&
+						typeof parsed.usage === "object"
+					) {
+						updateHudUsage(parsed.usage as UsagePayload, {
+							providerUsageReported:
+								typeof parsed.providerUsageReported === "boolean" ? parsed.providerUsageReported : undefined,
+						});
+					}
 				} else if (eventType === "error") {
 					hadError = true;
 					errorMessage = String(parsed.message ?? "Generation failed");

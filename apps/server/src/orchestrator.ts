@@ -209,6 +209,7 @@ export type GenerateSseEvent =
 				message?: RenderedChatMessage;
 				iframeBlocks: RenderedIframeBlock[];
 				usage: UsageMetrics;
+				providerUsageReported: boolean;
 				cacheReport?: CacheComparisonReport;
 				settlement?: TurnSettlement;
 				suggestedOptions?: string[];
@@ -2234,7 +2235,12 @@ export class ChatOrchestrator {
 				if (!Array.isArray(rawOptions) || !rawOptions.every((item) => typeof item === "string")) {
 					throw new SettlementValidationError('Settlement field "suggestedOptions" must be an array of strings');
 				}
-				suggestedOptions = rawOptions.map((item) => item.trim()).filter((item) => item.length > 0);
+				if (rawOptions.some((item) => item.trim().length === 0)) {
+					throw new SettlementValidationError(
+						'Settlement field "suggestedOptions" must not contain empty or whitespace-only entries',
+					);
+				}
+				suggestedOptions = rawOptions.map((item) => item.trim());
 			} else {
 				suggestedOptions = [...(session.suggestedOptions ?? [])];
 			}
@@ -2449,6 +2455,7 @@ export class ChatOrchestrator {
 								alerts: startRes.alerts,
 								iframeBlocks: [],
 								usage: emptyUsage,
+								providerUsageReported: false,
 							},
 						};
 						return;
@@ -2605,6 +2612,7 @@ export class ChatOrchestrator {
 							alerts: inputRes.alerts,
 							iframeBlocks: [],
 							usage: emptyUsage,
+							providerUsageReported: false,
 						},
 					};
 					return;
@@ -2853,8 +2861,15 @@ export class ChatOrchestrator {
 						rawContent = evt.content || rawContent;
 						rawReasoning = evt.reasoning ?? rawReasoning;
 						if (evt.usage) {
-							providerUsageReported = true;
-							finalUsage = evt.usage;
+							const hasNonZeroUsage =
+								evt.usage.inputTokens > 0 ||
+								evt.usage.outputTokens > 0 ||
+								evt.usage.totalTokens > 0 ||
+								evt.usage.cacheReadTokens > 0;
+							if (providerUsageReported || hasNonZeroUsage) {
+								providerUsageReported = true;
+								finalUsage = evt.usage;
+							}
 						}
 					} else if (evt.type === "error") {
 						await rollbackAppendedUserMessage();
@@ -3088,6 +3103,7 @@ export class ChatOrchestrator {
 					message: rendered,
 					iframeBlocks: rendered.iframeBlocks,
 					usage: finalUsage,
+					providerUsageReported,
 					...(cacheReport ? { cacheReport } : {}),
 					...(settlement ? { settlement, suggestedOptions: settlement.suggestedOptions } : {}),
 					...(combinedWarnings.length > 0 ? { warnings: combinedWarnings } : {}),

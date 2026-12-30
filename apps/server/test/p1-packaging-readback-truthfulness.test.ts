@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	AIBridgeClient,
+	createEmptyUsage,
 	type GenerateRequest,
 	type GenerateResult,
 	type LLMProvider,
@@ -170,6 +171,60 @@ describe("P1 Packaging & External Readback Truthfulness Counterexamples", () => 
 		expect(diag.turns[1].expectedPrefixHitRatio).toBeGreaterThan(0.5);
 	});
 
+	it("keeps providerUsageReported=false when a provider omits usage events and only emits synthesized all-zero done.usage", async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "pi-st-p1-missing-usage-"));
+
+		const silentUsageProvider: LLMProvider = {
+			name: "faux",
+			async complete(_req: GenerateRequest): Promise<GenerateResult> {
+				return {
+					content: "ok",
+					provider: "faux",
+					model: "faux-demo",
+					usage: createEmptyUsage(),
+				};
+			},
+			async *stream(_req: GenerateRequest): AsyncGenerator<StreamEvent, void, unknown> {
+				yield { type: "text_delta", text: "Reply without upstream usage metadata." };
+				// Simulates DeepSeekProvider/GeminiProvider attaching createEmptyUsage() on done
+				// when upstream never sent chunk.usage / usageMetadata and no "usage" event was emitted.
+				yield { type: "done", content: "Reply without upstream usage metadata.", usage: createEmptyUsage() };
+			},
+		};
+
+		const aiClient = new AIBridgeClient([silentUsageProvider]);
+		server = createServer({ dataDir: tempDir, port: 0, host: "127.0.0.1", aiClient });
+		const { url } = await server.start();
+
+		const chatRes = await fetch(`${url}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "Missing Provider Usage Truthfulness" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const chat = (await chatRes.json()) as { id: string };
+
+		const genRes = await fetch(`${url}/api/chats/${chat.id}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Hello without provider usage telemetry." }),
+		});
+		expect(genRes.status).toBe(200);
+		const events = parseSseStream(await genRes.text());
+
+		expect(events.find((e) => e.event === "usage")).toBeUndefined();
+		const doneEvt = events.find((e) => e.event === "done");
+		expect(doneEvt).toBeDefined();
+		expect(doneEvt?.data.providerUsageReported).toBe(false);
+
+		const diagRes = await fetch(`${url}/api/chats/${chat.id}/cache-diagnostics`);
+		expect(diagRes.status).toBe(200);
+		const diag = (await diagRes.json()) as { turns: CacheTurnDiagnostic[] };
+		expect(diag.turns).toHaveLength(1);
+		expect(diag.turns[0].providerUsageReported).toBe(false);
+		expect(diag.turns[0].cacheHitRate).toBe(0);
+	});
+
 	it("fails closed in settleTurn on empty, unparseable, or schema-invalid LLM output, preserving existing suggestedOptions and returning HTTP 422", async () => {
 		tempDir = await mkdtemp(join(tmpdir(), "pi-st-p1-settle-fail-closed-"));
 
@@ -245,6 +300,8 @@ describe("P1 Packaging & External Readback Truthfulness Counterexamples", () => 
 			JSON.stringify({ mvuUpdates: "not-an-object", suggestedOptions: ["a"] }),
 			JSON.stringify({ mvuUpdates: {}, suggestedOptions: "not-an-array" }),
 			JSON.stringify({ mvuUpdates: {}, suggestedOptions: [123, true] }),
+			JSON.stringify({ suggestedOptions: ["  ", "\n"] }),
+			JSON.stringify({ mvuUpdates: {}, suggestedOptions: ["Valid option", "   "] }),
 		];
 
 		// 2. Orchestrator-level & HTTP-level counterexamples: every invalid output must fail closed
