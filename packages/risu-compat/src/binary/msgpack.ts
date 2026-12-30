@@ -6,6 +6,11 @@
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
+export const MAX_MSGPACK_DEPTH = 64;
+export const MAX_MSGPACK_COLLECTION_LENGTH = 262_144;
+export const MAX_MSGPACK_BYTE_LENGTH = 16 * 1024 * 1024;
+const FORBIDDEN_MAP_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 class ByteWriter {
 	private buf: Uint8Array;
 	private view: DataView;
@@ -216,14 +221,19 @@ class MsgpackReader {
 	private readonly buf: Uint8Array;
 	private readonly view: DataView;
 	private offset = 0;
+	private depth = 0;
 
 	constructor(data: Uint8Array) {
 		this.buf = data;
 		this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
 	}
 
+	private remainingBytes(): number {
+		return this.buf.length - this.offset;
+	}
+
 	private ensure(bytes: number): void {
-		if (this.offset + bytes > this.buf.length) {
+		if (bytes < 0 || bytes > this.buf.length - this.offset) {
 			throw new Error("Unexpected end of MessagePack stream");
 		}
 	}
@@ -285,6 +295,9 @@ class MsgpackReader {
 	}
 
 	private readStr(len: number): string {
+		if (len > MAX_MSGPACK_BYTE_LENGTH) {
+			throw new Error(`MessagePack string length (${len}) exceeds maximum (${MAX_MSGPACK_BYTE_LENGTH})`);
+		}
 		this.ensure(len);
 		const slice = this.buf.subarray(this.offset, this.offset + len);
 		this.offset += len;
@@ -292,6 +305,9 @@ class MsgpackReader {
 	}
 
 	private readBin(len: number): Uint8Array {
+		if (len > MAX_MSGPACK_BYTE_LENGTH) {
+			throw new Error(`MessagePack binary length (${len}) exceeds maximum (${MAX_MSGPACK_BYTE_LENGTH})`);
+		}
 		this.ensure(len);
 		const slice = this.buf.slice(this.offset, this.offset + len);
 		this.offset += len;
@@ -299,21 +315,56 @@ class MsgpackReader {
 	}
 
 	private readArray(len: number): unknown[] {
-		const out: unknown[] = new Array(len);
-		for (let i = 0; i < len; i++) {
-			out[i] = this.read();
+		if (len > this.remainingBytes()) {
+			throw new Error("MessagePack array length exceeds remaining input bytes");
 		}
-		return out;
+		if (len > MAX_MSGPACK_COLLECTION_LENGTH) {
+			throw new Error(`MessagePack array length (${len}) exceeds maximum (${MAX_MSGPACK_COLLECTION_LENGTH})`);
+		}
+		if (this.depth >= MAX_MSGPACK_DEPTH) {
+			throw new Error(`MessagePack nesting depth exceeds maximum (${MAX_MSGPACK_DEPTH})`);
+		}
+		this.depth++;
+		try {
+			const out: unknown[] = [];
+			for (let i = 0; i < len; i++) {
+				out.push(this.read());
+			}
+			return out;
+		} finally {
+			this.depth--;
+		}
 	}
 
 	private readMap(len: number): Record<string, unknown> {
-		const out: Record<string, unknown> = {};
-		for (let i = 0; i < len; i++) {
-			const key = this.read();
-			const val = this.read();
-			out[String(key)] = val;
+		if (len * 2 > this.remainingBytes()) {
+			throw new Error("MessagePack map length exceeds remaining input bytes");
 		}
-		return out;
+		if (len > MAX_MSGPACK_COLLECTION_LENGTH) {
+			throw new Error(`MessagePack map length (${len}) exceeds maximum (${MAX_MSGPACK_COLLECTION_LENGTH})`);
+		}
+		if (this.depth >= MAX_MSGPACK_DEPTH) {
+			throw new Error(`MessagePack nesting depth exceeds maximum (${MAX_MSGPACK_DEPTH})`);
+		}
+		this.depth++;
+		try {
+			const out: Record<string, unknown> = {};
+			for (let i = 0; i < len; i++) {
+				const key = this.read();
+				const val = this.read();
+				const k = String(key);
+				if (FORBIDDEN_MAP_KEYS.has(k)) continue;
+				Object.defineProperty(out, k, {
+					value: val,
+					enumerable: true,
+					writable: true,
+					configurable: true,
+				});
+			}
+			return out;
+		} finally {
+			this.depth--;
+		}
 	}
 
 	read(): unknown {

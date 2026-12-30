@@ -146,7 +146,7 @@ describe("Sandbox Memory & Security Bounds — Pass 4 Review Builtin Prototype H
 			).toBe(123456);
 		});
 
-		it("blocks DAG coercion in Number/Date/Array toLocale*String methods", async () => {
+		it("blocks DAG coercion in Number/Date/Array/String toLocale* and localeCompare methods", async () => {
 			const payloads = [
 				`${BUILD_DAG} return (1).toLocaleString(dag);`,
 				`${BUILD_DAG} return (1).toLocaleString("en-US", { currency: dag });`,
@@ -154,6 +154,11 @@ describe("Sandbox Memory & Security Bounds — Pass 4 Review Builtin Prototype H
 				`${BUILD_DAG} return new Date(0).toLocaleDateString(dag);`,
 				`${BUILD_DAG} return new Date(0).toLocaleTimeString(dag);`,
 				`${BUILD_DAG} return [1].toLocaleString(dag);`,
+				`${BUILD_DAG} return "a".toLocaleLowerCase({ length: 1, 0: dag });`,
+				`${BUILD_DAG} return "a".toLocaleUpperCase({ length: 1, 0: dag });`,
+				`${BUILD_DAG} return "a".localeCompare("b", { length: 1, 0: dag });`,
+				`${BUILD_DAG} return "a".localeCompare("b", "en-US", { usage: dag });`,
+				`${BUILD_DAG} return "a".localeCompare(dag);`,
 			];
 			for (const code of payloads) {
 				await expect(run(code)).rejects.toThrow(/sandbox limit/i);
@@ -161,6 +166,9 @@ describe("Sandbox Memory & Security Bounds — Pass 4 Review Builtin Prototype H
 
 			expect(await run(`return (1234.5).toLocaleString("en-US");`)).toBe("1,234.5");
 			expect(typeof (await run(`return new Date(0).toLocaleDateString("en-US");`))).toBe("string");
+			expect(await run(`return "ABC".toLocaleLowerCase("en-US");`)).toBe("abc");
+			expect(await run(`return "abc".toLocaleUpperCase("en-US");`)).toBe("ABC");
+			expect(await run(`return "a".localeCompare("b", "en-US", { sensitivity: "base" });`)).toBeLessThan(0);
 		});
 
 		it("blocks DAG coercion in Object.prototype.propertyIsEnumerable", async () => {

@@ -185,8 +185,27 @@ export function guardStringPrototypeCall(
 		return { handled: true, result: splitResult };
 	}
 
+	if (calleeFn === String.prototype.toLocaleLowerCase || calleeFn === String.prototype.toLocaleUpperCase) {
+		const ctx =
+			calleeFn === String.prototype.toLocaleLowerCase ? "String.toLocaleLowerCase" : "String.toLocaleUpperCase";
+		const safeLocaleArgs = sanitizeLocaleArgs(effectiveArgs.slice(0, 1), ctx);
+		const res = (calleeFn as (...a: unknown[]) => string).apply(strThis, safeLocaleArgs);
+		assertSafeStringLength(res.length, ctx);
+		return { handled: true, result: res };
+	}
+
+	if (calleeFn === String.prototype.localeCompare) {
+		const compareStr = safeToString(effectiveArgs[0], "String.localeCompare");
+		const safeLocaleArgs = sanitizeLocaleArgs(effectiveArgs.slice(1), "String.localeCompare");
+		const res = strThis.localeCompare(
+			compareStr,
+			...(safeLocaleArgs as [Intl.LocalesArgument?, Intl.CollatorOptions?]),
+		);
+		return { handled: true, result: res };
+	}
+
 	// Fallthrough for all other String.prototype methods (toLowerCase, toUpperCase, trim, indexOf,
-	// includes, slice, substring, startsWith, endsWith, charAt, at, localeCompare, normalize, etc.)
+	// includes, slice, substring, startsWith, endsWith, charAt, at, normalize, etc.)
 	const coercedArgs = effectiveArgs.map((arg) => safeCoerceArrayOperand(arg, "String method argument"));
 	const res = (calleeFn as (...a: unknown[]) => unknown).apply(strThis, coercedArgs);
 	if (typeof res === "string") {

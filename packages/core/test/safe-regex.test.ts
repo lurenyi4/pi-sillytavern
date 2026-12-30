@@ -87,6 +87,22 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("^\\p{L}+$", "u")).toEqual({ safe: true });
 		expect(validateSafeRegex("^[\\p{L}\\u{41}]+$", "u")).toEqual({ safe: true });
 
+		// Non-Unicode Annex B \c and legacy octal (\0<octal>, [\1..\7]) escape parser desyncs
+		expect(validateSafeRegex("^(?:\\\\c|\\c+)+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^([\\cA]|\\x01)+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^(\\01|\\x01)+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^([\\1]|\\x01)+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^([\\01]|\\x01)+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^([\\7]|\\x07)+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^[\\c0]+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^[\\c_]+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^([a-\\d]|-)+$", "")).toMatchObject({ safe: false });
+		// Legitimate \c[A-Za-z] and standalone \0 NUL escapes remain allowed
+		expect(validateSafeRegex("^\\cA+$", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("^[\\cA]+$", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("^\\0+$", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("^[\\0]+$", "")).toEqual({ safe: true });
+
 		// Unclosed / malformed syntax
 		expect(validateSafeRegex("(abc", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("[abc", "")).toMatchObject({ safe: false });

@@ -337,8 +337,12 @@ class RegexSafetyParser {
 				return this.singleCharAtom(12);
 			case "v":
 				return this.singleCharAtom(11);
-			case "0":
+			case "0": {
+				if (this.pos < this.src.length && this.src[this.pos] >= "0" && this.src[this.pos] <= "9") {
+					this.unsafeReason ??= "Legacy octal escape sequences are not permitted in untrusted regular expressions";
+				}
 				return this.singleCharAtom(0);
+			}
 			case "x": {
 				const hex = this.src.slice(this.pos, this.pos + 2);
 				if (/^[0-9a-fA-F]{2}$/.test(hex)) {
@@ -368,9 +372,13 @@ class RegexSafetyParser {
 			}
 			case "c": {
 				if (this.pos < this.src.length) {
-					const ctrl = this.src.charCodeAt(this.pos++) % 32;
-					return this.singleCharAtom(ctrl);
+					const code = this.src.charCodeAt(this.pos);
+					if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+						this.pos++;
+						return this.singleCharAtom(code % 32);
+					}
 				}
+				this.unsafeReason ??= "Malformed control escape '\\c' in regular expression";
 				return this.singleCharAtom("c".charCodeAt(0));
 			}
 			default:
@@ -406,6 +414,7 @@ class RegexSafetyParser {
 				if (endItem.code !== null) {
 					addRange(set, prevCode, endItem.code, this.ignoreCase, this.unicode);
 				} else if (endItem.set) {
+					addCodePoint(set, 45, this.ignoreCase, this.unicode);
 					set = unionCharSets(set, endItem.set);
 				}
 				prevCode = null;
@@ -479,8 +488,33 @@ class RegexSafetyParser {
 				return { code: 11, set: null };
 			case "b":
 				return { code: 8, set: null };
-			case "0":
+			case "0": {
+				if (this.pos < this.src.length && this.src[this.pos] >= "0" && this.src[this.pos] <= "9") {
+					this.unsafeReason ??= "Legacy octal escape sequences are not permitted in untrusted regular expressions";
+				}
 				return { code: 0, set: null };
+			}
+			case "1":
+			case "2":
+			case "3":
+			case "4":
+			case "5":
+			case "6":
+			case "7": {
+				this.unsafeReason ??= "Legacy octal escape sequences are not permitted in untrusted regular expressions";
+				return { code: esc.charCodeAt(0), set: null };
+			}
+			case "c": {
+				if (this.pos < this.src.length) {
+					const code = this.src.charCodeAt(this.pos);
+					if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+						this.pos++;
+						return { code: code % 32, set: null };
+					}
+				}
+				this.unsafeReason ??= "Malformed control escape '\\c' in regular expression";
+				return { code: "c".charCodeAt(0), set: null };
+			}
 			case "x": {
 				const hex = this.src.slice(this.pos, this.pos + 2);
 				if (/^[0-9a-fA-F]{2}$/.test(hex)) {
