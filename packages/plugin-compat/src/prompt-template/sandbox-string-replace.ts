@@ -7,8 +7,11 @@
  * RegExp or backreference-driven replacements cannot OOM V8 before returning.
  */
 
+import { MAX_REGEX_INPUT_LENGTH } from "@pi-sillytavern/core";
+
 export interface BoundedReplaceOptions {
 	maxLength: number;
+	maxRegexInputLength?: number;
 	sanitizeError: <T extends Error>(err: T) => T;
 	coerceToString: (val: unknown, context: string) => string;
 	coerceToNumber?: (val: unknown, context: string) => number;
@@ -213,6 +216,12 @@ export function boundedStringReplace(
 	};
 
 	if (isRegExp) {
+		const maxRegexInputLength = options.maxRegexInputLength ?? MAX_REGEX_INPUT_LENGTH;
+		if (str.length > maxRegexInputLength) {
+			throw options.sanitizeError(
+				new RangeError(`${context} regex input exceeds maximum sandbox limit (${maxRegexInputLength} chars)`),
+			);
+		}
 		const rx = rawSearch;
 		const chunks: string[] = [];
 		if (rx.global) {

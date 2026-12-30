@@ -2,8 +2,7 @@ import type { ScopedVariables, VariableMap, VariableScope } from "@pi-sillytaver
 import { stringify as stringifyYaml } from "yaml";
 import { isPlainObject, get as pathGet } from "./lodash-lite.ts";
 
-const VARIABLE_MACRO_RE =
-	/\{\{\s*(get|format)_(global|preset|character|chat|message)_variable(_quoted)?::([\s\S]*?)\s*\}\}/gi;
+const VARIABLE_MACRO_PREFIX_RE = /\s*(get|format)_(global|preset|character|chat|message)_variable(_quoted)?::/iy;
 
 const MUTABLE_SCOPES = new Set<VariableScope>(["chat", "message"]);
 
@@ -57,10 +56,20 @@ export interface ExpandVariableMacrosResult {
 }
 
 export function containsVariableMacros(text: string): boolean {
-	VARIABLE_MACRO_RE.lastIndex = 0;
-	const matched = VARIABLE_MACRO_RE.test(text);
-	VARIABLE_MACRO_RE.lastIndex = 0;
-	return matched;
+	let pos = 0;
+	while (pos < text.length) {
+		const openIdx = text.indexOf("{{", pos);
+		if (openIdx === -1) return false;
+		VARIABLE_MACRO_PREFIX_RE.lastIndex = openIdx + 2;
+		const match = VARIABLE_MACRO_PREFIX_RE.exec(text);
+		if (!match) {
+			pos = openIdx + 2;
+			continue;
+		}
+		const closeIdx = text.indexOf("}}", VARIABLE_MACRO_PREFIX_RE.lastIndex);
+		return closeIdx !== -1;
+	}
+	return false;
 }
 
 /**
@@ -79,27 +88,50 @@ export function expandVariableMacros(
 	}
 
 	const accessed = new Set<VariableScope>();
-	VARIABLE_MACRO_RE.lastIndex = 0;
+	let out = "";
+	let lastEnd = 0;
+	let pos = 0;
+	let matchedAny = false;
 
-	const expanded = text.replace(
-		VARIABLE_MACRO_RE,
-		(_full, rawOp: string, rawScope: string, rawQuoted: string | undefined, rawPath: string) => {
-			const scope = rawScope.toLowerCase() as VariableScope;
-			const op = rawOp.toLowerCase();
-			const quoted = Boolean(rawQuoted);
-			const path = rawPath.trim();
+	while (pos < text.length) {
+		const openIdx = text.indexOf("{{", pos);
+		if (openIdx === -1) break;
 
-			accessed.add(scope);
+		VARIABLE_MACRO_PREFIX_RE.lastIndex = openIdx + 2;
+		const match = VARIABLE_MACRO_PREFIX_RE.exec(text);
+		if (!match) {
+			pos = openIdx + 2;
+			continue;
+		}
 
-			const bag: VariableMap =
-				scope === "message" && options.messageVariables !== undefined ? options.messageVariables : variables[scope];
+		const bodyStart = VARIABLE_MACRO_PREFIX_RE.lastIndex;
+		const closeIdx = text.indexOf("}}", bodyStart);
+		if (closeIdx === -1) {
+			// No closing `}}` remains anywhere in `text`; no later macro can close either.
+			break;
+		}
 
-			const val = path === "" ? bag : pathGet(bag, path);
-			const mode = op === "get" ? "get" : quoted ? "format_quoted" : "format";
-			return formatVariableMacroValue(val, mode);
-		},
-	);
+		const scope = match[2].toLowerCase() as VariableScope;
+		const op = match[1].toLowerCase();
+		const quoted = Boolean(match[3]);
+		const path = text.slice(bodyStart, closeIdx).trim();
 
+		accessed.add(scope);
+
+		const bag: VariableMap =
+			scope === "message" && options.messageVariables !== undefined ? options.messageVariables : variables[scope];
+
+		const val = path === "" ? bag : pathGet(bag, path);
+		const mode = op === "get" ? "get" : quoted ? "format_quoted" : "format";
+		const replacement = formatVariableMacroValue(val, mode);
+
+		out += text.slice(lastEnd, openIdx) + replacement;
+		lastEnd = closeIdx + 2;
+		pos = lastEnd;
+		matchedAny = true;
+	}
+
+	const expanded = matchedAny ? out + text.slice(lastEnd) : text;
 	const accessedScopes = Array.from(accessed);
 	const usedMutableScope = accessedScopes.some((s) => MUTABLE_SCOPES.has(s));
 

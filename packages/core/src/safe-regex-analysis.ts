@@ -12,6 +12,7 @@
  */
 
 export const MAX_REGEX_QUANTIFIER_BOUND = 10_000;
+export const MAX_REGEX_VARIABLE_QUANTIFIER_SPAN = 100;
 export const MAX_REGEX_AMBIGUOUS_CHOICES = 16;
 
 export interface CharSet {
@@ -308,6 +309,17 @@ function analyzeNode(
 			) {
 				return {
 					error: `Regex quantifier bound exceeds maximum (${MAX_REGEX_QUANTIFIER_BOUND})`,
+					outgoingActive: [],
+				};
+			}
+
+			if (
+				Number.isFinite(node.max) &&
+				node.max > node.min &&
+				node.max - node.min > MAX_REGEX_VARIABLE_QUANTIFIER_SPAN
+			) {
+				return {
+					error: `Regex variable quantifier span exceeds maximum (${MAX_REGEX_VARIABLE_QUANTIFIER_SPAN})`,
 					outgoingActive: [],
 				};
 			}

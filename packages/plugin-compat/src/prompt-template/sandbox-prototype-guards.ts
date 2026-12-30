@@ -11,6 +11,7 @@
 import {
 	assertSafeArrayLength,
 	assertSafeRegExpArg,
+	assertSafeRegexInputLength,
 	assertSafeStringLength,
 	boundedFlatInto,
 	boundedIterableToArray,
@@ -161,6 +162,7 @@ export function guardStringPrototypeCall(
 				: calleeFn === String.prototype.matchAll
 					? "String.matchAll"
 					: "String.search";
+		if (calleeFn !== String.prototype.matchAll) assertSafeRegexInputLength(strThis.length, ctx);
 		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined) {
 			if (effectiveArgs[0] instanceof RegExp) {
 				assertSafeRegExpArg(effectiveArgs[0], ctx);
@@ -210,7 +212,7 @@ export function guardStringPrototypeCall(
 		}
 		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined) {
 			if (effectiveArgs[0] instanceof RegExp) {
-				assertSafeRegExpArg(effectiveArgs[0], "String.split");
+				assertSafeRegExpArg(effectiveArgs[0], "String.split", strThis.length);
 			} else if (typeof effectiveArgs[0] !== "string") {
 				effectiveArgs[0] = safeToString(effectiveArgs[0], "String.split separator");
 			}
@@ -492,9 +494,5 @@ export function guardArrayPrototypeCall(
 		};
 	}
 
-	// All remaining Array.prototype methods (toReversed, reverse, etc.) have already had their receiver length validated.
-	return {
-		handled: true,
-		result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs),
-	};
+	return { handled: true, result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs) };
 }

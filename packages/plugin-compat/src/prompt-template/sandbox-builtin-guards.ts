@@ -7,6 +7,7 @@
 
 import {
 	assertSafeArrayLength,
+	assertSafeRegexInputLength,
 	assertSafeStringLength,
 	boundedObjectEntries,
 	getArrayLikeLength,
@@ -222,6 +223,7 @@ export function guardBuiltinPrototypeCall(
 		}
 		const ctx = calleeFn === RegExp.prototype.test ? "RegExp.test" : "RegExp.exec";
 		const input = safeToString(effectiveArgs[0], ctx);
+		assertSafeRegexInputLength(input.length, ctx);
 		if (typeof callThis.lastIndex !== "number") {
 			const rawLastIndex = safeToNumber(callThis.lastIndex, ctx);
 			callThis.lastIndex =

@@ -6,6 +6,7 @@
  * and native String/Array prototype methods so untrusted templates cannot OOM.
  */
 
+import { MAX_REGEX_INPUT_LENGTH } from "@pi-sillytavern/core";
 import { guardBuiltinPrototypeCall } from "./sandbox-builtin-guards.ts";
 import {
 	dispatchKnownCoercionMethod,
@@ -61,6 +62,14 @@ export function assertSafeStringLength(length: number, context = "String"): void
 	if (length > MAX_SANDBOX_STRING_LENGTH) {
 		throw sanitizeSandboxError(
 			new RangeError(`${context} exceeds maximum sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
+		);
+	}
+}
+
+export function assertSafeRegexInputLength(length: number, context = "RegExp"): void {
+	if (length > MAX_REGEX_INPUT_LENGTH) {
+		throw sanitizeSandboxError(
+			new RangeError(`${context} regex input exceeds maximum sandbox limit (${MAX_REGEX_INPUT_LENGTH} chars)`),
 		);
 	}
 }
@@ -323,7 +332,10 @@ export function sanitizeArrayLikeLength(callThis: unknown, context = "Array rece
 	return len;
 }
 
-export function assertSafeRegExpArg(rx: RegExp, context: string): void {
+export function assertSafeRegExpArg(rx: RegExp, context: string, inputLength?: number): void {
+	if (inputLength !== undefined) {
+		assertSafeRegexInputLength(inputLength, context);
+	}
 	if (typeof rx.lastIndex !== "number") {
 		const rawLastIndex = safeToNumber(rx.lastIndex, context);
 		rx.lastIndex =

@@ -34,6 +34,7 @@ import {
 import {
 	ARRAY_PROTOTYPE_FUNCTIONS,
 	assertSafeArrayLength,
+	assertSafeRegexInputLength,
 	assertSafeStringLength,
 	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
 	boundedObjectEntries,
@@ -868,6 +869,7 @@ export function matchKeys(text: string, keys: string | readonly string[]): boole
 				const lastSlash = key.lastIndexOf("/");
 				const pattern = key.slice(1, lastSlash);
 				const flags = key.slice(lastSlash + 1).replace(/[^gimsuyd]/g, "");
+				assertSafeRegexInputLength(haystack.length, "matchKeys");
 				try {
 					if (createSafeRegExp(pattern, flags).test(haystack)) {
 						return true;

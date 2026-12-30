@@ -30,6 +30,7 @@ export {
 	MAX_REGEX_INPUT_LENGTH,
 	MAX_REGEX_PATTERN_LENGTH,
 	MAX_REGEX_QUANTIFIER_BOUND,
+	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
 	type SafeRegexValidationResult,
 	validateSafeRegex,
 } from "./safe-regex.ts";

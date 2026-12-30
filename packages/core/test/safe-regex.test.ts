@@ -110,4 +110,16 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("[abc", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("abc)", "")).toMatchObject({ safe: false });
 	});
+
+	it("rejects large variable bounded quantifier spans while preserving small ranges and exact bounds", () => {
+		expect(validateSafeRegex("a{1,1000}b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("a{1,2000}b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("a{0,101}b", "")).toMatchObject({ safe: false });
+
+		// Legitimate small variable ranges and exact {N} bounds remain allowed
+		expect(validateSafeRegex("a{1,20}b", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("a{0,50}b", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("a{0,100}b", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("a{1000}b", "")).toEqual({ safe: true });
+	});
 });
