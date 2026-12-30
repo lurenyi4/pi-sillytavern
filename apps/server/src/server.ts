@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -6,7 +7,12 @@ import { fileURLToPath } from "node:url";
 import type { AIBridgeClient, FauxProvider } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Lorebook, Preset } from "@pi-sillytavern/core";
 import { importArtifact } from "./importer.ts";
-import { ChatOrchestrator, type GenerateOptions, type SettleTurnOptions } from "./orchestrator.ts";
+import {
+	ChatOrchestrator,
+	type GenerateOptions,
+	SettlementValidationError,
+	type SettleTurnOptions,
+} from "./orchestrator.ts";
 import {
 	DEFAULT_DEEPSEEK_BASE_URL,
 	FileDataStore,
@@ -269,13 +275,25 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 	res.end(body);
 }
 
-function sendError(res: ServerResponse, status: number, message: string): void {
-	sendJson(res, status, { error: message });
+function sendError(res: ServerResponse, status: number, message: string, code?: string): void {
+	sendJson(res, status, code ? { error: message, code } : { error: message });
 }
 
-function resolveDefaultWebDir(): string {
-	// Works from both apps/server/src/server.ts and apps/server/dist/server.js
-	return resolve(fileURLToPath(new URL("../../web", import.meta.url)));
+export function resolveDefaultWebDir(): string {
+	// 1. Standalone packaged assets bundled inside @pi-sillytavern/server (dist/web)
+	// 2. Monorepo dev/test layout (apps/web)
+	// 3. Built dist/web fallback when running directly from src/
+	const candidates = [
+		resolve(fileURLToPath(new URL("./web", import.meta.url))),
+		resolve(fileURLToPath(new URL("../../web", import.meta.url))),
+		resolve(fileURLToPath(new URL("../dist/web", import.meta.url))),
+	];
+	for (const candidate of candidates) {
+		if (existsSync(join(candidate, "public", "index.html"))) {
+			return candidate;
+		}
+	}
+	return candidates[0];
 }
 
 async function tryServeFile(res: ServerResponse, filePath: string, headOnly = false): Promise<boolean> {
@@ -1224,17 +1242,20 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		handleRequest(req, res).catch((error) => {
 			if (!res.headersSent) {
 				const message = error instanceof Error ? error.message : String(error);
+				const code = error instanceof SettlementValidationError ? error.code : undefined;
 				const status =
 					error instanceof BadRequestError
 						? error.statusCode
 						: error instanceof ProviderUrlValidationError
 							? error.statusCode
-							: message.includes("not found")
-								? 404
-								: message.includes("Invalid")
-									? 400
-									: 500;
-				sendError(res, status, message);
+							: error instanceof SettlementValidationError
+								? error.statusCode
+								: message.includes("not found")
+									? 404
+									: message.includes("Invalid")
+										? 400
+										: 500;
+				sendError(res, status, message, code);
 			} else if (!res.writableEnded) {
 				res.end();
 			}

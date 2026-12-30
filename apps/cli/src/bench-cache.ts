@@ -12,6 +12,7 @@ export interface BenchCacheOptions {
 	provider?: "faux" | "gemini" | "deepseek";
 	model?: string;
 	maxContextTokens?: number;
+	llmProvider?: LLMProvider;
 }
 
 export interface BenchTurnRow {
@@ -37,6 +38,7 @@ export interface BenchCacheResult {
 	model: string;
 	turns: BenchTurnRow[];
 	averageTurn2PlusHitRate: number;
+	averageTurn2PlusExpectedHitRate: number;
 	report: string;
 }
 
@@ -77,7 +79,11 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 	let actualProviderName: string;
 	let model: string;
 
-	if (requestedProvider === "gemini" && process.env.GEMINI_API_KEY) {
+	if (options.llmProvider) {
+		llmProvider = options.llmProvider;
+		actualProviderName = options.llmProvider.name;
+		model = options.model ?? "custom-bench";
+	} else if (requestedProvider === "gemini" && process.env.GEMINI_API_KEY) {
 		llmProvider = new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY });
 		actualProviderName = "gemini";
 		model = options.model ?? "gemini-2.5-flash";
@@ -174,9 +180,9 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 
 	const turn2Plus = rows.slice(1);
 	const averageTurn2PlusHitRate =
-		turn2Plus.length > 0
-			? turn2Plus.reduce((sum, r) => sum + Math.max(r.providerHitRate, r.expectedHitRate), 0) / turn2Plus.length
-			: 0;
+		turn2Plus.length > 0 ? turn2Plus.reduce((sum, r) => sum + r.providerHitRate, 0) / turn2Plus.length : 0;
+	const averageTurn2PlusExpectedHitRate =
+		turn2Plus.length > 0 ? turn2Plus.reduce((sum, r) => sum + r.expectedHitRate, 0) / turn2Plus.length : 0;
 
 	const headerLines = [
 		`pi-sillytavern Cache Benchmark`,
@@ -194,7 +200,10 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 		return `${String(r.turn).padStart(4)} | ${r.prefixHash} | ${String(r.tier0Tokens).padStart(4)} | ${String(r.tier1Tokens).padStart(4)} | ${String(r.tier2Tokens).padStart(4)} | ${String(r.totalTokens).padStart(5)} | ${String(r.cacheReadTokens).padStart(6)} | ${pHit} | ${eHit} | ${stable}`;
 	});
 
-	const footerLines = [``, `Avg Turn 2+ Prefix Hit Rate: ${(averageTurn2PlusHitRate * 100).toFixed(1)}%`];
+	const footerLines = [
+		``,
+		`Avg Turn 2+ Prefix Hit Rate (Provider): ${(averageTurn2PlusHitRate * 100).toFixed(1)}% | Theoretical Prefix Est.: ${(averageTurn2PlusExpectedHitRate * 100).toFixed(1)}%`,
+	];
 
 	return {
 		cardName: card.name,
@@ -203,6 +212,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 		model,
 		turns: rows,
 		averageTurn2PlusHitRate,
+		averageTurn2PlusExpectedHitRate,
 		report: [...headerLines, ...rowLines, ...footerLines].join("\n"),
 	};
 }

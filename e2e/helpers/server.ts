@@ -26,10 +26,21 @@ export interface StartIsolatedServerOptions {
 }
 
 const DEFAULT_FAUX_RESPONSES: FauxResponseStep[] = [
-	(_req, idx) => ({
-		reasoning: `Analyzing turn #${idx + 1} with stable Tier 0 prefix.`,
-		content: `Archival response #${idx + 1}: telemetry nominal and prefix preserved.`,
-	}),
+	(req, idx) => {
+		const isSettlement = req.compiledPrompt.allMessages.some((m) => m.source === "settlement.system");
+		if (isSettlement) {
+			return {
+				content: JSON.stringify({
+					mvuUpdates: { last_settled_turn: idx + 1 },
+					suggestedOptions: ["Continue the scene", "Inspect the archival console", "Ask a follow-up question"],
+				}),
+			};
+		}
+		return {
+			reasoning: `Analyzing turn #${idx + 1} with stable Tier 0 prefix.`,
+			content: `Archival response #${idx + 1}: telemetry nominal and prefix preserved.`,
+		};
+	},
 ];
 
 /**

@@ -1,6 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent } from "@pi-sillytavern/ai-bridge";
 import { encodeRisum, writeCharacterCardPng } from "@pi-sillytavern/risu-compat";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { inspectFile, runBenchCache, runCli } from "../src/index.ts";
@@ -227,5 +228,71 @@ describe("@pi-sillytavern/cli commands", () => {
 			}
 		}
 		expect(stickyTransitions).toBeGreaterThan(0);
+	});
+
+	it("reports real 0% provider cache miss truthfully in bench-cache without masking by expectedHitRate", async () => {
+		const cardPath = join(tmpDir, "zero-miss-card.png");
+		const staticLore = "Detailed static world lore that stays locked in Tier 0. ".repeat(35);
+		const pngBytes = writeCharacterCardPng(new Uint8Array(MINIMAL_PNG), {
+			id: "zero-miss-char",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "ZeroMiss",
+			description: `Keeper of truth. ${staticLore}`,
+			personality: "Direct.",
+			scenario: "Archive.",
+			firstMes: "Hello.",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "Stay in character.",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "test",
+			characterVersion: "1.0",
+			extensions: {},
+		});
+		await writeFile(cardPath, pngBytes);
+
+		const zeroHitProvider: LLMProvider = {
+			name: "mock-zero-cache",
+			async complete(req: GenerateRequest): Promise<GenerateResult> {
+				const inputTokens = req.compiledPrompt.totalEstimatedTokens;
+				return {
+					content: "Consistent reply with zero provider cache read.",
+					provider: "mock-zero-cache",
+					model: "mock-v1",
+					usage: {
+						inputTokens,
+						outputTokens: 12,
+						cacheReadTokens: 0,
+						cacheWriteTokens: 0,
+						totalTokens: inputTokens + 12,
+						cacheHitRate: 0,
+					},
+				};
+			},
+			async *stream(_req: GenerateRequest): AsyncGenerator<StreamEvent, void, unknown> {
+				// unused in bench-cache
+			},
+		};
+
+		const result = await runBenchCache({
+			cardPath,
+			turns: 4,
+			llmProvider: zeroHitProvider,
+			model: "mock-v1",
+		});
+
+		expect(result.turns).toHaveLength(4);
+		for (const row of result.turns.slice(1)) {
+			expect(row.providerHitRate).toBe(0);
+			expect(row.cacheReadTokens).toBe(0);
+			expect(row.expectedHitRate).toBeGreaterThan(0.8);
+		}
+		expect(result.averageTurn2PlusHitRate).toBe(0);
+		expect(result.averageTurn2PlusExpectedHitRate).toBeGreaterThan(0.8);
+		expect(result.report).toContain("Avg Turn 2+ Prefix Hit Rate (Provider): 0.0%");
+		expect(result.report).toContain("Theoretical Prefix Est.:");
 	});
 });
