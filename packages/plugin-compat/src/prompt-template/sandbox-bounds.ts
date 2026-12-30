@@ -75,7 +75,7 @@ export function safeToString(value: unknown, context = "String"): string {
 }
 
 export function safeCoerceArrayOperand(value: unknown, context = "Value coercion"): unknown {
-	if (value === null || typeof value !== "object") return value;
+	if (value === null || (typeof value !== "object" && typeof value !== "function")) return value;
 	const obj = value as Record<PropertyKey, unknown>;
 	const rawToString = unwrapGuardedFunction(obj.toString);
 	const rawValueOf = unwrapGuardedFunction(obj.valueOf);

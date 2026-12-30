@@ -32,13 +32,18 @@ import {
 } from "./safe-interpreter.ts";
 import {
 	ARRAY_PROTOTYPE_FUNCTIONS,
+	assertSafeArrayLength,
 	assertSafeStringLength,
 	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
+	boundedObjectEntries,
+	boundedObjectKeys,
 	guardBuiltinPrototypeCall,
+	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
 	STRING_PROTOTYPE_FUNCTIONS,
 	safeToNumber,
 	safeToString,
+	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
 
 const BUILTIN_GUARDED_PROTOTYPE_SET: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
@@ -71,25 +76,62 @@ function parseJsonPointer(pointer: string): string[] {
 	return parts;
 }
 
-function deepEqual(a: unknown, b: unknown): boolean {
+const MAX_DEEP_EQUAL_DEPTH = 64;
+const MAX_DEEP_EQUAL_NODES = MAX_SANDBOX_ARRAY_LENGTH;
+
+interface DeepEqualState {
+	nodes: number;
+	seen: WeakMap<object, WeakSet<object>>;
+}
+
+function deepEqualInner(a: unknown, b: unknown, depth: number, state: DeepEqualState): boolean {
 	if (Object.is(a, b)) return true;
 	if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
+	if (depth > MAX_DEEP_EQUAL_DEPTH) {
+		throw sanitizeSandboxError(
+			new RangeError(`jsonPatch.test exceeds maximum sandbox depth limit (${MAX_DEEP_EQUAL_DEPTH})`),
+		);
+	}
+	state.nodes++;
+	if (state.nodes > MAX_DEEP_EQUAL_NODES) {
+		throw sanitizeSandboxError(
+			new RangeError(`jsonPatch.test exceeds maximum sandbox object graph limit (${MAX_DEEP_EQUAL_NODES} nodes)`),
+		);
+	}
+	const objA = a as object;
+	const objB = b as object;
+	let seenForA = state.seen.get(objA);
+	if (seenForA?.has(objB)) return true;
+	if (!seenForA) {
+		seenForA = new WeakSet<object>();
+		state.seen.set(objA, seenForA);
+	}
+	seenForA.add(objB);
+
 	if (Array.isArray(a) !== Array.isArray(b)) return false;
 	if (Array.isArray(a) && Array.isArray(b)) {
+		assertSafeArrayLength(a.length, "jsonPatch.test");
+		assertSafeArrayLength(b.length, "jsonPatch.test");
 		if (a.length !== b.length) return false;
 		for (let i = 0; i < a.length; i++) {
-			if (!deepEqual(a[i], b[i])) return false;
+			if (!deepEqualInner(a[i], b[i], depth + 1, state)) return false;
 		}
 		return true;
 	}
-	const keysA = Object.keys(a as Record<string, unknown>);
-	const keysB = Object.keys(b as Record<string, unknown>);
+	const keysA = boundedObjectKeys(a, "jsonPatch.test");
+	const keysB = boundedObjectKeys(b, "jsonPatch.test");
 	if (keysA.length !== keysB.length) return false;
 	for (const k of keysA) {
 		if (!Object.hasOwn(b as object, k)) return false;
-		if (!deepEqual((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k])) return false;
+		if (!deepEqualInner((a as Record<string, unknown>)[k], (b as Record<string, unknown>)[k], depth + 1, state)) {
+			return false;
+		}
 	}
 	return true;
+}
+
+function deepEqual(a: unknown, b: unknown): boolean {
+	return deepEqualInner(a, b, 0, { nodes: 0, seen: new WeakMap() });
 }
 
 function resolvePointerParent(root: unknown, segments: string[]): { parent: unknown; key: string } {
@@ -1269,12 +1311,12 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		try {
 			const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
 			if (parentFrame) {
-				for (const [k, v] of Object.entries(parentFrame.callOverlay)) {
+				for (const [k, v] of boundedObjectEntries(parentFrame.callOverlay, "evalTemplate")) {
 					mergedGlobals[k] = v;
 				}
 			}
-			if (extraGlobals) {
-				for (const [k, v] of Object.entries(extraGlobals)) {
+			if (extraGlobals && typeof extraGlobals === "object") {
+				for (const [k, v] of boundedObjectEntries(extraGlobals, "evalTemplate")) {
 					if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
 						mergedGlobals[k] = v;
 					}
@@ -1421,8 +1463,8 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const buildCallOverlay = (extraGlobals?: Record<string, unknown>): Record<string, unknown> => {
 		const overlay = Object.create(null) as Record<string, unknown>;
-		if (extraGlobals) {
-			for (const [k, v] of Object.entries(extraGlobals)) {
+		if (extraGlobals && typeof extraGlobals === "object") {
+			for (const [k, v] of boundedObjectEntries(extraGlobals, "evalTemplate")) {
 				if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
 					overlay[k] = v;
 				}

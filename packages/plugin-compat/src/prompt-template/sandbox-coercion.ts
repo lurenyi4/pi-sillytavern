@@ -87,10 +87,50 @@ export function unwrapGuardedFunction(fn: unknown): unknown {
 	return guardedWrapperToRaw.get(fn) ?? fn;
 }
 
-function getArrayLikeLengthLocal(target: unknown): number {
+function safeToNumberWithBudget(
+	value: unknown,
+	context: string,
+	budget: StringCoercionBudget,
+	visited: Set<object>,
+	options: BoundedStringCoercionOptions,
+): number {
+	if (value === null || value === undefined || (typeof value !== "object" && typeof value !== "function")) {
+		return Number(value);
+	}
+	const obj = value as Record<PropertyKey, unknown>;
+	if (typeof obj.valueOf === "function") {
+		const rawValueOf = unwrapGuardedFunction(obj.valueOf);
+		if (rawValueOf !== Object.prototype.valueOf) {
+			const knownValueOf = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
+			if (knownValueOf !== undefined) {
+				return Number(knownValueOf);
+			}
+			consumeNodeBudget(budget, context, options);
+			const prim = (obj.valueOf as () => unknown).call(value);
+			if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
+				return Number(prim);
+			}
+		}
+	}
+	return Number(safeToStringWithBudget(value, context, budget, visited, options));
+}
+
+function getArrayLikeLengthLocal(
+	target: unknown,
+	context: string,
+	budget: StringCoercionBudget,
+	visited: Set<object>,
+	options: BoundedStringCoercionOptions,
+): number {
 	if (Array.isArray(target)) return target.length;
 	if (target === null || target === undefined) return 0;
-	const rawLen = Number((target as Record<PropertyKey, unknown>).length);
+	const rawLen = safeToNumberWithBudget(
+		(target as Record<PropertyKey, unknown>).length,
+		context,
+		budget,
+		visited,
+		options,
+	);
 	if (Number.isNaN(rawLen) || rawLen <= 0) return 0;
 	return Math.floor(rawLen);
 }
@@ -135,14 +175,14 @@ export function boundedArrayJoinWithBudget(
 	options: BoundedStringCoercionOptions,
 ): string {
 	consumeNodeBudget(budget, context, options);
-	const len = getArrayLikeLengthLocal(target);
-	assertArrayCap(len, context, options);
-	const objRef = typeof target === "object" && target !== null ? target : null;
+	const objRef = (typeof target === "object" || typeof target === "function") && target !== null ? target : null;
 	if (objRef) {
 		if (visited.has(objRef)) return "";
 		visited.add(objRef);
 	}
 	try {
+		const len = getArrayLikeLengthLocal(target, context, budget, visited, options);
+		assertArrayCap(len, context, options);
 		if (len > 1) addBudgetLength(budget, (len - 1) * sep.length, context, options);
 		const arrObj = target as Record<number, unknown>;
 		const parts: string[] = new Array(len);
@@ -269,25 +309,6 @@ export function safeToStringWithBudget(
 		addLen(s.length);
 		return s;
 	}
-	if (Array.isArray(value)) {
-		const obj = value as unknown as Record<PropertyKey, unknown>;
-		if (typeof obj.toString === "function") {
-			const rawToString = unwrapGuardedFunction(obj.toString);
-			const known = dispatchKnownCoercionMethod(rawToString, obj, context, budget, visited, options);
-			if (known !== undefined) return known;
-			consumeNodeBudget(budget, context, options);
-			return safeToStringWithBudget((obj.toString as () => unknown).call(value), context, budget, visited, options);
-		}
-		if (typeof obj.valueOf === "function") {
-			const rawValueOf = unwrapGuardedFunction(obj.valueOf);
-			const known = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
-			if (known !== undefined) return known;
-		}
-		consumeNodeBudget(budget, context, options);
-		const s = String(value);
-		addLen(s.length);
-		return s;
-	}
 	if (value instanceof URLSearchParams) {
 		consumeNodeBudget(budget, context, options);
 		let count = 0;
@@ -299,24 +320,42 @@ export function safeToStringWithBudget(
 		}
 		return value.toString();
 	}
-	if (typeof value === "object") {
+	if (typeof value === "object" || typeof value === "function") {
 		const obj = value as Record<PropertyKey, unknown>;
 		if (typeof obj.toString === "function") {
 			const rawToString = unwrapGuardedFunction(obj.toString);
 			const known = dispatchKnownCoercionMethod(rawToString, obj, context, budget, visited, options);
 			if (known !== undefined) return known;
 			consumeNodeBudget(budget, context, options);
-			if (value instanceof Error) {
-				return safeToStringWithBudget((obj.toString as () => unknown).call(value), context, budget, visited, options);
+			if (rawToString === Object.prototype.toString) {
+				const s = Object.prototype.toString.call(value);
+				addLen(s.length);
+				return s;
 			}
-		} else {
-			if (typeof obj.valueOf === "function") {
-				const rawValueOf = unwrapGuardedFunction(obj.valueOf);
-				const known = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
-				if (known !== undefined) return known;
+			const prim = (obj.toString as () => unknown).call(value);
+			if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
+				if (typeof prim === "symbol") {
+					throw options.sanitizeError(new TypeError("Cannot convert a Symbol value to a string"));
+				}
+				return safeToStringWithBudget(prim, context, budget, visited, options);
 			}
-			consumeNodeBudget(budget, context, options);
 		}
+		if (typeof obj.valueOf === "function") {
+			const rawValueOf = unwrapGuardedFunction(obj.valueOf);
+			const known = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
+			if (known !== undefined) return known;
+			consumeNodeBudget(budget, context, options);
+			if (rawValueOf !== Object.prototype.valueOf) {
+				const prim = (obj.valueOf as () => unknown).call(value);
+				if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
+					if (typeof prim === "symbol") {
+						throw options.sanitizeError(new TypeError("Cannot convert a Symbol value to a string"));
+					}
+					return safeToStringWithBudget(prim, context, budget, visited, options);
+				}
+			}
+		}
+		throw options.sanitizeError(new TypeError("Cannot convert object to primitive value"));
 	}
 	const s = String(value);
 	addLen(s.length);
