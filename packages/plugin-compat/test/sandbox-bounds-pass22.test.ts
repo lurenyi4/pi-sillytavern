@@ -46,6 +46,25 @@ describe("Prompt-template sandbox bounds — Pass 22 (node:vm timeout-guarded re
 			);
 			expect(performance.now() - start).toBeLessThan(100);
 		});
+
+		it("Pass 23: preserves ExecutionBudget across syntactic matchAll consumption and iterator helpers under timeoutMs: 200 (< 600ms)", async () => {
+			const cases = [
+				`<%= [...("a".repeat(100000).matchAll(/((((((((((((((((a))))))))))))))))+b/g))] %>`,
+				`<% for (const m of "a".repeat(100000).matchAll(/a+b/g)) {} %>`,
+				`<% const [m] = "a".repeat(100000).matchAll(/a+b/g); %>`,
+				`<%= ((...a) => a.length)(...("a".repeat(100000).matchAll(/a+b/g))) %>`,
+				`<%= [...("a".repeat(100000).matchAll(/a+b/g).take(1))] %>`,
+				`<%= [...("a".repeat(100000).matchAll(/a+b/g).drop(1))] %>`,
+				`<% try { [...("a".repeat(100000).matchAll(/a+b/g))]; } catch {} %>`,
+				`<% try { for (const m of "a".repeat(100000).matchAll(/a+b/g)) {} } catch {} %>`,
+			];
+
+			for (const tpl of cases) {
+				const start = performance.now();
+				await expect(evaluateEjs(tpl, { timeoutMs: 200 })).rejects.toThrow(/EJS template execution timed out/i);
+				expect(performance.now() - start).toBeLessThan(600);
+			}
+		});
 	});
 
 	describe("Cross-realm safety: zero VM objects or constructors escape to host/sandbox", () => {

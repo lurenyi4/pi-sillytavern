@@ -25,7 +25,12 @@ import {
 	safeToString,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
-import { getActiveExecutionRemainingMs, tickActiveExecution } from "./sandbox-coercion.ts";
+import {
+	captureExecutionTickContext,
+	getActiveExecutionRemainingMs,
+	tickActiveExecution,
+	withExecutionTick,
+} from "./sandbox-coercion.ts";
 import { createBoundedIterator } from "./sandbox-iterator-guards.ts";
 
 const VM_FAST_PATH_LENGTH = 128;
@@ -99,11 +104,11 @@ function clearVmContext(): void {
 function resolveVmTimeoutMs(): number {
 	const remainingMs = getActiveExecutionRemainingMs();
 	if (remainingMs !== undefined) {
-		if (remainingMs <= 0) {
+		if (remainingMs < 0) {
 			tickActiveExecution();
 			throw sanitizeSandboxError(new Error("Regex execution timed out"));
 		}
-		return Math.max(1, Math.ceil(remainingMs));
+		return Math.max(1, Math.ceil(remainingMs) + 2);
 	}
 	return DEFAULT_REGEX_TIMEOUT_MS;
 }
@@ -355,11 +360,16 @@ export function timedStringMatchAll(
 	} else {
 		rx = resolveStringRegexArg(rawArg, "String.matchAll", assertSafeRegexFn, "g");
 	}
+	const capturedCtx = captureExecutionTickContext();
 	let done = false;
 	const rawIter: Iterator<RegExpExecArray> = {
 		next(): IteratorResult<RegExpExecArray> {
 			if (done) return { value: undefined, done: true };
-			const m = timedRegexExec(rx, str);
+			const m = withExecutionTick(
+				capturedCtx.tick ?? onTick,
+				() => timedRegexExec(rx, str),
+				capturedCtx.getRemainingMs,
+			);
 			if (!m) {
 				done = true;
 				return { value: undefined, done: true };

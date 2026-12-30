@@ -45,6 +45,18 @@ export function withExecutionTick<T>(tick: (() => void) | undefined, fn: () => T
 	}
 }
 
+export interface ExecutionTickContext {
+	tick: (() => void) | undefined;
+	getRemainingMs: (() => number) | undefined;
+}
+
+export function captureExecutionTickContext(): ExecutionTickContext {
+	return {
+		tick: activeExecutionTick,
+		getRemainingMs: activeExecutionRemainingMs,
+	};
+}
+
 export function tickActiveExecution(): void {
 	activeExecutionTick?.();
 }

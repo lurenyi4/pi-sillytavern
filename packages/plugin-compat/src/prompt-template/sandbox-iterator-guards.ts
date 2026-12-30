@@ -8,6 +8,8 @@ import {
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
 
+import { captureExecutionTickContext, withExecutionTick } from "./sandbox-coercion.ts";
+
 type BuiltinFn = (...args: unknown[]) => unknown;
 
 interface IteratorRecord {
@@ -93,18 +95,19 @@ function stepIterator(
 }
 
 function makeHelperIterator(onNext: () => IteratorResult<unknown>, onClose: () => void): IterableIterator<unknown> {
+	const capturedCtx = captureExecutionTickContext();
 	let closed = false;
 	const closeOnce = () => {
 		if (!closed) {
 			closed = true;
-			onClose();
+			withExecutionTick(capturedCtx.tick, onClose, capturedCtx.getRemainingMs);
 		}
 	};
 	const wrapper = (ITERATOR_PROTOTYPE ? Object.create(ITERATOR_PROTOTYPE) : {}) as Record<PropertyKey, unknown>;
 	wrapper.next = () => {
 		if (closed) return DONE_RESULT;
 		try {
-			const res = onNext();
+			const res = withExecutionTick(capturedCtx.tick, onNext, capturedCtx.getRemainingMs);
 			if (res.done) closed = true;
 			return res;
 		} catch (err) {
