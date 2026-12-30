@@ -73,6 +73,30 @@ export function classifySpecialEntryTitle(title: string): SpecialEntryKind {
 	return { kind: "normal" };
 }
 
+function stripInitialVarsCodeFence(trimmed: string): string {
+	if (!trimmed.startsWith("```") || !trimmed.endsWith("```") || trimmed.length < 7) {
+		return trimmed;
+	}
+	const firstNewline = trimmed.indexOf("\n");
+	if (firstNewline === -1) {
+		return trimmed;
+	}
+	const headerEnd = firstNewline > 3 && trimmed[firstNewline - 1] === "\r" ? firstNewline - 1 : firstNewline;
+	const header = trimmed.slice(3, headerEnd).trim().toLowerCase();
+	if (header !== "" && header !== "json" && header !== "yaml" && header !== "yml") {
+		return trimmed;
+	}
+	const closeFenceStart = trimmed.length - 3;
+	if (closeFenceStart <= firstNewline || trimmed[closeFenceStart - 1] !== "\n") {
+		return trimmed;
+	}
+	let bodyEnd = closeFenceStart - 1;
+	if (bodyEnd > firstNewline + 1 && trimmed[bodyEnd - 1] === "\r") {
+		bodyEnd--;
+	}
+	return trimmed.slice(firstNewline + 1, bodyEnd).trim();
+}
+
 /**
  * Parses `[InitialVariables]` content in either JSON or YAML format.
  */
@@ -80,9 +104,8 @@ export function parseInitialVariablesContent(content: string): VariableMap {
 	const cleaned = parseDecorators(content).cleanContent.trim();
 	if (!cleaned) return {};
 
-	// Strip optional fenced ```json or ```yaml code blocks
-	const fenced = /^```(?:json|ya?ml)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(cleaned);
-	const body = fenced ? fenced[1].trim() : cleaned;
+	// Strip optional fenced ```json or ```yaml code blocks in linear time
+	const body = stripInitialVarsCodeFence(cleaned);
 	if (!body) return {};
 
 	let parsed: unknown;

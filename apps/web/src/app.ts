@@ -230,6 +230,8 @@ interface CacheDiagnosticsResponse {
 		maxContextTokens?: number;
 		cacheReadTokens: number;
 		cacheHitRate: number;
+		providerUsageReported?: boolean;
+		expectedPrefixHitRatio?: number;
 		tier0Preserved: boolean;
 		warnings: string[];
 	}>;
@@ -2068,6 +2070,11 @@ function resetCacheHud(): void {
 	el("hud-hit-rate").textContent = "--%";
 	el("hud-hit-badge").textContent = "Cache: --";
 	el("hud-cached-tokens").textContent = "0 / 0 prompt tokens cached";
+	const expectedEl = document.getElementById("hud-expected-hit-rate");
+	if (expectedEl) {
+		expectedEl.textContent = "";
+		expectedEl.classList.add("hidden");
+	}
 	el("hud-prefix-hash").textContent = "--------";
 	const stableEl = el("hud-prefix-stable");
 	stableEl.textContent = "--";
@@ -2135,7 +2142,7 @@ function updateTierBudgetBar(t0: number, t1: number, t2: number, maxContextToken
 	);
 }
 
-function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload): void {
+function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload & { providerUsageReported?: boolean }): void {
 	el("hud-provider").textContent = meta.provider;
 	el("hud-provider-pill").textContent = meta.provider;
 	el("topbar-model-name").textContent = meta.model;
@@ -2173,8 +2180,22 @@ function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload): void {
 		}
 	}
 
+	const expectedEl = document.getElementById("hud-expected-hit-rate");
+	if (expectedEl) {
+		if (meta.expectedPrefixHitRatio !== undefined && meta.tier0Preserved !== undefined) {
+			const estPct = Math.round(meta.expectedPrefixHitRatio * 100);
+			expectedEl.textContent = `Est. prefix match: ${estPct}% (local theoretical)`;
+			expectedEl.classList.remove("hidden");
+		} else {
+			expectedEl.textContent = "";
+			expectedEl.classList.add("hidden");
+		}
+	}
+
 	if (usage) {
-		updateHudUsage(usage);
+		updateHudUsage(usage, {
+			providerUsageReported: usage.providerUsageReported,
+		});
 	}
 
 	const total = meta.tier0Tokens + meta.tier1Tokens + meta.tier2Tokens;
@@ -2183,7 +2204,18 @@ function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload): void {
 	}
 }
 
-function updateHudUsage(usage: UsagePayload): void {
+function updateHudUsage(
+	usage: UsagePayload & { providerUsageReported?: boolean },
+	options: { providerUsageReported?: boolean } = {},
+): void {
+	const reported = options.providerUsageReported ?? usage.providerUsageReported ?? true;
+	if (!reported) {
+		el("hud-hit-rate").textContent = "--%";
+		el("hud-hit-badge").textContent = "Cache: --";
+		el("hud-cached-tokens").textContent = "Provider usage unavailable";
+		announceHudStatus("Provider cache usage unavailable.");
+		return;
+	}
 	const pct = Math.round(usage.cacheHitRate * 100);
 	el("hud-hit-rate").textContent = `${pct}%`;
 	el("hud-hit-badge").textContent = `Cache: ${pct}%`;
@@ -2200,7 +2232,14 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 		for (const turn of diag.turns.slice(-8).reverse()) {
 			const li = document.createElement("li");
 			li.className = "history-item";
-			li.innerHTML = `<span>T${turn.turn} · ${escapeHtml(turn.prefixHash.slice(0, 8))}</span><span>${Math.round(turn.cacheHitRate * 100)}%</span>`;
+			const reported = turn.providerUsageReported ?? true;
+			const providerLabel = reported ? `${Math.round(turn.cacheHitRate * 100)}%` : "--";
+			const estSuffix =
+				turn.expectedPrefixHitRatio !== undefined && turn.turn > 1
+					? ` (Est. prefix: ${Math.round(turn.expectedPrefixHitRatio * 100)}%)`
+					: "";
+			li.title = `Turn ${turn.turn}: Provider cache hit ${providerLabel}${estSuffix}`;
+			li.innerHTML = `<span>T${turn.turn} · ${escapeHtml(turn.prefixHash.slice(0, 8))}</span><span>${providerLabel}</span>`;
 			histList.appendChild(li);
 		}
 		const latest = diag.turns[diag.turns.length - 1];
@@ -2217,6 +2256,7 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 					prefixHash: latest.prefixHash,
 					stablePrefixHash: latest.prefixHash,
 					tier0Preserved: diag.turns.length > 1 ? latest.tier0Preserved : undefined,
+					expectedPrefixHitRatio: latest.expectedPrefixHitRatio,
 					warnings: latest.warnings,
 				},
 				{
@@ -2226,6 +2266,7 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 					cacheWriteTokens: 0,
 					totalTokens: latest.totalTokens,
 					cacheHitRate: latest.cacheHitRate,
+					providerUsageReported: latest.providerUsageReported,
 				},
 			);
 		} else {
@@ -2641,6 +2682,18 @@ async function streamGeneration(
 					if (state.activeChat?.id === chatId && Array.isArray(parsed.suggestedOptions)) {
 						state.activeChat.suggestedOptions = parsed.suggestedOptions as string[];
 						renderSuggestedOptions(state.activeChat.suggestedOptions);
+					}
+				} else if (eventType === "done") {
+					if (
+						state.activeChat?.id === chatId &&
+						!parsed.stoppedByTrigger &&
+						parsed.usage &&
+						typeof parsed.usage === "object"
+					) {
+						updateHudUsage(parsed.usage as UsagePayload, {
+							providerUsageReported:
+								typeof parsed.providerUsageReported === "boolean" ? parsed.providerUsageReported : undefined,
+						});
 					}
 				} else if (eventType === "error") {
 					hadError = true;
@@ -3559,8 +3612,10 @@ function setupEvents(): void {
 				{ method: "POST", body: JSON.stringify({}) },
 			);
 			if (state.activeChat?.id !== originChatId) return;
-			state.activeChat.suggestedOptions = res.suggestedOptions ?? [];
-			renderSuggestedOptions(state.activeChat.suggestedOptions);
+			if (Array.isArray(res.suggestedOptions)) {
+				state.activeChat.suggestedOptions = res.suggestedOptions;
+				renderSuggestedOptions(state.activeChat.suggestedOptions);
+			}
 			showToast("Turn settled & options updated", "success");
 		} catch (error) {
 			if (state.activeChat?.id === originChatId) {

@@ -217,4 +217,102 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		);
 		expect(keepAsLhs.text).toBe("KEEP_NEQ_OK|KEEP_EQ_OK|NOT_KEEP_NEQ_OK|VAR_KEEP_OK|NOT_VAR_KEEP_OK|[  kept-lhs  ]");
 	});
+
+	it("handles #when edge cases: fail-safe invalid operators, quoted literals with whitespace/keywords, keep edge cases, and nested/CRLF blocks", () => {
+		const ctx = {
+			variables: { hp: "25", padded: "  hi  ", kw: "and" },
+		};
+
+		// 1. Invalid/unknown operators and malformed clauses MUST fail safely to false (never fallback to isTruthy(left))
+		const invalidOps = evaluateCbs(
+			[
+				"{{#when::hello::bogusop::world}}BAD{{:else}}INVALID_OP_OK{{/when}}",
+				"{{#when::var::hp::bogusop::999}}BAD{{:else}}INVALID_VAR_OP_OK{{/when}}",
+				"{{#when::var::hp::is}}BAD{{:else}}MISSING_RHS_OK{{/when}}",
+				"{{#when::1::is::1::garbage}}BAD{{:else}}TRAILING_GARBAGE_OK{{/when}}",
+				"{{#when::and::1::is::1}}BAD{{:else}}LEADING_AND_OK{{/when}}",
+				"{{#when::1::is::1::and}}BAD{{:else}}TRAILING_AND_OK{{/when}}",
+				"{{#when::1::is::2::or::and::3::is::3}}BAD{{:else}}CONSECUTIVE_OP_OK{{/when}}",
+			].join("|"),
+			ctx,
+		);
+		expect(invalidOps.text).toBe(
+			"INVALID_OP_OK|INVALID_VAR_OP_OK|MISSING_RHS_OK|TRAILING_GARBAGE_OK|LEADING_AND_OK|TRAILING_AND_OK|CONSECUTIVE_OP_OK",
+		);
+
+		// 2. Quoted literals preserve internal whitespace and shield keywords from operator interpretation
+		const quoted = evaluateCbs(
+			[
+				'{{#when::"  hi  "::is::"{{getvar::padded}}"}}QUOTED_WS_OK{{:else}}BAD{{/when}}',
+				'{{#when::"  "::is::""}}BAD{{:else}}QUOTED_NONEMPTY_OK{{/when}}',
+				'{{#when::"and"::is::{{getvar::kw}}}}QUOTED_KW_OK{{:else}}BAD{{/when}}',
+				'{{#when::"not"::is::"not"}}QUOTED_NOT_OK{{:else}}BAD{{/when}}',
+				"{{#when::'a b'::is::'a b'}}SINGLE_QUOTE_OK{{:else}}BAD{{/when}}",
+			].join("|"),
+			ctx,
+		);
+		expect(quoted.text).toBe("QUOTED_WS_OK|QUOTED_NONEMPTY_OK|QUOTED_KW_OK|QUOTED_NOT_OK|SINGLE_QUOTE_OK");
+
+		// 3. `keep` edge cases: standalone `keep`, `not::keep`, `not::not::keep`, and `keep` on secondary clause
+		const keepEdges = evaluateCbs(
+			[
+				"[{{#when::keep}}  lit-keep  {{/when}}]",
+				"[{{#when::not::keep}}BAD{{:else}}  not-lit-keep  {{/when}}]",
+				"[{{#when::not::not::keep::1::is::1}}  double-not-keep  {{/when}}]",
+				"[{{#when::1::is::1::and::keep::2::is::2}}  second-keep  {{/when}}]",
+			].join("|"),
+			ctx,
+		);
+		expect(keepEdges.text).toBe("[lit-keep]|[not-lit-keep]|[  double-not-keep  ]|[  second-keep  ]");
+
+		// 4. Nested #when blocks (including CRLF headers and nested #when inside condition)
+		const nested = evaluateCbs(
+			[
+				"{{#when::1::is::1}}{{#when\r\n::2::is::2}}CRLF_NESTED_OK{{/when}}{{/when}}",
+				"{{#when::{{#when::1::is::1}}yes{{/when}}::is::yes}}COND_NESTED_OK{{/when}}",
+				"{{#when::not::var::hp::>::100::and::not::not::var::hp::is::25}}CHAINED_NOT_OK{{/when}}",
+			].join("|"),
+			ctx,
+		);
+		expect(nested.text).toBe("CRLF_NESTED_OK|COND_NESTED_OK|CHAINED_NOT_OK");
+	});
+
+	it("guards CBS variable and position lookups against Object.prototype properties", () => {
+		const res = evaluateCbs(
+			[
+				"{{#when::var::toString}}LEAK{{:else}}SAFE_WHEN_VAR{{/when}}",
+				"{{#when::tempvar::constructor}}LEAK{{:else}}SAFE_WHEN_TEMP{{/when}}",
+				"[{{getvar::toString}}]",
+				"[{{getglobalvar::constructor}}]",
+				"[{{gettempvar::valueOf}}]",
+				"[{{position::toString}}]",
+				"{{addvar::toString::1}}{{getvar::toString}}",
+			].join("|"),
+			{ positions: { main: "ok" } },
+		);
+		expect(res.text).toBe("SAFE_WHEN_VAR|SAFE_WHEN_TEMP|[]|[]|[]|[]|1");
+	});
+
+	it("fails closed on nested {{#each}} iteration bombs and unbounded output growth", () => {
+		const ten = "a,b,c,d,e,f,g,h,i,j";
+		const nestedBomb = [
+			`{{#each ${ten}}}`,
+			`{{#each ${ten}}}`,
+			`{{#each ${ten}}}`,
+			`{{#each ${ten}}}`,
+			`{{#each ${ten}}}x{{/each}}`,
+			`{{/each}}`,
+			`{{/each}}`,
+			`{{/each}}`,
+			`{{/each}}`,
+		].join("");
+		expect(() => evaluateCbs(nestedBomb)).toThrow(/maximum iteration limit/i);
+
+		const bigChunk = "x".repeat(50_000);
+		const outputBomb = `{{#each 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21}}${bigChunk}{{/each}}`;
+		expect(() => evaluateCbs(outputBomb)).toThrow(/maximum output length/i);
+
+		const replaceBomb = `{{replace::${"a".repeat(2000)}::a::${"b".repeat(1000)}}}`;
+		expect(() => evaluateCbs(replaceBomb)).toThrow(/maximum output length/i);
+	});
 });

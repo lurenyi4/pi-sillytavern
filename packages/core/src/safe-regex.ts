@@ -1,52 +1,66 @@
 /**
  * Static ReDoS (CWE-1333) validator for untrusted ECMAScript regular expressions.
  *
- * Parses the pattern into a lightweight AST and rejects constructs known to cause
- * catastrophic or polynomial backtracking:
- * - Excessive pattern length, group nesting depth, or quantifier bounds
- * - Nested variable/unbounded quantifiers (star-height > 1, e.g. `(a+)+`, `([a-z]+)*`)
- * - Unbounded quantifiers over empty-matching expressions (e.g. `(a?)+`, `(|a)+`)
- * - Overlapping alternations inside repeating quantifiers (e.g. `(a|ab)+`, `(\w|\d)+`)
- * - Adjacent overlapping unbounded quantifiers (e.g. `a+a+`, `\s+\s+`, `.*.*`)
- * - Quantified backreferences (e.g. `(\w+)\1+`)
+ * Parses the pattern into a regular-language AST and delegates structural safety
+ * analysis to `safe-regex-analysis.ts` to reject non-regular constructs (all
+ * backreferences and lookarounds) and exponential/polynomial backtracking hazards.
  */
 
+import {
+	analyzeRegexAst,
+	type CharSet,
+	emptyCharSet,
+	MAX_REGEX_AMBIGUOUS_CHOICES,
+	MAX_REGEX_CAPTURING_GROUPS,
+	MAX_REGEX_QUANTIFIER_BOUND,
+	MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK,
+	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
+	type RegexNode,
+	unionCharSets,
+} from "./safe-regex-analysis.ts";
+
+export {
+	MAX_REGEX_AMBIGUOUS_CHOICES,
+	MAX_REGEX_CAPTURING_GROUPS,
+	MAX_REGEX_QUANTIFIER_BOUND,
+	MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK,
+	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
+};
+
 export const MAX_REGEX_PATTERN_LENGTH = 2_048;
-export const MAX_REGEX_INPUT_LENGTH = 200_000;
+export const MAX_REGEX_INPUT_LENGTH = 100_000;
 export const MAX_REGEX_GROUP_DEPTH = 32;
-export const MAX_REGEX_QUANTIFIER_BOUND = 10_000;
-export const MAX_REGEX_AMBIGUOUS_CHOICES = 16;
 
 export type SafeRegexValidationResult = { safe: true } | { safe: false; reason: string };
 
-interface CharSet {
-	w0: number; // ASCII 0..31
-	w1: number; // ASCII 32..63
-	w2: number; // ASCII 64..95
-	w3: number; // ASCII 96..127
-	nonAscii: boolean;
-}
-
 const ALL_BITS = 0xffffffff;
-
-function emptyCharSet(): CharSet {
-	return { w0: 0, w1: 0, w2: 0, w3: 0, nonAscii: false };
-}
 
 function fullCharSet(): CharSet {
 	return { w0: ALL_BITS, w1: ALL_BITS, w2: ALL_BITS, w3: ALL_BITS, nonAscii: true };
 }
 
-function addCodePoint(set: CharSet, code: number, ignoreCase: boolean): void {
+function addCodePoint(set: CharSet, code: number, ignoreCase: boolean, unicode: boolean): void {
 	if (code < 0) return;
 	if (code < 128) {
 		setAsciiBit(set, code);
 		if (ignoreCase) {
 			if (code >= 65 && code <= 90) setAsciiBit(set, code + 32);
 			else if (code >= 97 && code <= 122) setAsciiBit(set, code - 32);
+			if (unicode && (code === 83 || code === 115 || code === 75 || code === 107)) {
+				set.nonAscii = true;
+			}
 		}
 	} else {
 		set.nonAscii = true;
+		if (ignoreCase && unicode) {
+			if (code === 0x017f) {
+				setAsciiBit(set, 83); // 'S'
+				setAsciiBit(set, 115); // 's'
+			} else if (code === 0x212a) {
+				setAsciiBit(set, 75); // 'K'
+				setAsciiBit(set, 107); // 'k'
+			}
+		}
 	}
 }
 
@@ -57,25 +71,25 @@ function setAsciiBit(set: CharSet, code: number): void {
 	else if (code < 128) set.w3 |= 1 << (code - 96);
 }
 
-function addRange(set: CharSet, start: number, end: number, ignoreCase: boolean): void {
+function addRange(set: CharSet, start: number, end: number, ignoreCase: boolean, unicode: boolean): void {
 	if (start > end) return;
 	const asciiEnd = Math.min(end, 127);
 	for (let c = Math.max(0, start); c <= asciiEnd; c++) {
-		addCodePoint(set, c, ignoreCase);
+		addCodePoint(set, c, ignoreCase, unicode);
 	}
 	if (end >= 128) {
 		set.nonAscii = true;
+		if (ignoreCase && unicode) {
+			if (start <= 0x017f && end >= 0x017f) {
+				setAsciiBit(set, 83);
+				setAsciiBit(set, 115);
+			}
+			if (start <= 0x212a && end >= 0x212a) {
+				setAsciiBit(set, 75);
+				setAsciiBit(set, 107);
+			}
+		}
 	}
-}
-
-function unionCharSets(a: CharSet, b: CharSet): CharSet {
-	return {
-		w0: a.w0 | b.w0,
-		w1: a.w1 | b.w1,
-		w2: a.w2 | b.w2,
-		w3: a.w3 | b.w3,
-		nonAscii: a.nonAscii || b.nonAscii,
-	};
 }
 
 function negateCharSet(set: CharSet): CharSet {
@@ -88,27 +102,17 @@ function negateCharSet(set: CharSet): CharSet {
 	};
 }
 
-function charSetsOverlap(a: CharSet, b: CharSet): boolean {
-	return (
-		(a.nonAscii && b.nonAscii) ||
-		(a.w0 & b.w0) !== 0 ||
-		(a.w1 & b.w1) !== 0 ||
-		(a.w2 & b.w2) !== 0 ||
-		(a.w3 & b.w3) !== 0
-	);
-}
-
 function buildDigitSet(): CharSet {
 	const s = emptyCharSet();
-	addRange(s, 48, 57, false);
+	addRange(s, 48, 57, false, false);
 	return s;
 }
 
 function buildWordSet(): CharSet {
 	const s = emptyCharSet();
-	addRange(s, 48, 57, false);
-	addRange(s, 65, 90, false);
-	addRange(s, 97, 122, false);
+	addRange(s, 48, 57, false, false);
+	addRange(s, 65, 90, false, false);
+	addRange(s, 97, 122, false, false);
 	setAsciiBit(s, 95); // '_'
 	return s;
 }
@@ -125,6 +129,7 @@ function buildSpaceSet(): CharSet {
 const DIGIT_SET = buildDigitSet();
 const NON_DIGIT_SET = negateCharSet(DIGIT_SET);
 const WORD_SET = buildWordSet();
+const UNICODE_ICASE_WORD_SET: CharSet = { ...WORD_SET, nonAscii: true };
 const NON_WORD_SET = negateCharSet(WORD_SET);
 const SPACE_SET = buildSpaceSet();
 const NON_SPACE_SET = negateCharSet(SPACE_SET);
@@ -137,16 +142,9 @@ function buildDotSet(dotAll: boolean): CharSet {
 	return s;
 }
 
-type RegexNode =
-	| { kind: "atom"; charSet: CharSet; isBackref?: boolean }
-	| { kind: "anchor" }
-	| { kind: "seq"; items: RegexNode[] }
-	| { kind: "alt"; branches: RegexNode[] }
-	| { kind: "group"; body: RegexNode; lookaround: boolean }
-	| { kind: "quant"; body: RegexNode; min: number; max: number };
-
 class RegexSafetyParser {
 	private readonly src: string;
+	private readonly unicode: boolean;
 	private ignoreCase: boolean;
 	private dotAll: boolean;
 	private pos = 0;
@@ -155,12 +153,21 @@ class RegexSafetyParser {
 
 	constructor(pattern: string, flags: string) {
 		this.src = pattern;
+		this.unicode = flags.includes("u");
 		this.ignoreCase = flags.includes("i");
 		this.dotAll = flags.includes("s");
 	}
 
+	private getWordSet(): CharSet {
+		return this.ignoreCase && this.unicode ? UNICODE_ICASE_WORD_SET : WORD_SET;
+	}
+
 	parse(): RegexNode {
-		return this.parseAlternation();
+		const ast = this.parseAlternation();
+		if (this.pos < this.src.length) {
+			this.unsafeReason ??= `Unexpected token '${this.src[this.pos]}' in regular expression`;
+		}
+		return ast;
 	}
 
 	private parseAlternation(): RegexNode {
@@ -196,17 +203,20 @@ class RegexSafetyParser {
 				this.unsafeReason ??= `Regex group nesting depth exceeds maximum (${MAX_REGEX_GROUP_DEPTH})`;
 			}
 			let lookaround = false;
+			let capturing = true;
 			const prevIgnoreCase = this.ignoreCase;
 			const prevDotAll = this.dotAll;
 			if (this.src[this.pos] === "?") {
 				const next = this.src[this.pos + 1];
 				if (next === ":" || next === "=" || next === "!") {
 					lookaround = next === "=" || next === "!";
+					capturing = false;
 					this.pos += 2;
 				} else if (next === "<") {
 					const third = this.src[this.pos + 2];
 					if (third === "=" || third === "!") {
 						lookaround = true;
+						capturing = false;
 						this.pos += 3;
 					} else {
 						// Named capturing group (?<name>...)
@@ -219,6 +229,7 @@ class RegexSafetyParser {
 					}
 				} else {
 					// Modifier group (?ims-ims:...)
+					capturing = false;
 					const colon = this.src.indexOf(":", this.pos + 1);
 					if (colon !== -1 && colon < this.pos + 12) {
 						const modStr = this.src.slice(this.pos + 1, colon);
@@ -240,9 +251,11 @@ class RegexSafetyParser {
 			this.dotAll = prevDotAll;
 			if (this.src[this.pos] === ")") {
 				this.pos++;
+			} else {
+				this.unsafeReason ??= "Unclosed group in regular expression";
 			}
 			this.depth--;
-			return { kind: "group", body, lookaround };
+			return { kind: "group", body, lookaround, capturing };
 		}
 
 		if (ch === "[") {
@@ -265,7 +278,7 @@ class RegexSafetyParser {
 
 		this.pos++;
 		const s = emptyCharSet();
-		addCodePoint(s, ch.charCodeAt(0), this.ignoreCase);
+		addCodePoint(s, ch.charCodeAt(0), this.ignoreCase, this.unicode);
 		return { kind: "atom", charSet: s };
 	}
 
@@ -284,7 +297,7 @@ class RegexSafetyParser {
 			case "D":
 				return { kind: "atom", charSet: NON_DIGIT_SET };
 			case "w":
-				return { kind: "atom", charSet: WORD_SET };
+				return { kind: "atom", charSet: this.getWordSet() };
 			case "W":
 				return { kind: "atom", charSet: NON_WORD_SET };
 			case "s":
@@ -293,11 +306,17 @@ class RegexSafetyParser {
 				return { kind: "atom", charSet: NON_SPACE_SET };
 			case "p":
 			case "P": {
-				if (this.src[this.pos] === "{") {
+				if (this.unicode && this.src[this.pos] === "{") {
 					const end = this.src.indexOf("}", this.pos + 1);
-					if (end !== -1) this.pos = end + 1;
+					if (end !== -1) {
+						const propExpr = this.src.slice(this.pos + 1, end);
+						if (/^[A-Za-z0-9_=]+$/.test(propExpr)) {
+							this.pos = end + 1;
+							return { kind: "atom", charSet: fullCharSet() };
+						}
+					}
 				}
-				return { kind: "atom", charSet: fullCharSet() };
+				return this.singleCharAtom(esc.charCodeAt(0));
 			}
 			case "k": {
 				// Named backreference \k<name>
@@ -331,8 +350,12 @@ class RegexSafetyParser {
 				return this.singleCharAtom(12);
 			case "v":
 				return this.singleCharAtom(11);
-			case "0":
+			case "0": {
+				if (this.pos < this.src.length && this.src[this.pos] >= "0" && this.src[this.pos] <= "9") {
+					this.unsafeReason ??= "Legacy octal escape sequences are not permitted in untrusted regular expressions";
+				}
 				return this.singleCharAtom(0);
+			}
 			case "x": {
 				const hex = this.src.slice(this.pos, this.pos + 2);
 				if (/^[0-9a-fA-F]{2}$/.test(hex)) {
@@ -342,12 +365,12 @@ class RegexSafetyParser {
 				return this.singleCharAtom("x".charCodeAt(0));
 			}
 			case "u": {
-				if (this.src[this.pos] === "{") {
+				if (this.unicode && this.src[this.pos] === "{") {
 					const end = this.src.indexOf("}", this.pos + 1);
 					if (end !== -1) {
 						const hex = this.src.slice(this.pos + 1, end);
-						this.pos = end + 1;
 						if (/^[0-9a-fA-F]+$/.test(hex)) {
+							this.pos = end + 1;
 							return this.singleCharAtom(Number.parseInt(hex, 16));
 						}
 					}
@@ -362,9 +385,13 @@ class RegexSafetyParser {
 			}
 			case "c": {
 				if (this.pos < this.src.length) {
-					const ctrl = this.src.charCodeAt(this.pos++) % 32;
-					return this.singleCharAtom(ctrl);
+					const code = this.src.charCodeAt(this.pos);
+					if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+						this.pos++;
+						return this.singleCharAtom(code % 32);
+					}
 				}
+				this.unsafeReason ??= "Malformed control escape '\\c' in regular expression";
 				return this.singleCharAtom("c".charCodeAt(0));
 			}
 			default:
@@ -374,7 +401,7 @@ class RegexSafetyParser {
 
 	private singleCharAtom(code: number): RegexNode {
 		const s = emptyCharSet();
-		addCodePoint(s, code, this.ignoreCase);
+		addCodePoint(s, code, this.ignoreCase, this.unicode);
 		return { kind: "atom", charSet: s };
 	}
 
@@ -398,8 +425,9 @@ class RegexSafetyParser {
 				this.pos++; // consume '-'
 				const endItem = this.readCharClassItem();
 				if (endItem.code !== null) {
-					addRange(set, prevCode, endItem.code, this.ignoreCase);
+					addRange(set, prevCode, endItem.code, this.ignoreCase, this.unicode);
 				} else if (endItem.set) {
+					addCodePoint(set, 45, this.ignoreCase, this.unicode);
 					set = unionCharSets(set, endItem.set);
 				}
 				prevCode = null;
@@ -407,7 +435,7 @@ class RegexSafetyParser {
 			}
 			const item = this.readCharClassItem();
 			if (item.code !== null) {
-				addCodePoint(set, item.code, this.ignoreCase);
+				addCodePoint(set, item.code, this.ignoreCase, this.unicode);
 				prevCode = item.code;
 			} else if (item.set) {
 				set = unionCharSets(set, item.set);
@@ -417,6 +445,8 @@ class RegexSafetyParser {
 
 		if (this.src[this.pos] === "]") {
 			this.pos++;
+		} else {
+			this.unsafeReason ??= "Unclosed character class in regular expression";
 		}
 		return negated ? negateCharSet(set) : set;
 	}
@@ -438,7 +468,7 @@ class RegexSafetyParser {
 			case "D":
 				return { code: null, set: NON_DIGIT_SET };
 			case "w":
-				return { code: null, set: WORD_SET };
+				return { code: null, set: this.getWordSet() };
 			case "W":
 				return { code: null, set: NON_WORD_SET };
 			case "s":
@@ -447,11 +477,17 @@ class RegexSafetyParser {
 				return { code: null, set: NON_SPACE_SET };
 			case "p":
 			case "P": {
-				if (this.src[this.pos] === "{") {
+				if (this.unicode && this.src[this.pos] === "{") {
 					const end = this.src.indexOf("}", this.pos + 1);
-					if (end !== -1) this.pos = end + 1;
+					if (end !== -1) {
+						const propExpr = this.src.slice(this.pos + 1, end);
+						if (/^[A-Za-z0-9_=]+$/.test(propExpr)) {
+							this.pos = end + 1;
+							return { code: null, set: fullCharSet() };
+						}
+					}
 				}
-				return { code: null, set: fullCharSet() };
+				return { code: esc.charCodeAt(0), set: null };
 			}
 			case "n":
 				return { code: 10, set: null };
@@ -465,8 +501,33 @@ class RegexSafetyParser {
 				return { code: 11, set: null };
 			case "b":
 				return { code: 8, set: null };
-			case "0":
+			case "0": {
+				if (this.pos < this.src.length && this.src[this.pos] >= "0" && this.src[this.pos] <= "9") {
+					this.unsafeReason ??= "Legacy octal escape sequences are not permitted in untrusted regular expressions";
+				}
 				return { code: 0, set: null };
+			}
+			case "1":
+			case "2":
+			case "3":
+			case "4":
+			case "5":
+			case "6":
+			case "7": {
+				this.unsafeReason ??= "Legacy octal escape sequences are not permitted in untrusted regular expressions";
+				return { code: esc.charCodeAt(0), set: null };
+			}
+			case "c": {
+				if (this.pos < this.src.length) {
+					const code = this.src.charCodeAt(this.pos);
+					if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122)) {
+						this.pos++;
+						return { code: code % 32, set: null };
+					}
+				}
+				this.unsafeReason ??= "Malformed control escape '\\c' in regular expression";
+				return { code: "c".charCodeAt(0), set: null };
+			}
 			case "x": {
 				const hex = this.src.slice(this.pos, this.pos + 2);
 				if (/^[0-9a-fA-F]{2}$/.test(hex)) {
@@ -476,12 +537,12 @@ class RegexSafetyParser {
 				return { code: "x".charCodeAt(0), set: null };
 			}
 			case "u": {
-				if (this.src[this.pos] === "{") {
+				if (this.unicode && this.src[this.pos] === "{") {
 					const end = this.src.indexOf("}", this.pos + 1);
 					if (end !== -1) {
 						const hex = this.src.slice(this.pos + 1, end);
-						this.pos = end + 1;
 						if (/^[0-9a-fA-F]+$/.test(hex)) {
+							this.pos = end + 1;
 							return { code: Number.parseInt(hex, 16), set: null };
 						}
 					}
@@ -563,329 +624,18 @@ class RegexSafetyParser {
 	}
 }
 
-function canMatchEmpty(node: RegexNode): boolean {
-	switch (node.kind) {
-		case "anchor":
-			return true;
-		case "atom":
-			return false;
-		case "seq":
-			return node.items.every(canMatchEmpty);
-		case "alt":
-			return node.branches.some(canMatchEmpty);
-		case "group":
-			return node.lookaround ? true : canMatchEmpty(node.body);
-		case "quant":
-			return node.min === 0 || canMatchEmpty(node.body);
-	}
-}
-
-function firstCharSet(node: RegexNode): CharSet {
-	switch (node.kind) {
-		case "anchor":
-			return emptyCharSet();
-		case "atom":
-			return node.charSet;
-		case "seq": {
-			let acc = emptyCharSet();
-			for (const item of node.items) {
-				acc = unionCharSets(acc, firstCharSet(item));
-				if (!canMatchEmpty(item)) break;
-			}
-			return acc;
-		}
-		case "alt": {
-			let acc = emptyCharSet();
-			for (const branch of node.branches) {
-				acc = unionCharSets(acc, firstCharSet(branch));
-			}
-			return acc;
-		}
-		case "group":
-			return node.lookaround ? emptyCharSet() : firstCharSet(node.body);
-		case "quant":
-			return firstCharSet(node.body);
-	}
-}
-
-function containsVariableQuantifier(node: RegexNode): boolean {
-	switch (node.kind) {
-		case "atom":
-		case "anchor":
-			return false;
-		case "seq":
-			return node.items.some(containsVariableQuantifier);
-		case "alt":
-			return node.branches.some(containsVariableQuantifier);
-		case "group":
-			return containsVariableQuantifier(node.body);
-		case "quant":
-			if (node.max > 1 && node.max !== node.min) return true;
-			return containsVariableQuantifier(node.body);
-	}
-}
-
-function hasOverlappingOptional(node: RegexNode, followSet: CharSet): boolean {
-	switch (node.kind) {
-		case "atom":
-		case "anchor":
-			return false;
-		case "group":
-			return node.lookaround ? false : hasOverlappingOptional(node.body, followSet);
-		case "alt":
-			return node.branches.some((branch) => hasOverlappingOptional(branch, followSet));
-		case "seq": {
-			let currentFollow = followSet;
-			for (let i = node.items.length - 1; i >= 0; i--) {
-				const item = node.items[i];
-				if (hasOverlappingOptional(item, currentFollow)) return true;
-				const itemFirst = firstCharSet(item);
-				currentFollow = canMatchEmpty(item) ? unionCharSets(itemFirst, currentFollow) : itemFirst;
-			}
-			return false;
-		}
-		case "quant": {
-			if (node.min === 0 && node.max === 1) {
-				if (charSetsOverlap(firstCharSet(node.body), followSet)) {
-					return true;
-				}
-			}
-			const bodyFollow = node.max > 1 ? unionCharSets(firstCharSet(node.body), followSet) : followSet;
-			return hasOverlappingOptional(node.body, bodyFollow);
-		}
-	}
-}
-
-function containsBackref(node: RegexNode): boolean {
-	switch (node.kind) {
-		case "anchor":
-			return false;
-		case "atom":
-			return Boolean(node.isBackref);
-		case "seq":
-			return node.items.some(containsBackref);
-		case "alt":
-			return node.branches.some(containsBackref);
-		case "group":
-			return containsBackref(node.body);
-		case "quant":
-			return containsBackref(node.body);
-	}
-}
-
-function getTrailingUnboundedCharSet(node: RegexNode): CharSet | null {
-	switch (node.kind) {
-		case "atom":
-		case "anchor":
-			return null;
-		case "group":
-			return node.lookaround ? null : getTrailingUnboundedCharSet(node.body);
-		case "quant":
-			if (node.max > node.min && node.max > 1) {
-				return firstCharSet(node.body);
-			}
-			return getTrailingUnboundedCharSet(node.body);
-		case "seq": {
-			let acc: CharSet | null = null;
-			for (let i = node.items.length - 1; i >= 0; i--) {
-				const item = node.items[i];
-				const trailing = getTrailingUnboundedCharSet(item);
-				if (trailing) {
-					acc = acc ? unionCharSets(acc, trailing) : trailing;
-				}
-				if (!canMatchEmpty(item)) break;
-			}
-			return acc;
-		}
-		case "alt": {
-			let acc: CharSet | null = null;
-			for (const branch of node.branches) {
-				const trailing = getTrailingUnboundedCharSet(branch);
-				if (trailing) {
-					acc = acc ? unionCharSets(acc, trailing) : trailing;
-				}
-			}
-			return acc;
-		}
-	}
-}
-
-function getLeadingUnboundedCharSet(node: RegexNode): CharSet | null {
-	switch (node.kind) {
-		case "atom":
-		case "anchor":
-			return null;
-		case "group":
-			return node.lookaround ? null : getLeadingUnboundedCharSet(node.body);
-		case "quant":
-			if (node.max > node.min && node.max > 1) {
-				return firstCharSet(node.body);
-			}
-			return getLeadingUnboundedCharSet(node.body);
-		case "seq": {
-			let acc: CharSet | null = null;
-			for (const item of node.items) {
-				const leading = getLeadingUnboundedCharSet(item);
-				if (leading) {
-					acc = acc ? unionCharSets(acc, leading) : leading;
-				}
-				if (!canMatchEmpty(item)) break;
-			}
-			return acc;
-		}
-		case "alt": {
-			let acc: CharSet | null = null;
-			for (const branch of node.branches) {
-				const leading = getLeadingUnboundedCharSet(branch);
-				if (leading) {
-					acc = acc ? unionCharSets(acc, leading) : leading;
-				}
-			}
-			return acc;
-		}
-	}
-}
-
-interface AnalysisState {
-	ambiguousChoices: number;
-}
-
-function analyzeNode(
-	node: RegexNode,
-	insideRepeatingQuantifier: boolean,
-	followSet: CharSet,
-	state: AnalysisState,
-): string | null {
-	switch (node.kind) {
-		case "atom":
-		case "anchor":
-			return null;
-
-		case "group":
-			return analyzeNode(node.body, insideRepeatingQuantifier, node.lookaround ? emptyCharSet() : followSet, state);
-
-		case "alt": {
-			const branchFirsts: CharSet[] = [];
-			let overlappingOrNullableCount = 0;
-			for (const branch of node.branches) {
-				const nullable = canMatchEmpty(branch);
-				if (nullable) {
-					if (insideRepeatingQuantifier) {
-						return "Nullable alternation inside repeating quantifier can cause catastrophic backtracking";
-					}
-					overlappingOrNullableCount++;
-				}
-				const fs = firstCharSet(branch);
-				let overlapsPrev = false;
-				for (const prev of branchFirsts) {
-					if (charSetsOverlap(prev, fs)) {
-						if (insideRepeatingQuantifier) {
-							return "Overlapping alternation inside repeating quantifier can cause catastrophic backtracking";
-						}
-						overlapsPrev = true;
-						break;
-					}
-				}
-				if (!nullable && overlapsPrev) {
-					overlappingOrNullableCount++;
-				}
-				branchFirsts.push(fs);
-			}
-			if (overlappingOrNullableCount > 0) {
-				state.ambiguousChoices += Math.max(1, Math.ceil(Math.log2(overlappingOrNullableCount + 1)));
-				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
-					return `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`;
-				}
-			}
-			for (const branch of node.branches) {
-				const err = analyzeNode(branch, insideRepeatingQuantifier, followSet, state);
-				if (err) return err;
-			}
-			return null;
-		}
-
-		case "seq": {
-			const itemFollows: CharSet[] = new Array(node.items.length);
-			let currentFollow = followSet;
-			for (let i = node.items.length - 1; i >= 0; i--) {
-				itemFollows[i] = currentFollow;
-				const item = node.items[i];
-				const itemFirst = firstCharSet(item);
-				currentFollow = canMatchEmpty(item) ? unionCharSets(itemFirst, currentFollow) : itemFirst;
-			}
-
-			let trailingUnbounded: CharSet | null = null;
-			for (let i = 0; i < node.items.length; i++) {
-				const item = node.items[i];
-				const err = analyzeNode(item, insideRepeatingQuantifier, itemFollows[i], state);
-				if (err) return err;
-
-				if (trailingUnbounded) {
-					const leadingUnbounded = getLeadingUnboundedCharSet(item);
-					if (leadingUnbounded && charSetsOverlap(trailingUnbounded, leadingUnbounded)) {
-						return "Adjacent overlapping unbounded quantifiers can cause polynomial backtracking";
-					}
-				}
-
-				const itemTrailing = getTrailingUnboundedCharSet(item);
-				if (canMatchEmpty(item)) {
-					if (itemTrailing) {
-						trailingUnbounded = trailingUnbounded ? unionCharSets(trailingUnbounded, itemTrailing) : itemTrailing;
-					}
-				} else {
-					trailingUnbounded = itemTrailing;
-				}
-			}
-			return null;
-		}
-
-		case "quant": {
-			if (
-				node.min > MAX_REGEX_QUANTIFIER_BOUND ||
-				(Number.isFinite(node.max) && node.max > MAX_REGEX_QUANTIFIER_BOUND)
-			) {
-				return `Regex quantifier bound exceeds maximum (${MAX_REGEX_QUANTIFIER_BOUND})`;
-			}
-
-			const isRepeating = node.max > 1;
-
-			if (isRepeating) {
-				if (node.body.kind === "anchor" || (node.body.kind === "group" && node.body.lookaround)) {
-					return "Quantified assertion or lookaround is not permitted";
-				}
-				if (containsBackref(node.body)) {
-					return "Quantified backreference can cause catastrophic backtracking";
-				}
-				if (canMatchEmpty(node.body)) {
-					return "Repeating quantifier over empty-matching expression can cause catastrophic backtracking";
-				}
-				if (containsVariableQuantifier(node.body)) {
-					return "Nested quantifiers can cause catastrophic backtracking";
-				}
-				if (hasOverlappingOptional(node.body, firstCharSet(node.body))) {
-					return "Optional quantifier overlapping with adjacent expression inside repeating quantifier can cause catastrophic backtracking";
-				}
-			}
-
-			if (node.max > node.min && charSetsOverlap(firstCharSet(node.body), followSet)) {
-				const choiceBits = Number.isFinite(node.max) ? Math.max(1, Math.ceil(Math.log2(node.max - node.min + 1))) : 1;
-				state.ambiguousChoices += choiceBits;
-				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
-					return `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`;
-				}
-			}
-
-			const bodyFollow = node.max > 1 ? unionCharSets(firstCharSet(node.body), followSet) : followSet;
-			return analyzeNode(node.body, insideRepeatingQuantifier || isRepeating, bodyFollow, state);
-		}
-	}
-}
-
 /**
  * Validates that an untrusted ECMAScript regex pattern is bounded and free of
  * catastrophic/polynomial backtracking hazards (CWE-1333).
  */
 export function validateSafeRegex(pattern: string, flags = ""): SafeRegexValidationResult {
+	if (flags.includes("v")) {
+		return {
+			safe: false,
+			reason: "ES2024 unicodeSets ('v') flag is not permitted in untrusted regular expressions",
+		};
+	}
+
 	if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
 		return {
 			safe: false,
@@ -899,7 +649,7 @@ export function validateSafeRegex(pattern: string, flags = ""): SafeRegexValidat
 		return { safe: false, reason: parser.unsafeReason };
 	}
 
-	const issue = analyzeNode(ast, false, emptyCharSet(), { ambiguousChoices: 0 });
+	const issue = analyzeRegexAst(ast);
 	if (issue) {
 		return { safe: false, reason: issue };
 	}

@@ -8,11 +8,13 @@ export {
 	type RenderedChatMessage,
 	type RenderedChatView,
 	type RenderedIframeBlock,
+	SettlementValidationError,
 } from "./orchestrator.ts";
 export {
 	type CreateServerOptions,
 	createServer,
 	type PiSillyTavernServer,
+	resolveDefaultWebDir,
 } from "./server.ts";
 export {
 	FileDataStore,

@@ -26,13 +26,27 @@ export {
 export {
 	assertSafeRegex,
 	createSafeRegExp,
+	MAX_REGEX_AMBIGUOUS_CHOICES,
+	MAX_REGEX_CAPTURING_GROUPS,
 	MAX_REGEX_GROUP_DEPTH,
 	MAX_REGEX_INPUT_LENGTH,
 	MAX_REGEX_PATTERN_LENGTH,
 	MAX_REGEX_QUANTIFIER_BOUND,
+	MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK,
+	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
 	type SafeRegexValidationResult,
 	validateSafeRegex,
 } from "./safe-regex.ts";
+export {
+	DEFAULT_SAFE_REGEX_MAX_OUTPUT_LENGTH,
+	DEFAULT_SAFE_REGEX_TIMEOUT_MS,
+	execSafeRegExpWithTimeout,
+	replaceSafeRegExpWithTimeout,
+	type SafeRegexReplaceOptions,
+	type SafeRegexReplacer,
+	SafeRegexTimeoutError,
+	testSafeRegExpWithTimeout,
+} from "./safe-regex-exec.ts";
 export {
 	type ChatSessionSummary,
 	type CreateSessionInput,

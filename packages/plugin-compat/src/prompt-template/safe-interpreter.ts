@@ -12,6 +12,40 @@
  */
 
 import { assertSafeRegex, createSafeRegExp } from "@pi-sillytavern/risu-compat";
+import {
+	ARRAY_PROTOTYPE_FUNCTIONS,
+	appendSpreadIntoArray,
+	appendTemplatePart,
+	assertSafeArrayLength,
+	assertSafeStringLength,
+	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
+	boundedIterableToArray,
+	boundedObjectEntries,
+	boundedObjectKeys,
+	createSafeURLSearchParams,
+	guardArrayPrototypeCall,
+	guardBuiltinPrototypeCall,
+	guardStringPrototypeCall,
+	MAX_SANDBOX_ARRAY_LENGTH,
+	MAX_SANDBOX_STRING_LENGTH,
+	mapWithCoercionBudget,
+	registerGuardedFunctionWrapper,
+	STRING_PROTOTYPE_FUNCTIONS,
+	safeAddOperator,
+	safeCoerceArrayOperand,
+	safeJsonParse,
+	safeJsonStringify,
+	safeLooseEquals,
+	safeToNumber,
+	safeToString,
+	sanitizeSandboxError,
+	tickActiveExecution,
+	unwrapGuardedFunction,
+	withCoercionBudget,
+	withExecutionTick,
+} from "./sandbox-bounds.ts";
+
+export { MAX_SANDBOX_ARRAY_LENGTH, MAX_SANDBOX_STRING_LENGTH };
 
 export const FORBIDDEN_PROPERTY_NAMES: ReadonlySet<string> = new Set([
 	"constructor",
@@ -65,6 +99,16 @@ export function createExecutionBudget(options?: {
 	};
 }
 
+export function tickExecutionBudget(budget: ExecutionBudget, checkDeadline = false): void {
+	budget.steps++;
+	if (budget.steps > budget.maxSteps) {
+		throw new Error(`EJS template execution exceeded maximum step limit (${budget.maxSteps})`);
+	}
+	if ((checkDeadline || (budget.steps & 63) === 0) && Date.now() > budget.deadlineMs) {
+		throw new Error(`EJS template execution timed out after ${budget.timeoutMs}ms`);
+	}
+}
+
 export interface SafeInterpreterOptions {
 	/** Maximum wall-clock execution time in milliseconds. Default: 2000. */
 	timeoutMs?: number;
@@ -78,21 +122,10 @@ export interface SafeInterpreterOptions {
 	readOnlyObjects?: WeakSet<object>;
 }
 
-const MAX_SANDBOX_ARRAY_LENGTH = 10_000;
-const MAX_SANDBOX_STRING_LENGTH = 1_000_000;
-
-function sanitizeSandboxError<T extends Error>(err: T): T {
-	try {
-		err.stack = `${err.name}: ${err.message}\n    at <sandbox>`;
-	} catch {
-		// Ignore non-writable stack properties
-	}
-	return err;
-}
-
 function createSandboxRegExp(pattern: unknown, flags?: unknown): RegExp {
-	const source = pattern instanceof RegExp ? pattern.source : String(pattern ?? "");
-	const resolvedFlags = flags !== undefined ? String(flags) : pattern instanceof RegExp ? pattern.flags : undefined;
+	const source = pattern instanceof RegExp ? pattern.source : safeToString(pattern ?? "", "RegExp pattern");
+	const resolvedFlags =
+		flags !== undefined ? safeToString(flags, "RegExp flags") : pattern instanceof RegExp ? pattern.flags : undefined;
 	try {
 		return createSafeRegExp(source, resolvedFlags);
 	} catch (err) {
@@ -273,11 +306,22 @@ function readEscape(src: string, idx: number): { char: string; nextIdx: number }
 	}
 }
 
+const MAX_INTERPRETER_TOKENS = 200_000;
+
 function tokenize(src: string): Token[] {
 	const tokens: Token[] = [];
 	const braceStack: Array<"normal" | "template"> = [];
 	let i = 0;
+	let iter = 0;
 	const len = src.length;
+
+	const assertTokenBudget = (): void => {
+		if (tokens.length >= MAX_INTERPRETER_TOKENS) {
+			throw sanitizeSandboxError(
+				new RangeError(`Script exceeds maximum sandbox limit (${MAX_INTERPRETER_TOKENS} tokens)`),
+			);
+		}
+	};
 
 	const canStartRegex = (): boolean => {
 		const prev = tokens[tokens.length - 1];
@@ -290,7 +334,11 @@ function tokenize(src: string): Token[] {
 	const readTemplatePart = (isHead: boolean) => {
 		const start = i;
 		let out = "";
+		let scanSteps = 0;
 		while (i < len) {
+			if ((++scanSteps & 255) === 0) {
+				tickActiveExecution();
+			}
 			const ch = src[i];
 			if (ch === "\\") {
 				const esc = readEscape(src, i + 1);
@@ -316,6 +364,10 @@ function tokenize(src: string): Token[] {
 	};
 
 	while (i < len) {
+		if ((++iter & 63) === 0) {
+			tickActiveExecution();
+		}
+		assertTokenBudget();
 		const ch = src[i];
 
 		// Whitespace
@@ -327,14 +379,22 @@ function tokenize(src: string): Token[] {
 		// Line comment
 		if (ch === "/" && src[i + 1] === "/") {
 			i += 2;
-			while (i < len && src[i] !== "\n") i++;
+			let scanSteps = 0;
+			while (i < len && src[i] !== "\n") {
+				if ((++scanSteps & 255) === 0) tickActiveExecution();
+				i++;
+			}
 			continue;
 		}
 
 		// Block comment
 		if (ch === "/" && src[i + 1] === "*") {
 			i += 2;
-			while (i < len && !(src[i] === "*" && src[i + 1] === "/")) i++;
+			let scanSteps = 0;
+			while (i < len && !(src[i] === "*" && src[i + 1] === "/")) {
+				if ((++scanSteps & 255) === 0) tickActiveExecution();
+				i++;
+			}
 			i += 2;
 			continue;
 		}
@@ -371,7 +431,9 @@ function tokenize(src: string): Token[] {
 			const quote = ch;
 			const start = i++;
 			let out = "";
+			let scanSteps = 0;
 			while (i < len && src[i] !== quote) {
+				if ((++scanSteps & 255) === 0) tickActiveExecution();
 				if (src[i] === "\\") {
 					const esc = readEscape(src, i + 1);
 					out += esc.char;
@@ -393,7 +455,9 @@ function tokenize(src: string): Token[] {
 			const start = i++;
 			let pattern = "";
 			let inClass = false;
+			let scanSteps = 0;
 			while (i < len) {
+				if ((++scanSteps & 255) === 0) tickActiveExecution();
 				const rc = src[i];
 				if (rc === "\\") {
 					pattern += rc + (src[i + 1] ?? "");
@@ -544,10 +608,15 @@ type Expr =
 // ==================== PARSER ====================
 
 const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??="]);
+const MAX_PARSER_DEPTH = 256;
 
 class Parser {
 	private readonly tokens: Token[];
 	private idx = 0;
+	private depth = 0;
+	private parseSteps = 0;
+	private matchingParens: Map<number, number> | null = null;
+	private readonly failedArrowStarts = new Set<number>();
 
 	constructor(tokens: Token[]) {
 		this.tokens = tokens;
@@ -558,7 +627,59 @@ class Parser {
 	}
 
 	private next(): Token {
+		if ((++this.parseSteps & 63) === 0) {
+			tickActiveExecution();
+		}
 		return this.tokens[this.idx++];
+	}
+
+	private withDepth<T>(fn: () => T): T {
+		if (++this.depth > MAX_PARSER_DEPTH) {
+			this.depth--;
+			throw sanitizeSandboxError(
+				new RangeError(`Script nesting depth exceeds maximum sandbox limit (${MAX_PARSER_DEPTH})`),
+			);
+		}
+		try {
+			return fn();
+		} finally {
+			this.depth--;
+		}
+	}
+
+	private buildMatchingParens(): Map<number, number> {
+		const map = new Map<number, number>();
+		const stack: Array<{ open: "(" | "[" | "{"; idx: number }> = [];
+		for (let i = 0; i < this.tokens.length; i++) {
+			if ((i & 255) === 0) {
+				tickActiveExecution();
+			}
+			const tok = this.tokens[i];
+			if (tok.kind !== "punc") continue;
+			if (tok.value === "(" || tok.value === "[" || tok.value === "{") {
+				stack.push({ open: tok.value, idx: i });
+			} else if (tok.value === ")" || tok.value === "]" || tok.value === "}") {
+				const expected = tok.value === ")" ? "(" : tok.value === "]" ? "[" : "{";
+				const top = stack[stack.length - 1];
+				if (top && top.open === expected) {
+					stack.pop();
+					if (expected === "(") {
+						map.set(top.idx, i);
+					}
+				}
+			}
+		}
+		return map;
+	}
+
+	private hasArrowAfterParamList(openParenIdx: number): boolean {
+		if (this.matchingParens === null) {
+			this.matchingParens = this.buildMatchingParens();
+		}
+		const closeIdx = this.matchingParens.get(openParenIdx);
+		if (closeIdx === undefined) return false;
+		const after = this.tokens[closeIdx + 1];
+		return after !== undefined && after.kind === "punc" && after.value === "=>";
 	}
 
 	private isPunc(val: string, offset = 0): boolean {
@@ -609,6 +730,10 @@ class Parser {
 	}
 
 	private parseStatement(): Stmt {
+		return this.withDepth(() => this.parseStatementInner());
+	}
+
+	private parseStatementInner(): Stmt {
 		const t = this.peek();
 		if (t.kind === "punc" && t.value === ";") {
 			this.next();
@@ -667,6 +792,10 @@ class Parser {
 	}
 
 	private parsePattern(): Pattern {
+		return this.withDepth(() => this.parsePatternInner());
+	}
+
+	private parsePatternInner(): Pattern {
 		if (this.isPunc("[")) {
 			this.next();
 			const elements: Array<Pattern | { type: "RestElement"; argument: Pattern } | null> = [];
@@ -815,7 +944,10 @@ class Parser {
 						? { type: "ForOfStatement", kind: null, left, right, body }
 						: { type: "ForInStatement", kind: null, left, right, body };
 				}
-			} catch {
+			} catch (err) {
+				if (!(err instanceof SyntaxError)) {
+					throw err;
+				}
 				// Fall through and parse as C-style for
 			}
 			this.idx = saveIdx;
@@ -945,6 +1077,9 @@ class Parser {
 
 	private tryParseArrowFunction(): Expr | null {
 		const save = this.idx;
+		if (this.failedArrowStarts.has(save)) {
+			return null;
+		}
 		try {
 			let isAsync = false;
 			if (this.isKw("async")) {
@@ -955,8 +1090,14 @@ class Parser {
 			if (this.peek().kind === "id" && this.isPunc("=>", 1)) {
 				params = [{ type: "Identifier", name: this.next().value }];
 			} else if (this.isPunc("(")) {
+				if (!this.hasArrowAfterParamList(this.idx)) {
+					this.failedArrowStarts.add(save);
+					this.idx = save;
+					return null;
+				}
 				params = this.parseParamList();
 				if (!this.isPunc("=>")) {
+					this.failedArrowStarts.add(save);
 					this.idx = save;
 					return null;
 				}
@@ -967,24 +1108,30 @@ class Parser {
 			this.expectPunc("=>");
 			const body = this.isPunc("{") ? this.parseBlockStatement().body : this.parseAssignmentExpression();
 			return { type: "ArrowFunctionExpression", params, body, async: isAsync };
-		} catch {
+		} catch (err) {
+			if (!(err instanceof SyntaxError)) {
+				throw err;
+			}
+			this.failedArrowStarts.add(save);
 			this.idx = save;
 			return null;
 		}
 	}
 
 	private parseAssignmentExpression(): Expr {
-		const arrow = this.tryParseArrowFunction();
-		if (arrow) return arrow;
+		return this.withDepth(() => {
+			const arrow = this.tryParseArrowFunction();
+			if (arrow) return arrow;
 
-		const left = this.parseConditionalExpression();
-		const t = this.peek();
-		if (t.kind === "punc" && ASSIGN_OPS.has(t.value)) {
-			this.next();
-			const right = this.parseAssignmentExpression();
-			return { type: "AssignmentExpression", operator: t.value, left, right };
-		}
-		return left;
+			const left = this.parseConditionalExpression();
+			const t = this.peek();
+			if (t.kind === "punc" && ASSIGN_OPS.has(t.value)) {
+				this.next();
+				const right = this.parseAssignmentExpression();
+				return { type: "AssignmentExpression", operator: t.value, left, right };
+			}
+			return left;
+		});
 	}
 
 	private parseConditionalExpression(): Expr {
@@ -1231,6 +1378,10 @@ class Parser {
 	}
 
 	private parsePrimary(): Expr {
+		return this.withDepth(() => this.parsePrimaryInner());
+	}
+
+	private parsePrimaryInner(): Expr {
 		const t = this.peek();
 
 		if (t.kind === "num") {
@@ -1463,39 +1614,78 @@ function deepFreezeBuiltin<T>(value: T, seen = new WeakSet<object>()): T {
 
 const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 	keys: (obj: unknown) =>
-		obj && typeof obj === "object" ? Object.keys(obj as object).filter((k) => !FORBIDDEN_PROPERTY_NAMES.has(k)) : [],
+		obj && typeof obj === "object"
+			? boundedObjectKeys(obj, "Object.keys").filter((k) => !FORBIDDEN_PROPERTY_NAMES.has(k))
+			: [],
 	values: (obj: unknown) =>
 		obj && typeof obj === "object"
-			? Object.entries(obj as object)
+			? boundedObjectEntries(obj, "Object.values")
 					.filter(([k]) => !FORBIDDEN_PROPERTY_NAMES.has(k))
 					.map(([, v]) => v)
 			: [],
 	entries: (obj: unknown) =>
 		obj && typeof obj === "object"
-			? Object.entries(obj as object).filter(([k]) => !FORBIDDEN_PROPERTY_NAMES.has(k))
+			? boundedObjectEntries(obj, "Object.entries").filter(([k]) => !FORBIDDEN_PROPERTY_NAMES.has(k))
 			: [],
 	fromEntries: (entries: Iterable<[PropertyKey, unknown]>) => {
-		const out: Record<string, unknown> = {};
-		for (const [k, v] of entries) {
-			const key = String(k);
-			if (!FORBIDDEN_PROPERTY_NAMES.has(key)) out[key] = v;
+		if (entries === null || entries === undefined) {
+			throw sanitizeSandboxError(new TypeError("Object.fromEntries requires an iterable"));
 		}
-		return out;
+		return withCoercionBudget(() => {
+			const out: Record<string, unknown> = {};
+			let count = 0;
+			for (const entry of entries) {
+				tickActiveExecution();
+				count++;
+				assertSafeArrayLength(count, "Object.fromEntries");
+				if (entry === null || (typeof entry !== "object" && typeof entry !== "function")) {
+					throw sanitizeSandboxError(new TypeError(`Iterator value ${String(entry)} is not an entry object`));
+				}
+				const [k, v] = entry;
+				const key = safeToString(k, "Object.fromEntries key");
+				if (!FORBIDDEN_PROPERTY_NAMES.has(key)) out[key] = v;
+			}
+			return out;
+		});
 	},
 	assign: (target: Record<string, unknown>, ...sources: unknown[]) => {
 		if (!target || typeof target !== "object") throw new TypeError("Cannot convert undefined or null to object");
 		if (Object.isFrozen(target)) throw new TypeError("Cannot assign to read-only object");
+		const targetIsArray = Array.isArray(target);
 		for (const src of sources) {
+			tickActiveExecution();
 			if (!src || typeof src !== "object") continue;
-			for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
-				if (!FORBIDDEN_PROPERTY_NAMES.has(k)) target[k] = v;
+			for (const [k, v] of boundedObjectEntries(src, "Object.assign")) {
+				tickActiveExecution();
+				if (FORBIDDEN_PROPERTY_NAMES.has(k)) continue;
+				if (targetIsArray) {
+					if (k === "length") {
+						const nextLen = safeToNumber(v, "Array length");
+						if (!Number.isInteger(nextLen) || nextLen < 0 || nextLen > MAX_SANDBOX_ARRAY_LENGTH) {
+							throw sanitizeSandboxError(
+								new RangeError(`Array length exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
+							);
+						}
+						target[k] = nextLen;
+						continue;
+					} else if (/^\d+$/.test(k)) {
+						const idx = Number(k);
+						if (idx < 0 || idx >= MAX_SANDBOX_ARRAY_LENGTH) {
+							throw sanitizeSandboxError(
+								new RangeError(`Array index exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
+							);
+						}
+					}
+				}
+				target[k] = v;
 			}
 		}
 		return target;
 	},
 	hasOwn: (obj: unknown, prop: PropertyKey) => {
-		if (typeof prop === "string" && FORBIDDEN_PROPERTY_NAMES.has(prop)) return false;
-		return obj !== null && obj !== undefined && Object.hasOwn(obj as object, prop);
+		const key = typeof prop === "symbol" ? prop : safeToString(prop, "Object.hasOwn key");
+		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
+		return obj !== null && obj !== undefined && Object.hasOwn(obj as object, key);
 	},
 	is: (a: unknown, b: unknown) => Object.is(a, b),
 	freeze: <T>(obj: T) => Object.freeze(obj),
@@ -1541,6 +1731,7 @@ const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 					[Symbol.iterator]: () => (iteratorMethod as () => Iterator<unknown>).call(items),
 				};
 				for (const item of iterable) {
+					tickActiveExecution();
 					if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
 						throw new RangeError(`Array.from length exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
 					}
@@ -1549,13 +1740,14 @@ const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 				}
 				return out;
 			}
-			const rawLen = Number(obj.length);
+			const rawLen = safeToNumber(obj.length, "Array.from");
 			const safeLen = Number.isNaN(rawLen) || rawLen <= 0 ? 0 : Math.floor(rawLen);
 			if (!Number.isFinite(safeLen) || safeLen > MAX_SANDBOX_ARRAY_LENGTH) {
 				throw new RangeError(`Array.from length ${rawLen} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
 			}
 			const out: unknown[] = new Array(safeLen);
 			for (let i = 0; i < safeLen; i++) {
+				tickActiveExecution();
 				const value = obj[i];
 				out[i] = mapFn ? mapFn.call(thisArg, value, i) : value;
 			}
@@ -1570,47 +1762,56 @@ const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 	}),
 );
 
+function materializePromiseIterable<T>(
+	items: Iterable<T | PromiseLike<T>>,
+	context: string,
+): Array<T | PromiseLike<T>> {
+	const out: unknown[] = [];
+	appendSpreadIntoArray(out, items, context);
+	return out as Array<T | PromiseLike<T>>;
+}
+
 const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
 	resolve: <T>(v?: T) => Promise.resolve(v),
 	reject: (e?: unknown) => Promise.reject(e),
-	all: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.all(items),
-	allSettled: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.allSettled(items),
-	race: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.race(items),
+	all: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.all(materializePromiseIterable(items, "Promise.all")),
+	allSettled: <T>(items: Iterable<T | PromiseLike<T>>) =>
+		Promise.allSettled(materializePromiseIterable(items, "Promise.allSettled")),
+	race: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.race(materializePromiseIterable(items, "Promise.race")),
 });
 
 const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
-	parse: (text: string) => JSON.parse(text) as unknown,
-	stringify: (val: unknown, replacer?: unknown, space?: string | number) =>
-		JSON.stringify(val, replacer as never, space),
+	parse: (text: unknown, reviver?: unknown) => safeJsonParse(text, reviver, "JSON.parse"),
+	stringify: (val: unknown, replacer?: unknown, space?: string | number) => safeJsonStringify(val, replacer, space),
 });
 
 const SAFE_MATH_BUILTIN = deepFreezeBuiltin({
-	abs: (x: number) => Math.abs(x),
-	acos: (x: number) => Math.acos(x),
-	asin: (x: number) => Math.asin(x),
-	atan: (x: number) => Math.atan(x),
-	atan2: (y: number, x: number) => Math.atan2(y, x),
-	ceil: (x: number) => Math.ceil(x),
-	clz32: (x: number) => Math.clz32(x),
-	cos: (x: number) => Math.cos(x),
-	exp: (x: number) => Math.exp(x),
-	floor: (x: number) => Math.floor(x),
-	fround: (x: number) => Math.fround(x),
-	hypot: (...values: number[]) => Math.hypot(...values),
-	imul: (a: number, b: number) => Math.imul(a, b),
-	log: (x: number) => Math.log(x),
-	log10: (x: number) => Math.log10(x),
-	log2: (x: number) => Math.log2(x),
-	max: (...values: number[]) => Math.max(...values),
-	min: (...values: number[]) => Math.min(...values),
-	pow: (x: number, y: number) => x ** y,
+	abs: (x: unknown) => Math.abs(safeToNumber(x, "Math.abs")),
+	acos: (x: unknown) => Math.acos(safeToNumber(x, "Math.acos")),
+	asin: (x: unknown) => Math.asin(safeToNumber(x, "Math.asin")),
+	atan: (x: unknown) => Math.atan(safeToNumber(x, "Math.atan")),
+	atan2: (y: unknown, x: unknown) => Math.atan2(safeToNumber(y, "Math.atan2"), safeToNumber(x, "Math.atan2")),
+	ceil: (x: unknown) => Math.ceil(safeToNumber(x, "Math.ceil")),
+	clz32: (x: unknown) => Math.clz32(safeToNumber(x, "Math.clz32")),
+	cos: (x: unknown) => Math.cos(safeToNumber(x, "Math.cos")),
+	exp: (x: unknown) => Math.exp(safeToNumber(x, "Math.exp")),
+	floor: (x: unknown) => Math.floor(safeToNumber(x, "Math.floor")),
+	fround: (x: unknown) => Math.fround(safeToNumber(x, "Math.fround")),
+	hypot: (...values: unknown[]) => Math.hypot(...mapWithCoercionBudget(values, (v) => safeToNumber(v, "Math.hypot"))),
+	imul: (a: unknown, b: unknown) => Math.imul(safeToNumber(a, "Math.imul"), safeToNumber(b, "Math.imul")),
+	log: (x: unknown) => Math.log(safeToNumber(x, "Math.log")),
+	log10: (x: unknown) => Math.log10(safeToNumber(x, "Math.log10")),
+	log2: (x: unknown) => Math.log2(safeToNumber(x, "Math.log2")),
+	max: (...values: unknown[]) => Math.max(...mapWithCoercionBudget(values, (v) => safeToNumber(v, "Math.max"))),
+	min: (...values: unknown[]) => Math.min(...mapWithCoercionBudget(values, (v) => safeToNumber(v, "Math.min"))),
+	pow: (x: unknown, y: unknown) => safeToNumber(x, "Math.pow") ** safeToNumber(y, "Math.pow"),
 	random: () => Math.random(),
-	round: (x: number) => Math.round(x),
-	sign: (x: number) => Math.sign(x),
-	sin: (x: number) => Math.sin(x),
-	sqrt: (x: number) => Math.sqrt(x),
-	tan: (x: number) => Math.tan(x),
-	trunc: (x: number) => Math.trunc(x),
+	round: (x: unknown) => Math.round(safeToNumber(x, "Math.round")),
+	sign: (x: unknown) => Math.sign(safeToNumber(x, "Math.sign")),
+	sin: (x: unknown) => Math.sin(safeToNumber(x, "Math.sin")),
+	sqrt: (x: unknown) => Math.sqrt(safeToNumber(x, "Math.sqrt")),
+	tan: (x: unknown) => Math.tan(safeToNumber(x, "Math.tan")),
+	trunc: (x: unknown) => Math.trunc(safeToNumber(x, "Math.trunc")),
 	E: Math.E,
 	LN2: Math.LN2,
 	LN10: Math.LN10,
@@ -1619,13 +1820,17 @@ const SAFE_MATH_BUILTIN = deepFreezeBuiltin({
 });
 
 const SAFE_NUMBER_BUILTIN = deepFreezeBuiltin(
-	Object.assign((v: unknown) => Number(v), {
+	Object.assign((v: unknown) => safeToNumber(v, "Number"), {
 		isFinite: (v: unknown) => Number.isFinite(v),
 		isInteger: (v: unknown) => Number.isInteger(v),
 		isNaN: (v: unknown) => Number.isNaN(v),
 		isSafeInteger: (v: unknown) => Number.isSafeInteger(v),
-		parseFloat: (s: string) => Number.parseFloat(s),
-		parseInt: (s: string, radix?: number) => Number.parseInt(s, radix),
+		parseFloat: (s: unknown) => Number.parseFloat(safeToString(s, "Number.parseFloat")),
+		parseInt: (s: unknown, radix?: unknown) =>
+			Number.parseInt(
+				safeToString(s, "Number.parseInt"),
+				radix === undefined ? undefined : safeToNumber(radix, "Number.parseInt radix"),
+			),
 		MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
 		MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
 		EPSILON: Number.EPSILON,
@@ -1636,16 +1841,40 @@ const SAFE_NUMBER_BUILTIN = deepFreezeBuiltin(
 );
 
 const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepFreezeBuiltin({
-	Date: (...args) => (args.length === 0 ? new Date() : new Date(...(args as [string | number | Date]))),
+	Date: (...args) => {
+		if (args.length === 0) return new Date();
+		if (args.length === 1) {
+			const first = args[0];
+			if (first instanceof Date) return new Date(first);
+			return new Date(safeCoerceArrayOperand(first, "Date") as string | number);
+		}
+		const nums = args.slice(0, 7).map((a) => safeToNumber(a, "Date"));
+		return new Date(nums[0], nums[1], ...(nums.slice(2) as [number?, number?, number?, number?, number?]));
+	},
 	RegExp: (...args) => createSandboxRegExp(args[0], args[1]),
-	Map: (...args) => new Map(args[0] as Iterable<readonly [unknown, unknown]> | undefined),
-	Set: (...args) => new Set(args[0] as Iterable<unknown> | undefined),
+	Map: (...args) => {
+		const iterable = args[0];
+		if (iterable === undefined || iterable === null) return new Map();
+		const entries: unknown[] = [];
+		appendSpreadIntoArray(entries, iterable, "Map");
+		return new Map(entries as Iterable<readonly [unknown, unknown]>);
+	},
+	Set: (...args) => {
+		const iterable = args[0];
+		if (iterable === undefined || iterable === null) return new Set();
+		const items: unknown[] = [];
+		appendSpreadIntoArray(items, iterable, "Set");
+		return new Set(items);
+	},
 	Array: (...args) => createSafeArray(...args),
 	Object: (...args) => (args.length === 0 ? {} : Object(args[0])),
-	Error: (...args) => sanitizeSandboxError(new Error(args[0] !== undefined ? String(args[0]) : undefined)),
-	TypeError: (...args) => sanitizeSandboxError(new TypeError(args[0] !== undefined ? String(args[0]) : undefined)),
-	RangeError: (...args) => sanitizeSandboxError(new RangeError(args[0] !== undefined ? String(args[0]) : undefined)),
-	URLSearchParams: (...args) => new URLSearchParams(args[0] as string | Record<string, string> | undefined),
+	Error: (...args) =>
+		sanitizeSandboxError(new Error(args[0] !== undefined ? safeToString(args[0], "Error") : undefined)),
+	TypeError: (...args) =>
+		sanitizeSandboxError(new TypeError(args[0] !== undefined ? safeToString(args[0], "TypeError") : undefined)),
+	RangeError: (...args) =>
+		sanitizeSandboxError(new RangeError(args[0] !== undefined ? safeToString(args[0], "RangeError") : undefined)),
+	URLSearchParams: (...args) => createSafeURLSearchParams(args[0]),
 	Promise: (...args) => {
 		const executor = args[0];
 		if (typeof executor !== "function") {
@@ -1667,15 +1896,18 @@ function createSafeBuiltins(): Record<string, unknown> {
 	builtins.JSON = SAFE_JSON_BUILTIN;
 	builtins.Promise = SAFE_PROMISE_BUILTIN;
 	builtins.Number = SAFE_NUMBER_BUILTIN;
-	builtins.String = (v: unknown) => String(v);
+	builtins.String = (...args: unknown[]) => (args.length === 0 ? "" : safeToString(args[0], "String"));
 	builtins.Boolean = (v: unknown) => Boolean(v);
 	builtins.Date = Object.assign(
-		(...args: unknown[]) => (args.length === 0 ? Date() : new Date(args[0] as string | number).toString()),
+		(...args: unknown[]) => (args.length === 0 ? Date() : (SAFE_CONSTRUCTORS.Date(...args) as Date).toString()),
 		{
 			now: () => Date.now(),
-			parse: (s: string) => Date.parse(s),
-			UTC: (year: number, monthIndex: number, ...rest: number[]) =>
-				Date.UTC(year, monthIndex, ...(rest as [number?, number?, number?, number?, number?])),
+			parse: (s: unknown) => Date.parse(safeToString(s, "Date.parse")),
+			UTC: (...args: unknown[]) => {
+				if (args.length === 0) return Number.NaN;
+				const nums = args.slice(0, 7).map((a) => safeToNumber(a, "Date.UTC"));
+				return Date.UTC(nums[0], ...(nums.slice(1) as [number?, number?, number?, number?, number?, number?]));
+			},
 		},
 	);
 	builtins.RegExp = (pattern: unknown, flags?: unknown) => createSandboxRegExp(pattern, flags);
@@ -1699,17 +1931,29 @@ function createSafeBuiltins(): Record<string, unknown> {
 	SAFE_INSTANCEOF_CHECKERS.set(builtins.TypeError as object, (v) => v instanceof TypeError);
 	SAFE_INSTANCEOF_CHECKERS.set(builtins.RangeError as object, (v) => v instanceof RangeError);
 	SAFE_INSTANCEOF_CHECKERS.set(builtins.URLSearchParams as object, (v) => v instanceof URLSearchParams);
-	builtins.parseInt = (s: string, radix?: number) => Number.parseInt(s, radix);
-	builtins.parseFloat = (s: string) => Number.parseFloat(s);
+	builtins.parseInt = (s: unknown, radix?: unknown) =>
+		Number.parseInt(
+			safeToString(s, "parseInt"),
+			radix === undefined ? undefined : safeToNumber(radix, "parseInt radix"),
+		);
+	builtins.parseFloat = (s: unknown) => Number.parseFloat(safeToString(s, "parseFloat"));
 	builtins.isNaN = (v: unknown) => Number.isNaN(v);
 	builtins.isFinite = (v: unknown) => Number.isFinite(v);
 	builtins.NaN = Number.NaN;
 	builtins.Infinity = Number.POSITIVE_INFINITY;
 	builtins.undefined = undefined;
-	builtins.encodeURIComponent = (s: string | number | boolean) => encodeURIComponent(s);
-	builtins.decodeURIComponent = (s: string) => decodeURIComponent(s);
-	builtins.encodeURI = (s: string) => encodeURI(s);
-	builtins.decodeURI = (s: string) => decodeURI(s);
+	builtins.encodeURIComponent = (s: unknown) => {
+		const encoded = encodeURIComponent(safeToString(s, "encodeURIComponent"));
+		assertSafeStringLength(encoded.length, "encodeURIComponent");
+		return encoded;
+	};
+	builtins.decodeURIComponent = (s: unknown) => decodeURIComponent(safeToString(s, "decodeURIComponent"));
+	builtins.encodeURI = (s: unknown) => {
+		const encoded = encodeURI(safeToString(s, "encodeURI"));
+		assertSafeStringLength(encoded.length, "encodeURI");
+		return encoded;
+	};
+	builtins.decodeURI = (s: unknown) => decodeURI(safeToString(s, "decodeURI"));
 	builtins.console = {
 		log: () => {},
 		info: () => {},
@@ -1723,25 +1967,24 @@ function createSafeBuiltins(): Record<string, unknown> {
 type GuardedFn = (...args: unknown[]) => unknown;
 
 const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
-	String.prototype.repeat,
-	String.prototype.padStart,
-	String.prototype.padEnd,
-	String.prototype.match,
-	String.prototype.matchAll,
-	String.prototype.search,
-	String.prototype.replace,
-	String.prototype.replaceAll,
-	String.prototype.split,
+	...STRING_PROTOTYPE_FUNCTIONS,
+	...ARRAY_PROTOTYPE_FUNCTIONS,
+	...BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
 	Function.prototype.call,
 	Function.prototype.apply,
 	Function.prototype.bind,
 	SAFE_OBJECT_BUILTIN.assign,
+	SAFE_ARRAY_BUILTIN.from,
 ] as GuardedFn[]);
 
 class Evaluator {
 	private readonly budget: ExecutionBudget;
 	private readonly readOnlyObjects: WeakSet<object>;
 	private readonly guardedFunctionWrappers = new WeakMap<GuardedFn, GuardedFn>();
+	private readonly nativeTick = (): void => {
+		tickExecutionBudget(this.budget, true);
+	};
+	private readonly getRemainingMs = (): number => this.budget.deadlineMs - Date.now();
 
 	constructor(options: SafeInterpreterOptions) {
 		this.budget = options.budget ?? createExecutionBudget(options);
@@ -1759,41 +2002,28 @@ class Evaluator {
 			wrapped = function (this: unknown, ...args: unknown[]): unknown {
 				return evaluator.invokeGuardedCall(rawFn, this, args);
 			};
+			registerGuardedFunctionWrapper(wrapped, rawFn);
 			this.guardedFunctionWrappers.set(rawFn, wrapped);
 		}
 		return wrapped;
 	}
 
 	private tick(): void {
-		this.budget.steps++;
-		if (this.budget.steps > this.budget.maxSteps) {
-			throw new Error(`EJS template execution exceeded maximum step limit (${this.budget.maxSteps})`);
-		}
-		if ((this.budget.steps & 63) === 0 && Date.now() > this.budget.deadlineMs) {
-			throw new Error(`EJS template execution timed out after ${this.budget.timeoutMs}ms`);
-		}
+		tickExecutionBudget(this.budget, false);
 	}
 
-	private assertSafeProperty(prop: unknown): string | number | symbol {
-		const key = typeof prop === "number" || typeof prop === "symbol" ? prop : String(prop);
-		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) {
-			return "__blocked__";
-		}
-		return key;
-	}
-
-	private isForbiddenProperty(prop: unknown): boolean {
-		return typeof prop !== "symbol" && FORBIDDEN_PROPERTY_NAMES.has(String(prop));
+	private toSafePropertyKey(prop: unknown): string | number | symbol {
+		return typeof prop === "number" || typeof prop === "symbol" ? prop : safeToString(prop, "Property key");
 	}
 
 	private safeGetProperty(obj: unknown, prop: unknown): unknown {
-		if (this.isForbiddenProperty(prop)) {
+		const key = this.toSafePropertyKey(prop);
+		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) {
 			return undefined;
 		}
 		if (obj === null || obj === undefined) {
-			throw new TypeError(`Cannot read properties of ${String(obj)} (reading '${String(prop)}')`);
+			throw new TypeError(`Cannot read properties of ${String(obj)} (reading '${String(key)}')`);
 		}
-		const key = this.assertSafeProperty(prop);
 		if (typeof obj === "function") {
 			// Only allow safe static properties on safe built-in functions (e.g. Date.now, Number.isFinite)
 			if (Object.hasOwn(obj, key)) {
@@ -1805,30 +2035,36 @@ class Evaluator {
 	}
 
 	private safeSetProperty(obj: unknown, prop: unknown, value: unknown): unknown {
-		if (this.isForbiddenProperty(prop)) {
-			throw new Error(`Forbidden property access: "${String(prop)}"`);
+		const key = this.toSafePropertyKey(prop);
+		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) {
+			throw new Error(`Forbidden property access: "${key}"`);
 		}
 		if (obj === null || obj === undefined || (typeof obj !== "object" && typeof obj !== "function")) {
-			throw new TypeError(`Cannot set properties of ${String(obj)} (setting '${String(prop)}')`);
+			throw new TypeError(`Cannot set properties of ${String(obj)} (setting '${String(key)}')`);
 		}
 		if (typeof obj === "function") {
-			throw new TypeError(`Cannot set property '${String(prop)}' on function in template sandbox`);
+			throw new TypeError(`Cannot set property '${String(key)}' on function in template sandbox`);
 		}
 		if (this.readOnlyObjects.has(obj) || Object.isFrozen(obj)) {
 			// Ignore mutations on read-only/frozen objects silently (matching non-strict JS / SillyTavern proxy)
 			return value;
 		}
-		const key = this.assertSafeProperty(prop);
 		if (Array.isArray(obj)) {
 			if (key === "length") {
-				const nextLen = Number(value);
+				const nextLen = safeToNumber(value, "Array length");
 				if (!Number.isInteger(nextLen) || nextLen < 0 || nextLen > MAX_SANDBOX_ARRAY_LENGTH) {
-					throw new RangeError(`Array length exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+					throw sanitizeSandboxError(
+						new RangeError(`Array length exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
+					);
 				}
+				obj.length = nextLen;
+				return value;
 			} else if (typeof key === "number" || (typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key))) {
 				const idx = Number(key);
 				if (idx < 0 || idx >= MAX_SANDBOX_ARRAY_LENGTH) {
-					throw new RangeError(`Array index exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+					throw sanitizeSandboxError(
+						new RangeError(`Array index exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
+					);
 				}
 			}
 		}
@@ -1850,7 +2086,7 @@ class Evaluator {
 				const arr = Array.isArray(value)
 					? value
 					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
-						? Array.from(value as Iterable<unknown>)
+						? boundedIterableToArray(value, "Array destructuring")
 						: [];
 				for (let i = 0; i < pattern.elements.length; i++) {
 					const el = pattern.elements[i];
@@ -1872,7 +2108,7 @@ class Evaluator {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
 						if (typeof value === "object") {
-							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(value, "Object rest destructuring")) {
 								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) {
 									rest[k] = v;
 								}
@@ -1907,7 +2143,7 @@ class Evaluator {
 				const arr = Array.isArray(value)
 					? value
 					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
-						? Array.from(value as Iterable<unknown>)
+						? boundedIterableToArray(value, "Array destructuring")
 						: [];
 				for (let i = 0; i < pattern.elements.length; i++) {
 					const el = pattern.elements[i];
@@ -1929,7 +2165,7 @@ class Evaluator {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
 						if (typeof value === "object") {
-							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(value, "Object rest destructuring")) {
 								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) {
 									rest[k] = v;
 								}
@@ -2125,7 +2361,7 @@ class Evaluator {
 			case "ForInStatement": {
 				const obj = await this.evalExpr(stmt.right, scope, thisVal);
 				if (obj && typeof obj === "object") {
-					for (const key of Object.keys(obj as object)) {
+					for (const key of boundedObjectKeys(obj, "for..in")) {
 						if (FORBIDDEN_PROPERTY_NAMES.has(key)) continue;
 						this.tick();
 						const iterScope = new Scope(scope);
@@ -2237,9 +2473,10 @@ class Evaluator {
 				return thisVal;
 			case "TemplateLiteral": {
 				let out = expr.quasis[0] ?? "";
+				assertSafeStringLength(out.length, "Template literal");
 				for (let i = 0; i < expr.expressions.length; i++) {
 					const val = await this.evalExpr(expr.expressions[i], scope, thisVal);
-					out += String(val) + (expr.quasis[i + 1] ?? "");
+					out = appendTemplatePart(out, val, expr.quasis[i + 1] ?? "");
 				}
 				return out;
 			}
@@ -2247,11 +2484,13 @@ class Evaluator {
 				const out: unknown[] = [];
 				for (const el of expr.elements) {
 					if (el === null) {
+						assertSafeArrayLength(out.length + 1, "Array literal");
 						out.push(undefined);
 					} else if (el.type === "SpreadElement") {
-						const iter = (await this.evalExpr(el.argument, scope, thisVal)) as Iterable<unknown>;
-						out.push(...iter);
+						const iter = await this.evalExpr(el.argument, scope, thisVal);
+						appendSpreadIntoArray(out, iter, "Array spread");
 					} else {
+						assertSafeArrayLength(out.length + 1, "Array literal");
 						out.push(await this.evalExpr(el, scope, thisVal));
 					}
 				}
@@ -2263,7 +2502,7 @@ class Evaluator {
 					if (prop.type === "SpreadElement") {
 						const src = await this.evalExpr(prop.argument, scope, thisVal);
 						if (src && typeof src === "object") {
-							for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(src, "Object spread")) {
 								if (!FORBIDDEN_PROPERTY_NAMES.has(k)) out[k] = v;
 							}
 						}
@@ -2271,7 +2510,7 @@ class Evaluator {
 						const keyVal = prop.computed
 							? await this.evalExpr(prop.key, scope, thisVal)
 							: (prop.key as { type: "Literal"; value: unknown }).value;
-						const keyStr = String(keyVal);
+						const keyStr = safeToString(keyVal, "Object property key");
 						if (FORBIDDEN_PROPERTY_NAMES.has(keyStr)) {
 							throw new Error(`Forbidden object property: "${keyStr}"`);
 						}
@@ -2300,9 +2539,10 @@ class Evaluator {
 						const prop = expr.argument.computed
 							? await this.evalExpr(expr.argument.property, scope, thisVal)
 							: (expr.argument.property as { type: "Literal"; value: unknown }).value;
-						if (this.isForbiddenProperty(prop)) return false;
+						const key = this.toSafePropertyKey(prop);
+						if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
 						if (obj && typeof obj === "object" && !this.readOnlyObjects.has(obj) && !Object.isFrozen(obj)) {
-							return delete (obj as Record<PropertyKey, unknown>)[String(prop)];
+							return delete (obj as Record<PropertyKey, unknown>)[key];
 						}
 						return false;
 					}
@@ -2313,11 +2553,11 @@ class Evaluator {
 					case "!":
 						return !arg;
 					case "-":
-						return -(arg as number);
+						return -safeToNumber(arg, "Unary minus");
 					case "+":
-						return +(arg as number);
+						return safeToNumber(arg, "Unary plus");
 					case "~":
-						return ~(arg as number);
+						return ~safeToNumber(arg, "Bitwise NOT");
 					case "void":
 						return undefined;
 					default:
@@ -2327,7 +2567,7 @@ class Evaluator {
 			case "UpdateExpression": {
 				const delta = expr.operator === "++" ? 1 : -1;
 				if (expr.argument.type === "Identifier") {
-					const cur = Number(scope.get(expr.argument.name));
+					const cur = safeToNumber(scope.get(expr.argument.name), "Update expression");
 					const next = cur + delta;
 					scope.set(expr.argument.name, next);
 					return expr.prefix ? next : cur;
@@ -2337,7 +2577,7 @@ class Evaluator {
 					const prop = expr.argument.computed
 						? await this.evalExpr(expr.argument.property, scope, thisVal)
 						: (expr.argument.property as { type: "Literal"; value: unknown }).value;
-					const cur = Number(this.safeGetProperty(obj, prop));
+					const cur = safeToNumber(this.safeGetProperty(obj, prop), "Update expression");
 					const next = cur + delta;
 					this.safeSetProperty(obj, prop, next);
 					return expr.prefix ? next : cur;
@@ -2367,17 +2607,17 @@ class Evaluator {
 						case "=":
 							return next;
 						case "+=":
-							return (cur as any) + (next as any);
+							return safeAddOperator(cur, next);
 						case "-=":
-							return (cur as number) - (next as number);
+							return safeToNumber(cur, "Assignment") - safeToNumber(next, "Assignment");
 						case "*=":
-							return (cur as number) * (next as number);
+							return safeToNumber(cur, "Assignment") * safeToNumber(next, "Assignment");
 						case "/=":
-							return (cur as number) / (next as number);
+							return safeToNumber(cur, "Assignment") / safeToNumber(next, "Assignment");
 						case "%=":
-							return (cur as number) % (next as number);
+							return safeToNumber(cur, "Assignment") % safeToNumber(next, "Assignment");
 						case "**=":
-							return (cur as number) ** (next as number);
+							return safeToNumber(cur, "Assignment") ** safeToNumber(next, "Assignment");
 						default:
 							throw new SyntaxError(`Unsupported assignment operator: ${expr.operator}`);
 					}
@@ -2456,9 +2696,10 @@ class Evaluator {
 				const evalArgs: unknown[] = [];
 				for (const a of expr.arguments) {
 					if (a.type === "SpreadElement") {
-						const iter = (await this.evalExpr(a.argument, scope, thisVal)) as Iterable<unknown>;
-						evalArgs.push(...iter);
+						const iter = await this.evalExpr(a.argument, scope, thisVal);
+						appendSpreadIntoArray(evalArgs, iter, "Call argument spread");
 					} else {
+						assertSafeArrayLength(evalArgs.length + 1, "Call arguments");
 						evalArgs.push(await this.evalExpr(a, scope, thisVal));
 					}
 				}
@@ -2468,16 +2709,17 @@ class Evaluator {
 				const evalArgs: unknown[] = [];
 				for (const a of expr.arguments) {
 					if (a.type === "SpreadElement") {
-						const iter = (await this.evalExpr(a.argument, scope, thisVal)) as Iterable<unknown>;
-						evalArgs.push(...iter);
+						const iter = await this.evalExpr(a.argument, scope, thisVal);
+						appendSpreadIntoArray(evalArgs, iter, "Constructor argument spread");
 					} else {
+						assertSafeArrayLength(evalArgs.length + 1, "Constructor arguments");
 						evalArgs.push(await this.evalExpr(a, scope, thisVal));
 					}
 				}
 				if (expr.callee.type === "Identifier") {
 					const ctor = SAFE_CONSTRUCTORS[expr.callee.name];
 					if (ctor) {
-						return ctor(...evalArgs);
+						return withExecutionTick(this.nativeTick, () => ctor(...evalArgs), this.getRemainingMs);
 					}
 				}
 				throw new Error(
@@ -2528,7 +2770,7 @@ class Evaluator {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
 						if (typeof value === "object") {
-							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(value, "Object rest destructuring")) {
 								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) rest[k] = v;
 							}
 						}
@@ -2561,7 +2803,7 @@ class Evaluator {
 				const arr = Array.isArray(value)
 					? value
 					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
-						? Array.from(value as Iterable<unknown>)
+						? boundedIterableToArray(value, "Array destructuring")
 						: [];
 				for (let i = 0; i < pattern.elements.length; i++) {
 					const el = pattern.elements[i];
@@ -2583,7 +2825,7 @@ class Evaluator {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
 						if (typeof value === "object") {
-							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(value, "Object rest destructuring")) {
 								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) rest[k] = v;
 							}
 						}
@@ -2603,105 +2845,70 @@ class Evaluator {
 	}
 
 	private invokeGuardedCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): unknown {
-		// Intercept Function.prototype.call / apply / bind so detached/generic references
-		// to guarded String.prototype or Object.assign methods cannot bypass validation.
-		if (calleeFn === Function.prototype.call && typeof callThis === "function") {
-			const targetThis = evalArgs[0];
-			const targetArgs = evalArgs.slice(1);
-			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
-		}
-		if (calleeFn === Function.prototype.apply && typeof callThis === "function") {
-			const targetThis = evalArgs[0];
-			const rawArgArray = evalArgs[1];
-			const targetArgs =
-				rawArgArray === null || rawArgArray === undefined
-					? []
-					: Array.isArray(rawArgArray)
-						? [...rawArgArray]
-						: Array.from(rawArgArray as ArrayLike<unknown>);
-			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
-		}
-		if (calleeFn === Function.prototype.bind && typeof callThis === "function") {
-			const targetFn = callThis as (...a: unknown[]) => unknown;
-			const boundThis = evalArgs[0];
-			const boundArgs = evalArgs.slice(1);
-			return (...laterArgs: unknown[]) => this.invokeGuardedCall(targetFn, boundThis, [...boundArgs, ...laterArgs]);
-		}
-
-		let effectiveThis = callThis;
-		const effectiveArgs = [...evalArgs];
-
-		if (
-			calleeFn === String.prototype.repeat ||
-			calleeFn === String.prototype.padStart ||
-			calleeFn === String.prototype.padEnd ||
-			calleeFn === String.prototype.match ||
-			calleeFn === String.prototype.matchAll ||
-			calleeFn === String.prototype.search ||
-			calleeFn === String.prototype.replace ||
-			calleeFn === String.prototype.replaceAll ||
-			calleeFn === String.prototype.split
-		) {
-			if (effectiveThis === null || effectiveThis === undefined) {
-				throw sanitizeSandboxError(new TypeError("String.prototype method called on null or undefined"));
-			}
-			// Coerce receiver once to primitive string (closes detached/generic TOCTOU bypasses)
-			const strThis = typeof effectiveThis === "string" ? effectiveThis : String(effectiveThis);
-			effectiveThis = strThis;
-
-			if (calleeFn === String.prototype.repeat) {
-				const count = Number(effectiveArgs[0]);
-				if (Number.isFinite(count) && count > 0 && strThis.length * count > MAX_SANDBOX_STRING_LENGTH) {
-					throw sanitizeSandboxError(
-						new RangeError(`String.repeat result exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
-					);
+		return withExecutionTick(
+			this.nativeTick,
+			() => {
+				const rawCallee = unwrapGuardedFunction(calleeFn);
+				// Intercept Function.prototype.call / apply / bind so detached/generic references
+				// to guarded String.prototype or Object.assign methods cannot bypass validation.
+				if (rawCallee === Function.prototype.call && typeof callThis === "function") {
+					const targetThis = evalArgs[0];
+					const targetArgs = evalArgs.slice(1);
+					return this.invokeGuardedCall(callThis, targetThis, targetArgs);
 				}
-				effectiveArgs[0] = count;
-			} else if (calleeFn === String.prototype.padStart || calleeFn === String.prototype.padEnd) {
-				const targetLen = Number(effectiveArgs[0]);
-				if (Number.isFinite(targetLen) && targetLen > MAX_SANDBOX_STRING_LENGTH) {
-					throw sanitizeSandboxError(
-						new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
-					);
+				if (rawCallee === Function.prototype.apply && typeof callThis === "function") {
+					const targetThis = evalArgs[0];
+					const rawArgArray = evalArgs[1];
+					const targetArgs =
+						rawArgArray === null || rawArgArray === undefined
+							? []
+							: boundedIterableToArray(rawArgArray, "Function.apply arguments");
+					return this.invokeGuardedCall(callThis, targetThis, targetArgs);
 				}
-				effectiveArgs[0] = targetLen;
-			} else if (
-				calleeFn === String.prototype.match ||
-				calleeFn === String.prototype.matchAll ||
-				calleeFn === String.prototype.search
-			) {
-				if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined && !(effectiveArgs[0] instanceof RegExp)) {
-					// Coerce pattern argument ONCE to primitive string before validating AND passing to native method
-					const coercedPattern = String(effectiveArgs[0]);
-					try {
-						assertSafeRegex(coercedPattern);
-					} catch (err) {
-						throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
+				if (rawCallee === Function.prototype.bind && typeof callThis === "function") {
+					const targetFn = callThis as (...a: unknown[]) => unknown;
+					const boundThis = evalArgs[0];
+					const boundArgs = evalArgs.slice(1);
+					return (...laterArgs: unknown[]) => this.invokeGuardedCall(targetFn, boundThis, [...boundArgs, ...laterArgs]);
+				}
+
+				const effectiveArgs = [...evalArgs];
+
+				const strGuard = guardStringPrototypeCall(rawCallee, callThis, effectiveArgs, assertSafeRegex, this.nativeTick);
+				if (strGuard.handled) {
+					return strGuard.result;
+				}
+
+				const arrGuard = guardArrayPrototypeCall(rawCallee, callThis, effectiveArgs, this.nativeTick);
+				if (arrGuard.handled) {
+					return arrGuard.result;
+				}
+
+				const builtinGuard = guardBuiltinPrototypeCall(rawCallee, callThis, effectiveArgs, this.nativeTick);
+				if (builtinGuard.handled) {
+					return builtinGuard.result;
+				}
+
+				if (rawCallee === SAFE_ARRAY_BUILTIN.from && typeof effectiveArgs[1] === "function") {
+					const origMapFn = effectiveArgs[1] as (...a: unknown[]) => unknown;
+					const tick = this.nativeTick;
+					effectiveArgs[1] = function (this: unknown, ...cbArgs: unknown[]): unknown {
+						tick();
+						return origMapFn.apply(this, cbArgs);
+					};
+				}
+
+				if (rawCallee === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
+					const target = effectiveArgs[0];
+					if (target && typeof target === "object" && this.readOnlyObjects.has(target)) {
+						throw sanitizeSandboxError(new TypeError("Cannot assign to read-only object"));
 					}
-					effectiveArgs[0] = coercedPattern;
 				}
-			} else if (
-				(calleeFn === String.prototype.replace ||
-					calleeFn === String.prototype.replaceAll ||
-					calleeFn === String.prototype.split) &&
-				effectiveArgs.length > 0 &&
-				effectiveArgs[0] !== undefined &&
-				!(effectiveArgs[0] instanceof RegExp) &&
-				typeof effectiveArgs[0] !== "string"
-			) {
-				// Coerce non-RegExp search/separator argument once to prevent stateful toString() TOCTOU
-				effectiveArgs[0] = String(effectiveArgs[0]);
-			}
-		}
 
-		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
-			const target = effectiveArgs[0];
-			if (target && typeof target === "object" && this.readOnlyObjects.has(target)) {
-				throw sanitizeSandboxError(new TypeError("Cannot assign to read-only object"));
-			}
-		}
-
-		return (calleeFn as (...a: unknown[]) => unknown).apply(effectiveThis, effectiveArgs);
+				return (rawCallee as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs);
+			},
+			this.getRemainingMs,
+		);
 	}
 
 	private evalBlockSync(stmts: Stmt[], scope: Scope, thisVal: unknown): Signal | undefined {
@@ -2798,7 +3005,7 @@ class Evaluator {
 			case "ForInStatement": {
 				const obj = this.evalExprSync(stmt.right, scope, thisVal);
 				if (obj && typeof obj === "object") {
-					for (const key of Object.keys(obj as object)) {
+					for (const key of boundedObjectKeys(obj, "for..in")) {
 						if (FORBIDDEN_PROPERTY_NAMES.has(key)) continue;
 						this.tick();
 						const iterScope = new Scope(scope);
@@ -2900,18 +3107,28 @@ class Evaluator {
 				return thisVal;
 			case "TemplateLiteral": {
 				let out = expr.quasis[0] ?? "";
+				assertSafeStringLength(out.length, "Template literal");
 				for (let i = 0; i < expr.expressions.length; i++) {
-					out += String(this.evalExprSync(expr.expressions[i], scope, thisVal)) + (expr.quasis[i + 1] ?? "");
+					out = appendTemplatePart(
+						out,
+						this.evalExprSync(expr.expressions[i], scope, thisVal),
+						expr.quasis[i + 1] ?? "",
+					);
 				}
 				return out;
 			}
 			case "ArrayExpression": {
 				const out: unknown[] = [];
 				for (const el of expr.elements) {
-					if (el === null) out.push(undefined);
-					else if (el.type === "SpreadElement")
-						out.push(...(this.evalExprSync(el.argument, scope, thisVal) as Iterable<unknown>));
-					else out.push(this.evalExprSync(el, scope, thisVal));
+					if (el === null) {
+						assertSafeArrayLength(out.length + 1, "Array literal");
+						out.push(undefined);
+					} else if (el.type === "SpreadElement") {
+						appendSpreadIntoArray(out, this.evalExprSync(el.argument, scope, thisVal), "Array spread");
+					} else {
+						assertSafeArrayLength(out.length + 1, "Array literal");
+						out.push(this.evalExprSync(el, scope, thisVal));
+					}
 				}
 				return out;
 			}
@@ -2921,7 +3138,7 @@ class Evaluator {
 					if (prop.type === "SpreadElement") {
 						const src = this.evalExprSync(prop.argument, scope, thisVal);
 						if (src && typeof src === "object") {
-							for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(src, "Object spread")) {
 								if (!FORBIDDEN_PROPERTY_NAMES.has(k)) out[k] = v;
 							}
 						}
@@ -2929,7 +3146,7 @@ class Evaluator {
 						const keyVal = prop.computed
 							? this.evalExprSync(prop.key, scope, thisVal)
 							: (prop.key as { type: "Literal"; value: unknown }).value;
-						const keyStr = String(keyVal);
+						const keyStr = safeToString(keyVal, "Object property key");
 						if (FORBIDDEN_PROPERTY_NAMES.has(keyStr)) throw new Error(`Forbidden object property: "${keyStr}"`);
 						out[keyStr] = this.evalExprSync(prop.value, scope, thisVal);
 					}
@@ -2955,9 +3172,10 @@ class Evaluator {
 						const prop = expr.argument.computed
 							? this.evalExprSync(expr.argument.property, scope, thisVal)
 							: (expr.argument.property as { type: "Literal"; value: unknown }).value;
-						if (this.isForbiddenProperty(prop)) return false;
+						const key = this.toSafePropertyKey(prop);
+						if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
 						if (obj && typeof obj === "object" && !this.readOnlyObjects.has(obj) && !Object.isFrozen(obj)) {
-							return delete (obj as Record<PropertyKey, unknown>)[String(prop)];
+							return delete (obj as Record<PropertyKey, unknown>)[key];
 						}
 						return false;
 					}
@@ -2965,16 +3183,16 @@ class Evaluator {
 				}
 				const arg = this.evalExprSync(expr.argument, scope, thisVal);
 				if (expr.operator === "!") return !arg;
-				if (expr.operator === "-") return -(arg as number);
-				if (expr.operator === "+") return +(arg as number);
-				if (expr.operator === "~") return ~(arg as number);
+				if (expr.operator === "-") return -safeToNumber(arg, "Unary minus");
+				if (expr.operator === "+") return safeToNumber(arg, "Unary plus");
+				if (expr.operator === "~") return ~safeToNumber(arg, "Bitwise NOT");
 				if (expr.operator === "void") return undefined;
 				throw new SyntaxError(`Unsupported unary operator: ${expr.operator}`);
 			}
 			case "UpdateExpression": {
 				const delta = expr.operator === "++" ? 1 : -1;
 				if (expr.argument.type === "Identifier") {
-					const cur = Number(scope.get(expr.argument.name));
+					const cur = safeToNumber(scope.get(expr.argument.name), "Update expression");
 					const next = cur + delta;
 					scope.set(expr.argument.name, next);
 					return expr.prefix ? next : cur;
@@ -2984,7 +3202,7 @@ class Evaluator {
 					const prop = expr.argument.computed
 						? this.evalExprSync(expr.argument.property, scope, thisVal)
 						: (expr.argument.property as { type: "Literal"; value: unknown }).value;
-					const cur = Number(this.safeGetProperty(obj, prop));
+					const cur = safeToNumber(this.safeGetProperty(obj, prop), "Update expression");
 					const next = cur + delta;
 					this.safeSetProperty(obj, prop, next);
 					return expr.prefix ? next : cur;
@@ -3010,12 +3228,12 @@ class Evaluator {
 			case "AssignmentExpression": {
 				const combine = (cur: unknown, rVal: unknown) => {
 					if (expr.operator === "=") return rVal;
-					if (expr.operator === "+=") return (cur as any) + (rVal as any);
-					if (expr.operator === "-=") return (cur as number) - (rVal as number);
-					if (expr.operator === "*=") return (cur as number) * (rVal as number);
-					if (expr.operator === "/=") return (cur as number) / (rVal as number);
-					if (expr.operator === "%=") return (cur as number) % (rVal as number);
-					if (expr.operator === "**=") return (cur as number) ** (rVal as number);
+					if (expr.operator === "+=") return safeAddOperator(cur, rVal);
+					if (expr.operator === "-=") return safeToNumber(cur, "Assignment") - safeToNumber(rVal, "Assignment");
+					if (expr.operator === "*=") return safeToNumber(cur, "Assignment") * safeToNumber(rVal, "Assignment");
+					if (expr.operator === "/=") return safeToNumber(cur, "Assignment") / safeToNumber(rVal, "Assignment");
+					if (expr.operator === "%=") return safeToNumber(cur, "Assignment") % safeToNumber(rVal, "Assignment");
+					if (expr.operator === "**=") return safeToNumber(cur, "Assignment") ** safeToNumber(rVal, "Assignment");
 					throw new SyntaxError(`Unsupported assignment operator: ${expr.operator}`);
 				};
 				const isLogicalAssign = expr.operator === "&&=" || expr.operator === "||=" || expr.operator === "??=";
@@ -3082,21 +3300,32 @@ class Evaluator {
 				if (typeof calleeFn !== "function") throw new TypeError("Value is not a function");
 				const evalArgs: unknown[] = [];
 				for (const a of expr.arguments) {
-					if (a.type === "SpreadElement")
-						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
-					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
+					if (a.type === "SpreadElement") {
+						appendSpreadIntoArray(evalArgs, this.evalExprSync(a.argument, scope, thisVal), "Call argument spread");
+					} else {
+						assertSafeArrayLength(evalArgs.length + 1, "Call arguments");
+						evalArgs.push(this.evalExprSync(a, scope, thisVal));
+					}
 				}
 				return this.invokeGuardedCall(calleeFn, callThis, evalArgs);
 			}
 			case "NewExpression": {
 				const evalArgs: unknown[] = [];
 				for (const a of expr.arguments) {
-					if (a.type === "SpreadElement")
-						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
-					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
+					if (a.type === "SpreadElement") {
+						appendSpreadIntoArray(
+							evalArgs,
+							this.evalExprSync(a.argument, scope, thisVal),
+							"Constructor argument spread",
+						);
+					} else {
+						assertSafeArrayLength(evalArgs.length + 1, "Constructor arguments");
+						evalArgs.push(this.evalExprSync(a, scope, thisVal));
+					}
 				}
 				if (expr.callee.type === "Identifier" && SAFE_CONSTRUCTORS[expr.callee.name]) {
-					return SAFE_CONSTRUCTORS[expr.callee.name](...evalArgs);
+					const ctor = SAFE_CONSTRUCTORS[expr.callee.name];
+					return withExecutionTick(this.nativeTick, () => ctor(...evalArgs), this.getRemainingMs);
 				}
 				throw new Error("Constructor is not allowed in template sandbox");
 			}
@@ -3112,50 +3341,60 @@ class Evaluator {
 function applyBinaryOp(operator: string, l: unknown, r: unknown): unknown {
 	switch (operator) {
 		case "+":
-			return (l as any) + (r as any);
+			return safeAddOperator(l, r);
 		case "-":
-			return (l as number) - (r as number);
+			return safeToNumber(l, "Subtraction") - safeToNumber(r, "Subtraction");
 		case "*":
-			return (l as number) * (r as number);
+			return safeToNumber(l, "Multiplication") * safeToNumber(r, "Multiplication");
 		case "/":
-			return (l as number) / (r as number);
+			return safeToNumber(l, "Division") / safeToNumber(r, "Division");
 		case "%":
-			return (l as number) % (r as number);
+			return safeToNumber(l, "Modulo") % safeToNumber(r, "Modulo");
 		case "**":
-			return (l as number) ** (r as number);
+			return safeToNumber(l, "Exponentiation") ** safeToNumber(r, "Exponentiation");
 		case "==":
-			// biome-ignore lint/suspicious/noDoubleEquals: intentional JS == semantics in interpreter
-			return l == r;
+			return safeLooseEquals(l, r);
 		case "!=":
-			// biome-ignore lint/suspicious/noDoubleEquals: intentional JS != semantics in interpreter
-			return l != r;
+			return !safeLooseEquals(l, r);
 		case "===":
 			return l === r;
 		case "!==":
 			return l !== r;
 		case "<":
-			return (l as any) < (r as any);
+			return (
+				(safeCoerceArrayOperand(l, "Relational comparison") as any) <
+				(safeCoerceArrayOperand(r, "Relational comparison") as any)
+			);
 		case "<=":
-			return (l as any) <= (r as any);
+			return (
+				(safeCoerceArrayOperand(l, "Relational comparison") as any) <=
+				(safeCoerceArrayOperand(r, "Relational comparison") as any)
+			);
 		case ">":
-			return (l as any) > (r as any);
+			return (
+				(safeCoerceArrayOperand(l, "Relational comparison") as any) >
+				(safeCoerceArrayOperand(r, "Relational comparison") as any)
+			);
 		case ">=":
-			return (l as any) >= (r as any);
+			return (
+				(safeCoerceArrayOperand(l, "Relational comparison") as any) >=
+				(safeCoerceArrayOperand(r, "Relational comparison") as any)
+			);
 		case "&":
-			return (l as number) & (r as number);
+			return safeToNumber(l, "Bitwise AND") & safeToNumber(r, "Bitwise AND");
 		case "|":
-			return (l as number) | (r as number);
+			return safeToNumber(l, "Bitwise OR") | safeToNumber(r, "Bitwise OR");
 		case "^":
-			return (l as number) ^ (r as number);
+			return safeToNumber(l, "Bitwise XOR") ^ safeToNumber(r, "Bitwise XOR");
 		case "<<":
-			return (l as number) << (r as number);
+			return safeToNumber(l, "Left shift") << safeToNumber(r, "Left shift");
 		case ">>":
-			return (l as number) >> (r as number);
+			return safeToNumber(l, "Right shift") >> safeToNumber(r, "Right shift");
 		case ">>>":
-			return (l as number) >>> (r as number);
+			return safeToNumber(l, "Unsigned right shift") >>> safeToNumber(r, "Unsigned right shift");
 		case "in": {
-			const key = String(l);
-			if (FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
+			const key = typeof l === "symbol" ? l : safeToString(l, "in operator key");
+			if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
 			return r !== null && typeof r === "object" && key in (r as object);
 		}
 		case "instanceof": {
@@ -3254,7 +3493,11 @@ export async function evaluateSafeProgram<T = unknown>(
 ): Promise<T> {
 	const budget = options.budget ?? createExecutionBudget(options);
 	const remainingMs = Math.max(1, budget.deadlineMs - Date.now());
-	const ast = parseProgramCached(code);
+	const ast = withExecutionTick(
+		() => tickExecutionBudget(budget, true),
+		() => parseProgramCached(code),
+		() => budget.deadlineMs - Date.now(),
+	);
 	const rootScope =
 		"scope" in env && env.scope instanceof Scope
 			? new Scope(env.scope, options.callOverlay)
@@ -3279,7 +3522,11 @@ export async function evaluateSafeExpression<T = unknown>(
 ): Promise<T> {
 	const budget = options.budget ?? createExecutionBudget(options);
 	const remainingMs = Math.max(1, budget.deadlineMs - Date.now());
-	const ast = parseExpressionCached(expression);
+	const ast = withExecutionTick(
+		() => tickExecutionBudget(budget, true),
+		() => parseExpressionCached(expression),
+		() => budget.deadlineMs - Date.now(),
+	);
 	const rootScope =
 		"scope" in env && env.scope instanceof Scope
 			? new Scope(env.scope, options.callOverlay)

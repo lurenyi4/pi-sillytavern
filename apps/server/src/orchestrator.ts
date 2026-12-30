@@ -129,6 +129,16 @@ function createAbortError(message = "Operation aborted"): Error {
 	return err;
 }
 
+export class SettlementValidationError extends Error {
+	readonly statusCode = 422;
+	readonly code = "INVALID_SETTLEMENT_OUTPUT";
+
+	constructor(message: string) {
+		super(message);
+		this.name = "SettlementValidationError";
+	}
+}
+
 export interface CacheTurnDiagnostic {
 	turn: number;
 	timestamp: number;
@@ -143,6 +153,7 @@ export interface CacheTurnDiagnostic {
 	maxContextTokens?: number;
 	cacheReadTokens: number;
 	cacheHitRate: number;
+	providerUsageReported: boolean;
 	tier0Preserved: boolean;
 	tier1PrefixPreserved: boolean;
 	expectedPrefixHitRatio: number;
@@ -198,6 +209,7 @@ export type GenerateSseEvent =
 				message?: RenderedChatMessage;
 				iframeBlocks: RenderedIframeBlock[];
 				usage: UsageMetrics;
+				providerUsageReported: boolean;
 				cacheReport?: CacheComparisonReport;
 				settlement?: TurnSettlement;
 				suggestedOptions?: string[];
@@ -1912,6 +1924,23 @@ export class ChatOrchestrator {
 					},
 					{ allowSubscriptions: false },
 				);
+			} catch (err) {
+				const code =
+					err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+						? (err as { code: string }).code
+						: "EXECUTION_ERROR";
+				const reqId =
+					rpcPayload && typeof rpcPayload === "object" && "id" in rpcPayload && typeof rpcPayload.id === "string"
+						? rpcPayload.id
+						: "unknown";
+				const message =
+					code === "HOST_DISPOSED" ? "TavernHelper disposed" : err instanceof Error ? err.message : String(err);
+				response = {
+					__piStRpc: true,
+					kind: "response",
+					id: reqId,
+					error: { message, code },
+				};
 			} finally {
 				unsubVars();
 				unsubWorldInfo();
@@ -2187,23 +2216,50 @@ export class ChatOrchestrator {
 				throw createAbortError("Settlement aborted");
 			}
 
-			const parsed = parseJSON<Record<string, unknown>>(completion.content, undefined);
+			if (!completion.content || completion.content.trim().length === 0) {
+				throw new SettlementValidationError("Settlement model returned empty output");
+			}
+
+			const parsed = parseJSON<unknown>(completion.content, undefined);
+			if (parsed === undefined || parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+				throw new SettlementValidationError("Settlement model output is not a valid JSON object");
+			}
+
+			const parsedObj = parsed as Record<string, unknown>;
+			const hasMvuKey = Object.hasOwn(parsedObj, "mvuUpdates");
+			const hasOptionsKey = Object.hasOwn(parsedObj, "suggestedOptions");
+			if (!hasMvuKey && !hasOptionsKey) {
+				throw new SettlementValidationError(
+					'Settlement JSON object must include at least "mvuUpdates" or "suggestedOptions"',
+				);
+			}
+
 			const mvuUpdates: VariableMap = {};
-			const rawMvu = parsed?.mvuUpdates;
-			if (rawMvu && typeof rawMvu === "object" && !Array.isArray(rawMvu)) {
+			if (hasMvuKey) {
+				const rawMvu = parsedObj.mvuUpdates;
+				if (!rawMvu || typeof rawMvu !== "object" || Array.isArray(rawMvu)) {
+					throw new SettlementValidationError('Settlement field "mvuUpdates" must be a JSON object');
+				}
 				for (const [k, v] of Object.entries(rawMvu as Record<string, unknown>)) {
 					if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
 					mvuUpdates[k] = v;
 				}
 			}
 
-			const suggestedOptions: string[] = [];
-			if (Array.isArray(parsed?.suggestedOptions)) {
-				for (const item of parsed.suggestedOptions) {
-					if (typeof item === "string" && item.trim().length > 0) {
-						suggestedOptions.push(item.trim());
-					}
+			let suggestedOptions: string[];
+			if (hasOptionsKey) {
+				const rawOptions = parsedObj.suggestedOptions;
+				if (!Array.isArray(rawOptions) || !rawOptions.every((item) => typeof item === "string")) {
+					throw new SettlementValidationError('Settlement field "suggestedOptions" must be an array of strings');
 				}
+				if (rawOptions.some((item) => item.trim().length === 0)) {
+					throw new SettlementValidationError(
+						'Settlement field "suggestedOptions" must not contain empty or whitespace-only entries',
+					);
+				}
+				suggestedOptions = rawOptions.map((item) => item.trim());
+			} else {
+				suggestedOptions = [...(session.suggestedOptions ?? [])];
 			}
 
 			const settledAt = Date.now();
@@ -2416,6 +2472,7 @@ export class ChatOrchestrator {
 								alerts: startRes.alerts,
 								iframeBlocks: [],
 								usage: emptyUsage,
+								providerUsageReported: false,
 							},
 						};
 						return;
@@ -2572,6 +2629,7 @@ export class ChatOrchestrator {
 							alerts: inputRes.alerts,
 							iframeBlocks: [],
 							usage: emptyUsage,
+							providerUsageReported: false,
 						},
 					};
 					return;
@@ -2776,6 +2834,7 @@ export class ChatOrchestrator {
 			// 6. Stream from AIBridgeClient (provider was validated before persisting user message)
 			let rawContent = "";
 			let rawReasoning = "";
+			let providerUsageReported = false;
 			let finalUsage: UsageMetrics = {
 				inputTokens: compiled.totalEstimatedTokens,
 				outputTokens: 0,
@@ -2812,12 +2871,23 @@ export class ChatOrchestrator {
 						rawContent += evt.text;
 						yield { event: "token", data: { text: evt.text } };
 					} else if (evt.type === "usage") {
+						providerUsageReported = true;
 						finalUsage = evt.usage;
 						yield { event: "usage", data: evt.usage };
 					} else if (evt.type === "done") {
 						rawContent = evt.content || rawContent;
 						rawReasoning = evt.reasoning ?? rawReasoning;
-						finalUsage = evt.usage;
+						if (evt.usage) {
+							const hasNonZeroUsage =
+								evt.usage.inputTokens > 0 ||
+								evt.usage.outputTokens > 0 ||
+								evt.usage.totalTokens > 0 ||
+								evt.usage.cacheReadTokens > 0;
+							if (providerUsageReported || hasNonZeroUsage) {
+								providerUsageReported = true;
+								finalUsage = evt.usage;
+							}
+						}
 					} else if (evt.type === "error") {
 						await rollbackAppendedUserMessage();
 						yield { event: "error", data: { message: evt.error.message } };
@@ -2986,10 +3056,8 @@ export class ChatOrchestrator {
 				await this.runTriggersWithSync(session, ctx, "output");
 			}
 
-			// 8. Record cache diagnostics for this turn
+			// 8. Record cache diagnostics for this turn (never overwrite real provider readback with theoretical estimate)
 			chatState.lastCompiled = compiled;
-			const effectiveHitRate =
-				finalUsage.cacheHitRate > 0 ? finalUsage.cacheHitRate : (cacheReport?.expectedPrefixHitRatio ?? 0);
 			chatState.diagnostics.push({
 				turn: chatState.diagnostics.length + 1,
 				timestamp: now,
@@ -3003,7 +3071,8 @@ export class ChatOrchestrator {
 				totalTokens: finalUsage.inputTokens || compiled.totalEstimatedTokens,
 				maxContextTokens: hudMaxContextTokens,
 				cacheReadTokens: finalUsage.cacheReadTokens,
-				cacheHitRate: effectiveHitRate,
+				cacheHitRate: finalUsage.cacheHitRate,
+				providerUsageReported,
 				tier0Preserved: cacheReport?.tier0Preserved ?? true,
 				tier1PrefixPreserved: cacheReport?.tier1PrefixPreserved ?? true,
 				expectedPrefixHitRatio: cacheReport?.expectedPrefixHitRatio ?? 0,
@@ -3051,8 +3120,10 @@ export class ChatOrchestrator {
 					message: rendered,
 					iframeBlocks: rendered.iframeBlocks,
 					usage: finalUsage,
+					providerUsageReported,
 					...(cacheReport ? { cacheReport } : {}),
 					...(settlement ? { settlement, suggestedOptions: settlement.suggestedOptions } : {}),
+					...(combinedWarnings.length > 0 ? { warnings: combinedWarnings } : {}),
 				},
 			};
 		} finally {

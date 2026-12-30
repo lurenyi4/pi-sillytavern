@@ -1,6 +1,6 @@
 import type { RegexPlacement, RegexScript } from "@pi-sillytavern/core";
 import { type CbsContext, evaluateCbs } from "./cbs.ts";
-import { MAX_REGEX_INPUT_LENGTH, validateSafeRegex } from "./safe-regex.ts";
+import { MAX_REGEX_INPUT_LENGTH, replaceSafeRegExpWithTimeout, validateSafeRegex } from "./safe-regex.ts";
 
 /**
  * RisuAI customscript entry (from character `extensions.risuai.customScripts` or `.risum` module `regex`).
@@ -446,7 +446,7 @@ export function applyRegexScripts(
 		const movedBottomChunks: string[] = [];
 
 		try {
-			current = current.replace(regex, (fullMatch, ...captureArgs: unknown[]) => {
+			current = replaceSafeRegExpWithTimeout(current, regex, (fullMatch, ...captureArgs: unknown[]) => {
 				// Last two args of String.prototype.replace callback are offset & input (and optional groups object)
 				const trimmedMatch = applyTrimStrings(fullMatch, script.trimStrings);
 				let replacement = directives.template.replace(/\{\{match\}\}/gi, trimmedMatch);

@@ -4,11 +4,13 @@ import {
 	type CoreEventName,
 	createSafeRegExp,
 	type LorebookEntry,
+	MAX_REGEX_INPUT_LENGTH,
 	type MessageRole,
 	type OriginalTurnRecord,
 	type Preset,
 	type RegexPlacement,
 	type RegexScript,
+	replaceSafeRegExpWithTimeout,
 	type VariableMap,
 	type VariableScope,
 } from "@pi-sillytavern/core";
@@ -1214,13 +1216,19 @@ export class TavernHelper {
 		}).text;
 		// Apply custom macro-likes registered via registerMacroLike
 		for (const ml of this.macroLikes) {
+			if (expanded.length > MAX_REGEX_INPUT_LENGTH) break;
 			ml.regex.lastIndex = 0;
-			if (typeof ml.replace === "function") {
-				expanded = expanded.replace(ml.regex, (...args: unknown[]) =>
-					(ml.replace as (...a: string[]) => string)(...args.filter((a): a is string => typeof a === "string")),
-				);
-			} else {
-				expanded = expanded.replace(ml.regex, ml.replace);
+			try {
+				if (typeof ml.replace === "function") {
+					const fn = ml.replace;
+					expanded = replaceSafeRegExpWithTimeout(expanded, ml.regex, (...args: unknown[]) =>
+						fn(...args.filter((a): a is string => typeof a === "string")),
+					);
+				} else {
+					expanded = replaceSafeRegExpWithTimeout(expanded, ml.regex, ml.replace);
+				}
+			} catch {
+				// Timed-out or oversized untrusted regex leaves expanded text unchanged
 			}
 		}
 		const result = evaluateCbs(expanded, this.buildCbsContext());

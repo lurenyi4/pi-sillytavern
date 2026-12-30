@@ -32,6 +32,31 @@ export interface PostMessageTarget {
 	postMessage(message: unknown, targetOrigin?: string): void;
 }
 
+export interface MessageEventLike {
+	data: unknown;
+	origin?: string;
+	source?: PostMessageTarget | null;
+}
+
+export interface MessageEventSource {
+	addEventListener(type: "message", listener: (event: MessageEventLike) => void): void;
+	removeEventListener(type: "message", listener: (event: MessageEventLike) => void): void;
+}
+
+interface PendingRpcEntry {
+	id: string;
+	targetId?: string;
+	sourceTarget: PostMessageTarget;
+	cancelled: boolean;
+	reject: (err: Error) => void;
+}
+
+function createRpcLifecycleError(message: string, code: string): Error & { code: string } {
+	const err = new Error(message) as Error & { code: string };
+	err.code = code;
+	return err;
+}
+
 /**
  * Explicit default allowlist of `TavernHelper` methods callable from sandboxed iframes.
  * Any method not present in this set is rejected by `IframeRpcHost`.
@@ -160,6 +185,9 @@ export class IframeRpcHost {
 	private readonly targetOrigin: string;
 	private readonly targets = new Map<string, PostMessageTarget>();
 	private readonly targetSubscriptions = new Map<string, Map<string, () => void>>();
+	private readonly pendingRequests = new Set<PendingRpcEntry>();
+	private readonly messageCleanups = new Set<() => void>();
+	private disposed = false;
 	private nextTargetSeq = 0;
 
 	constructor(helper: TavernHelper, options: IframeRpcHostOptions = {}) {
@@ -169,12 +197,70 @@ export class IframeRpcHost {
 		this.targetOrigin = options.postMessageTargetOrigin ?? "*";
 	}
 
+	get isDisposed(): boolean {
+		return this.disposed;
+	}
+
+	get targetCount(): number {
+		return this.targets.size;
+	}
+
+	get subscriptionCount(): number {
+		let total = 0;
+		for (const subs of this.targetSubscriptions.values()) {
+			total += subs.size;
+		}
+		return total;
+	}
+
+	get pendingRequestCount(): number {
+		return this.pendingRequests.size;
+	}
+
 	registerTarget(targetId: string, target: PostMessageTarget): () => void {
+		if (this.disposed) {
+			throw createRpcLifecycleError("IframeRpcHost has been disposed", "HOST_DISPOSED");
+		}
 		this.targets.set(targetId, target);
 		return () => this.unregisterTarget(targetId);
 	}
 
+	/**
+	 * Attaches a `message` event listener to a browser/host event source and tracks
+	 * it for automatic removal when `dispose()` is called.
+	 */
+	attachMessageTarget(
+		eventSource: MessageEventSource,
+		resolveTarget?: (event: MessageEventLike) => { target: PostMessageTarget; targetId?: string } | null,
+	): () => void {
+		if (this.disposed) {
+			throw createRpcLifecycleError("IframeRpcHost has been disposed", "HOST_DISPOSED");
+		}
+		const listener = (event: MessageEventLike): void => {
+			if (this.disposed) return;
+			const resolved = resolveTarget ? resolveTarget(event) : event.source ? { target: event.source } : null;
+			if (!resolved) return;
+			void this.handleMessage(event.data, resolved.target, {
+				targetId: resolved.targetId,
+				origin: event.origin,
+			}).catch(() => {
+				// Expected when host is disposed or target disconnects mid-flight
+			});
+		};
+		eventSource.addEventListener("message", listener);
+		let detached = false;
+		const detach = (): void => {
+			if (detached) return;
+			detached = true;
+			this.messageCleanups.delete(detach);
+			eventSource.removeEventListener("message", listener);
+		};
+		this.messageCleanups.add(detach);
+		return detach;
+	}
+
 	unregisterTarget(targetId: string): void {
+		const removedTarget = this.targets.get(targetId);
 		this.targets.delete(targetId);
 		const subs = this.targetSubscriptions.get(targetId);
 		if (subs) {
@@ -183,12 +269,43 @@ export class IframeRpcHost {
 			}
 			this.targetSubscriptions.delete(targetId);
 		}
+		const disconnectErr = createRpcLifecycleError(`Iframe target "${targetId}" disconnected`, "TARGET_DISCONNECTED");
+		for (const entry of Array.from(this.pendingRequests)) {
+			if (entry.targetId === targetId || (removedTarget !== undefined && entry.sourceTarget === removedTarget)) {
+				entry.cancelled = true;
+				this.pendingRequests.delete(entry);
+				entry.reject(disconnectErr);
+			}
+		}
 	}
 
 	dispose(): void {
-		for (const targetId of Array.from(this.targets.keys())) {
-			this.unregisterTarget(targetId);
+		if (this.disposed) return;
+		this.disposed = true;
+
+		for (const detach of Array.from(this.messageCleanups)) {
+			detach();
 		}
+		this.messageCleanups.clear();
+
+		const disposeErr = createRpcLifecycleError("IframeRpcHost disposed", "HOST_DISPOSED");
+		for (const entry of Array.from(this.pendingRequests)) {
+			entry.cancelled = true;
+			this.pendingRequests.delete(entry);
+			entry.reject(disposeErr);
+		}
+
+		const allTargetIds = new Set<string>([...this.targets.keys(), ...this.targetSubscriptions.keys()]);
+		for (const targetId of allTargetIds) {
+			const subs = this.targetSubscriptions.get(targetId);
+			if (subs) {
+				for (const unsub of subs.values()) {
+					unsub();
+				}
+			}
+		}
+		this.targetSubscriptions.clear();
+		this.targets.clear();
 	}
 
 	/**
@@ -203,9 +320,14 @@ export class IframeRpcHost {
 		if (!isRpcRequest(data)) {
 			return null;
 		}
+		if (this.disposed) {
+			throw createRpcLifecycleError("IframeRpcHost has been disposed", "HOST_DISPOSED");
+		}
 
 		const sendResponse = (response: IframeRpcResponse): IframeRpcResponse => {
-			sourceTarget.postMessage(response, this.targetOrigin);
+			if (!this.disposed) {
+				sourceTarget.postMessage(response, this.targetOrigin);
+			}
 			return response;
 		};
 
@@ -228,6 +350,7 @@ export class IframeRpcHost {
 		}
 
 		const args = Array.isArray(data.args) ? data.args : [];
+		const resolvedTargetId = options?.targetId ?? this.findTargetId(sourceTarget);
 
 		try {
 			if (data.method === "__subscribeEvent") {
@@ -275,7 +398,9 @@ export class IframeRpcHost {
 					typeof args[1] === "object" && args[1] !== null && !Array.isArray(args[1])
 						? (args[1] as Record<string, unknown>)
 						: undefined;
-				const rendered = await this.helper.evalEjsTemplate(template, extraGlobals);
+				const rendered = await this.runTrackedRpc(data.id, resolvedTargetId, sourceTarget, () =>
+					this.helper.evalEjsTemplate(template, extraGlobals),
+				);
 				return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: rendered });
 			}
 
@@ -289,7 +414,9 @@ export class IframeRpcHost {
 				});
 			}
 
-			const result = await (fn as (...callArgs: unknown[]) => unknown).apply(this.helper, args);
+			const result = await this.runTrackedRpc(data.id, resolvedTargetId, sourceTarget, () =>
+				(fn as (...callArgs: unknown[]) => unknown).apply(this.helper, args),
+			);
 			return sendResponse({
 				__piStRpc: true,
 				kind: "response",
@@ -297,6 +424,15 @@ export class IframeRpcHost {
 				result,
 			});
 		} catch (err) {
+			if (
+				err &&
+				typeof err === "object" &&
+				"code" in err &&
+				((err as { code?: unknown }).code === "HOST_DISPOSED" ||
+					(err as { code?: unknown }).code === "TARGET_DISCONNECTED")
+			) {
+				throw err;
+			}
 			const message = err instanceof Error ? err.message : String(err);
 			const code =
 				err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
@@ -309,6 +445,41 @@ export class IframeRpcHost {
 				error: { message, code },
 			});
 		}
+	}
+
+	private runTrackedRpc<T>(
+		id: string,
+		targetId: string | undefined,
+		sourceTarget: PostMessageTarget,
+		work: () => T | Promise<T>,
+	): Promise<T> {
+		return new Promise<T>((resolve, reject) => {
+			const entry: PendingRpcEntry = {
+				id,
+				targetId,
+				sourceTarget,
+				cancelled: false,
+				reject,
+			};
+			this.pendingRequests.add(entry);
+
+			Promise.resolve()
+				.then(work)
+				.then(
+					(value) => {
+						this.pendingRequests.delete(entry);
+						if (!entry.cancelled && !this.disposed) {
+							resolve(value);
+						}
+					},
+					(err) => {
+						this.pendingRequests.delete(entry);
+						if (!entry.cancelled && !this.disposed) {
+							reject(err);
+						}
+					},
+				);
+		});
 	}
 
 	private findTargetId(target: PostMessageTarget): string | undefined {
@@ -330,7 +501,10 @@ export class IframeRpcHost {
 	}
 
 	private subscribeTargetToEvent(targetId: string, target: PostMessageTarget, eventName: string): void {
-		if (!eventName) return;
+		if (this.disposed || !eventName) return;
+		if (!this.targets.has(targetId)) {
+			this.targets.set(targetId, target);
+		}
 		let subs = this.targetSubscriptions.get(targetId);
 		if (!subs) {
 			subs = new Map();
@@ -339,6 +513,7 @@ export class IframeRpcHost {
 		if (subs.has(eventName)) return;
 
 		const unsub = this.helper.eventOn(eventName, (...eventArgs: unknown[]) => {
+			if (this.disposed || !this.targetSubscriptions.get(targetId)?.has(eventName)) return;
 			const push: IframeRpcEventPush = {
 				__piStRpc: true,
 				kind: "event",
@@ -357,6 +532,9 @@ export class IframeRpcHost {
 		if (unsub) {
 			unsub();
 			subs.delete(eventName);
+		}
+		if (subs.size === 0) {
+			this.targetSubscriptions.delete(targetId);
 		}
 	}
 }
@@ -384,11 +562,15 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var pending = new Map();
 	var listeners = new Map();
 	var reqCounter = 0;
+	var disposed = false;
 	var TARGET_ORIGIN = ${targetOrigin};
 	var TIMEOUT_MS = ${timeoutMs};
 	var GENERATE_TIMEOUT_MS = Math.max(TIMEOUT_MS, 120000);
 
 	function callRpc(method, args) {
+		if (disposed) {
+			return Promise.reject(new Error("TavernHelper RPC bridge disposed"));
+		}
 		return new Promise(function (resolve, reject) {
 			var id = "rpc-" + (++reqCounter) + "-" + Date.now();
 			var effectiveTimeout = method === "generate" || method === "generateRaw" ? GENERATE_TIMEOUT_MS : TIMEOUT_MS;
@@ -401,7 +583,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		});
 	}
 
-	window.addEventListener("message", function (event) {
+	function onBridgeMessage(event) {
+		if (disposed) return;
 		var data = event && event.data;
 		if (!data || data.__piStRpc !== true) return;
 		if (data.kind === "response" && pending.has(data.id)) {
@@ -428,7 +611,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				} catch (_e) {}
 			}
 		}
-	});
+	}
+
+	window.addEventListener("message", onBridgeMessage);
 
 	function addListener(event, fn, once) {
 		var list = listeners.get(event);
@@ -539,6 +724,30 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	helper.initializeGlobal = initializeGlobal;
 	helper.waitGlobalInitialized = waitGlobalInitialized;
+	function disposeBridge() {
+		if (disposed) return;
+		disposed = true;
+		if (typeof window.removeEventListener === "function") {
+			window.removeEventListener("message", onBridgeMessage);
+			window.removeEventListener("pagehide", disposeBridge);
+		}
+		pending.forEach(function (entry) {
+			clearTimeout(entry.timer);
+			entry.reject(new Error("TavernHelper RPC bridge disposed"));
+		});
+		pending.clear();
+		globalWaiters.forEach(function (waiters) {
+			for (var w = 0; w < waiters.length; w++) {
+				if (waiters[w].timer) clearTimeout(waiters[w].timer);
+				waiters[w].reject(new Error("TavernHelper RPC bridge disposed"));
+			}
+		});
+		globalWaiters.clear();
+		listeners.clear();
+	}
+	helper.dispose = disposeBridge;
+	window.__piStDispose = disposeBridge;
+	window.addEventListener("pagehide", disposeBridge);
 	window.initializeGlobal = initializeGlobal;
 	window.waitGlobalInitialized = waitGlobalInitialized;
 
