@@ -190,6 +190,7 @@ export function guardStringPrototypeCall(
 				sanitizeError: sanitizeSandboxError,
 				coerceToString: safeToString,
 				coerceToNumber: safeToNumber,
+				onTick,
 			},
 		);
 		return { handled: true, result };

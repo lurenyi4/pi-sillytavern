@@ -12,6 +12,7 @@ export interface BoundedReplaceOptions {
 	sanitizeError: <T extends Error>(err: T) => T;
 	coerceToString: (val: unknown, context: string) => string;
 	coerceToNumber?: (val: unknown, context: string) => number;
+	onTick?: () => void;
 }
 
 interface CharBudget {
@@ -218,6 +219,7 @@ export function boundedStringReplace(
 			rx.lastIndex = 0;
 			let lastCopy = 0;
 			while (true) {
+				options.onTick?.();
 				sanitizeRegExpLastIndex(rx, context, options.coerceToNumber);
 				const match = RegExp.prototype.exec.call(rx, str);
 				if (!match) break;
@@ -259,6 +261,7 @@ export function boundedStringReplace(
 
 	if (search.length === 0) {
 		for (let pos = 0; pos <= str.length; pos++) {
+			options.onTick?.();
 			appendReplacement(chunks, "", pos, [], undefined);
 			if (pos < str.length) {
 				pushSlice(chunks, str, pos, pos + 1, budget);
@@ -269,6 +272,7 @@ export function boundedStringReplace(
 
 	let lastCopy = 0;
 	while (true) {
+		options.onTick?.();
 		const idx = str.indexOf(search, lastCopy);
 		if (idx === -1) break;
 		pushSlice(chunks, str, lastCopy, idx, budget);

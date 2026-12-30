@@ -122,6 +122,8 @@ export const BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS: ReadonlyArray<BuiltinFn> = [
 	...SET_ALGEBRA_FUNCTIONS,
 	...SET_ITERATOR_FUNCTIONS,
 	...MAP_ITERATOR_FUNCTIONS,
+	Map.prototype.forEach,
+	Set.prototype.forEach,
 	...ITERATOR_PROTOTYPE_FUNCTIONS,
 	...URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS,
 ] as BuiltinFn[];
@@ -409,7 +411,10 @@ export function guardBuiltinPrototypeCall(
 		}
 		const boundedOther = {
 			size: intSize,
-			has: (v: unknown) => Boolean((hasFn as (x: unknown) => unknown).call(other, v)),
+			has: (v: unknown) => {
+				onTick?.();
+				return Boolean((hasFn as (x: unknown) => unknown).call(other, v));
+			},
 			keys: () => {
 				const rawIter = (keysFn as () => Iterator<unknown>).call(other);
 				if (rawIter === null || (typeof rawIter !== "object" && typeof rawIter !== "function")) {
@@ -422,6 +427,7 @@ export function guardBuiltinPrototypeCall(
 				let count = 0;
 				return {
 					next: () => {
+						onTick?.();
 						const step = (nextFn as () => IteratorResult<unknown>).call(rawIter);
 						if (step && !step.done) {
 							count++;
@@ -453,6 +459,30 @@ export function guardBuiltinPrototypeCall(
 		}
 		const rawIter = (calleeFn as () => Iterator<unknown>).call(callThis);
 		return { handled: true, result: createBoundedIterator(rawIter, "Map iterator", MAX_SANDBOX_ARRAY_LENGTH, onTick) };
+	}
+
+	if (calleeFn === Map.prototype.forEach || calleeFn === Set.prototype.forEach) {
+		const isMap = calleeFn === Map.prototype.forEach;
+		if (isMap ? !(callThis instanceof Map) : !(callThis instanceof Set)) {
+			throw sanitizeSandboxError(
+				new TypeError(`${isMap ? "Map" : "Set"}.prototype.forEach called on incompatible receiver`),
+			);
+		}
+		if (onTick && typeof effectiveArgs[0] === "function") {
+			const origCallback = effectiveArgs[0] as BuiltinFn;
+			const wrappedCallback = function (this: unknown, ...cbArgs: unknown[]): unknown {
+				onTick();
+				return origCallback.apply(this, cbArgs);
+			};
+			return {
+				handled: true,
+				result: (calleeFn as BuiltinFn).apply(callThis, [wrappedCallback, ...effectiveArgs.slice(1)]),
+			};
+		}
+		return {
+			handled: true,
+			result: (calleeFn as BuiltinFn).apply(callThis, effectiveArgs),
+		};
 	}
 
 	const iterGuard = guardIteratorPrototypeCall(calleeFn, callThis, effectiveArgs, onTick);

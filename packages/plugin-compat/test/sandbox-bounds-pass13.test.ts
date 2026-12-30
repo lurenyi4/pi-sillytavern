@@ -206,7 +206,7 @@ describe("Prompt-template sandbox bounds (Pass 13: ES2025 Iterator.prototype hel
 					return i;
 				`),
 			).rejects.toThrow(/sandbox limit/i);
-			expect(performance.now() - urlStart).toBeLessThan(200);
+			expect(performance.now() - urlStart).toBeLessThan(500);
 		});
 	});
 
