@@ -601,6 +601,78 @@ interface LoopSlotFrame {
 	itemVar?: string;
 }
 
+const WHEN_COMPARISON_OPS = new Set([
+	"is",
+	"=",
+	"==",
+	"isnot",
+	"!=",
+	">",
+	"<",
+	">=",
+	"<=",
+	"vis",
+	"visnot",
+	"tis",
+	"tisnot",
+]);
+
+function parseWhenExpression(parts: string[]): { clauses: string[][]; operators: Array<"and" | "or"> } {
+	const clauses: string[][] = [];
+	const operators: Array<"and" | "or"> = [];
+	let i = 0;
+
+	while (i < parts.length) {
+		const start = i;
+
+		// Consume leading unary modifiers (`not`, `keep`), unless immediately followed by a binary comparison operator
+		while (i < parts.length) {
+			const lower = parts[i].toLowerCase();
+			if (
+				(lower === "not" || lower === "keep") &&
+				i + 1 < parts.length &&
+				!(i + 2 < parts.length && WHEN_COMPARISON_OPS.has(parts[i + 1].toLowerCase()))
+			) {
+				i++;
+			} else {
+				break;
+			}
+		}
+
+		// Consume one atomic clause body
+		if (i < parts.length) {
+			const headLower = parts[i].toLowerCase();
+			if ((headLower === "var" || headLower === "tvar" || headLower === "tempvar") && i + 1 < parts.length) {
+				if (i + 3 < parts.length && WHEN_COMPARISON_OPS.has(parts[i + 2].toLowerCase())) {
+					i += 4;
+				} else {
+					i += 2;
+				}
+			} else if (i + 2 < parts.length && WHEN_COMPARISON_OPS.has(parts[i + 1].toLowerCase())) {
+				i += 3;
+			} else {
+				i += 1;
+			}
+		}
+
+		clauses.push(parts.slice(start, i));
+
+		// Only treat `and`/`or` as boolean combiners at clause boundaries
+		if (i < parts.length) {
+			const nextLower = parts[i].toLowerCase();
+			if ((nextLower === "and" || nextLower === "or") && i + 1 < parts.length) {
+				operators.push(nextLower);
+				i++;
+			} else {
+				clauses[clauses.length - 1] = parts.slice(start);
+				break;
+			}
+		}
+	}
+
+	return { clauses, operators };
+}
+
 class CbsEvaluator {
 	private readonly ctx: CbsContext;
 	private readonly variables: Record<string, string>;
@@ -649,68 +721,129 @@ class CbsEvaluator {
 		return 0;
 	}
 
-	private evalWhenCondition(rawCond: string): boolean {
+	private evalWhenCondition(rawCond: string): { passed: boolean; keepWhitespace: boolean } {
 		const trimmed = rawCond.trim();
-		if (!trimmed) return false;
+		if (!trimmed) return { passed: false, keepWhitespace: false };
 
 		if (trimmed.startsWith("::")) {
 			const parts = splitTopLevelArgs(trimmed.slice(2)).map((p) => this.evalSegment(p).trim());
-			return this.evalWhenOperators(parts);
+			return this.evalWhenParts(parts);
 		}
 		const evaluated = this.evalSegment(trimmed);
-		return isTruthy(evaluated);
+		return { passed: isTruthy(evaluated), keepWhitespace: false };
+	}
+
+	private evalWhenParts(parts: string[]): { passed: boolean; keepWhitespace: boolean } {
+		let keepWhitespace = false;
+		let remaining = parts;
+		while (
+			remaining.length > 0 &&
+			remaining[0].toLowerCase() === "keep" &&
+			!(remaining.length >= 3 && WHEN_COMPARISON_OPS.has(remaining[1].toLowerCase()))
+		) {
+			keepWhitespace = true;
+			remaining = remaining.slice(1);
+		}
+		if (
+			remaining.length >= 2 &&
+			remaining[0].toLowerCase() === "not" &&
+			remaining[1].toLowerCase() === "keep" &&
+			!(remaining.length >= 4 && WHEN_COMPARISON_OPS.has(remaining[2].toLowerCase()))
+		) {
+			keepWhitespace = true;
+			remaining = [remaining[0], ...remaining.slice(2)];
+		}
+		return { passed: this.evalWhenOperators(remaining), keepWhitespace };
 	}
 
 	private evalWhenOperators(parts: string[]): boolean {
 		if (parts.length === 0) return false;
+
+		const { clauses, operators } = parseWhenExpression(parts);
+		if (clauses.length === 0) return false;
+
+		// Group clauses into OR-separated AND-groups (`and` binds tighter than `or`) with short-circuit evaluation
+		const orGroups: string[][][] = [[clauses[0]]];
+		for (let i = 0; i < operators.length; i++) {
+			if (operators[i] === "or") {
+				orGroups.push([clauses[i + 1]]);
+			} else {
+				orGroups[orGroups.length - 1].push(clauses[i + 1]);
+			}
+		}
+
+		return orGroups.some((andGroup) => andGroup.every((clause) => this.evalWhenClause(clause)));
+	}
+
+	private evalWhenClause(parts: string[]): boolean {
+		if (parts.length === 0) return false;
+		if (parts.length >= 3 && WHEN_COMPARISON_OPS.has(parts[1].toLowerCase())) {
+			return this.evalWhenComparison(parts[0], parts[1], parts[2]);
+		}
 		const head = parts[0].toLowerCase();
 		if (head === "keep") {
-			return this.evalWhenOperators(parts.slice(1));
+			return this.evalWhenClause(parts.slice(1));
 		}
 		if (head === "not") {
-			return !this.evalWhenOperators(parts.slice(1));
+			return !this.evalWhenClause(parts.slice(1));
 		}
-		if (head === "var" && parts.length === 2) {
+		if (head === "var" && parts.length >= 2) {
 			this.markVolatile("getvar");
-			return isTruthy(this.variables[parts[1]] ?? "");
+			const varValue = this.variables[parts[1]] ?? "";
+			if (parts.length === 2) {
+				return isTruthy(varValue);
+			}
+			return this.evalWhenComparison(varValue, parts[2], parts[3] ?? "");
+		}
+		if ((head === "tvar" || head === "tempvar") && parts.length >= 2) {
+			const tempValue = this.tempVariables[parts[1]] ?? "";
+			if (parts.length === 2) {
+				return isTruthy(tempValue);
+			}
+			return this.evalWhenComparison(tempValue, parts[2], parts[3] ?? "");
 		}
 		if (parts.length === 1) {
 			return isTruthy(parts[0]);
 		}
 		if (parts.length >= 3) {
-			const [left, opRaw, right] = parts;
-			const op = opRaw.toLowerCase();
-			switch (op) {
-				case "is":
-				case "=":
-				case "==":
-					return left === right;
-				case "isnot":
-				case "!=":
-					return left !== right;
-				case ">":
-					return toNumber(left) > toNumber(right);
-				case "<":
-					return toNumber(left) < toNumber(right);
-				case ">=":
-					return toNumber(left) >= toNumber(right);
-				case "<=":
-					return toNumber(left) <= toNumber(right);
-				case "and":
-					return isTruthy(left) && isTruthy(right);
-				case "or":
-					return isTruthy(left) || isTruthy(right);
-				case "vis": {
-					this.markVolatile("getvar");
-					return (this.variables[left] ?? "") === right;
-				}
-				case "tis":
-					return (this.tempVariables[left] ?? "") === right;
-				default:
-					return isTruthy(left);
-			}
+			return this.evalWhenComparison(parts[0], parts[1], parts[2]);
 		}
 		return isTruthy(parts[0]);
+	}
+
+	private evalWhenComparison(left: string, opRaw: string, right: string): boolean {
+		const op = opRaw.toLowerCase();
+		switch (op) {
+			case "is":
+			case "=":
+			case "==":
+				return left === right;
+			case "isnot":
+			case "!=":
+				return left !== right;
+			case ">":
+				return toNumber(left) > toNumber(right);
+			case "<":
+				return toNumber(left) < toNumber(right);
+			case ">=":
+				return toNumber(left) >= toNumber(right);
+			case "<=":
+				return toNumber(left) <= toNumber(right);
+			case "vis": {
+				this.markVolatile("getvar");
+				return (this.variables[left] ?? "") === right;
+			}
+			case "visnot": {
+				this.markVolatile("getvar");
+				return (this.variables[left] ?? "") !== right;
+			}
+			case "tis":
+				return (this.tempVariables[left] ?? "") === right;
+			case "tisnot":
+				return (this.tempVariables[left] ?? "") !== right;
+			default:
+				return isTruthy(left);
+		}
 	}
 
 	evaluate(input: string): CbsEvalResult {
@@ -765,10 +898,18 @@ class CbsEvaluator {
 				const condExpr = (ifPureMatch ? ifPureMatch[1] : ifMatch ? ifMatch[1] : whenMatch?.[1]) ?? "";
 				const block = findMatchingIfEnd(input, closeIdx + 2);
 				if (block) {
-					const passed = whenMatch ? this.evalWhenCondition(condExpr) : isTruthy(this.evalSegment(condExpr));
+					let passed: boolean;
+					let keepWhitespace = isPure;
+					if (whenMatch) {
+						const whenRes = this.evalWhenCondition(condExpr);
+						passed = whenRes.passed;
+						keepWhitespace = keepWhitespace || whenRes.keepWhitespace;
+					} else {
+						passed = isTruthy(this.evalSegment(condExpr));
+					}
 					const chosenBranch = passed ? block.trueBranch : block.falseBranch;
 					const evaluatedBranch = this.evalSegment(chosenBranch);
-					out += isPure ? evaluatedBranch : evaluatedBranch.trim();
+					out += keepWhitespace ? evaluatedBranch : evaluatedBranch.trim();
 					i = block.endIndex;
 					continue;
 				}

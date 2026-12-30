@@ -1518,18 +1518,48 @@ function createSafeArray(...args: unknown[]): unknown[] {
 const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 	Object.assign((...args: unknown[]) => createSafeArray(...args), {
 		isArray: (val: unknown): val is unknown[] => Array.isArray(val),
-		from: (items: Iterable<unknown> | ArrayLike<unknown>, mapFn?: (v: unknown, k: number) => unknown) => {
-			if (items && typeof items === "object" && "length" in items) {
-				const rawLen = Number((items as ArrayLike<unknown>).length);
-				if (Number.isFinite(rawLen) && rawLen > MAX_SANDBOX_ARRAY_LENGTH) {
-					throw new RangeError(`Array.from length ${rawLen} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+		from: (
+			items: Iterable<unknown> | ArrayLike<unknown>,
+			mapFn?: (v: unknown, k: number) => unknown,
+			thisArg?: unknown,
+		) => {
+			if (items == null) {
+				throw new TypeError("Cannot convert undefined or null to object");
+			}
+			if (mapFn !== undefined && typeof mapFn !== "function") {
+				throw new TypeError("Array.from mapFn must be a function");
+			}
+			const obj = Object(items) as Record<PropertyKey, unknown>;
+			const iteratorMethod = obj[Symbol.iterator];
+			if (iteratorMethod != null) {
+				if (typeof iteratorMethod !== "function") {
+					throw new TypeError("items is not iterable");
 				}
+				const out: unknown[] = [];
+				let k = 0;
+				const iterable: Iterable<unknown> = {
+					[Symbol.iterator]: () => (iteratorMethod as () => Iterator<unknown>).call(items),
+				};
+				for (const item of iterable) {
+					if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
+						throw new RangeError(`Array.from length exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+					}
+					out.push(mapFn ? mapFn.call(thisArg, item, k) : item);
+					k++;
+				}
+				return out;
 			}
-			const arr = mapFn ? Array.from(items, mapFn) : Array.from(items);
-			if (arr.length > MAX_SANDBOX_ARRAY_LENGTH) {
-				throw new RangeError(`Array.from length ${arr.length} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+			const rawLen = Number(obj.length);
+			const safeLen = Number.isNaN(rawLen) || rawLen <= 0 ? 0 : Math.floor(rawLen);
+			if (!Number.isFinite(safeLen) || safeLen > MAX_SANDBOX_ARRAY_LENGTH) {
+				throw new RangeError(`Array.from length ${rawLen} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
 			}
-			return arr;
+			const out: unknown[] = new Array(safeLen);
+			for (let i = 0; i < safeLen; i++) {
+				const value = obj[i];
+				out[i] = mapFn ? mapFn.call(thisArg, value, i) : value;
+			}
+			return out;
 		},
 		of: (...items: unknown[]) => {
 			if (items.length > MAX_SANDBOX_ARRAY_LENGTH) {
@@ -1690,13 +1720,48 @@ function createSafeBuiltins(): Record<string, unknown> {
 	return deepFreezeBuiltin(builtins);
 }
 
+type GuardedFn = (...args: unknown[]) => unknown;
+
+const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
+	String.prototype.repeat,
+	String.prototype.padStart,
+	String.prototype.padEnd,
+	String.prototype.match,
+	String.prototype.matchAll,
+	String.prototype.search,
+	String.prototype.replace,
+	String.prototype.replaceAll,
+	String.prototype.split,
+	Function.prototype.call,
+	Function.prototype.apply,
+	Function.prototype.bind,
+	SAFE_OBJECT_BUILTIN.assign,
+] as GuardedFn[]);
+
 class Evaluator {
 	private readonly budget: ExecutionBudget;
 	private readonly readOnlyObjects: WeakSet<object>;
+	private readonly guardedFunctionWrappers = new WeakMap<GuardedFn, GuardedFn>();
 
 	constructor(options: SafeInterpreterOptions) {
 		this.budget = options.budget ?? createExecutionBudget(options);
 		this.readOnlyObjects = options.readOnlyObjects ?? new WeakSet();
+	}
+
+	private wrapGuardedFunction(value: unknown): unknown {
+		if (typeof value !== "function" || !GUARDED_NATIVE_FUNCTIONS.has(value as GuardedFn)) {
+			return value;
+		}
+		const rawFn = value as GuardedFn;
+		let wrapped = this.guardedFunctionWrappers.get(rawFn);
+		if (!wrapped) {
+			const evaluator = this;
+			wrapped = function (this: unknown, ...args: unknown[]): unknown {
+				return evaluator.invokeGuardedCall(rawFn, this, args);
+			};
+			this.guardedFunctionWrappers.set(rawFn, wrapped);
+		}
+		return wrapped;
 	}
 
 	private tick(): void {
@@ -1732,11 +1797,11 @@ class Evaluator {
 		if (typeof obj === "function") {
 			// Only allow safe static properties on safe built-in functions (e.g. Date.now, Number.isFinite)
 			if (Object.hasOwn(obj, key)) {
-				return (obj as unknown as Record<PropertyKey, unknown>)[key];
+				return this.wrapGuardedFunction((obj as unknown as Record<PropertyKey, unknown>)[key]);
 			}
 			return undefined;
 		}
-		return (obj as Record<PropertyKey, unknown>)[key];
+		return this.wrapGuardedFunction((obj as Record<PropertyKey, unknown>)[key]);
 	}
 
 	private safeSetProperty(obj: unknown, prop: unknown, value: unknown): unknown {
@@ -2397,8 +2462,7 @@ class Evaluator {
 						evalArgs.push(await this.evalExpr(a, scope, thisVal));
 					}
 				}
-				this.guardSafeCall(calleeFn, callThis, evalArgs);
-				return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, evalArgs);
+				return this.invokeGuardedCall(calleeFn, callThis, evalArgs);
 			}
 			case "NewExpression": {
 				const evalArgs: unknown[] = [];
@@ -2538,39 +2602,106 @@ class Evaluator {
 		}
 	}
 
-	private guardSafeCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): void {
-		if (typeof callThis === "string") {
+	private invokeGuardedCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): unknown {
+		// Intercept Function.prototype.call / apply / bind so detached/generic references
+		// to guarded String.prototype or Object.assign methods cannot bypass validation.
+		if (calleeFn === Function.prototype.call && typeof callThis === "function") {
+			const targetThis = evalArgs[0];
+			const targetArgs = evalArgs.slice(1);
+			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
+		}
+		if (calleeFn === Function.prototype.apply && typeof callThis === "function") {
+			const targetThis = evalArgs[0];
+			const rawArgArray = evalArgs[1];
+			const targetArgs =
+				rawArgArray === null || rawArgArray === undefined
+					? []
+					: Array.isArray(rawArgArray)
+						? [...rawArgArray]
+						: Array.from(rawArgArray as ArrayLike<unknown>);
+			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
+		}
+		if (calleeFn === Function.prototype.bind && typeof callThis === "function") {
+			const targetFn = callThis as (...a: unknown[]) => unknown;
+			const boundThis = evalArgs[0];
+			const boundArgs = evalArgs.slice(1);
+			return (...laterArgs: unknown[]) => this.invokeGuardedCall(targetFn, boundThis, [...boundArgs, ...laterArgs]);
+		}
+
+		let effectiveThis = callThis;
+		const effectiveArgs = [...evalArgs];
+
+		if (
+			calleeFn === String.prototype.repeat ||
+			calleeFn === String.prototype.padStart ||
+			calleeFn === String.prototype.padEnd ||
+			calleeFn === String.prototype.match ||
+			calleeFn === String.prototype.matchAll ||
+			calleeFn === String.prototype.search ||
+			calleeFn === String.prototype.replace ||
+			calleeFn === String.prototype.replaceAll ||
+			calleeFn === String.prototype.split
+		) {
+			if (effectiveThis === null || effectiveThis === undefined) {
+				throw sanitizeSandboxError(new TypeError("String.prototype method called on null or undefined"));
+			}
+			// Coerce receiver once to primitive string (closes detached/generic TOCTOU bypasses)
+			const strThis = typeof effectiveThis === "string" ? effectiveThis : String(effectiveThis);
+			effectiveThis = strThis;
+
 			if (calleeFn === String.prototype.repeat) {
-				const count = Number(evalArgs[0]);
-				if (Number.isFinite(count) && count > 0 && callThis.length * count > MAX_SANDBOX_STRING_LENGTH) {
-					throw new RangeError(`String.repeat result exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`);
+				const count = Number(effectiveArgs[0]);
+				if (Number.isFinite(count) && count > 0 && strThis.length * count > MAX_SANDBOX_STRING_LENGTH) {
+					throw sanitizeSandboxError(
+						new RangeError(`String.repeat result exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
+					);
 				}
+				effectiveArgs[0] = count;
 			} else if (calleeFn === String.prototype.padStart || calleeFn === String.prototype.padEnd) {
-				const targetLen = Number(evalArgs[0]);
+				const targetLen = Number(effectiveArgs[0]);
 				if (Number.isFinite(targetLen) && targetLen > MAX_SANDBOX_STRING_LENGTH) {
-					throw new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`);
+					throw sanitizeSandboxError(
+						new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
+					);
+				}
+				effectiveArgs[0] = targetLen;
+			} else if (
+				calleeFn === String.prototype.match ||
+				calleeFn === String.prototype.matchAll ||
+				calleeFn === String.prototype.search
+			) {
+				if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined && !(effectiveArgs[0] instanceof RegExp)) {
+					// Coerce pattern argument ONCE to primitive string before validating AND passing to native method
+					const coercedPattern = String(effectiveArgs[0]);
+					try {
+						assertSafeRegex(coercedPattern);
+					} catch (err) {
+						throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
+					}
+					effectiveArgs[0] = coercedPattern;
 				}
 			} else if (
-				(calleeFn === String.prototype.match ||
-					calleeFn === String.prototype.matchAll ||
-					calleeFn === String.prototype.search) &&
-				evalArgs.length > 0 &&
-				evalArgs[0] !== undefined &&
-				!(evalArgs[0] instanceof RegExp)
+				(calleeFn === String.prototype.replace ||
+					calleeFn === String.prototype.replaceAll ||
+					calleeFn === String.prototype.split) &&
+				effectiveArgs.length > 0 &&
+				effectiveArgs[0] !== undefined &&
+				!(effectiveArgs[0] instanceof RegExp) &&
+				typeof effectiveArgs[0] !== "string"
 			) {
-				try {
-					assertSafeRegex(String(evalArgs[0]));
-				} catch (err) {
-					throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
-				}
+				// Coerce non-RegExp search/separator argument once to prevent stateful toString() TOCTOU
+				effectiveArgs[0] = String(effectiveArgs[0]);
 			}
 		}
-		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && evalArgs.length > 0) {
-			const target = evalArgs[0];
+
+		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
+			const target = effectiveArgs[0];
 			if (target && typeof target === "object" && this.readOnlyObjects.has(target)) {
-				throw new TypeError("Cannot assign to read-only object");
+				throw sanitizeSandboxError(new TypeError("Cannot assign to read-only object"));
 			}
 		}
+
+		return (calleeFn as (...a: unknown[]) => unknown).apply(effectiveThis, effectiveArgs);
 	}
 
 	private evalBlockSync(stmts: Stmt[], scope: Scope, thisVal: unknown): Signal | undefined {
@@ -2955,8 +3086,7 @@ class Evaluator {
 						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
 					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
 				}
-				this.guardSafeCall(calleeFn, callThis, evalArgs);
-				return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, evalArgs);
+				return this.invokeGuardedCall(calleeFn, callThis, evalArgs);
 			}
 			case "NewExpression": {
 				const evalArgs: unknown[] = [];

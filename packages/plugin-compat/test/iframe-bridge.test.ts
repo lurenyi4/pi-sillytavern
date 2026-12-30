@@ -278,4 +278,54 @@ describe("Sandboxed Iframe RPC Bridge & HTML Block Extractor", () => {
 		expect(shim).toContain('method === "generate" || method === "generateRaw"');
 		expect(shim).toContain("Math.max(TIMEOUT_MS, 120000)");
 	});
+
+	it("does not collide auto-assigned target IDs after unregisterTarget", async () => {
+		const host = new InMemoryTavernHost();
+		const helper = new TavernHelper(host);
+		const rpcHost = new IframeRpcHost(helper);
+
+		const msgsA: unknown[] = [];
+		const msgsB: unknown[] = [];
+		const msgsC: unknown[] = [];
+		const targetA: PostMessageTarget = { postMessage: (msg) => msgsA.push(msg) };
+		const targetB: PostMessageTarget = { postMessage: (msg) => msgsB.push(msg) };
+		const targetC: PostMessageTarget = { postMessage: (msg) => msgsC.push(msg) };
+
+		await rpcHost.handleMessage(
+			{ __piStRpc: true, kind: "request", id: "sub-a", method: "__subscribeEvent", args: ["ping"] },
+			targetA,
+		);
+		await rpcHost.handleMessage(
+			{ __piStRpc: true, kind: "request", id: "sub-b", method: "__subscribeEvent", args: ["ping"] },
+			targetB,
+		);
+
+		// Unregister the first auto-assigned target ("iframe-1")
+		rpcHost.unregisterTarget("iframe-1");
+
+		// Subscribing targetC must allocate a fresh monotonic ID ("iframe-3"), never overwriting targetB ("iframe-2")
+		await rpcHost.handleMessage(
+			{ __piStRpc: true, kind: "request", id: "sub-c", method: "__subscribeEvent", args: ["ping"] },
+			targetC,
+		);
+
+		await helper.eventEmit("ping", "hello");
+
+		const eventsA = msgsA.filter((m) => (m as { kind?: string }).kind === "event");
+		const eventsB = msgsB.filter((m) => (m as { kind?: string }).kind === "event");
+		const eventsC = msgsC.filter((m) => (m as { kind?: string }).kind === "event");
+		expect(eventsA).toHaveLength(0);
+		expect(eventsB).toHaveLength(1);
+		expect(eventsC).toHaveLength(1);
+
+		// Unregistering targetB ("iframe-2") must leave targetC subscribed
+		rpcHost.unregisterTarget("iframe-2");
+		await helper.eventEmit("ping", "second");
+
+		expect(msgsB.filter((m) => (m as { kind?: string }).kind === "event")).toHaveLength(1);
+		expect(msgsC.filter((m) => (m as { kind?: string }).kind === "event")).toHaveLength(2);
+
+		rpcHost.dispose();
+		helper.dispose();
+	});
 });

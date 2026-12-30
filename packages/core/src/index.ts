@@ -9,9 +9,12 @@ export {
 	type GenerationChunkPayload,
 	type GenerationEndedPayload,
 	type GenerationStartedPayload,
+	type MessageMutatedPayload,
 	type MessageReceivedPayload,
 	type MessageRenderedPayload,
 	type OnOptions,
+	type PromptTemplateEvalPayload,
+	type PromptTemplatePrepareContextPayload,
 	type VariablesUpdatedPayload,
 } from "./events/event-bus.ts";
 export {
@@ -20,6 +23,16 @@ export {
 	matchLorebookEntries,
 	matchLorebooks,
 } from "./lorebook-matcher.ts";
+export {
+	assertSafeRegex,
+	createSafeRegExp,
+	MAX_REGEX_GROUP_DEPTH,
+	MAX_REGEX_INPUT_LENGTH,
+	MAX_REGEX_PATTERN_LENGTH,
+	MAX_REGEX_QUANTIFIER_BOUND,
+	type SafeRegexValidationResult,
+	validateSafeRegex,
+} from "./safe-regex.ts";
 export {
 	type ChatSessionSummary,
 	type CreateSessionInput,

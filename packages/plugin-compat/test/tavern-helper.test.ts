@@ -1,4 +1,4 @@
-import type { CharacterCard, Lorebook, Preset, RegexScript } from "@pi-sillytavern/core";
+import { type CharacterCard, EventBus, type Lorebook, type Preset, type RegexScript } from "@pi-sillytavern/core";
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryTavernHost, TavernHelper, tavern_events } from "../src/index.ts";
 
@@ -434,5 +434,51 @@ describe("JS-Slash-Runner TavernHelper Runtime API", () => {
 		expect(reloaded).toEqual(["TH-frame-1"]);
 
 		helper.dispose();
+	});
+
+	it("preserves Chat A eventOnce listener when Chat B emits the same event, and rejects pending waitGlobalInitialized on dispose()", async () => {
+		const sharedBus = new EventBus();
+		const hostA = new InMemoryTavernHost({
+			session: { id: "chat-A", characterId: "char-1", createdAt: 1, updatedAt: 1, messages: [], variables: {} },
+			eventBus: sharedBus,
+		});
+		const hostB = new InMemoryTavernHost({
+			session: { id: "chat-B", characterId: "char-1", createdAt: 1, updatedAt: 1, messages: [], variables: {} },
+			eventBus: sharedBus,
+		});
+		const helperA = new TavernHelper(hostA);
+		const helperB = new TavernHelper(hostB);
+
+		const seenA: unknown[] = [];
+		helperA.eventOnce(tavern_events.MESSAGE_RECEIVED, (payload) => {
+			seenA.push(payload);
+		});
+
+		// Chat B emits MESSAGE_RECEIVED: must NOT fire or destroy Chat A's eventOnce listener
+		await sharedBus.emit("MESSAGE_RECEIVED", {
+			sessionId: "chat-B",
+			message: { id: "m-b", role: "assistant", content: "From B", createdAt: 1, swipes: [], swipeId: 0 },
+		});
+		expect(seenA).toEqual([]);
+
+		// Chat A emits MESSAGE_RECEIVED: Chat A's eventOnce listener still fires once
+		await sharedBus.emit("MESSAGE_RECEIVED", {
+			sessionId: "chat-A",
+			message: { id: "m-a1", role: "assistant", content: "From A1", createdAt: 2, swipes: [], swipeId: 0 },
+		});
+		expect(seenA).toHaveLength(1);
+
+		// Second emit on Chat A must not fire again (once semantics preserved)
+		await sharedBus.emit("MESSAGE_RECEIVED", {
+			sessionId: "chat-A",
+			message: { id: "m-a2", role: "assistant", content: "From A2", createdAt: 3, swipes: [], swipeId: 0 },
+		});
+		expect(seenA).toHaveLength(1);
+
+		// Pending waitGlobalInitialized must reject cleanly when dispose() is called
+		const pendingGlobal = helperA.waitGlobalInitialized("NeverArrives", 30_000);
+		helperA.dispose();
+		await expect(pendingGlobal).rejects.toThrow(/TavernHelper disposed/i);
+		helperB.dispose();
 	});
 });

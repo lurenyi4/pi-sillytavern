@@ -1,3 +1,5 @@
+import { createSafeRegExp } from "@pi-sillytavern/core";
+
 /**
  * Safe, zero-dependency subset of lodash utilities exposed as `_` inside
  * ST-Prompt-Template EJS scripts and reused for dot-path variable manipulation.
@@ -159,7 +161,7 @@ export function unset(obj: unknown, path: PathInput): boolean {
 export function cloneDeep<T>(value: T): T {
 	if (value === null || typeof value !== "object") return value;
 	if (value instanceof Date) return new Date(value.getTime()) as unknown as T;
-	if (value instanceof RegExp) return new RegExp(value.source, value.flags) as unknown as T;
+	if (value instanceof RegExp) return createSafeRegExp(value.source, value.flags) as unknown as T;
 	if (Array.isArray(value)) {
 		return value.map((item) => cloneDeep(item)) as unknown as T;
 	}

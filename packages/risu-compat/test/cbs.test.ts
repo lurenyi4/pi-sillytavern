@@ -142,4 +142,79 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		expect(staticMedia.isCacheSafe).toBe(true);
 		expect(staticMedia.usedVolatileMacros).toEqual([]);
 	});
+
+	it("evaluates #when compound boolean operators (and/or/not/chained), 4-part var checks, and keep whitespace preservation", () => {
+		const ctx = {
+			variables: { hp: "25", mp: "10", state: "alive", mode: "combat", and: "yes" },
+			tempVariables: { flag: "ready", score: "8" },
+		};
+
+		// 1. Compound `and` / `or` / chained conditions + precedence (`and` binds tighter than `or`)
+		const compound = evaluateCbs(
+			[
+				"{{#when::a::is::a::and::b::is::b}}AND_OK{{:else}}AND_FAIL{{/when}}",
+				"{{#when::a::is::a::and::b::is::c}}BAD{{:else}}AND_FALSE_OK{{/when}}",
+				"{{#when::1::is::2::or::3::is::3}}OR_OK{{:else}}OR_FAIL{{/when}}",
+				"{{#when::1::is::1::and::2::is::2::and::3::is::4}}CHAIN_BAD{{:else}}CHAIN_OK{{/when}}",
+				"{{#when::1::is::2::and::3::is::4::or::5::is::5}}PREC_OK{{:else}}PREC_FAIL{{/when}}",
+				"{{#when::a::is::a::and::not::b::is::c}}NOT_OK{{:else}}NOT_FAIL{{/when}}",
+			].join("|"),
+			ctx,
+		);
+		expect(compound.text).toBe("AND_OK|AND_FALSE_OK|OR_OK|CHAIN_OK|PREC_OK|NOT_OK");
+
+		// 2. 4-part var / tempvar comparisons & compound combinations
+		const varChecks = evaluateCbs(
+			[
+				"{{#when::var::hp::is::25}}V_IS{{/when}}",
+				"{{#when::var::hp::>::20::and::var::state::isnot::dead}}V_COMPOUND{{/when}}",
+				"{{#when::var::hp::<=::10::or::var::mp::>=::10}}V_OR{{/when}}",
+				"{{#when::var::and::is::yes}}V_NAMED_AND{{/when}}",
+				"{{#when::tvar::flag::is::ready::and::tempvar::score::>::5}}TVAR_OK{{/when}}",
+				"{{#when::var::hp::is::999}}NO{{:else}}V_ELSE{{/when}}",
+			].join("|"),
+			ctx,
+		);
+		expect(varChecks.text).toBe("V_IS|V_COMPOUND|V_OR|V_NAMED_AND|TVAR_OK|V_ELSE");
+		expect(varChecks.usedVolatileMacros).toContain("getvar");
+
+		// 3. `keep` modifier preserves leading/trailing whitespace & newlines vs default trim
+		const whitespace = evaluateCbs(
+			[
+				"[{{#when::1::is::1}}  trimmed  {{/when}}]",
+				"[{{#when::keep::1::is::1}}  kept  {{/when}}]",
+				"[{{#when::keep::var::hp::>::100}}no{{:else}}\n  kept-else  \n{{/when}}]",
+				"[{{#when::not::keep::1::is::2}}  kept-not  {{/when}}]",
+			].join("|"),
+			ctx,
+		);
+		expect(whitespace.text).toBe("[trimmed]|[  kept  ]|[\n  kept-else  \n]|[  kept-not  ]");
+
+		// 4. Clause-aware parser handles comparison values matching keywords (`not`, `and`, `or`, `var`) before boolean combiners
+		const keywordValues = evaluateCbs(
+			[
+				"{{#when::{{getvar::a}}::is::not::and::{{getvar::b}}::is::yes}}WRONG{{:else}}FALSE_OK{{/when}}",
+				"{{#when::var::a::is::not::and::var::b::is::yes}}WRONG{{:else}}VAR_FALSE_OK{{/when}}",
+				"{{#when::a::vis::not::and::b::vis::yes}}WRONG{{:else}}VIS_FALSE_OK{{/when}}",
+				"{{#when::{{getvar::a}}::is::not::and::{{getvar::b}}::is::no}}TRUE_OK{{:else}}WRONG{{/when}}",
+				"{{#when::not::is::not::and::no::is::yes}}WRONG{{:else}}LIT_FALSE_OK{{/when}}",
+			].join("|"),
+			{ variables: { a: "not", b: "no" } },
+		);
+		expect(keywordValues.text).toBe("FALSE_OK|VAR_FALSE_OK|VIS_FALSE_OK|TRUE_OK|LIT_FALSE_OK");
+
+		// 5. `keep` as LHS of a binary comparison (including after `not`) is NOT stripped as a whitespace modifier
+		const keepAsLhs = evaluateCbs(
+			[
+				"{{#when::keep::is::other}}BAD{{:else}}KEEP_NEQ_OK{{/when}}",
+				"{{#when::keep::is::keep}}KEEP_EQ_OK{{:else}}BAD{{/when}}",
+				"{{#when::not::keep::is::other}}NOT_KEEP_NEQ_OK{{:else}}BAD{{/when}}",
+				"{{#when::{{getvar::word}}::is::other}}BAD{{:else}}VAR_KEEP_OK{{/when}}",
+				"{{#when::not::{{getvar::word}}::is::other}}NOT_VAR_KEEP_OK{{:else}}BAD{{/when}}",
+				"[{{#when::keep::keep::is::keep}}  kept-lhs  {{/when}}]",
+			].join("|"),
+			{ variables: { word: "keep" } },
+		);
+		expect(keepAsLhs.text).toBe("KEEP_NEQ_OK|KEEP_EQ_OK|NOT_KEEP_NEQ_OK|VAR_KEEP_OK|NOT_VAR_KEEP_OK|[  kept-lhs  ]");
+	});
 });

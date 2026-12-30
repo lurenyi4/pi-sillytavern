@@ -1,15 +1,16 @@
-import type {
-	CharacterCard,
-	ChatMessage,
-	CoreEventName,
-	LorebookEntry,
-	MessageRole,
-	OriginalTurnRecord,
-	Preset,
-	RegexPlacement,
-	RegexScript,
-	VariableMap,
-	VariableScope,
+import {
+	type CharacterCard,
+	type ChatMessage,
+	type CoreEventName,
+	createSafeRegExp,
+	type LorebookEntry,
+	type MessageRole,
+	type OriginalTurnRecord,
+	type Preset,
+	type RegexPlacement,
+	type RegexScript,
+	type VariableMap,
+	type VariableScope,
 } from "@pi-sillytavern/core";
 import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern/risu-compat";
 import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
@@ -51,12 +52,21 @@ export const tavern_events = Object.freeze({
 	WORLDINFO_UPDATED: "worldinfo_updated",
 	CHARACTER_EDITED: "character_edited",
 	VARIABLES_UPDATED: "variables_updated",
+	MESSAGE_RENDERED: "message_rendered",
+	BEFORE_PROMPT_BUILD: "before_prompt_build",
+	AFTER_PROMPT_BUILD: "after_prompt_build",
 });
 
 export type TavernEventName = (typeof tavern_events)[keyof typeof tavern_events] | (string & {});
 
 const TAVERN_TO_CORE_EVENT: Partial<Record<string, CoreEventName>> = {
 	[tavern_events.MESSAGE_RECEIVED]: "MESSAGE_RECEIVED",
+	[tavern_events.MESSAGE_RENDERED]: "MESSAGE_RENDERED",
+	[tavern_events.MESSAGE_EDITED]: "MESSAGE_EDITED",
+	[tavern_events.MESSAGE_DELETED]: "MESSAGE_DELETED",
+	[tavern_events.MESSAGE_SWIPED]: "MESSAGE_SWIPED",
+	[tavern_events.BEFORE_PROMPT_BUILD]: "BEFORE_PROMPT_BUILD",
+	[tavern_events.AFTER_PROMPT_BUILD]: "AFTER_PROMPT_BUILD",
 	[tavern_events.GENERATION_STARTED]: "GENERATION_STARTED",
 	[tavern_events.GENERATION_ENDED]: "GENERATION_ENDED",
 	[tavern_events.VARIABLES_UPDATED]: "VARIABLES_UPDATED",
@@ -273,6 +283,7 @@ export class TavernHelper {
 		this.host = host;
 		// Bridge active Tier 2 prompt injections into @pi-sillytavern/core's BEFORE_PROMPT_BUILD event
 		this.detachBeforePromptBuild = this.host.eventBus.on("BEFORE_PROMPT_BUILD", (payload) => {
+			if (payload.sessionId && payload.sessionId !== this.host.getSession().id) return;
 			for (const inj of this.host.getPromptInjections()) {
 				if (inj.position === "none" || !inj.content.trim()) continue;
 				payload.dynamicInjections.push({
@@ -292,12 +303,12 @@ export class TavernHelper {
 			w.terminated = true;
 		}
 		this.workers.clear();
-		for (const list of this.globalWaiters.values()) {
-			for (const waiter of list) {
-				if (waiter.timer) clearTimeout(waiter.timer);
-			}
-		}
+		const pendingWaiters = Array.from(this.globalWaiters.values()).flat();
 		this.globalWaiters.clear();
+		for (const waiter of pendingWaiters) {
+			if (waiter.timer) clearTimeout(waiter.timer);
+			waiter.reject(new Error("TavernHelper disposed"));
+		}
 	}
 
 	// ==================== CHAT MESSAGES ====================
@@ -1088,14 +1099,23 @@ export class TavernHelper {
 
 		if (coreEvent) {
 			const wrapper = async (payload: unknown) => {
+				if (
+					payload &&
+					typeof payload === "object" &&
+					"sessionId" in payload &&
+					typeof (payload as { sessionId?: unknown }).sessionId === "string" &&
+					(payload as { sessionId: string }).sessionId !== this.host.getSession().id
+				) {
+					return;
+				}
 				if (once) {
 					this.eventRemoveListener(event, listener);
 				}
 				await listener(payload);
 			};
-			coreUnsubscribe = once
-				? this.host.eventBus.once(coreEvent, wrapper as never)
-				: this.host.eventBus.on(coreEvent, wrapper as never);
+			// Always use .on() so cross-chat events for other sessions do not consume this chat's once listener;
+			// the wrapper unsubscribes via eventRemoveListener() after verifying sessionId.
+			coreUnsubscribe = this.host.eventBus.on(coreEvent, wrapper as never);
 		}
 
 		list.push({ listener, once, coreUnsubscribe });
@@ -1130,8 +1150,8 @@ export class TavernHelper {
 	registerMacroLike(regex: RegExp | string, replace: string | ((...args: string[]) => string)): () => void {
 		const compiled =
 			typeof regex === "string"
-				? new RegExp(regex, "g")
-				: new RegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`);
+				? createSafeRegExp(regex, "g")
+				: createSafeRegExp(regex.source, regex.flags.includes("g") ? regex.flags : `${regex.flags}g`);
 		const key = typeof regex === "string" ? regex : `${regex.source}/${regex.flags}`;
 		this.unregisterMacroLike(regex);
 		this.macroLikes.push({ key, regex: compiled, replace });

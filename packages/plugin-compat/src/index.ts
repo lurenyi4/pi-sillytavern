@@ -48,16 +48,19 @@ export {
 } from "./prompt-template/lodash-lite.ts";
 export {
 	classifySpecialEntryTitle,
+	type PrepareContextHook,
 	type PreparedRenderContext,
 	PromptTemplatePlugin,
 	type PromptTemplatePluginOptions,
 	parseInitialVariablesContent,
+	type RenderLifecycleHook,
 	type RenderMessageContext,
 	type RenderMessageMeta,
 	type RenderMessageResult,
 	type SeedInitialVariablesOptions,
 	type SpecialEntryKind,
 	seedInitialVariables,
+	type TemplateEvalHook,
 } from "./prompt-template/pipeline.ts";
 export {
 	containsVariableMacros,

@@ -117,6 +117,8 @@ export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
 	"isInstalledExtension",
 	"importRawCharacter",
 	"reloadIframe",
+	"initializeGlobal",
+	"waitGlobalInitialized",
 	// Generation
 	"generate",
 	"generateRaw",
@@ -156,6 +158,7 @@ export class IframeRpcHost {
 	private readonly targetOrigin: string;
 	private readonly targets = new Map<string, PostMessageTarget>();
 	private readonly targetSubscriptions = new Map<string, Map<string, () => void>>();
+	private nextTargetSeq = 0;
 
 	constructor(helper: TavernHelper, options: IframeRpcHostOptions = {}) {
 		this.helper = helper;
@@ -193,7 +196,7 @@ export class IframeRpcHost {
 	async handleMessage(
 		data: unknown,
 		sourceTarget: PostMessageTarget,
-		options?: { targetId?: string; origin?: string },
+		options?: { targetId?: string; origin?: string; allowSubscriptions?: boolean },
 	): Promise<IframeRpcResponse | null> {
 		if (!isRpcRequest(data)) {
 			return null;
@@ -226,6 +229,9 @@ export class IframeRpcHost {
 
 		try {
 			if (data.method === "__subscribeEvent") {
+				if (options?.allowSubscriptions === false) {
+					return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
+				}
 				const eventName = String(args[0] ?? "");
 				const targetId = options?.targetId ?? this.findOrAssignTargetId(sourceTarget);
 				this.subscribeTargetToEvent(targetId, sourceTarget, eventName);
@@ -233,9 +239,14 @@ export class IframeRpcHost {
 			}
 
 			if (data.method === "__unsubscribeEvent") {
+				if (options?.allowSubscriptions === false) {
+					return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
+				}
 				const eventName = String(args[0] ?? "");
-				const targetId = options?.targetId ?? this.findOrAssignTargetId(sourceTarget);
-				this.unsubscribeTargetFromEvent(targetId, eventName);
+				const targetId = options?.targetId ?? this.findTargetId(sourceTarget);
+				if (targetId) {
+					this.unsubscribeTargetFromEvent(targetId, eventName);
+				}
 				return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
 			}
 
@@ -277,11 +288,20 @@ export class IframeRpcHost {
 		}
 	}
 
-	private findOrAssignTargetId(target: PostMessageTarget): string {
+	private findTargetId(target: PostMessageTarget): string | undefined {
 		for (const [id, existing] of this.targets.entries()) {
 			if (existing === target) return id;
 		}
-		const generated = `iframe-${this.targets.size + 1}`;
+		return undefined;
+	}
+
+	private findOrAssignTargetId(target: PostMessageTarget): string {
+		const existingId = this.findTargetId(target);
+		if (existingId) return existingId;
+		let generated = `iframe-${++this.nextTargetSeq}`;
+		while (this.targets.has(generated)) {
+			generated = `iframe-${++this.nextTargetSeq}`;
+		}
 		this.targets.set(generated, target);
 		return generated;
 	}

@@ -218,4 +218,119 @@ test.describe("Post-PR#8 E2E Regression Suite (P1.1, P1.3, P1.4)", () => {
 		expect(consoleErrors).toEqual([]);
 		expect(pageErrors).toEqual([]);
 	});
+
+	test("Post-PR#9 P1: VirtualMessageList preserves non-zero scrollTop during Edit and Steer in >=30-message scrolled chats", async ({
+		page,
+		appServer,
+		chatPage,
+	}) => {
+		const consoleErrors: string[] = [];
+		const pageErrors: string[] = [];
+		page.on("console", (msg) => {
+			if (msg.type() === "error") consoleErrors.push(msg.text());
+		});
+		page.on("pageerror", (err) => pageErrors.push(err.message));
+
+		const createRes = await page.request.post(`${appServer.baseUrl}/api/chats`, {
+			data: { title: "Virtualized Scroll Preserve Regression" },
+		});
+		expect(createRes.ok()).toBe(true);
+		const created = (await createRes.json()) as { id: string };
+
+		// Seed 36 alternating user/assistant messages via RPC so virtualization (>=30) is active with assistant turns throughout
+		const seededMessages = [];
+		for (let i = 1; i <= 18; i++) {
+			seededMessages.push(
+				{ role: "user", name: "User", message: `Mid-chat user prompt #${i}: checking virtualized scroll stability.` },
+				{
+					role: "assistant",
+					name: "Aria",
+					message: `Mid-chat assistant reply #${i}: confirming non-zero scrollTop preservation on Edit and Steer.`,
+				},
+			);
+		}
+		const seedRes = await page.request.post(`${appServer.baseUrl}/api/chats/${created.id}/rpc`, {
+			data: {
+				__piStRpc: true,
+				kind: "request",
+				id: "seed-scroll-test",
+				method: "createChatMessages",
+				args: [seededMessages],
+			},
+		});
+		expect(seedRes.ok()).toBe(true);
+
+		await page.reload();
+		await page.getByTestId(`chat-item-${created.id}`).locator(".item-name-btn").click();
+		await expect(chatPage.messages.first()).toBeVisible();
+
+		// Scroll to roughly the middle of the long virtualized chat (well above 0)
+		const container = page.getByTestId("messages-container");
+		const targetMidScroll = await container.evaluate((node) => {
+			const mid = Math.floor((node.scrollHeight - node.clientHeight) * 0.5);
+			node.scrollTop = mid;
+			node.dispatchEvent(new Event("scroll"));
+			return mid;
+		});
+		expect(targetMidScroll).toBeGreaterThan(400);
+		await page.waitForTimeout(150);
+
+		// Find a message card actually visible inside the container viewport (not in the top overscan buffer)
+		const visibleMsgId = await container.evaluate((node) => {
+			const cRect = node.getBoundingClientRect();
+			const cards = Array.from(node.querySelectorAll<HTMLElement>('[data-testid="message-item"]'));
+			const inView = cards.find((el) => {
+				const r = el.getBoundingClientRect();
+				return r.top >= cRect.top + 10 && r.bottom <= cRect.bottom - 10;
+			});
+			return inView?.dataset.messageId ?? null;
+		});
+		expect(visibleMsgId).toBeTruthy();
+
+		const scrollBeforeEdit = await container.evaluate((node) => node.scrollTop);
+		expect(scrollBeforeEdit).toBeGreaterThan(300);
+
+		// Click Edit on the visible message card in the middle window
+		const visibleMsg = page.locator(`[data-testid="message-item"][data-message-id="${visibleMsgId}"]`);
+		await visibleMsg.locator('[data-testid="msg-edit-btn"]').click();
+		await expect(page.getByTestId("msg-edit-textarea")).toBeVisible();
+
+		// Scroll position must be preserved (NOT clamped to 0!)
+		const scrollDuringEdit = await container.evaluate((node) => node.scrollTop);
+		expect(scrollDuringEdit).toBeGreaterThan(300);
+		expect(Math.abs(scrollDuringEdit - scrollBeforeEdit)).toBeLessThan(200);
+
+		// Capture screenshot for visual verification
+		await page.screenshot({ path: "/tmp/virtual-list-scroll-preserved.png", fullPage: false });
+
+		// Cancel Edit via Escape and verify scroll remains preserved
+		await page.getByTestId("msg-edit-textarea").press("Escape");
+		await expect(page.getByTestId("msg-edit-textarea")).toHaveCount(0);
+		const scrollAfterCancelEdit = await container.evaluate((node) => node.scrollTop);
+		expect(scrollAfterCancelEdit).toBeGreaterThan(300);
+
+		// Now open Steer on a visible assistant message in the same mid-chat viewport
+		const visibleAssistantId = await container.evaluate((node) => {
+			const cRect = node.getBoundingClientRect();
+			const cards = Array.from(
+				node.querySelectorAll<HTMLElement>('.message.role-assistant[data-testid="message-item"]'),
+			);
+			const inView = cards.find((el) => {
+				const r = el.getBoundingClientRect();
+				return r.top >= cRect.top + 10 && r.bottom <= cRect.bottom - 10;
+			});
+			return inView?.dataset.messageId ?? null;
+		});
+		expect(visibleAssistantId).toBeTruthy();
+		const visibleAssistant = page.locator(`[data-testid="message-item"][data-message-id="${visibleAssistantId}"]`);
+		await visibleAssistant.locator('[data-testid="msg-steer-btn"]').click();
+		await expect(page.getByTestId("steer-retry-input")).toBeVisible();
+
+		const scrollDuringSteer = await container.evaluate((node) => node.scrollTop);
+		expect(scrollDuringSteer).toBeGreaterThan(300);
+		expect(Math.abs(scrollDuringSteer - scrollAfterCancelEdit)).toBeLessThan(200);
+
+		expect(consoleErrors).toEqual([]);
+		expect(pageErrors).toEqual([]);
+	});
 });
