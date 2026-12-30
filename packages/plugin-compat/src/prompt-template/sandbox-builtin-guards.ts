@@ -191,6 +191,7 @@ export function guardBuiltinPrototypeCall(
 			throw sanitizeSandboxError(new TypeError("RegExp.prototype method called on incompatible receiver"));
 		}
 		const ctx = calleeFn === RegExp.prototype.test ? "RegExp.test" : "RegExp.exec";
+		const input = safeToString(effectiveArgs[0], ctx);
 		if (typeof callThis.lastIndex !== "number") {
 			const rawLastIndex = safeToNumber(callThis.lastIndex, ctx);
 			callThis.lastIndex =
@@ -198,7 +199,6 @@ export function guardBuiltinPrototypeCall(
 					? 0
 					: Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
 		}
-		const input = safeToString(effectiveArgs[0], ctx);
 		return {
 			handled: true,
 			result: (calleeFn as (s: string) => unknown).call(callThis, input),

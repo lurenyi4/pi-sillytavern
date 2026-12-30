@@ -320,6 +320,81 @@ describe("Prompt-template sandbox bounds (Pass 10: length coercion, deepEqual, e
 			}
 		});
 
+		it("fails fast (< 150 ms) on replacer mutating RegExp.lastIndex to DAG in replace and replaceAll", async () => {
+			for (const expr of [
+				`"aa".replace(r, () => { r.lastIndex = d; return "b"; })`,
+				`"aa".replaceAll(r, () => { r.lastIndex = d; return "b"; })`,
+			]) {
+				const start = performance.now();
+				await expect(
+					run(`
+						let d = ["x"];
+						for (let i = 0; i < 21; i++) d = [d, d];
+						const r = /a/g;
+						return ${expr};
+					`),
+				).rejects.toThrow(/sandbox limit/i);
+				expect(performance.now() - start).toBeLessThan(150);
+			}
+		});
+
+		it("fails fast (< 150 ms) on zero-width /a*/g replacer mutating RegExp.lastIndex to DAG", async () => {
+			const start = performance.now();
+			await expect(
+				run(`
+					let d = ["x"];
+					for (let i = 0; i < 21; i++) d = [d, d];
+					const r = /a*/g;
+					let once = false;
+					return "a".replace(r, () => {
+						if (!once) {
+							once = true;
+							r.lastIndex = d;
+						}
+						return "";
+					});
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+			expect(performance.now() - start).toBeLessThan(150);
+		});
+
+		it("fails fast (< 150 ms) on RegExp.exec / RegExp.test arg toString() mutating r.lastIndex to DAG", async () => {
+			for (const method of ["exec", "test"]) {
+				const start = performance.now();
+				await expect(
+					run(`
+						let d = ["x"];
+						for (let i = 0; i < 21; i++) d = [d, d];
+						const r = /a/g;
+						return r.${method}({ toString() { r.lastIndex = d; return "a"; } });
+					`),
+				).rejects.toThrow(/sandbox limit/i);
+				expect(performance.now() - start).toBeLessThan(150);
+			}
+		});
+
+		it("blocks String.prototype.split limit valueOf() mutating r.lastIndex or r.exec (TOCTOU)", async () => {
+			const startDag = performance.now();
+			await expect(
+				run(`
+					let d = ["x"];
+					for (let i = 0; i < 21; i++) d = [d, d];
+					const r = /a/;
+					return "aa".split(r, { valueOf() { r.lastIndex = d; return 5; } });
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+			expect(performance.now() - startDag).toBeLessThan(150);
+
+			const startExec = performance.now();
+			await expect(
+				run(`
+					const r = /a/;
+					return "aa".split(r, { valueOf() { r.exec = () => null; return 5; } });
+				`),
+			).rejects.toThrow(/overridden RegExp\.exec/i);
+			expect(performance.now() - startExec).toBeLessThan(150);
+		});
+
 		it("preserves normal RegExp match, replace, and split behavior", async () => {
 			expect(await run(`return "aba".match(/a/g);`)).toEqual(["a", "a"]);
 			expect(await run(`return "abc".replace(/b/, "X");`)).toBe("aXc");

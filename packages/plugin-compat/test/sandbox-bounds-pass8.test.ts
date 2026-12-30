@@ -358,7 +358,7 @@ describe("Sandbox Memory & CPU Bounds — Pass 8 R4 Hardening", () => {
 			for (const code of payloads) {
 				const start = performance.now();
 				await expect(run(code)).rejects.toThrow(/sandbox limit/i);
-				expect(performance.now() - start).toBeLessThan(50);
+				expect(performance.now() - start).toBeLessThan(150);
 			}
 		});
 

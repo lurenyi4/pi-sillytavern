@@ -232,15 +232,15 @@ export function guardStringPrototypeCall(
 	}
 
 	if (calleeFn === String.prototype.split) {
+		if (effectiveArgs.length > 1 && effectiveArgs[1] !== undefined) {
+			effectiveArgs[1] = safeToNumber(effectiveArgs[1], "String.split limit");
+		}
 		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined) {
 			if (effectiveArgs[0] instanceof RegExp) {
 				assertSafeRegExpArg(effectiveArgs[0], "String.split");
 			} else if (typeof effectiveArgs[0] !== "string") {
 				effectiveArgs[0] = safeToString(effectiveArgs[0], "String.split separator");
 			}
-		}
-		if (effectiveArgs.length > 1 && effectiveArgs[1] !== undefined) {
-			effectiveArgs[1] = safeToNumber(effectiveArgs[1], "String.split limit");
 		}
 		const splitResult = (calleeFn as (...a: unknown[]) => unknown[]).apply(strThis, effectiveArgs);
 		assertSafeArrayLength(splitResult.length, "String.split");

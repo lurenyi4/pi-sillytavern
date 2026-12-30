@@ -155,6 +155,22 @@ function advanceStringIndex(str: string, index: number, unicode: boolean): numbe
 	return index + 2;
 }
 
+function sanitizeRegExpLastIndex(
+	rx: RegExp,
+	context: string,
+	coerceToNumber?: (val: unknown, context: string) => number,
+): number {
+	const current = rx.lastIndex;
+	if (typeof current === "number") {
+		return current;
+	}
+	const rawLastIndex = coerceToNumber ? coerceToNumber(current, context) : 0;
+	const safeLastIndex =
+		Number.isNaN(rawLastIndex) || rawLastIndex <= 0 ? 0 : Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
+	rx.lastIndex = safeLastIndex;
+	return safeLastIndex;
+}
+
 export function boundedStringReplace(
 	str: string,
 	rawSearch: unknown,
@@ -202,6 +218,7 @@ export function boundedStringReplace(
 			rx.lastIndex = 0;
 			let lastCopy = 0;
 			while (true) {
+				sanitizeRegExpLastIndex(rx, context, options.coerceToNumber);
 				const match = RegExp.prototype.exec.call(rx, str);
 				if (!match) break;
 				const matchIndex = match.index;
@@ -210,19 +227,14 @@ export function boundedStringReplace(
 				appendReplacement(chunks, matched, matchIndex, match.slice(1), match.groups);
 				lastCopy = matchIndex + matched.length;
 				if (matched.length === 0) {
-					rx.lastIndex = advanceStringIndex(str, rx.lastIndex, rx.unicode);
+					const currentLastIndex = sanitizeRegExpLastIndex(rx, context, options.coerceToNumber);
+					rx.lastIndex = advanceStringIndex(str, currentLastIndex, rx.unicode);
 				}
 			}
 			pushSlice(chunks, str, lastCopy, str.length, budget);
 			return chunks.join("");
 		}
-		if (typeof rx.lastIndex !== "number") {
-			const rawLastIndex = options.coerceToNumber ? options.coerceToNumber(rx.lastIndex, context) : 0;
-			rx.lastIndex =
-				Number.isNaN(rawLastIndex) || rawLastIndex <= 0
-					? 0
-					: Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
-		}
+		sanitizeRegExpLastIndex(rx, context, options.coerceToNumber);
 		const match = RegExp.prototype.exec.call(rx, str);
 		if (!match) return str;
 		const matchIndex = match.index;
