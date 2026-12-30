@@ -25,32 +25,27 @@ import {
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
 import { boundedArrayJoinWithBudget, withCoercionBudget } from "./sandbox-coercion.ts";
+import { createBoundedIterator } from "./sandbox-iterator-guards.ts";
 import { boundedStringReplace } from "./sandbox-string-replace.ts";
 
-export const ARRAY_TO_SPLICED: ((...args: unknown[]) => unknown) | undefined = (
-	Array.prototype as { toSpliced?: (...args: unknown[]) => unknown }
-).toSpliced;
+type AnyFn = (...args: unknown[]) => unknown;
+export const ARRAY_TO_SPLICED: AnyFn | undefined = (Array.prototype as { toSpliced?: AnyFn }).toSpliced;
+export const ARRAY_TO_SORTED: AnyFn | undefined = (Array.prototype as { toSorted?: AnyFn }).toSorted;
+export const ARRAY_WITH: AnyFn | undefined = (Array.prototype as { with?: AnyFn }).with;
 
-export const ARRAY_TO_SORTED: ((...args: unknown[]) => unknown) | undefined = (
-	Array.prototype as { toSorted?: (...args: unknown[]) => unknown }
-).toSorted;
-
-export const ARRAY_WITH: ((...args: unknown[]) => unknown) | undefined = (
-	Array.prototype as { with?: (...args: unknown[]) => unknown }
-).with;
-
-export const STRING_PROTOTYPE_FUNCTIONS: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
-	Object.getOwnPropertyNames(String.prototype)
+export const STRING_PROTOTYPE_FUNCTIONS: ReadonlySet<AnyFn> = new Set([
+	...Object.getOwnPropertyNames(String.prototype)
 		.filter((name) => name !== "constructor")
 		.map((name) => (String.prototype as unknown as Record<string, unknown>)[name])
-		.filter((val): val is (...args: unknown[]) => unknown => typeof val === "function"),
-);
+		.filter((val): val is AnyFn => typeof val === "function"),
+	String.prototype[Symbol.iterator] as unknown as AnyFn,
+]);
 
-export const ARRAY_PROTOTYPE_FUNCTIONS: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
+export const ARRAY_PROTOTYPE_FUNCTIONS: ReadonlySet<AnyFn> = new Set(
 	Object.getOwnPropertyNames(Array.prototype)
 		.filter((name) => name !== "constructor")
 		.map((name) => (Array.prototype as unknown as Record<string, unknown>)[name])
-		.filter((val): val is (...args: unknown[]) => unknown => typeof val === "function"),
+		.filter((val): val is AnyFn => typeof val === "function"),
 );
 
 const MAX_FLAT_RECURSION_DEPTH = 512;
@@ -131,6 +126,11 @@ export function guardStringPrototypeCall(
 	const strThis = typeof callThis === "string" ? callThis : safeToString(callThis, "String receiver");
 	assertSafeStringLength(strThis.length, "String receiver");
 
+	if (calleeFn === String.prototype[Symbol.iterator]) {
+		const rawIter = String.prototype[Symbol.iterator].call(strThis);
+		return { handled: true, result: createBoundedIterator(rawIter, "String[Symbol.iterator]") };
+	}
+
 	if (calleeFn === String.prototype.repeat) {
 		const count = safeToNumber(effectiveArgs[0], "String.repeat");
 		if (
@@ -195,6 +195,9 @@ export function guardStringPrototypeCall(
 			}
 		}
 		const res = (calleeFn as (...a: unknown[]) => unknown).apply(strThis, effectiveArgs);
+		if (calleeFn === String.prototype.matchAll && res !== null && typeof res === "object") {
+			return { handled: true, result: createBoundedIterator(res as Iterator<unknown>, "String.matchAll") };
+		}
 		if (Array.isArray(res)) {
 			assertSafeArrayLength(res.length, "String.match");
 		}
@@ -476,9 +479,19 @@ export function guardArrayPrototypeCall(
 		return { handled: true, result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, coerced) };
 	}
 
+	if (
+		calleeFn === Array.prototype.values ||
+		calleeFn === Array.prototype.keys ||
+		calleeFn === Array.prototype.entries
+	) {
+		return {
+			handled: true,
+			result: createBoundedIterator((calleeFn as () => Iterator<unknown>).call(callThis), "Array iterator"),
+		};
+	}
+
 	// All remaining Array.prototype methods (map, filter, toReversed, reverse, forEach, reduce,
-	// reduceRight, every, some, find*, entries, keys, values, etc.) have already had their
-	// receiver length validated <= MAX_SANDBOX_ARRAY_LENGTH above.
+	// reduceRight, every, some, find*, etc.) have already had their receiver length validated.
 	return {
 		handled: true,
 		result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs),

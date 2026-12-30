@@ -13,6 +13,7 @@ import {
 	safeToString,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
+import { createBoundedIterator } from "./sandbox-iterator-guards.ts";
 
 type BuiltinFn = (...args: unknown[]) => unknown;
 
@@ -227,6 +228,15 @@ export function guardURLSearchParamsPrototypeCall(
 			urlParamsEncodedLengthCache.set(params, str.length);
 		}
 		return { handled: true, result: str };
+	}
+
+	if (
+		calleeFn === URLSearchParams.prototype.values ||
+		calleeFn === URLSearchParams.prototype.keys ||
+		calleeFn === URLSearchParams.prototype.entries
+	) {
+		const rawIter = (calleeFn as () => Iterator<unknown>).call(params);
+		return { handled: true, result: createBoundedIterator(rawIter, "URLSearchParams iterator") };
 	}
 
 	return {

@@ -23,6 +23,11 @@ import {
 	withCoercionBudget,
 } from "./sandbox-coercion.ts";
 import {
+	createBoundedIterator,
+	guardIteratorPrototypeCall,
+	ITERATOR_PROTOTYPE_FUNCTIONS,
+} from "./sandbox-iterator-guards.ts";
+import {
 	createSafeURLSearchParams,
 	guardURLSearchParamsPrototypeCall,
 	URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS,
@@ -84,6 +89,18 @@ const SET_UNION: BuiltinFn | undefined = (Set.prototype as { union?: BuiltinFn }
 const SET_SYMMETRIC_DIFFERENCE: BuiltinFn | undefined = (Set.prototype as { symmetricDifference?: BuiltinFn })
 	.symmetricDifference;
 
+const SET_ITERATOR_FUNCTIONS: ReadonlySet<BuiltinFn> = collectPrototypeFunctions(Set.prototype, [
+	"values",
+	"keys",
+	"entries",
+]);
+
+const MAP_ITERATOR_FUNCTIONS: ReadonlySet<BuiltinFn> = collectPrototypeFunctions(Map.prototype, [
+	"values",
+	"keys",
+	"entries",
+]);
+
 export const BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS: ReadonlyArray<BuiltinFn> = [
 	RegExp.prototype.test,
 	RegExp.prototype.exec,
@@ -102,6 +119,9 @@ export const BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS: ReadonlyArray<BuiltinFn> = [
 	...DATE_SETTER_FUNCTIONS,
 	...DATE_LOCALE_FUNCTIONS,
 	...SET_ALGEBRA_FUNCTIONS,
+	...SET_ITERATOR_FUNCTIONS,
+	...MAP_ITERATOR_FUNCTIONS,
+	...ITERATOR_PROTOTYPE_FUNCTIONS,
 	...URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS,
 ] as BuiltinFn[];
 
@@ -415,6 +435,27 @@ export function guardBuiltinPrototypeCall(
 			assertSafeArrayLength(res.size, "Set.prototype method");
 		}
 		return { handled: true, result: res };
+	}
+
+	if (SET_ITERATOR_FUNCTIONS.has(calleeFn as BuiltinFn)) {
+		if (!(callThis instanceof Set)) {
+			throw sanitizeSandboxError(new TypeError("Set.prototype method called on incompatible receiver"));
+		}
+		const rawIter = (calleeFn as () => Iterator<unknown>).call(callThis);
+		return { handled: true, result: createBoundedIterator(rawIter, "Set iterator") };
+	}
+
+	if (MAP_ITERATOR_FUNCTIONS.has(calleeFn as BuiltinFn)) {
+		if (!(callThis instanceof Map)) {
+			throw sanitizeSandboxError(new TypeError("Map.prototype method called on incompatible receiver"));
+		}
+		const rawIter = (calleeFn as () => Iterator<unknown>).call(callThis);
+		return { handled: true, result: createBoundedIterator(rawIter, "Map iterator") };
+	}
+
+	const iterGuard = guardIteratorPrototypeCall(calleeFn, callThis, effectiveArgs);
+	if (iterGuard.handled) {
+		return iterGuard;
 	}
 
 	return guardURLSearchParamsPrototypeCall(calleeFn, callThis, effectiveArgs);

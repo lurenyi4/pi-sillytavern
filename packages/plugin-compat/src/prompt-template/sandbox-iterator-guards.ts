@@ -1,0 +1,429 @@
+/**
+ * Bounded iterator wrapper and ES2025 `Iterator.prototype` helper guards
+ * for the pure-TypeScript prompt-template sandbox interpreter.
+ *
+ * Prevents pure-C++ CPU hangs (`drop`/`take` on huge array-likes), unbounded
+ * array allocations (`toArray` / `matchAll` / live array-like iterators), and
+ * unguarded native `ToNumber` DAG OOM in `drop(dag)` / `take(dag)`.
+ */
+
+import {
+	assertSafeArrayLength,
+	MAX_SANDBOX_ARRAY_LENGTH,
+	safeToNumber,
+	sanitizeSandboxError,
+} from "./sandbox-bounds.ts";
+
+type BuiltinFn = (...args: unknown[]) => unknown;
+
+interface IteratorRecord {
+	iterator: Record<PropertyKey, unknown>;
+	nextMethod: () => unknown;
+}
+
+const ITERATOR_PROTOTYPE: object | null = (() => {
+	const fromGlobal = (globalThis as { Iterator?: { prototype?: object } }).Iterator?.prototype;
+	if (fromGlobal && typeof fromGlobal === "object") return fromGlobal;
+	try {
+		const arrayIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+		const iterProto = arrayIterProto ? Object.getPrototypeOf(arrayIterProto) : null;
+		return iterProto && iterProto !== Object.prototype ? iterProto : null;
+	} catch {
+		return null;
+	}
+})();
+
+const ITERATOR_HELPER_NAMES = [
+	"toArray",
+	"drop",
+	"take",
+	"forEach",
+	"reduce",
+	"find",
+	"some",
+	"every",
+	"map",
+	"filter",
+	"flatMap",
+] as const;
+
+type IteratorHelperName = (typeof ITERATOR_HELPER_NAMES)[number];
+
+const ITERATOR_HELPER_MAP = new Map<BuiltinFn, IteratorHelperName>();
+if (ITERATOR_PROTOTYPE) {
+	for (const name of ITERATOR_HELPER_NAMES) {
+		const fn = Object.getOwnPropertyDescriptor(ITERATOR_PROTOTYPE, name)?.value;
+		if (typeof fn === "function") ITERATOR_HELPER_MAP.set(fn as BuiltinFn, name);
+	}
+}
+
+export const ITERATOR_PROTOTYPE_FUNCTIONS: ReadonlyArray<BuiltinFn> = Array.from(ITERATOR_HELPER_MAP.keys());
+
+const DONE_RESULT: IteratorResult<unknown> = { value: undefined, done: true };
+
+function closeIteratorSafely(iterator: Record<PropertyKey, unknown>): void {
+	try {
+		const returnMethod = iterator.return;
+		if (typeof returnMethod === "function") {
+			(returnMethod as () => unknown).call(iterator);
+		}
+	} catch {
+		// Suppress secondary error during abrupt iterator close
+	}
+}
+
+function assertIteratorObject(callThis: unknown, context: string): Record<PropertyKey, unknown> {
+	if (callThis === null || (typeof callThis !== "object" && typeof callThis !== "function")) {
+		throw sanitizeSandboxError(new TypeError(`${context} called on non-object receiver`));
+	}
+	return callThis as Record<PropertyKey, unknown>;
+}
+
+function getIteratorDirect(callThis: unknown, context: string): IteratorRecord {
+	const iterator = assertIteratorObject(callThis, context);
+	const nextMethod = iterator.next;
+	if (typeof nextMethod !== "function") {
+		throw sanitizeSandboxError(new TypeError(`${context} requires an iterator with a callable .next() method`));
+	}
+	return { iterator, nextMethod: nextMethod as () => unknown };
+}
+
+function stepIterator(
+	record: IteratorRecord,
+	context: string,
+): { done: true; value: unknown } | { done: false; value: unknown } {
+	const result = record.nextMethod.call(record.iterator);
+	if (result === null || (typeof result !== "object" && typeof result !== "function")) {
+		throw sanitizeSandboxError(new TypeError(`${context} iterator .next() did not return an object`));
+	}
+	const rec = result as { done?: unknown; value?: unknown };
+	return rec.done ? { done: true, value: rec.value } : { done: false, value: rec.value };
+}
+
+function makeHelperIterator(onNext: () => IteratorResult<unknown>, onClose: () => void): IterableIterator<unknown> {
+	let closed = false;
+	const closeOnce = () => {
+		if (!closed) {
+			closed = true;
+			onClose();
+		}
+	};
+	const wrapper = (ITERATOR_PROTOTYPE ? Object.create(ITERATOR_PROTOTYPE) : {}) as Record<PropertyKey, unknown>;
+	wrapper.next = () => {
+		if (closed) return DONE_RESULT;
+		try {
+			const res = onNext();
+			if (res.done) closed = true;
+			return res;
+		} catch (err) {
+			closeOnce();
+			throw err;
+		}
+	};
+	wrapper.return = () => {
+		closeOnce();
+		return DONE_RESULT;
+	};
+	wrapper[Symbol.iterator] = function (this: unknown) {
+		return this;
+	};
+	return wrapper as unknown as IterableIterator<unknown>;
+}
+
+/**
+ * Wraps a live native iterator (`Array.prototype.values`/`keys`/`entries`,
+ * `String.prototype.matchAll`, `String.prototype[Symbol.iterator]`, `Set`,
+ * `Map`, `URLSearchParams`) so it can never yield more than `maxSteps` items,
+ * even if the underlying container or array-like `.length` is mutated later.
+ */
+export function createBoundedIterator(
+	rawIter: Iterator<unknown>,
+	context: string,
+	maxSteps = MAX_SANDBOX_ARRAY_LENGTH,
+): IterableIterator<unknown> {
+	const record = getIteratorDirect(rawIter, context);
+	let yielded = 0;
+
+	return makeHelperIterator(
+		() => {
+			const step = stepIterator(record, context);
+			if (step.done) return { value: step.value, done: true };
+			yielded++;
+			if (yielded > maxSteps) {
+				throw sanitizeSandboxError(new RangeError(`${context} exceeds maximum sandbox limit (${maxSteps})`));
+			}
+			return { value: step.value, done: false };
+		},
+		() => closeIteratorSafely(record.iterator),
+	);
+}
+
+function coerceIteratorLimit(rawLimit: unknown, iterator: Record<PropertyKey, unknown>, context: string): number {
+	let numLimit: number;
+	try {
+		numLimit = safeToNumber(rawLimit, context);
+	} catch (err) {
+		closeIteratorSafely(iterator);
+		throw err;
+	}
+	if (Number.isNaN(numLimit)) {
+		closeIteratorSafely(iterator);
+		throw sanitizeSandboxError(new RangeError(`${context} limit must not be NaN`));
+	}
+	const intLimit =
+		numLimit === Number.POSITIVE_INFINITY || numLimit === Number.NEGATIVE_INFINITY ? numLimit : Math.trunc(numLimit);
+	if (intLimit < 0) {
+		closeIteratorSafely(iterator);
+		throw sanitizeSandboxError(new RangeError(`${context} limit must be non-negative`));
+	}
+	return intLimit === 0 ? 0 : intLimit;
+}
+
+function assertCallableCallback(
+	callback: unknown,
+	iterator: Record<PropertyKey, unknown>,
+	context: string,
+): (...args: unknown[]) => unknown {
+	if (typeof callback !== "function") {
+		closeIteratorSafely(iterator);
+		throw sanitizeSandboxError(new TypeError(`${context} callback must be a function`));
+	}
+	return callback as (...args: unknown[]) => unknown;
+}
+
+function getFlattenableIterator(mapped: unknown, context: string): IteratorRecord {
+	if (mapped === null || (typeof mapped !== "object" && typeof mapped !== "function")) {
+		throw sanitizeSandboxError(new TypeError(`${context} mapper must return an iterable or iterator object`));
+	}
+	const mappedRec = mapped as Record<PropertyKey, unknown>;
+	const iterMethod = mappedRec[Symbol.iterator];
+	if (iterMethod !== undefined && iterMethod !== null) {
+		if (typeof iterMethod !== "function") {
+			throw sanitizeSandboxError(new TypeError(`${context} mapper result [Symbol.iterator] is not callable`));
+		}
+		return getIteratorDirect((iterMethod as () => unknown).call(mapped), context);
+	}
+	return getIteratorDirect(mapped, context);
+}
+
+function createDropIterator(record: IteratorRecord, intLimit: number): IterableIterator<unknown> {
+	let remaining = intLimit;
+	let pulled = 0;
+
+	return makeHelperIterator(
+		() => {
+			while (remaining > 0) {
+				const skipped = stepIterator(record, "Iterator.drop");
+				if (skipped.done) return DONE_RESULT;
+				pulled++;
+				assertSafeArrayLength(pulled, "Iterator.drop");
+				remaining--;
+			}
+			const step = stepIterator(record, "Iterator.drop");
+			if (step.done) return DONE_RESULT;
+			pulled++;
+			assertSafeArrayLength(pulled, "Iterator.drop");
+			return { value: step.value, done: false };
+		},
+		() => closeIteratorSafely(record.iterator),
+	);
+}
+
+function createTakeIterator(record: IteratorRecord, intLimit: number): IterableIterator<unknown> {
+	let remaining = intLimit;
+	let pulled = 0;
+
+	return makeHelperIterator(
+		() => {
+			if (remaining === 0) {
+				closeIteratorSafely(record.iterator);
+				return DONE_RESULT;
+			}
+			const step = stepIterator(record, "Iterator.take");
+			if (step.done) return DONE_RESULT;
+			pulled++;
+			assertSafeArrayLength(pulled, "Iterator.take");
+			remaining--;
+			return { value: step.value, done: false };
+		},
+		() => closeIteratorSafely(record.iterator),
+	);
+}
+
+function createMapIterator(record: IteratorRecord, mapper: (...args: unknown[]) => unknown): IterableIterator<unknown> {
+	let counter = 0;
+
+	return makeHelperIterator(
+		() => {
+			const step = stepIterator(record, "Iterator.map");
+			if (step.done) return DONE_RESULT;
+			counter++;
+			assertSafeArrayLength(counter, "Iterator.map");
+			return { value: mapper(step.value, counter - 1), done: false };
+		},
+		() => closeIteratorSafely(record.iterator),
+	);
+}
+
+function createFilterIterator(
+	record: IteratorRecord,
+	predicate: (...args: unknown[]) => unknown,
+): IterableIterator<unknown> {
+	let counter = 0;
+
+	return makeHelperIterator(
+		() => {
+			while (true) {
+				const step = stepIterator(record, "Iterator.filter");
+				if (step.done) return DONE_RESULT;
+				counter++;
+				assertSafeArrayLength(counter, "Iterator.filter");
+				if (predicate(step.value, counter - 1)) {
+					return { value: step.value, done: false };
+				}
+			}
+		},
+		() => closeIteratorSafely(record.iterator),
+	);
+}
+
+function createFlatMapIterator(
+	record: IteratorRecord,
+	mapper: (...args: unknown[]) => unknown,
+): IterableIterator<unknown> {
+	let outerCounter = 0;
+	let totalYielded = 0;
+	let innerRecord: IteratorRecord | null = null;
+
+	return makeHelperIterator(
+		() => {
+			while (true) {
+				if (innerRecord !== null) {
+					const innerStep = stepIterator(innerRecord, "Iterator.flatMap");
+					if (!innerStep.done) {
+						totalYielded++;
+						assertSafeArrayLength(totalYielded, "Iterator.flatMap");
+						return { value: innerStep.value, done: false };
+					}
+					innerRecord = null;
+				}
+				const outerStep = stepIterator(record, "Iterator.flatMap");
+				if (outerStep.done) return DONE_RESULT;
+				outerCounter++;
+				assertSafeArrayLength(outerCounter, "Iterator.flatMap");
+				innerRecord = getFlattenableIterator(mapper(outerStep.value, outerCounter - 1), "Iterator.flatMap");
+			}
+		},
+		() => {
+			if (innerRecord !== null) {
+				closeIteratorSafely(innerRecord.iterator);
+				innerRecord = null;
+			}
+			closeIteratorSafely(record.iterator);
+		},
+	);
+}
+
+export function guardIteratorPrototypeCall(
+	calleeFn: unknown,
+	callThis: unknown,
+	effectiveArgs: unknown[],
+): { handled: boolean; result?: unknown } {
+	const helperName = ITERATOR_HELPER_MAP.get(calleeFn as BuiltinFn);
+	if (!helperName) return { handled: false };
+
+	const ctx = `Iterator.${helperName}`;
+	const receiver = assertIteratorObject(callThis, ctx);
+
+	if (helperName === "drop" || helperName === "take") {
+		const intLimit = coerceIteratorLimit(effectiveArgs[0], receiver, ctx);
+		const record = getIteratorDirect(receiver, ctx);
+		return {
+			handled: true,
+			result: helperName === "drop" ? createDropIterator(record, intLimit) : createTakeIterator(record, intLimit),
+		};
+	}
+
+	if (helperName === "toArray") {
+		const record = getIteratorDirect(receiver, ctx);
+		const out: unknown[] = [];
+		while (true) {
+			const step = stepIterator(record, ctx);
+			if (step.done) break;
+			if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
+				closeIteratorSafely(record.iterator);
+				assertSafeArrayLength(out.length + 1, ctx);
+			}
+			out.push(step.value);
+		}
+		return { handled: true, result: out };
+	}
+
+	const callback = assertCallableCallback(effectiveArgs[0], receiver, ctx);
+	const record = getIteratorDirect(receiver, ctx);
+
+	if (helperName === "map") return { handled: true, result: createMapIterator(record, callback) };
+	if (helperName === "filter") return { handled: true, result: createFilterIterator(record, callback) };
+	if (helperName === "flatMap") return { handled: true, result: createFlatMapIterator(record, callback) };
+
+	if (helperName === "reduce") {
+		const hasInitial = effectiveArgs.length >= 2;
+		let accumulator = hasInitial ? effectiveArgs[1] : undefined;
+		let counter = 0;
+		if (!hasInitial) {
+			const first = stepIterator(record, ctx);
+			if (first.done) {
+				throw sanitizeSandboxError(new TypeError("Reduce of empty iterator with no initial value"));
+			}
+			accumulator = first.value;
+			counter = 1;
+		}
+		while (true) {
+			const step = stepIterator(record, ctx);
+			if (step.done) return { handled: true, result: accumulator };
+			counter++;
+			if (counter > MAX_SANDBOX_ARRAY_LENGTH) {
+				closeIteratorSafely(record.iterator);
+				assertSafeArrayLength(counter, ctx);
+			}
+			try {
+				accumulator = callback(accumulator, step.value, counter - 1);
+			} catch (err) {
+				closeIteratorSafely(record.iterator);
+				throw err;
+			}
+		}
+	}
+
+	let counter = 0;
+	while (true) {
+		const step = stepIterator(record, ctx);
+		if (step.done) {
+			return { handled: true, result: helperName === "every" ? true : helperName === "some" ? false : undefined };
+		}
+		counter++;
+		if (counter > MAX_SANDBOX_ARRAY_LENGTH) {
+			closeIteratorSafely(record.iterator);
+			assertSafeArrayLength(counter, ctx);
+		}
+		let res: unknown;
+		try {
+			res = callback(step.value, counter - 1);
+		} catch (err) {
+			closeIteratorSafely(record.iterator);
+			throw err;
+		}
+		if (helperName === "find" && res) {
+			closeIteratorSafely(record.iterator);
+			return { handled: true, result: step.value };
+		}
+		if (helperName === "some" && res) {
+			closeIteratorSafely(record.iterator);
+			return { handled: true, result: true };
+		}
+		if (helperName === "every" && !res) {
+			closeIteratorSafely(record.iterator);
+			return { handled: true, result: false };
+		}
+	}
+}
