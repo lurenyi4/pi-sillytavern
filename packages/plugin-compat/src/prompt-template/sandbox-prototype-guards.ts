@@ -23,7 +23,7 @@ import {
 	sanitizeLocaleArgs,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
-import { boundedArrayJoinWithBudget } from "./sandbox-coercion.ts";
+import { boundedArrayJoinWithBudget, withCoercionBudget } from "./sandbox-coercion.ts";
 import { boundedStringReplace } from "./sandbox-string-replace.ts";
 
 export const ARRAY_TO_SPLICED: ((...args: unknown[]) => unknown) | undefined = (
@@ -283,28 +283,30 @@ export function guardArrayPrototypeCall(
 		calleeFn === Array.prototype.toLocaleString
 	) {
 		const isLocale = calleeFn === Array.prototype.toLocaleString;
-		const sep =
-			calleeFn === Array.prototype.join && effectiveArgs[0] !== undefined
-				? safeToString(effectiveArgs[0], "Array.join")
-				: ",";
 		const ctx = isLocale
 			? "Array.toLocaleString"
 			: calleeFn === Array.prototype.toString
 				? "Array.toString"
 				: "Array.join";
-		const safeLocaleArgs = isLocale ? sanitizeLocaleArgs(effectiveArgs, ctx) : [];
 		return {
 			handled: true,
-			result: boundedArrayJoinWithBudget(
-				callThis,
-				sep,
-				ctx,
-				{ total: 0, nodes: 0 },
-				new Set(),
-				isLocale,
-				safeLocaleArgs,
-				STRING_COERCION_OPTIONS,
-			),
+			result: withCoercionBudget((state) => {
+				const sep =
+					calleeFn === Array.prototype.join && effectiveArgs[0] !== undefined
+						? safeToString(effectiveArgs[0], "Array.join")
+						: ",";
+				const safeLocaleArgs = isLocale ? sanitizeLocaleArgs(effectiveArgs, ctx) : [];
+				return boundedArrayJoinWithBudget(
+					callThis,
+					sep,
+					ctx,
+					state.budget,
+					state.visited,
+					isLocale,
+					safeLocaleArgs,
+					STRING_COERCION_OPTIONS,
+				);
+			}),
 		};
 	}
 

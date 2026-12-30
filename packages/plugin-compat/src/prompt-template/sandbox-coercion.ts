@@ -18,6 +18,64 @@ export interface StringCoercionBudget {
 	nodes: number;
 }
 
+export interface ActiveCoercionState {
+	budget: StringCoercionBudget;
+	visited: Set<object>;
+}
+
+let activeCoercionState: ActiveCoercionState | null = null;
+
+export function withCoercionBudget<T>(fn: (state: ActiveCoercionState) => T): T {
+	if (activeCoercionState !== null) {
+		return fn(activeCoercionState);
+	}
+	const state: ActiveCoercionState = {
+		budget: { total: 0, nodes: 0 },
+		visited: new Set(),
+	};
+	activeCoercionState = state;
+	try {
+		return fn(state);
+	} finally {
+		activeCoercionState = null;
+	}
+}
+
+export function isGuardedCoercionFunction(rawFn: unknown): boolean {
+	return (
+		rawFn === Array.prototype.toString ||
+		rawFn === Array.prototype.toLocaleString ||
+		rawFn === Array.prototype.join ||
+		rawFn === Error.prototype.toString ||
+		rawFn === RegExp.prototype.toString ||
+		rawFn === Object.prototype.toLocaleString ||
+		rawFn === URLSearchParams.prototype.toString
+	);
+}
+
+export function dispatchKnownCoercionMethod(
+	rawFn: unknown,
+	obj: Record<PropertyKey, unknown>,
+	context: string,
+	budget: StringCoercionBudget,
+	visited: Set<object>,
+	options: BoundedStringCoercionOptions,
+): string | undefined {
+	if (rawFn === Array.prototype.toString || rawFn === Array.prototype.join) {
+		return boundedArrayJoinWithBudget(obj, ",", context, budget, visited, false, [], options);
+	}
+	if (rawFn === Array.prototype.toLocaleString) {
+		return boundedArrayJoinWithBudget(obj, ",", context, budget, visited, true, [], options);
+	}
+	if (rawFn === Error.prototype.toString) {
+		return boundedErrorToStringWithBudget(obj, context, budget, visited, options);
+	}
+	if (rawFn === RegExp.prototype.toString) {
+		return boundedRegExpToStringWithBudget(obj, context, budget, visited, options);
+	}
+	return undefined;
+}
+
 const guardedWrapperToRaw = new WeakMap<object, unknown>();
 
 export function registerGuardedFunctionWrapper(wrapped: object, raw: unknown): void {
@@ -108,7 +166,7 @@ export function boundedArrayJoinWithBudget(
 					el instanceof URLSearchParams
 				) {
 					parts[i] = safeToStringWithBudget(el, context, budget, visited, options);
-				} else if (rawToLocaleFn === Array.prototype.toString) {
+				} else if (rawToLocaleFn === Array.prototype.toString || rawToLocaleFn === Array.prototype.join) {
 					parts[i] = boundedArrayJoinWithBudget(el, ",", context, budget, visited, false, [], options);
 				} else if (rawToLocaleFn === Error.prototype.toString && typeof el === "object") {
 					parts[i] = boundedErrorToStringWithBudget(
@@ -212,33 +270,23 @@ export function safeToStringWithBudget(
 		return s;
 	}
 	if (Array.isArray(value)) {
-		const rawToString = unwrapGuardedFunction(value.toString);
-		if (rawToString === Error.prototype.toString) {
-			return boundedErrorToStringWithBudget(
-				value as unknown as Record<PropertyKey, unknown>,
-				context,
-				budget,
-				visited,
-				options,
-			);
-		}
-		if (rawToString === RegExp.prototype.toString) {
-			return boundedRegExpToStringWithBudget(
-				value as unknown as Record<PropertyKey, unknown>,
-				context,
-				budget,
-				visited,
-				options,
-			);
-		}
-		if (rawToString === Array.prototype.toLocaleString) {
-			return boundedArrayJoinWithBudget(value, ",", context, budget, visited, true, [], options);
-		}
-		if (rawToString !== Array.prototype.toString && typeof value.toString === "function") {
+		const obj = value as unknown as Record<PropertyKey, unknown>;
+		if (typeof obj.toString === "function") {
+			const rawToString = unwrapGuardedFunction(obj.toString);
+			const known = dispatchKnownCoercionMethod(rawToString, obj, context, budget, visited, options);
+			if (known !== undefined) return known;
 			consumeNodeBudget(budget, context, options);
-			return safeToStringWithBudget(value.toString(), context, budget, visited, options);
+			return safeToStringWithBudget((obj.toString as () => unknown).call(value), context, budget, visited, options);
 		}
-		return boundedArrayJoinWithBudget(value, ",", context, budget, visited, false, [], options);
+		if (typeof obj.valueOf === "function") {
+			const rawValueOf = unwrapGuardedFunction(obj.valueOf);
+			const known = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
+			if (known !== undefined) return known;
+		}
+		consumeNodeBudget(budget, context, options);
+		const s = String(value);
+		addLen(s.length);
+		return s;
 	}
 	if (value instanceof URLSearchParams) {
 		consumeNodeBudget(budget, context, options);
@@ -253,22 +301,21 @@ export function safeToStringWithBudget(
 	}
 	if (typeof value === "object") {
 		const obj = value as Record<PropertyKey, unknown>;
-		const rawToString = unwrapGuardedFunction(obj.toString);
-		if (rawToString === Array.prototype.toString) {
-			return boundedArrayJoinWithBudget(obj, ",", context, budget, visited, false, [], options);
-		}
-		if (rawToString === Array.prototype.toLocaleString) {
-			return boundedArrayJoinWithBudget(obj, ",", context, budget, visited, true, [], options);
-		}
-		if (rawToString === Error.prototype.toString) {
-			return boundedErrorToStringWithBudget(obj, context, budget, visited, options);
-		}
-		if (rawToString === RegExp.prototype.toString) {
-			return boundedRegExpToStringWithBudget(obj, context, budget, visited, options);
-		}
-		consumeNodeBudget(budget, context, options);
-		if (value instanceof Error && typeof obj.toString === "function") {
-			return safeToStringWithBudget((obj.toString as () => unknown).call(value), context, budget, visited, options);
+		if (typeof obj.toString === "function") {
+			const rawToString = unwrapGuardedFunction(obj.toString);
+			const known = dispatchKnownCoercionMethod(rawToString, obj, context, budget, visited, options);
+			if (known !== undefined) return known;
+			consumeNodeBudget(budget, context, options);
+			if (value instanceof Error) {
+				return safeToStringWithBudget((obj.toString as () => unknown).call(value), context, budget, visited, options);
+			}
+		} else {
+			if (typeof obj.valueOf === "function") {
+				const rawValueOf = unwrapGuardedFunction(obj.valueOf);
+				const known = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
+				if (known !== undefined) return known;
+			}
+			consumeNodeBudget(budget, context, options);
 		}
 	}
 	const s = String(value);

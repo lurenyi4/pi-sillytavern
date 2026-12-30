@@ -251,4 +251,125 @@ describe("Sandbox Memory & CPU Bounds — Pass 8 R4 Hardening", () => {
 			expect(await run(`return Object.fromEntries([["a", 1], ["b", 2]]);`)).toEqual({ a: 1, b: 2 });
 		});
 	});
+
+	describe("7. [P0] Pass 9 re-entrant DAG budget-reset bypasses (valueOf fallback & Array.prototype.join)", () => {
+		const BUILD_VALUEOF_ERROR_DAG = `
+			const fn = (new Error()).toString;
+			let d = { name: "", message: "", toString: null, valueOf: fn };
+			for (let i = 0; i < 25; i++) {
+				d = { name: d, message: d, toString: null, valueOf: fn };
+			}
+		`;
+
+		const BUILD_VALUEOF_REGEXP_DAG = `
+			const fn = (/a/).toString;
+			let d = { source: "", flags: "", toString: null, valueOf: fn };
+			for (let i = 0; i < 25; i++) {
+				d = { source: d, flags: d, toString: null, valueOf: fn };
+			}
+		`;
+
+		const BUILD_VALUEOF_ARRAY_DAG = `
+			const fn = [].toString;
+			let d = { 0: "", length: 1, toString: null, valueOf: fn };
+			for (let i = 0; i < 25; i++) {
+				d = { 0: d, 1: d, length: 2, toString: null, valueOf: fn };
+			}
+		`;
+
+		const BUILD_JOIN_TOSTRING_DAG = `
+			const fn = [].join;
+			let d = { 0: "", length: 1, toString: fn };
+			for (let i = 0; i < 25; i++) {
+				d = { 0: d, 1: d, length: 2, toString: fn };
+			}
+		`;
+
+		it("fails fast (< 50 ms) on depth-25 DAG with toString: null + valueOf: Error/RegExp/Array.prototype.toString", async () => {
+			const payloads = [
+				`${BUILD_VALUEOF_ERROR_DAG} return String(d);`,
+				`${BUILD_VALUEOF_ERROR_DAG} return Number(d);`,
+				`${BUILD_VALUEOF_ERROR_DAG} return d + "";`,
+				`${BUILD_VALUEOF_ERROR_DAG} return d == "";`,
+				`${BUILD_VALUEOF_ERROR_DAG} return d + 1;`,
+				`${BUILD_VALUEOF_ERROR_DAG} return \`\${d}\`;`,
+				`${BUILD_VALUEOF_ERROR_DAG} return [d].join("");`,
+				`${BUILD_VALUEOF_REGEXP_DAG} return String(d);`,
+				`${BUILD_VALUEOF_REGEXP_DAG} return Number(d);`,
+				`${BUILD_VALUEOF_REGEXP_DAG} return d + "";`,
+				`${BUILD_VALUEOF_REGEXP_DAG} return d == "";`,
+				`${BUILD_VALUEOF_ARRAY_DAG} return String(d);`,
+				`${BUILD_VALUEOF_ARRAY_DAG} return Number(d);`,
+				`${BUILD_VALUEOF_ARRAY_DAG} return d + "";`,
+				`${BUILD_VALUEOF_ARRAY_DAG} return d == "";`,
+			];
+			for (const code of payloads) {
+				const start = performance.now();
+				await expect(run(code)).rejects.toThrow(/sandbox limit/i);
+				expect(performance.now() - start).toBeLessThan(50);
+			}
+		});
+
+		it("fails fast (< 50 ms) on depth-25 DAG with toString: [].join via String(d) and Array.prototype.join", async () => {
+			const payloads = [
+				`${BUILD_JOIN_TOSTRING_DAG} return String(d);`,
+				`${BUILD_JOIN_TOSTRING_DAG} return d + "";`,
+				`${BUILD_JOIN_TOSTRING_DAG} return d == "";`,
+				`${BUILD_JOIN_TOSTRING_DAG} return Number(d);`,
+				`${BUILD_JOIN_TOSTRING_DAG} return [d].join("");`,
+				`${BUILD_JOIN_TOSTRING_DAG} return [d].toLocaleString();`,
+				`${BUILD_JOIN_TOSTRING_DAG} d.join = fn; return d.join("");`,
+				`${BUILD_JOIN_TOSTRING_DAG} return d.toString();`,
+			];
+			for (const code of payloads) {
+				const start = performance.now();
+				await expect(run(code)).rejects.toThrow(/sandbox limit/i);
+				expect(performance.now() - start).toBeLessThan(50);
+			}
+		});
+
+		it("fails fast (< 50 ms) on re-entrant user-function toString/valueOf delegating to guarded prototype methods", async () => {
+			const payloads = [
+				`
+					const errToStr = (new Error()).toString;
+					let d = { name: "", message: "", errToStr, toString: null };
+					d.valueOf = () => d.errToStr();
+					for (let i = 0; i < 25; i++) {
+						const prev = d;
+						const next = { name: prev, message: prev, errToStr, toString: null };
+						next.valueOf = () => next.errToStr();
+						d = next;
+					}
+					return String(d);
+				`,
+				`
+					const arrJoin = [].join;
+					let d = { 0: "", length: 1, arrJoin };
+					d.toString = () => d.arrJoin("");
+					for (let i = 0; i < 25; i++) {
+						const prev = d;
+						const next = { 0: prev, 1: prev, length: 2, arrJoin };
+						next.toString = () => next.arrJoin("");
+						d = next;
+					}
+					return String(d);
+				`,
+			];
+			for (const code of payloads) {
+				const start = performance.now();
+				await expect(run(code)).rejects.toThrow(/sandbox limit/i);
+				expect(performance.now() - start).toBeLessThan(50);
+			}
+		});
+
+		it("preserves normal valueOf fallback and [].join toString semantics on small objects", async () => {
+			expect(await run(`const o = { toString: null, valueOf() { return "ok"; } }; return String(o);`)).toBe("ok");
+			expect(await run(`const o = { 0: "a", 1: "b", length: 2, toString: [].join }; return String(o);`)).toBe("a,b");
+			expect(
+				await run(
+					`const o = { name: "E", message: "m", toString: null, valueOf: (new Error()).toString }; return String(o);`,
+				),
+			).toBe("E: m");
+		});
+	});
 });

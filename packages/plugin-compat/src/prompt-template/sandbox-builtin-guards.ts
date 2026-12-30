@@ -16,7 +16,11 @@ import {
 	safeToString,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
-import { boundedErrorToStringWithBudget, boundedRegExpToStringWithBudget } from "./sandbox-coercion.ts";
+import {
+	boundedErrorToStringWithBudget,
+	boundedRegExpToStringWithBudget,
+	withCoercionBudget,
+} from "./sandbox-coercion.ts";
 import {
 	createSafeURLSearchParams,
 	guardURLSearchParamsPrototypeCall,
@@ -168,12 +172,14 @@ export function guardBuiltinPrototypeCall(
 		}
 		return {
 			handled: true,
-			result: boundedRegExpToStringWithBudget(
-				callThis as Record<PropertyKey, unknown>,
-				"RegExp.toString",
-				{ total: 0, nodes: 0 },
-				new Set(),
-				STRING_COERCION_OPTIONS,
+			result: withCoercionBudget((state) =>
+				boundedRegExpToStringWithBudget(
+					callThis as Record<PropertyKey, unknown>,
+					"RegExp.toString",
+					state.budget,
+					state.visited,
+					STRING_COERCION_OPTIONS,
+				),
 			),
 		};
 	}
@@ -196,12 +202,14 @@ export function guardBuiltinPrototypeCall(
 		}
 		return {
 			handled: true,
-			result: boundedErrorToStringWithBudget(
-				callThis as Record<PropertyKey, unknown>,
-				"Error.toString",
-				{ total: 0, nodes: 0 },
-				new Set(),
-				STRING_COERCION_OPTIONS,
+			result: withCoercionBudget((state) =>
+				boundedErrorToStringWithBudget(
+					callThis as Record<PropertyKey, unknown>,
+					"Error.toString",
+					state.budget,
+					state.visited,
+					STRING_COERCION_OPTIONS,
+				),
 			),
 		};
 	}

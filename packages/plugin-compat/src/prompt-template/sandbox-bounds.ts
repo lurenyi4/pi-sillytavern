@@ -6,7 +6,14 @@
  * and native String/Array prototype methods so untrusted templates cannot OOM.
  */
 
-import { registerGuardedFunctionWrapper, safeToStringWithBudget, unwrapGuardedFunction } from "./sandbox-coercion.ts";
+import {
+	dispatchKnownCoercionMethod,
+	isGuardedCoercionFunction,
+	registerGuardedFunctionWrapper,
+	safeToStringWithBudget,
+	unwrapGuardedFunction,
+	withCoercionBudget,
+} from "./sandbox-coercion.ts";
 import { boundedJsonStringify } from "./sandbox-json.ts";
 
 export {
@@ -62,30 +69,43 @@ export const STRING_COERCION_OPTIONS = {
 };
 
 export function safeToString(value: unknown, context = "String"): string {
-	return safeToStringWithBudget(value, context, { total: 0, nodes: 0 }, new Set(), STRING_COERCION_OPTIONS);
+	return withCoercionBudget((state) =>
+		safeToStringWithBudget(value, context, state.budget, state.visited, STRING_COERCION_OPTIONS),
+	);
 }
 
 export function safeCoerceArrayOperand(value: unknown, context = "Value coercion"): unknown {
 	if (value === null || typeof value !== "object") return value;
 	const obj = value as Record<PropertyKey, unknown>;
 	const rawToString = unwrapGuardedFunction(obj.toString);
+	const rawValueOf = unwrapGuardedFunction(obj.valueOf);
 	if (
 		Array.isArray(value) ||
 		value instanceof Error ||
 		value instanceof URLSearchParams ||
-		rawToString === Array.prototype.toString ||
-		rawToString === Array.prototype.toLocaleString ||
-		rawToString === Error.prototype.toString ||
-		rawToString === RegExp.prototype.toString
+		isGuardedCoercionFunction(rawToString) ||
+		isGuardedCoercionFunction(rawValueOf)
 	) {
-		const rawValueOf = unwrapGuardedFunction(obj.valueOf);
-		if (typeof obj.valueOf === "function" && rawValueOf !== Object.prototype.valueOf) {
-			const prim = (obj.valueOf as () => unknown).call(value);
-			if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
-				return prim;
+		return withCoercionBudget((state) => {
+			if (typeof obj.valueOf === "function" && rawValueOf !== Object.prototype.valueOf) {
+				const knownValueOf = dispatchKnownCoercionMethod(
+					rawValueOf,
+					obj,
+					context,
+					state.budget,
+					state.visited,
+					STRING_COERCION_OPTIONS,
+				);
+				if (knownValueOf !== undefined) {
+					return knownValueOf;
+				}
+				const prim = (obj.valueOf as () => unknown).call(value);
+				if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
+					return prim;
+				}
 			}
-		}
-		return safeToString(value, context);
+			return safeToStringWithBudget(value, context, state.budget, state.visited, STRING_COERCION_OPTIONS);
+		});
 	}
 	return value;
 }
