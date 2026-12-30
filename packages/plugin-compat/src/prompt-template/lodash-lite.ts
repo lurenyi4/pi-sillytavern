@@ -19,13 +19,13 @@ interface CloneBudget {
 	nodes: number;
 }
 
-function consumeCloneNode(budget: CloneBudget, context: string): void {
-	budget.nodes++;
-	if (budget.nodes > MAX_CLONE_NODES) {
+function consumeCloneBudget(budget: CloneBudget, count: number, context: string): void {
+	if (!Number.isFinite(count) || count < 0 || budget.nodes + count > MAX_CLONE_NODES) {
 		throw sanitizeSandboxError(
 			new RangeError(`${context} exceeds maximum sandbox object graph limit (${MAX_CLONE_NODES} nodes)`),
 		);
 	}
+	budget.nodes += count;
 }
 
 function assertSafeArrayIndexAssignment(target: unknown, key: string, value: unknown, context: string): void {
@@ -208,7 +208,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 	if (active.has(obj)) {
 		throw sanitizeSandboxError(new RangeError("Circular reference detected in _.cloneDeep"));
 	}
-	consumeCloneNode(budget, "_.cloneDeep");
+	consumeCloneBudget(budget, 1, "_.cloneDeep");
 	if (value instanceof Date) return new Date(value.getTime()) as unknown as T;
 	if (value instanceof RegExp) return createSafeRegExp(value.source, value.flags) as unknown as T;
 
@@ -216,6 +216,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 	try {
 		if (Array.isArray(value)) {
 			assertSafeArrayLength(value.length, "_.cloneDeep");
+			consumeCloneBudget(budget, value.length, "_.cloneDeep");
 			const out: unknown[] = new Array(value.length);
 			for (let i = 0; i < value.length; i++) {
 				out[i] = cloneDeepInternal(value[i], active, budget);
@@ -224,6 +225,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 		}
 		if (value instanceof Map) {
 			assertSafeArrayLength(value.size, "_.cloneDeep");
+			consumeCloneBudget(budget, value.size, "_.cloneDeep");
 			const copy = new Map();
 			for (const [k, v] of value.entries()) {
 				copy.set(cloneDeepInternal(k, active, budget), cloneDeepInternal(v, active, budget));
@@ -232,6 +234,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 		}
 		if (value instanceof Set) {
 			assertSafeArrayLength(value.size, "_.cloneDeep");
+			consumeCloneBudget(budget, value.size, "_.cloneDeep");
 			const copy = new Set();
 			for (const item of value.values()) {
 				copy.add(cloneDeepInternal(item, active, budget));
@@ -240,6 +243,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 		}
 		const keys = Object.keys(value as Record<string, unknown>);
 		assertSafeArrayLength(keys.length, "_.cloneDeep");
+		consumeCloneBudget(budget, keys.length, "_.cloneDeep");
 		const result: Record<string, unknown> = {};
 		for (const key of keys) {
 			if (FORBIDDEN_PATH_SEGMENTS.has(key)) continue;
@@ -277,11 +281,12 @@ function mergeInternal<T extends Record<string, unknown>>(
 			if (active.has(source)) {
 				throw sanitizeSandboxError(new RangeError("Circular reference detected in _.merge"));
 			}
-			consumeCloneNode(budget, "_.merge");
+			consumeCloneBudget(budget, 1, "_.merge");
 			active.add(source);
 			try {
 				const keys = Object.keys(source);
 				assertSafeArrayLength(keys.length, "_.merge");
+				consumeCloneBudget(budget, keys.length, "_.merge");
 				for (const key of keys) {
 					if (FORBIDDEN_PATH_SEGMENTS.has(key)) continue;
 					const srcVal = source[key];

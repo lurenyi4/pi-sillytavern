@@ -88,6 +88,8 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("^[\\p{L}\\u{41}]+$", "u")).toEqual({ safe: true });
 
 		// Non-Unicode Annex B \c and legacy octal (\0<octal>, [\1..\7]) escape parser desyncs
+		expect(validateSafeRegex("(?:\\c([\\\\c]+\\c)+)b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("[\\c](a+)+]", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("^(?:\\\\c|\\c+)+$", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("^([\\cA]|\\x01)+$", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("^(\\01|\\x01)+$", "")).toMatchObject({ safe: false });

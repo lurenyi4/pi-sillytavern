@@ -1,4 +1,7 @@
+import { createScopedVariables } from "@pi-sillytavern/core";
 import { describe, expect, it } from "vitest";
+import { evaluateEjs } from "../src/prompt-template/ejs-engine.ts";
+import { lodashLite } from "../src/prompt-template/lodash-lite.ts";
 import { evaluateSafeProgram } from "../src/prompt-template/safe-interpreter.ts";
 
 const run = (code: string) => evaluateSafeProgram(code, {});
@@ -254,6 +257,93 @@ describe("Sandbox Memory & Security Bounds — Pass 4 Review Builtin Prototype H
 				superset: true,
 				disjoint: true,
 			});
+		});
+	});
+
+	describe("Pass 5 Review: [e].toLocaleString(), _.cloneDeep/_.merge quadratic DAG, and wrapScopedValue internal-slot getters", () => {
+		it("blocks [e].toLocaleString() OOM via native Object.prototype.toLocaleString on Error/RegExp/URLSearchParams", async () => {
+			await expect(
+				run(`
+					${BUILD_DAG}
+					const e = new Error("ok");
+					e.message = dag;
+					return [e].toLocaleString();
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+
+			await expect(
+				run(`
+					${BUILD_DAG}
+					return [{ toString: (new Error()).toString, name: "E", message: dag }].toLocaleString();
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+
+			await expect(
+				run(`
+					${BUILD_DAG}
+					return [{ toString: (/a/).toString, source: dag, flags: "" }].toLocaleString();
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+
+			// Legitimate [Error, RegExp, URLSearchParams, Number, Date].toLocaleString() still works
+			const ok = await run(`
+				const params = new URLSearchParams("a=1&b=2");
+				return [new Error("ok"), /abc/i, params, 42, new Date(0)].toLocaleString("en-US");
+			`);
+			expect(typeof ok).toBe("string");
+			expect(ok).toContain("Error: ok");
+			expect(ok).toContain("/abc/i");
+			expect(ok).toContain("a=1&b=2");
+			expect(ok).toContain("42");
+		});
+
+		it("rejects quadratic 2-level DAG memory amplification in _.cloneDeep and _.merge", () => {
+			const innerArr = new Array(10_000).fill(1);
+			const outerArr = new Array(1_000).fill(innerArr);
+			expect(() => lodashLite.cloneDeep(outerArr)).toThrow(/sandbox object graph limit/i);
+
+			const innerObj: Record<string, number> = {};
+			for (let i = 0; i < 500; i++) innerObj[`k${i}`] = i;
+			const outerObj: Record<string, unknown> = {};
+			for (let i = 0; i < 50; i++) outerObj[`b${i}`] = innerObj;
+			expect(() => lodashLite.cloneDeep(outerObj)).toThrow(/sandbox object graph limit/i);
+			expect(() => lodashLite.merge({}, outerObj)).toThrow(/sandbox object graph limit/i);
+
+			const bigMap = new Map<number, number[]>();
+			for (let i = 0; i < 50; i++) bigMap.set(i, new Array(500).fill(i));
+			expect(() => lodashLite.cloneDeep(bigMap)).toThrow(/sandbox object graph limit/i);
+
+			const bigSet = new Set<number[]>();
+			for (let i = 0; i < 50; i++) bigSet.add(new Array(500).fill(i));
+			expect(() => lodashLite.cloneDeep(bigSet)).toThrow(/sandbox object graph limit/i);
+
+			// Legitimate bounded cloneDeep / merge still works
+			expect(lodashLite.cloneDeep({ a: [1, 2, 3], b: new Set([4, 5]) })).toEqual({
+				a: [1, 2, 3],
+				b: new Set([4, 5]),
+			});
+			expect(lodashLite.merge({ a: { x: 1 } }, { a: { y: 2 } })).toEqual({ a: { x: 1, y: 2 } });
+		});
+
+		it("allows reading internal-slot getters (Set.size, Map.size, URLSearchParams.size, RegExp.source) on mutable-scope EJS variables", async () => {
+			const variables = createScopedVariables({
+				chat: {
+					mySet: new Set([1, 2, 3]),
+					myMap: new Map([
+						["a", 1],
+						["b", 2],
+					]),
+					params: new URLSearchParams("x=1&y=2&z=3&w=4"),
+					rx: /hello/gi,
+					dt: new Date(1_700_000_000_000),
+				},
+			});
+
+			const res = await evaluateEjs(
+				`<%- [variables.mySet.size, variables.myMap.size, variables.params.size, variables.rx.source, variables.rx.flags, variables.dt.getTime()].join("|") %>`,
+				{ variables },
+			);
+			expect(res.output).toBe("3|2|4|hello|gi|1700000000000");
 		});
 	});
 });

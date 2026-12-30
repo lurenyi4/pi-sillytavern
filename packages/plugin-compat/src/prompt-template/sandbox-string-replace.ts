@@ -63,13 +63,38 @@ export function boundedArrayJoinWithBudget(
 				continue;
 			}
 			if (useLocale) {
-				if (Array.isArray(el)) {
+				const toLocaleFn = (el as { toLocaleString?: unknown }).toLocaleString;
+				if (Array.isArray(el) || toLocaleFn === Array.prototype.toLocaleString) {
 					parts[i] = boundedArrayJoinWithBudget(el, ",", context, budget, visited, true, localeArgs, options);
-				} else if (typeof (el as { toLocaleString?: unknown }).toLocaleString === "function") {
-					const loc = (el as { toLocaleString: (...a: unknown[]) => unknown }).toLocaleString(...localeArgs);
-					parts[i] = safeToStringWithBudget(loc, context, budget, visited, options);
-				} else {
+				} else if (
+					typeof toLocaleFn !== "function" ||
+					toLocaleFn === Object.prototype.toLocaleString ||
+					el instanceof Error ||
+					el instanceof RegExp ||
+					el instanceof URLSearchParams
+				) {
 					parts[i] = safeToStringWithBudget(el, context, budget, visited, options);
+				} else if (toLocaleFn === Array.prototype.toString) {
+					parts[i] = boundedArrayJoinWithBudget(el, ",", context, budget, visited, false, [], options);
+				} else if (toLocaleFn === Error.prototype.toString && typeof el === "object") {
+					parts[i] = boundedErrorToStringWithBudget(
+						el as Record<PropertyKey, unknown>,
+						context,
+						budget,
+						visited,
+						options,
+					);
+				} else if (toLocaleFn === RegExp.prototype.toString && typeof el === "object") {
+					parts[i] = boundedRegExpToStringWithBudget(
+						el as Record<PropertyKey, unknown>,
+						context,
+						budget,
+						visited,
+						options,
+					);
+				} else {
+					const loc = (toLocaleFn as (...a: unknown[]) => unknown).apply(el, localeArgs);
+					parts[i] = safeToStringWithBudget(loc, context, budget, visited, options);
 				}
 			} else {
 				parts[i] = safeToStringWithBudget(el, context, budget, visited, options);

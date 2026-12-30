@@ -793,7 +793,13 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		// recorded in `mutatedScopes` and `usedDynamicFeatures`.
 		return new Proxy(value as Record<PropertyKey, unknown>, {
 			get(target, prop, receiver) {
-				const inner = Reflect.get(target, prop, receiver);
+				const isInternalSlotBuiltin =
+					target instanceof Map ||
+					target instanceof Set ||
+					target instanceof URLSearchParams ||
+					target instanceof RegExp ||
+					target instanceof Date;
+				const inner = Reflect.get(target, prop, isInternalSlotBuiltin ? target : receiver);
 				if (typeof inner === "function") {
 					if (
 						ARRAY_PROTOTYPE_FUNCTIONS.has(inner as (...args: unknown[]) => unknown) ||
