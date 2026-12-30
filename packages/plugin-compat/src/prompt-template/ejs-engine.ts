@@ -45,6 +45,8 @@ import {
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
+	tickActiveExecution,
+	withCoercionBudget,
 	withExecutionTick,
 } from "./sandbox-bounds.ts";
 
@@ -60,16 +62,21 @@ export interface JsonPatchOperation {
 }
 
 const FORBIDDEN_PATCH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_JSON_POINTER_SEGMENTS = 256;
 
 function parseJsonPointer(pointer: string): string[] {
+	tickActiveExecution();
 	if (pointer === "" || pointer === "/") return [];
 	if (!pointer.startsWith("/")) {
 		throw new Error(`Invalid JSON Pointer "${pointer}": must start with "/"`);
 	}
-	const parts = pointer
-		.slice(1)
-		.split("/")
-		.map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"));
+	const rawParts = pointer.slice(1).split("/", MAX_JSON_POINTER_SEGMENTS + 1);
+	if (rawParts.length > MAX_JSON_POINTER_SEGMENTS) {
+		throw sanitizeSandboxError(
+			new RangeError(`JSON Pointer exceeds maximum segment limit (${MAX_JSON_POINTER_SEGMENTS})`),
+		);
+	}
+	const parts = rawParts.map((part) => part.replace(/~1/g, "/").replace(/~0/g, "~"));
 	for (const seg of parts) {
 		if (FORBIDDEN_PATCH_KEYS.has(seg)) {
 			throw new Error(`Forbidden JSON Pointer segment: "${seg}"`);
@@ -87,6 +94,7 @@ interface DeepEqualState {
 }
 
 function deepEqualInner(a: unknown, b: unknown, depth: number, state: DeepEqualState): boolean {
+	tickActiveExecution();
 	if (Object.is(a, b)) return true;
 	if (typeof a !== typeof b || a === null || b === null || typeof a !== "object") return false;
 	if (depth > MAX_DEEP_EQUAL_DEPTH) {
@@ -188,6 +196,7 @@ export function jsonPatch<T>(target: T, operations: readonly JsonPatchOperation[
 	if (!Array.isArray(operations)) {
 		return doc as T;
 	}
+	assertSafeArrayLength(operations.length, "jsonPatch");
 
 	const applyAdd = (pointer: string, val: unknown): void => {
 		const segments = parseJsonPointer(pointer);
@@ -197,6 +206,7 @@ export function jsonPatch<T>(target: T, operations: readonly JsonPatchOperation[
 		}
 		const { parent, key } = resolvePointerParent(doc, segments);
 		if (Array.isArray(parent)) {
+			assertSafeArrayLength(parent.length + 1, "jsonPatch");
 			if (key === "-") {
 				parent.push(cloneDeep(val));
 			} else {
@@ -240,6 +250,7 @@ export function jsonPatch<T>(target: T, operations: readonly JsonPatchOperation[
 	};
 
 	for (const op of operations) {
+		tickActiveExecution();
 		switch (op.op) {
 			case "add":
 				applyAdd(op.path, op.value);
@@ -390,8 +401,22 @@ export interface EjsEvalResult {
 	usedDynamicFeatures: boolean;
 }
 
-const ESCAPE_EJS_BLOCK_RE = /<#escape-ejs>([\s\S]*?)<\/#escape-ejs>/gi;
+const ESCAPE_EJS_OPEN_TAG = "<#escape-ejs>";
+const ESCAPE_EJS_CLOSE_TAG = "</#escape-ejs>";
 const MUTABLE_SCOPES = new Set<VariableScope>(["chat", "message"]);
+
+function toAsciiLowerCasePreservingLength(input: string): string {
+	const lower = input.toLowerCase();
+	if (lower.length === input.length) {
+		return lower;
+	}
+	let out = "";
+	for (let i = 0; i < input.length; i++) {
+		const code = input.charCodeAt(i);
+		out += code >= 65 && code <= 90 ? String.fromCharCode(code + 32) : input[i];
+	}
+	return out;
+}
 
 const CHARACTER_FIELD_ALIASES: Record<string, keyof CharacterCard> = {
 	first_mes: "firstMes",
@@ -448,8 +473,30 @@ interface EjsToken {
  */
 export function containsEjsTags(template: string): boolean {
 	const str = typeof template === "string" ? template : safeToString(template ?? "", "containsEjsTags");
-	const stripped = str.replace(ESCAPE_EJS_BLOCK_RE, "");
-	return stripped.includes("<%");
+	let ejsIdx = str.indexOf("<%", 0);
+	if (ejsIdx === -1) return false;
+	const lower = toAsciiLowerCasePreservingLength(str);
+	let pos = 0;
+	while (pos < str.length) {
+		tickActiveExecution();
+		const openIdx = lower.indexOf(ESCAPE_EJS_OPEN_TAG, pos);
+		if (openIdx === -1) {
+			return true;
+		}
+		const closeIdx = lower.indexOf(ESCAPE_EJS_CLOSE_TAG, openIdx + ESCAPE_EJS_OPEN_TAG.length);
+		if (closeIdx === -1) {
+			return true;
+		}
+		if (ejsIdx < openIdx) {
+			return true;
+		}
+		pos = closeIdx + ESCAPE_EJS_CLOSE_TAG.length;
+		if (ejsIdx < pos) {
+			ejsIdx = str.indexOf("<%", pos);
+			if (ejsIdx === -1) return false;
+		}
+	}
+	return false;
 }
 
 /**
@@ -687,20 +734,30 @@ function compileEjsCached(template: string): CompiledEjsTemplate {
 	};
 
 	let lastIdx = 0;
-	ESCAPE_EJS_BLOCK_RE.lastIndex = 0;
-	for (let match = ESCAPE_EJS_BLOCK_RE.exec(template); match !== null; match = ESCAPE_EJS_BLOCK_RE.exec(template)) {
+	const lower = toAsciiLowerCasePreservingLength(template);
+	while (lastIdx < template.length) {
+		tickActiveExecution();
+		const openIdx = lower.indexOf(ESCAPE_EJS_OPEN_TAG, lastIdx);
+		if (openIdx === -1) {
+			break;
+		}
+		const contentStart = openIdx + ESCAPE_EJS_OPEN_TAG.length;
+		const closeIdx = lower.indexOf(ESCAPE_EJS_CLOSE_TAG, contentStart);
+		if (closeIdx === -1) {
+			break;
+		}
 		hasEscapeBlocks = true;
-		if (match.index > lastIdx) {
-			const { tokens, hasTags } = tokenizeEjsSegment(template.slice(lastIdx, match.index));
+		if (openIdx > lastIdx) {
+			const { tokens, hasTags } = tokenizeEjsSegment(template.slice(lastIdx, openIdx));
 			if (hasTags) hasEjsTags = true;
 			emitTokens(tokens);
 		}
 		// Literal escaped block content
-		const literal = match[1];
+		const literal = template.slice(contentStart, closeIdx);
 		if (literal.length > 0) {
 			chunks.push(`__out.push(${JSON.stringify(literal)});`);
 		}
-		lastIdx = match.index + match[0].length;
+		lastIdx = closeIdx + ESCAPE_EJS_CLOSE_TAG.length;
 	}
 
 	if (lastIdx < template.length) {
@@ -741,26 +798,34 @@ export function compileEjsToCode(template: string): { code: string; hasEjsTags: 
 export function matchKeys(text: string, keys: string | readonly string[]): boolean {
 	const haystack = typeof text === "string" ? text : safeToString(text ?? "", "matchKeys");
 	const list = typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : [];
-	for (const rawKey of list) {
-		const key = (typeof rawKey === "string" ? rawKey : safeToString(rawKey ?? "", "matchKeys")).trim();
-		if (!key) continue;
-		if (key.startsWith("/") && key.lastIndexOf("/") > 0) {
-			const lastSlash = key.lastIndexOf("/");
-			const pattern = key.slice(1, lastSlash);
-			const flags = key.slice(lastSlash + 1).replace(/[^gimsuyd]/g, "");
-			try {
-				if (createSafeRegExp(pattern, flags).test(haystack)) {
-					return true;
+	assertSafeArrayLength(list.length, "matchKeys");
+	let lowerHaystack: string | undefined;
+	return withCoercionBudget(() => {
+		for (const rawKey of list) {
+			tickActiveExecution();
+			const key = (typeof rawKey === "string" ? rawKey : safeToString(rawKey ?? "", "matchKeys")).trim();
+			if (!key) continue;
+			if (key.startsWith("/") && key.lastIndexOf("/") > 0) {
+				const lastSlash = key.lastIndexOf("/");
+				const pattern = key.slice(1, lastSlash);
+				const flags = key.slice(lastSlash + 1).replace(/[^gimsuyd]/g, "");
+				try {
+					if (createSafeRegExp(pattern, flags).test(haystack)) {
+						return true;
+					}
+				} catch {
+					// Invalid or unsafe regex falls back to literal check
 				}
-			} catch {
-				// Invalid or unsafe regex falls back to literal check
+			}
+			if (lowerHaystack === undefined) {
+				lowerHaystack = haystack.toLowerCase();
+			}
+			if (lowerHaystack.includes(key.toLowerCase())) {
+				return true;
 			}
 		}
-		if (haystack.toLowerCase().includes(key.toLowerCase())) {
-			return true;
-		}
-	}
-	return false;
+		return false;
+	});
 }
 
 const SANDBOX_FORBIDDEN_DEFINE_KEYS = new Set([
