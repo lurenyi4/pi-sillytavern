@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createExecutionBudget, evaluateSafeProgram } from "../src/prompt-template/safe-interpreter.ts";
 
 function run(code: string, timeoutMs = 2_000) {
-	return evaluateSafeProgram(code, {}, createExecutionBudget({ maxSteps: 100_000, timeoutMs }));
+	return evaluateSafeProgram(code, {}, createExecutionBudget({ maxSteps: 150_000, timeoutMs }));
 }
 
 describe("Prompt-template sandbox bounds (Pass 13: ES2025 Iterator.prototype helpers & live iterators)", () => {
@@ -330,6 +330,67 @@ describe("Prompt-template sandbox bounds (Pass 13: ES2025 Iterator.prototype hel
 					`),
 				).rejects.toThrow(/sandbox limit/i);
 				expect(performance.now() - startMsg).toBeLessThan(150);
+			}
+		});
+	});
+
+	describe("P0/P1 (Pass 14): ExecutionBudget timeout & step enforcement for Iterator/Array native callbacks", () => {
+		it("aborts Array(10000).fill(a).values().forEach(Set) promptly under timeoutMs: 200", async () => {
+			const start = performance.now();
+			await expect(
+				run(
+					`
+					const a = Array.from({ length: 10000 }, (_, i) => i);
+					return Array(10000).fill(a).values().forEach(Set);
+					`,
+					200,
+				),
+			).rejects.toThrow(/timed out|maximum step limit/i);
+			expect(performance.now() - start).toBeLessThan(600);
+		});
+
+		it("aborts Array(10000).fill(a).forEach(Set) and Array.from(..., Set) promptly under timeoutMs: 200", async () => {
+			for (const expr of [
+				`Array(10000).fill(a).forEach(Set)`,
+				`Array(10000).fill(a).map(Set)`,
+				`Array(10000).fill(a).flatMap(Set)`,
+				`Array.from(Array(10000).fill(a), Set)`,
+			]) {
+				const start = performance.now();
+				await expect(
+					run(
+						`
+						const a = Array.from({ length: 10000 }, (_, i) => i);
+						return ${expr};
+						`,
+						200,
+					),
+				).rejects.toThrow(/timed out|maximum step limit|sandbox limit/i);
+				expect(performance.now() - start).toBeLessThan(600);
+			}
+		});
+
+		it("aborts flatMap with skipped/empty inner iterators promptly under timeoutMs: 200", async () => {
+			const cases = [
+				`
+				const a = Array.from({ length: 10000 }, (_, i) => i);
+				const iters = Array(10000).fill(a);
+				return iters.values().flatMap(() => a.values().drop(10000)).next();
+				`,
+				`
+				const a = Array.from({ length: 10000 }, (_, i) => i);
+				const iters = Array(10000).fill(a);
+				return iters.values().flatMap(() => a.values().filter(() => false)).next();
+				`,
+				`
+				const iters = Array(10000).fill([]);
+				return iters.values().flatMap(Set).next();
+				`,
+			];
+			for (const code of cases) {
+				const start = performance.now();
+				await expect(run(code, 200)).rejects.toThrow(/timed out|maximum step limit|sandbox limit/i);
+				expect(performance.now() - start).toBeLessThan(600);
 			}
 		});
 	});

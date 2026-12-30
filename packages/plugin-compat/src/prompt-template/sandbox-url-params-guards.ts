@@ -137,6 +137,7 @@ export function guardURLSearchParamsPrototypeCall(
 	calleeFn: unknown,
 	callThis: unknown,
 	effectiveArgs: unknown[],
+	onTick?: () => void,
 ): { handled: boolean; result?: unknown } {
 	if (!URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS.has(calleeFn as BuiltinFn)) {
 		return { handled: false };
@@ -236,7 +237,25 @@ export function guardURLSearchParamsPrototypeCall(
 		calleeFn === URLSearchParams.prototype.entries
 	) {
 		const rawIter = (calleeFn as () => Iterator<unknown>).call(params);
-		return { handled: true, result: createBoundedIterator(rawIter, "URLSearchParams iterator") };
+		return {
+			handled: true,
+			result: createBoundedIterator(rawIter, "URLSearchParams iterator", MAX_SANDBOX_ARRAY_LENGTH, onTick),
+		};
+	}
+
+	if (calleeFn === URLSearchParams.prototype.forEach && onTick && typeof effectiveArgs[0] === "function") {
+		const origCallback = effectiveArgs[0] as (...a: unknown[]) => unknown;
+		const wrappedCallback = function (this: unknown, ...cbArgs: unknown[]): unknown {
+			onTick();
+			return origCallback.apply(this, cbArgs);
+		};
+		return {
+			handled: true,
+			result: URLSearchParams.prototype.forEach.apply(params, [wrappedCallback, ...effectiveArgs.slice(1)] as [
+				(value: string, key: string, parent: URLSearchParams) => void,
+				unknown?,
+			]),
+		};
 	}
 
 	return {

@@ -10,6 +10,7 @@ import {
 	assertSafeStringLength,
 	boundedObjectEntries,
 	getArrayLikeLength,
+	MAX_SANDBOX_ARRAY_LENGTH,
 	STRING_COERCION_OPTIONS,
 	safeCoerceArrayOperand,
 	safeToNumber,
@@ -178,6 +179,7 @@ export function guardBuiltinPrototypeCall(
 	calleeFn: unknown,
 	callThis: unknown,
 	effectiveArgs: unknown[],
+	onTick?: () => void,
 ): { handled: boolean; result?: unknown } {
 	if (REGEXP_COMPILE && calleeFn === REGEXP_COMPILE) {
 		throw sanitizeSandboxError(new TypeError("RegExp.prototype.compile is disabled in sandbox"));
@@ -442,7 +444,7 @@ export function guardBuiltinPrototypeCall(
 			throw sanitizeSandboxError(new TypeError("Set.prototype method called on incompatible receiver"));
 		}
 		const rawIter = (calleeFn as () => Iterator<unknown>).call(callThis);
-		return { handled: true, result: createBoundedIterator(rawIter, "Set iterator") };
+		return { handled: true, result: createBoundedIterator(rawIter, "Set iterator", MAX_SANDBOX_ARRAY_LENGTH, onTick) };
 	}
 
 	if (MAP_ITERATOR_FUNCTIONS.has(calleeFn as BuiltinFn)) {
@@ -450,13 +452,13 @@ export function guardBuiltinPrototypeCall(
 			throw sanitizeSandboxError(new TypeError("Map.prototype method called on incompatible receiver"));
 		}
 		const rawIter = (calleeFn as () => Iterator<unknown>).call(callThis);
-		return { handled: true, result: createBoundedIterator(rawIter, "Map iterator") };
+		return { handled: true, result: createBoundedIterator(rawIter, "Map iterator", MAX_SANDBOX_ARRAY_LENGTH, onTick) };
 	}
 
-	const iterGuard = guardIteratorPrototypeCall(calleeFn, callThis, effectiveArgs);
+	const iterGuard = guardIteratorPrototypeCall(calleeFn, callThis, effectiveArgs, onTick);
 	if (iterGuard.handled) {
 		return iterGuard;
 	}
 
-	return guardURLSearchParamsPrototypeCall(calleeFn, callThis, effectiveArgs);
+	return guardURLSearchParamsPrototypeCall(calleeFn, callThis, effectiveArgs, onTick);
 }

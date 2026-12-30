@@ -12,6 +12,7 @@ import {
 	assertSafeArrayLength,
 	assertSafeRegExpArg,
 	assertSafeStringLength,
+	boundedFlatInto,
 	boundedIterableToArray,
 	isConcatSpreadable,
 	MAX_SANDBOX_ARRAY_LENGTH,
@@ -48,56 +49,23 @@ export const ARRAY_PROTOTYPE_FUNCTIONS: ReadonlySet<AnyFn> = new Set(
 		.filter((val): val is AnyFn => typeof val === "function"),
 );
 
-const MAX_FLAT_RECURSION_DEPTH = 512;
-
-function consumeFlatNode(budget: { nodes: number }): void {
-	budget.nodes++;
-	if (budget.nodes > MAX_SANDBOX_ARRAY_LENGTH) {
-		throw sanitizeSandboxError(
-			new RangeError(`Array.flat exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH} nodes)`),
-		);
-	}
-}
-
-function boundedFlatInto(
-	source: unknown[],
-	depth: number,
-	out: unknown[],
-	budget: { nodes: number },
-	active: Set<unknown[]>,
-	recursionDepth: number,
-): void {
-	assertSafeArrayLength(source.length, "Array.flat");
-	if (recursionDepth > 0 || source.length === 0) {
-		consumeFlatNode(budget);
-	}
-	if (active.has(source) && depth > 0) {
-		throw sanitizeSandboxError(new RangeError("Array.flat circular reference exceeds sandbox limit"));
-	}
-	if (recursionDepth > MAX_FLAT_RECURSION_DEPTH) {
-		throw sanitizeSandboxError(
-			new RangeError(`Array.flat nesting depth exceeds sandbox limit (${MAX_FLAT_RECURSION_DEPTH})`),
-		);
-	}
-	active.add(source);
-	try {
-		for (let i = 0; i < source.length; i++) {
-			consumeFlatNode(budget);
-			if (!(i in source)) continue;
-			const item = source[i];
-			if (depth > 0 && Array.isArray(item)) {
-				boundedFlatInto(item, depth - 1, out, budget, active, recursionDepth + 1);
-			} else {
-				if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
-					assertSafeArrayLength(out.length + 1, "Array.flat");
-				}
-				out.push(item);
-			}
-		}
-	} finally {
-		active.delete(source);
-	}
-}
+const ARRAY_HIGHER_ORDER_FUNCTIONS: ReadonlySet<AnyFn> = new Set(
+	[
+		"forEach",
+		"map",
+		"filter",
+		"reduce",
+		"reduceRight",
+		"every",
+		"some",
+		"find",
+		"findIndex",
+		"findLast",
+		"findLastIndex",
+	]
+		.map((name) => (Array.prototype as unknown as Record<string, unknown>)[name])
+		.filter((val): val is AnyFn => typeof val === "function"),
+);
 
 function coerceNumericArgPositions(args: unknown[], positions: readonly number[], context: string): unknown[] {
 	const coerced = [...args];
@@ -114,6 +82,7 @@ export function guardStringPrototypeCall(
 	callThis: unknown,
 	effectiveArgs: unknown[],
 	assertSafeRegexFn: (pattern: string) => void,
+	onTick?: () => void,
 ): { handled: boolean; result?: unknown } {
 	if (!STRING_PROTOTYPE_FUNCTIONS.has(calleeFn as (...args: unknown[]) => unknown)) {
 		return { handled: false };
@@ -128,7 +97,10 @@ export function guardStringPrototypeCall(
 
 	if (calleeFn === String.prototype[Symbol.iterator]) {
 		const rawIter = String.prototype[Symbol.iterator].call(strThis);
-		return { handled: true, result: createBoundedIterator(rawIter, "String[Symbol.iterator]") };
+		return {
+			handled: true,
+			result: createBoundedIterator(rawIter, "String[Symbol.iterator]", MAX_SANDBOX_ARRAY_LENGTH, onTick),
+		};
 	}
 
 	if (calleeFn === String.prototype.repeat) {
@@ -196,7 +168,10 @@ export function guardStringPrototypeCall(
 		}
 		const res = (calleeFn as (...a: unknown[]) => unknown).apply(strThis, effectiveArgs);
 		if (calleeFn === String.prototype.matchAll && res !== null && typeof res === "object") {
-			return { handled: true, result: createBoundedIterator(res as Iterator<unknown>, "String.matchAll") };
+			return {
+				handled: true,
+				result: createBoundedIterator(res as Iterator<unknown>, "String.matchAll", MAX_SANDBOX_ARRAY_LENGTH, onTick),
+			};
 		}
 		if (Array.isArray(res)) {
 			assertSafeArrayLength(res.length, "String.match");
@@ -269,6 +244,7 @@ export function guardArrayPrototypeCall(
 	calleeFn: unknown,
 	callThis: unknown,
 	effectiveArgs: unknown[],
+	onTick?: () => void,
 ): { handled: boolean; result?: unknown } {
 	if (!ARRAY_PROTOTYPE_FUNCTIONS.has(calleeFn as (...args: unknown[]) => unknown)) {
 		return { handled: false };
@@ -396,6 +372,7 @@ export function guardArrayPrototypeCall(
 		const src = Array.isArray(callThis) ? callThis : boundedIterableToArray(callThis, "Array.flatMap");
 		const out: unknown[] = [];
 		for (let i = 0; i < src.length; i++) {
+			onTick?.();
 			if (!(i in src)) continue;
 			const mapped = (callback as (v: unknown, idx: number, arr: unknown[]) => unknown).call(thisArg, src[i], i, src);
 			if (Array.isArray(mapped)) {
@@ -416,6 +393,7 @@ export function guardArrayPrototypeCall(
 		const compareArg = effectiveArgs[0];
 		if (compareArg === undefined) {
 			const boundedDefaultComparator = (a: unknown, b: unknown): number => {
+				onTick?.();
 				const sa = safeToString(a, ctx);
 				const sb = safeToString(b, ctx);
 				if (sa < sb) return -1;
@@ -428,8 +406,10 @@ export function guardArrayPrototypeCall(
 			};
 		}
 		if (typeof compareArg === "function") {
-			const boundedCustomComparator = (a: unknown, b: unknown): number =>
-				safeToNumber((compareArg as (x: unknown, y: unknown) => unknown)(a, b), ctx);
+			const boundedCustomComparator = (a: unknown, b: unknown): number => {
+				onTick?.();
+				return safeToNumber((compareArg as (x: unknown, y: unknown) => unknown)(a, b), ctx);
+			};
 			return {
 				handled: true,
 				result: (calleeFn as (...a: unknown[]) => unknown).call(callThis, boundedCustomComparator),
@@ -486,11 +466,22 @@ export function guardArrayPrototypeCall(
 	) {
 		const kind =
 			calleeFn === Array.prototype.keys ? "keys" : calleeFn === Array.prototype.entries ? "entries" : "values";
-		return { handled: true, result: createBoundedArrayIterator(callThis, kind) };
+		return { handled: true, result: createBoundedArrayIterator(callThis, kind, MAX_SANDBOX_ARRAY_LENGTH, onTick) };
 	}
 
-	// All remaining Array.prototype methods (map, filter, toReversed, reverse, forEach, reduce,
-	// reduceRight, every, some, find*, etc.) have already had their receiver length validated.
+	if (onTick && ARRAY_HIGHER_ORDER_FUNCTIONS.has(calleeFn as AnyFn) && typeof effectiveArgs[0] === "function") {
+		const origCallback = effectiveArgs[0] as AnyFn;
+		const wrappedCallback = function (this: unknown, ...cbArgs: unknown[]): unknown {
+			onTick();
+			return origCallback.apply(this, cbArgs);
+		};
+		return {
+			handled: true,
+			result: (calleeFn as AnyFn).apply(callThis, [wrappedCallback, ...effectiveArgs.slice(1)]),
+		};
+	}
+
+	// All remaining Array.prototype methods (toReversed, reverse, etc.) have already had their receiver length validated.
 	return {
 		handled: true,
 		result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs),

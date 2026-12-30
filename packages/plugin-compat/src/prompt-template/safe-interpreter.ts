@@ -94,6 +94,16 @@ export function createExecutionBudget(options?: {
 	};
 }
 
+export function tickExecutionBudget(budget: ExecutionBudget, checkDeadline = false): void {
+	budget.steps++;
+	if (budget.steps > budget.maxSteps) {
+		throw new Error(`EJS template execution exceeded maximum step limit (${budget.maxSteps})`);
+	}
+	if ((checkDeadline || (budget.steps & 63) === 0) && Date.now() > budget.deadlineMs) {
+		throw new Error(`EJS template execution timed out after ${budget.timeoutMs}ms`);
+	}
+}
+
 export interface SafeInterpreterOptions {
 	/** Maximum wall-clock execution time in milliseconds. Default: 2000. */
 	timeoutMs?: number;
@@ -1834,12 +1844,16 @@ const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
 	Function.prototype.apply,
 	Function.prototype.bind,
 	SAFE_OBJECT_BUILTIN.assign,
+	SAFE_ARRAY_BUILTIN.from,
 ] as GuardedFn[]);
 
 class Evaluator {
 	private readonly budget: ExecutionBudget;
 	private readonly readOnlyObjects: WeakSet<object>;
 	private readonly guardedFunctionWrappers = new WeakMap<GuardedFn, GuardedFn>();
+	private readonly nativeTick = (): void => {
+		tickExecutionBudget(this.budget, true);
+	};
 
 	constructor(options: SafeInterpreterOptions) {
 		this.budget = options.budget ?? createExecutionBudget(options);
@@ -1864,13 +1878,7 @@ class Evaluator {
 	}
 
 	private tick(): void {
-		this.budget.steps++;
-		if (this.budget.steps > this.budget.maxSteps) {
-			throw new Error(`EJS template execution exceeded maximum step limit (${this.budget.maxSteps})`);
-		}
-		if ((this.budget.steps & 63) === 0 && Date.now() > this.budget.deadlineMs) {
-			throw new Error(`EJS template execution timed out after ${this.budget.timeoutMs}ms`);
-		}
+		tickExecutionBudget(this.budget, false);
 	}
 
 	private toSafePropertyKey(prop: unknown): string | number | symbol {
@@ -2732,19 +2740,28 @@ class Evaluator {
 
 		const effectiveArgs = [...evalArgs];
 
-		const strGuard = guardStringPrototypeCall(rawCallee, callThis, effectiveArgs, assertSafeRegex);
+		const strGuard = guardStringPrototypeCall(rawCallee, callThis, effectiveArgs, assertSafeRegex, this.nativeTick);
 		if (strGuard.handled) {
 			return strGuard.result;
 		}
 
-		const arrGuard = guardArrayPrototypeCall(rawCallee, callThis, effectiveArgs);
+		const arrGuard = guardArrayPrototypeCall(rawCallee, callThis, effectiveArgs, this.nativeTick);
 		if (arrGuard.handled) {
 			return arrGuard.result;
 		}
 
-		const builtinGuard = guardBuiltinPrototypeCall(rawCallee, callThis, effectiveArgs);
+		const builtinGuard = guardBuiltinPrototypeCall(rawCallee, callThis, effectiveArgs, this.nativeTick);
 		if (builtinGuard.handled) {
 			return builtinGuard.result;
+		}
+
+		if (rawCallee === SAFE_ARRAY_BUILTIN.from && typeof effectiveArgs[1] === "function") {
+			const origMapFn = effectiveArgs[1] as (...a: unknown[]) => unknown;
+			const tick = this.nativeTick;
+			effectiveArgs[1] = function (this: unknown, ...cbArgs: unknown[]): unknown {
+				tick();
+				return origMapFn.apply(this, cbArgs);
+			};
 		}
 
 		if (rawCallee === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {

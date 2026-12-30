@@ -1,11 +1,4 @@
-/**
- * Bounded iterator wrapper and ES2025 `Iterator.prototype` helper guards
- * for the pure-TypeScript prompt-template sandbox interpreter.
- *
- * Prevents pure-C++ CPU hangs (`drop`/`take` on huge array-likes), unbounded
- * array allocations (`toArray` / `matchAll` / live array-like iterators), and
- * unguarded native `ToNumber` DAG OOM in `drop(dag)` / `take(dag)`.
- */
+/** Bounded iterator wrappers and ES2025 `Iterator.prototype` helper guards. */
 
 import {
 	assertSafeArrayLength,
@@ -65,9 +58,7 @@ const DONE_RESULT: IteratorResult<unknown> = { value: undefined, done: true };
 function closeIteratorSafely(iterator: Record<PropertyKey, unknown>): void {
 	try {
 		const returnMethod = iterator.return;
-		if (typeof returnMethod === "function") {
-			(returnMethod as () => unknown).call(iterator);
-		}
+		if (typeof returnMethod === "function") (returnMethod as () => unknown).call(iterator);
 	} catch {
 		// Suppress secondary error during abrupt iterator close
 	}
@@ -137,16 +128,28 @@ function makeHelperIterator(onNext: () => IteratorResult<unknown>, onClose: () =
  * `Map`, `URLSearchParams`) so it can never yield more than `maxSteps` items,
  * even if the underlying container or array-like `.length` is mutated later.
  */
+function tickOrClose(onTick: (() => void) | undefined, iterator: Record<PropertyKey, unknown>): void {
+	if (!onTick) return;
+	try {
+		onTick();
+	} catch (err) {
+		closeIteratorSafely(iterator);
+		throw err;
+	}
+}
+
 export function createBoundedIterator(
 	rawIter: Iterator<unknown>,
 	context: string,
 	maxSteps = MAX_SANDBOX_ARRAY_LENGTH,
+	onTick?: () => void,
 ): IterableIterator<unknown> {
 	const record = getIteratorDirect(rawIter, context);
 	let yielded = 0;
 
 	return makeHelperIterator(
 		() => {
+			onTick?.();
 			const step = stepIterator(record, context);
 			if (step.done) return { value: step.value, done: true };
 			yielded++;
@@ -159,16 +162,12 @@ export function createBoundedIterator(
 	);
 }
 
-/**
- * Pure-TS bounded array / array-like iterator for `Array.prototype.{values,keys,entries}`.
- * Reads `.length` via `getArrayLikeLength` (`safeToNumber`) on each `.next()` step so
- * mutating `o.length = dag` after iterator creation cannot trigger unguarded native C++
- * `ToLength`/`ToNumber` DAG OOM.
- */
+/** Pure-TS bounded array/array-like iterator for `Array.prototype.{values,keys,entries}`. */
 export function createBoundedArrayIterator(
 	target: unknown,
 	kind: "values" | "keys" | "entries",
 	maxSteps = MAX_SANDBOX_ARRAY_LENGTH,
+	onTick?: () => void,
 ): IterableIterator<unknown> {
 	let index = 0;
 	let done = false;
@@ -177,6 +176,7 @@ export function createBoundedArrayIterator(
 	return makeHelperIterator(
 		() => {
 			if (done) return DONE_RESULT;
+			onTick?.();
 			const len = Array.isArray(target) ? target.length : getArrayLikeLength(target);
 			if (index >= len) {
 				done = true;
@@ -244,19 +244,21 @@ function getFlattenableIterator(mapped: unknown, context: string): IteratorRecor
 	return getIteratorDirect(mapped, context);
 }
 
-function createDropIterator(record: IteratorRecord, intLimit: number): IterableIterator<unknown> {
+function createDropIterator(record: IteratorRecord, intLimit: number, onTick?: () => void): IterableIterator<unknown> {
 	let remaining = intLimit;
 	let pulled = 0;
 
 	return makeHelperIterator(
 		() => {
 			while (remaining > 0) {
+				onTick?.();
 				const skipped = stepIterator(record, "Iterator.drop");
 				if (skipped.done) return DONE_RESULT;
 				pulled++;
 				assertSafeArrayLength(pulled, "Iterator.drop");
 				remaining--;
 			}
+			onTick?.();
 			const step = stepIterator(record, "Iterator.drop");
 			if (step.done) return DONE_RESULT;
 			pulled++;
@@ -267,7 +269,7 @@ function createDropIterator(record: IteratorRecord, intLimit: number): IterableI
 	);
 }
 
-function createTakeIterator(record: IteratorRecord, intLimit: number): IterableIterator<unknown> {
+function createTakeIterator(record: IteratorRecord, intLimit: number, onTick?: () => void): IterableIterator<unknown> {
 	let remaining = intLimit;
 	let pulled = 0;
 
@@ -277,6 +279,7 @@ function createTakeIterator(record: IteratorRecord, intLimit: number): IterableI
 				closeIteratorSafely(record.iterator);
 				return DONE_RESULT;
 			}
+			onTick?.();
 			const step = stepIterator(record, "Iterator.take");
 			if (step.done) return DONE_RESULT;
 			pulled++;
@@ -288,11 +291,16 @@ function createTakeIterator(record: IteratorRecord, intLimit: number): IterableI
 	);
 }
 
-function createMapIterator(record: IteratorRecord, mapper: (...args: unknown[]) => unknown): IterableIterator<unknown> {
+function createMapIterator(
+	record: IteratorRecord,
+	mapper: (...args: unknown[]) => unknown,
+	onTick?: () => void,
+): IterableIterator<unknown> {
 	let counter = 0;
 
 	return makeHelperIterator(
 		() => {
+			onTick?.();
 			const step = stepIterator(record, "Iterator.map");
 			if (step.done) return DONE_RESULT;
 			counter++;
@@ -306,12 +314,14 @@ function createMapIterator(record: IteratorRecord, mapper: (...args: unknown[]) 
 function createFilterIterator(
 	record: IteratorRecord,
 	predicate: (...args: unknown[]) => unknown,
+	onTick?: () => void,
 ): IterableIterator<unknown> {
 	let counter = 0;
 
 	return makeHelperIterator(
 		() => {
 			while (true) {
+				onTick?.();
 				const step = stepIterator(record, "Iterator.filter");
 				if (step.done) return DONE_RESULT;
 				counter++;
@@ -328,8 +338,10 @@ function createFilterIterator(
 function createFlatMapIterator(
 	record: IteratorRecord,
 	mapper: (...args: unknown[]) => unknown,
+	onTick?: () => void,
 ): IterableIterator<unknown> {
 	let outerCounter = 0;
+	let totalSteps = 0;
 	let totalYielded = 0;
 	let innerRecord: IteratorRecord | null = null;
 
@@ -337,6 +349,9 @@ function createFlatMapIterator(
 		() => {
 			while (true) {
 				if (innerRecord !== null) {
+					onTick?.();
+					totalSteps++;
+					assertSafeArrayLength(totalSteps, "Iterator.flatMap");
 					const innerStep = stepIterator(innerRecord, "Iterator.flatMap");
 					if (!innerStep.done) {
 						totalYielded++;
@@ -345,6 +360,9 @@ function createFlatMapIterator(
 					}
 					innerRecord = null;
 				}
+				onTick?.();
+				totalSteps++;
+				assertSafeArrayLength(totalSteps, "Iterator.flatMap");
 				const outerStep = stepIterator(record, "Iterator.flatMap");
 				if (outerStep.done) return DONE_RESULT;
 				outerCounter++;
@@ -366,6 +384,7 @@ export function guardIteratorPrototypeCall(
 	calleeFn: unknown,
 	callThis: unknown,
 	effectiveArgs: unknown[],
+	onTick?: () => void,
 ): { handled: boolean; result?: unknown } {
 	const helperName = ITERATOR_HELPER_MAP.get(calleeFn as BuiltinFn);
 	if (!helperName) return { handled: false };
@@ -376,16 +395,18 @@ export function guardIteratorPrototypeCall(
 	if (helperName === "drop" || helperName === "take") {
 		const intLimit = coerceIteratorLimit(effectiveArgs[0], receiver, ctx);
 		const record = getIteratorDirect(receiver, ctx);
-		return {
-			handled: true,
-			result: helperName === "drop" ? createDropIterator(record, intLimit) : createTakeIterator(record, intLimit),
-		};
+		const result =
+			helperName === "drop"
+				? createDropIterator(record, intLimit, onTick)
+				: createTakeIterator(record, intLimit, onTick);
+		return { handled: true, result };
 	}
 
 	if (helperName === "toArray") {
 		const record = getIteratorDirect(receiver, ctx);
 		const out: unknown[] = [];
 		while (true) {
+			tickOrClose(onTick, record.iterator);
 			const step = stepIterator(record, ctx);
 			if (step.done) break;
 			if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
@@ -400,15 +421,16 @@ export function guardIteratorPrototypeCall(
 	const callback = assertCallableCallback(effectiveArgs[0], receiver, ctx);
 	const record = getIteratorDirect(receiver, ctx);
 
-	if (helperName === "map") return { handled: true, result: createMapIterator(record, callback) };
-	if (helperName === "filter") return { handled: true, result: createFilterIterator(record, callback) };
-	if (helperName === "flatMap") return { handled: true, result: createFlatMapIterator(record, callback) };
+	if (helperName === "map") return { handled: true, result: createMapIterator(record, callback, onTick) };
+	if (helperName === "filter") return { handled: true, result: createFilterIterator(record, callback, onTick) };
+	if (helperName === "flatMap") return { handled: true, result: createFlatMapIterator(record, callback, onTick) };
 
 	if (helperName === "reduce") {
 		const hasInitial = effectiveArgs.length >= 2;
 		let accumulator = hasInitial ? effectiveArgs[1] : undefined;
 		let counter = 0;
 		if (!hasInitial) {
+			tickOrClose(onTick, record.iterator);
 			const first = stepIterator(record, ctx);
 			if (first.done) {
 				throw sanitizeSandboxError(new TypeError("Reduce of empty iterator with no initial value"));
@@ -417,6 +439,7 @@ export function guardIteratorPrototypeCall(
 			counter = 1;
 		}
 		while (true) {
+			tickOrClose(onTick, record.iterator);
 			const step = stepIterator(record, ctx);
 			if (step.done) return { handled: true, result: accumulator };
 			counter++;
@@ -435,6 +458,7 @@ export function guardIteratorPrototypeCall(
 
 	let counter = 0;
 	while (true) {
+		tickOrClose(onTick, record.iterator);
 		const step = stepIterator(record, ctx);
 		if (step.done) {
 			return { handled: true, result: helperName === "every" ? true : helperName === "some" ? false : undefined };
@@ -451,13 +475,9 @@ export function guardIteratorPrototypeCall(
 			closeIteratorSafely(record.iterator);
 			throw err;
 		}
-		if (helperName === "find" && res) {
+		if ((helperName === "find" || helperName === "some") && res) {
 			closeIteratorSafely(record.iterator);
-			return { handled: true, result: step.value };
-		}
-		if (helperName === "some" && res) {
-			closeIteratorSafely(record.iterator);
-			return { handled: true, result: true };
+			return { handled: true, result: helperName === "find" ? step.value : true };
 		}
 		if (helperName === "every" && !res) {
 			closeIteratorSafely(record.iterator);

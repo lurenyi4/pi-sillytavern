@@ -29,6 +29,7 @@ import {
 	evaluateSafeExpression,
 	evaluateSafeProgram,
 	FORBIDDEN_IDENTIFIERS,
+	tickExecutionBudget,
 } from "./safe-interpreter.ts";
 import {
 	ARRAY_PROTOTYPE_FUNCTIONS,
@@ -852,7 +853,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 					}
 					if (BUILTIN_GUARDED_PROTOTYPE_SET.has(inner as (...args: unknown[]) => unknown)) {
 						return (...args: unknown[]) => {
-							const guarded = guardBuiltinPrototypeCall(inner, target, args);
+							const activeBudget = frameStorage.getStore()?.budget;
+							const onTick = activeBudget ? () => tickExecutionBudget(activeBudget, true) : undefined;
+							const guarded = guardBuiltinPrototypeCall(inner, target, args, onTick);
 							if (guarded.handled) {
 								if (
 									(target instanceof URLSearchParams &&
