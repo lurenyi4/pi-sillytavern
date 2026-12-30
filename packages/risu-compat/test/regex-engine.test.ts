@@ -189,4 +189,69 @@ describe("Regex / Edit Script Engine", () => {
 		// Legitimate script still executes normally
 		expect(applyRegexScripts("hello world", redosScripts, { stage: "editoutput" })).toBe("greetings world");
 	});
+
+	it("blocks grouped adjacent quantifiers, fixed-count overlapping alternations, and nullable repeats while allowing valid delimiter-separated card scripts", () => {
+		const evilPatterns = [
+			"(.*){5}!",
+			"(.*)(.*)(.*)(.*)(.*)!",
+			"(a+)(a+)",
+			"(?:a+)(?:a+)",
+			"(a+)b?(a+)",
+			"(a|aa){22}!",
+			"(a|ab){12}!",
+			"(|a){22}!",
+			"(a?){25}a{25}",
+		];
+		const evilScripts = normalizeRegexScripts(
+			evilPatterns.map((pattern, idx) => ({
+				comment: `ReDoS bypass #${idx + 1}`,
+				in: pattern,
+				out: "BOOM",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			})),
+		);
+
+		const evilInput = `${"a".repeat(28)}?`;
+		const start = performance.now();
+		const out = applyRegexScripts(evilInput, evilScripts, { stage: "editoutput" });
+		const elapsedMs = performance.now() - start;
+
+		expect(out).toBe(evilInput);
+		expect(elapsedMs).toBeLessThan(50);
+
+		// Valid delimiter-separated card scripts must NOT be falsely rejected
+		const validScripts = normalizeRegexScripts([
+			{ comment: "Key-value", in: "^([^:]+):(.*)$", out: "[$1]=$2", type: "editoutput", flag: "gm", ableFlag: true },
+			{ comment: "Comma pair", in: "(\\w+),\\s*(\\w+)", out: "$2 & $1", type: "editoutput", flag: "g", ableFlag: true },
+			{
+				comment: "Tag strip",
+				in: "<thinking>([\\s\\S]*?)<\\/thinking>",
+				out: "",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{ comment: "Bracket capture", in: "\\[(.*?)\\]", out: "($1)", type: "editoutput", flag: "g", ableFlag: true },
+			{
+				comment: "Disjoint fixed alt",
+				in: "(?:foo|bar){2}",
+				out: "MATCH",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{ comment: "Double newline", in: "(\\r?\\n){2}", out: " | ", type: "editoutput", flag: "g", ableFlag: true },
+		]);
+
+		expect(applyRegexScripts("Name:Aria", [validScripts[0]], { stage: "editoutput" })).toBe("[Name]=Aria");
+		expect(applyRegexScripts("alpha, beta", [validScripts[1]], { stage: "editoutput" })).toBe("beta & alpha");
+		expect(applyRegexScripts("<thinking>secret</thinking>Hello", [validScripts[2]], { stage: "editoutput" })).toBe(
+			"Hello",
+		);
+		expect(applyRegexScripts("[HP=10]", [validScripts[3]], { stage: "editoutput" })).toBe("(HP=10)");
+		expect(applyRegexScripts("foobar", [validScripts[4]], { stage: "editoutput" })).toBe("MATCH");
+		expect(applyRegexScripts("Line1\n\nLine2", [validScripts[5]], { stage: "editoutput" })).toBe("Line1 | Line2");
+	});
 });

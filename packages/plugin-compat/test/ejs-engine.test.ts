@@ -427,4 +427,96 @@ describe("ST-Prompt-Template EJS Engine", () => {
 		);
 		expect(ok.output).toBe("true|42");
 	});
+
+	it("closes all 5 post-PR#9 ReDoS bypasses (grouped quantifiers, fixed-count alt, detached String.prototype, toString TOCTOU, matchKeys)", async () => {
+		const evilInput = `${"a".repeat(26)}?`;
+
+		// Bypass 1: grouped adjacent quantifiers & fixed-count overlapping alternations
+		const t0 = performance.now();
+		await expect(evaluateEjs(`<%= /(.*){5}!/.test('${evilInput}') %>`)).rejects.toThrow(/unsafe regular expression/i);
+		await expect(evaluateEjs(`<%= /(.*)(.*)(.*)(.*)(.*)!/.test('${evilInput}') %>`)).rejects.toThrow(
+			/unsafe regular expression/i,
+		);
+		await expect(evaluateEjs(`<%= /(a|aa){22}!/.test('${evilInput}') %>`)).rejects.toThrow(
+			/unsafe regular expression/i,
+		);
+		expect(performance.now() - t0).toBeLessThan(50);
+
+		// Bypass 2: detached String.prototype.match / search / matchAll via non-string receivers & .call/.apply/.bind
+		const t1 = performance.now();
+		await expect(
+			evaluateEjs(
+				`<% const obj = { match: "".match, toString() { return "${evilInput}"; } }; %><%= obj.match("(a+)+$") %>`,
+			),
+		).rejects.toThrow(/unsafe regular expression/i);
+		await expect(
+			evaluateEjs(
+				`<% const obj = { search: "".search, toString() { return "${evilInput}"; } }; %><%= obj.search("(a+)+$") %>`,
+			),
+		).rejects.toThrow(/unsafe regular expression/i);
+		await expect(
+			evaluateEjs(
+				`<% const obj = { matchAll: "".matchAll, toString() { return "${evilInput}"; } }; %><%= obj.matchAll("(a+)+$") %>`,
+			),
+		).rejects.toThrow(/unsafe regular expression/i);
+		await expect(evaluateEjs(`<% const m = "".match; %><%= m.call("${evilInput}", "(a+)+$") %>`)).rejects.toThrow(
+			/not a function|unsafe regular expression/i,
+		);
+		await expect(evaluateEjs(`<% const s = "".search; %><%= s.apply("${evilInput}", ["(a+)+$"]) %>`)).rejects.toThrow(
+			/not a function|unsafe regular expression/i,
+		);
+		await expect(evaluateEjs(`<% const b = "".match.bind("${evilInput}"); %><%= b("(a+)+$") %>`)).rejects.toThrow(
+			/not a function|unsafe regular expression/i,
+		);
+		expect(performance.now() - t1).toBeLessThan(50);
+
+		// Bypass 3: stateful toString() TOCTOU bypass (coerced once so native match sees the validated string "safe")
+		const t2 = performance.now();
+		const toctouRes = await evaluateEjs(
+			`<% let calls = 0; const evil = { toString() { return calls++ === 0 ? "safe" : "(a+)+$"; } }; %><%= "${evilInput}".match(evil) === null ? "blocked-toctou:" + calls : "matched" %>`,
+		);
+		expect(toctouRes.output).toBe("blocked-toctou:1");
+		expect(performance.now() - t2).toBeLessThan(50);
+
+		// Bypass 4: matchKeys helper rejects ReDoS regex keys cleanly without hanging
+		const t3 = performance.now();
+		expect(matchKeys(evilInput, ["/(a+)+$/", "/(a|aa){22}!/", "/(.*){5}!/"])).toBe(false);
+		expect(performance.now() - t3).toBeLessThan(50);
+		expect(matchKeys("Hello Aria", ["/^hello\\s+\\w+$/i"])).toBe(true);
+	});
+
+	it("exposes all 7 ST-Prompt-Template globals (isDryRun, runType, isVisual, lastMessage, chat, allVariables, EjsTemplate) and getPreset", async () => {
+		const variables = createScopedVariables({
+			global: { theme: "dark" },
+			chat: { hp: 85 },
+		});
+		const messages = [
+			{ id: "m0", role: "user" as const, content: "First line", createdAt: 1, swipes: [], swipeId: 0 },
+			{ id: "m1", role: "assistant" as const, content: "Latest reply", createdAt: 2, swipes: [], swipeId: 0 },
+		];
+		const res = await evaluateEjs(
+			[
+				"dry=<%= isDryRun %>",
+				"run=<%= runType %>",
+				"vis=<%= isVisual %>",
+				"last=<%= lastMessage %>",
+				"chatLen=<%= chat.length %>",
+				"allHp=<%= allVariables().hp %>",
+				"tpl=<%= await EjsTemplate.evalTemplate('nested:<%= getvar(\"theme\") %>') %>",
+				"preset=<%= getPreset('name') %>",
+			].join("|"),
+			{
+				variables,
+				messages,
+				preset: { id: "p-1", name: "MainPreset", promptBlocks: [] },
+				isDryRun: true,
+				runType: "swipe",
+				isVisual: false,
+			},
+		);
+
+		expect(res.output).toBe(
+			"dry=true|run=swipe|vis=false|last=Latest reply|chatLen=2|allHp=85|tpl=nested:dark|preset=MainPreset",
+		);
+	});
 });

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { validateSafeRegex } from "./safe-regex.ts";
 import type { Lorebook, LorebookEntry } from "./types.ts";
 
 export interface MatchLorebookOptions {
@@ -82,9 +83,11 @@ function getCachedRegExp(pattern: string, flags: string): RegExp | null {
 	if (cached !== undefined) {
 		return cached;
 	}
-	let compiled: RegExp | null;
+	let compiled: RegExp | null = null;
 	try {
-		compiled = new RegExp(pattern, normalizedFlags);
+		if (validateSafeRegex(pattern, normalizedFlags).safe) {
+			compiled = new RegExp(pattern, normalizedFlags);
+		}
 	} catch {
 		compiled = null;
 	}

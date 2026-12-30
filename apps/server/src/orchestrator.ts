@@ -258,6 +258,11 @@ interface ChatRuntimeState {
 	diagnostics: CacheTurnDiagnostic[];
 	triggerEngine: TriggerEngine;
 	startTriggered: boolean;
+	tavernRuntime?: {
+		host: InMemoryTavernHost;
+		helper: TavernHelper;
+		rpcHost: IframeRpcHost;
+	};
 }
 
 function createDefaultDemoCharacter(): CharacterCard {
@@ -420,6 +425,8 @@ export class ChatOrchestrator {
 		const state = this.chatStates.get(chatId);
 		if (state) {
 			state.triggerEngine.dispose();
+			state.tavernRuntime?.rpcHost.dispose();
+			state.tavernRuntime?.helper.dispose();
 			this.chatStates.delete(chatId);
 		}
 	}
@@ -433,6 +440,8 @@ export class ChatOrchestrator {
 		}
 		for (const state of this.chatStates.values()) {
 			state.triggerEngine.dispose();
+			state.tavernRuntime?.rpcHost.dispose();
+			state.tavernRuntime?.helper.dispose();
 		}
 		this.chatStates.clear();
 	}
@@ -837,7 +846,8 @@ export class ChatOrchestrator {
 				if (readOnly || !command.trim()) return;
 				const allChars = await this.store.listCharacters();
 				const allPresets = await this.store.listPresets();
-				const host = new InMemoryTavernHost({
+				const chatState = this.getChatState(session.id);
+				const runtimeOptions = {
 					session,
 					character: context.character,
 					characters: allChars,
@@ -846,15 +856,27 @@ export class ChatOrchestrator {
 					lorebooks: context.lorebooks,
 					variables: context.variables,
 					regexScripts: context.regexScripts ?? [],
-					eventBus: this.eventBus,
 					userName: this.userName,
-				});
-				const chatState = this.getChatState(session.id);
+				};
+				let host: InMemoryTavernHost;
+				let helper: TavernHelper;
+				if (chatState.tavernRuntime) {
+					host = chatState.tavernRuntime.host;
+					helper = chatState.tavernRuntime.helper;
+					host.syncContext(runtimeOptions);
+				} else {
+					host = new InMemoryTavernHost({
+						...runtimeOptions,
+						eventBus: this.eventBus,
+					});
+					helper = new TavernHelper(host);
+					const rpcHost = new IframeRpcHost(helper);
+					chatState.tavernRuntime = { host, helper, rpcHost };
+				}
 				if (chatState.dynamicInjections.length > 0) {
 					host.upsertPromptInjections(chatState.dynamicInjections);
 				}
 				const snapshot = captureRuntimeSnapshot(session, host, context.character, context.lorebooks);
-				const helper = new TavernHelper(host);
 				await helper.triggerSlash(command);
 				chatState.dynamicInjections = host.getPromptInjections();
 
@@ -1418,7 +1440,162 @@ export class ChatOrchestrator {
 			}
 		}
 
-		const host = new InMemoryTavernHost({
+		const generateCallback = async (
+			config: GenerateConfig | GenerateRawConfig,
+			mode: "normal" | "raw",
+		): Promise<string> => {
+			const settings = await this.store.getSettings();
+			if (settings.provider === "deepseek" && settings.baseURL?.trim()) {
+				await validateProviderBaseUrl(settings.baseURL);
+			}
+			const provider = this.resolveProvider(settings.provider, settings);
+			const model =
+				settings.model ||
+				(settings.provider === "gemini"
+					? "gemini-2.5-flash"
+					: settings.provider === "deepseek"
+						? "deepseek-chat"
+						: "faux-demo");
+			const extraInjections: DynamicInjection[] = (config.injects ?? [])
+				.filter((inj) => typeof inj.content === "string" && inj.content.trim().length > 0)
+				.map((inj, idx) => ({
+					role: inj.role ?? "system",
+					content: inj.content,
+					source: `tavern-helper.generate.inject.${idx}`,
+				}));
+
+			let compiled: CompiledPrompt;
+			if (mode === "raw") {
+				const rawCfg = config as GenerateRawConfig;
+				const rawBlocks: PromptMessage[] = [];
+				let includedUserInput = false;
+				if (Array.isArray(rawCfg.ordered_prompts) && rawCfg.ordered_prompts.length > 0) {
+					for (let idx = 0; idx < rawCfg.ordered_prompts.length; idx++) {
+						const item = rawCfg.ordered_prompts[idx];
+						if (typeof item === "string") {
+							if (item === "user_input") {
+								if (rawCfg.user_input?.trim()) {
+									rawBlocks.push({
+										role: "user",
+										content: rawCfg.user_input,
+										tier: 2,
+										source: "tavern-helper.generateRaw.user_input",
+									});
+									includedUserInput = true;
+								}
+							} else if (item === "chat_history") {
+								for (const msg of session.messages) {
+									rawBlocks.push({
+										role: msg.role,
+										content: msg.content,
+										tier: 2,
+										messageId: msg.id,
+										source: "tavern-helper.generateRaw.chat_history",
+									});
+								}
+							} else if (item.trim().length > 0) {
+								rawBlocks.push({
+									role: "user",
+									content: item,
+									tier: 2,
+									source: `tavern-helper.generateRaw.prompt.${idx}`,
+								});
+							}
+						} else if (item && typeof item === "object" && typeof item.content === "string") {
+							rawBlocks.push({
+								role: item.role,
+								content: item.content,
+								tier: 2,
+								source: `tavern-helper.generateRaw.prompt.${idx}`,
+							});
+						}
+					}
+				}
+				for (const inj of extraInjections) {
+					rawBlocks.push({
+						role: inj.role ?? "system",
+						content: inj.content,
+						tier: 2,
+						source: inj.source,
+					});
+				}
+				if (!includedUserInput && rawCfg.user_input?.trim()) {
+					rawBlocks.push({
+						role: "user",
+						content: rawCfg.user_input,
+						tier: 2,
+						source: "tavern-helper.generateRaw.user_input",
+					});
+				}
+				const emptyCanonical = canonicalizeMessages([]);
+				const emptyHash = sha256Hex(emptyCanonical);
+				const fullCanonical = canonicalizeMessages(rawBlocks);
+				const tier2Tokens = estimateMessagesTokens(rawBlocks);
+				compiled = {
+					tier0: {
+						blocks: [],
+						canonicalText: emptyCanonical,
+						prefixHash: emptyHash,
+						estimatedTokens: 0,
+					},
+					tier1: {
+						messages: [],
+						canonicalText: emptyCanonical,
+						historyHash: emptyHash,
+						combinedPrefixHash: emptyHash,
+						checkpointIndex: 0,
+						compacted: false,
+						estimatedTokens: 0,
+					},
+					tier2: {
+						blocks: rawBlocks,
+						triggeredLorebookIds: [],
+						estimatedTokens: tier2Tokens,
+					},
+					allMessages: rawBlocks,
+					stablePrefixCanonical: emptyCanonical,
+					stablePrefixHash: emptyHash,
+					fullCanonical,
+					cacheablePrefixTokens: 0,
+					totalEstimatedTokens: tier2Tokens,
+					warnings: [],
+				};
+			} else {
+				const maxContextTokens = resolvePresetMaxContextTokens(ctx.preset);
+				const compiler = new PromptCompiler();
+				let historyForGen = session.messages;
+				const normalCfg = config as GenerateConfig;
+				if (typeof normalCfg.max_chat_history === "number" && normalCfg.max_chat_history >= 0) {
+					historyForGen = normalCfg.max_chat_history === 0 ? [] : session.messages.slice(-normalCfg.max_chat_history);
+				}
+				compiled = compiler.compile({
+					character: ctx.character,
+					preset: ctx.preset,
+					lorebooks: runtimeLorebooks,
+					history: historyForGen,
+					userInput: config.user_input,
+					dynamicInjections: extraInjections.length > 0 ? extraInjections : undefined,
+					...(maxContextTokens ? { options: { maxContextTokens } } : {}),
+				});
+			}
+			const completion = await provider.complete({
+				compiledPrompt: compiled,
+				model,
+				temperature: ctx.preset?.temperature,
+				topP: ctx.preset?.topP,
+				topK: ctx.preset?.topK,
+				maxTokens: ctx.preset?.maxTokens,
+				stopSequences: ctx.preset?.stopSequences,
+				cache: {
+					enabled: mode === "raw" ? false : settings.provider === "gemini" ? settings.geminiExplicitCache : true,
+					sessionId: session.id,
+				},
+			});
+			return completion.content;
+		};
+
+		const chatState = this.getChatState(chatId);
+		const syncOptions = {
 			session,
 			character: ctx.character,
 			characters: allChars,
@@ -1427,166 +1604,32 @@ export class ChatOrchestrator {
 			lorebooks: runtimeLorebooks,
 			variables: ctx.variables,
 			regexScripts: ctx.regexScripts,
-			eventBus: this.eventBus,
 			userName: this.userName,
-			generate: async (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw"): Promise<string> => {
-				const settings = await this.store.getSettings();
-				if (settings.provider === "deepseek" && settings.baseURL?.trim()) {
-					await validateProviderBaseUrl(settings.baseURL);
-				}
-				const provider = this.resolveProvider(settings.provider, settings);
-				const model =
-					settings.model ||
-					(settings.provider === "gemini"
-						? "gemini-2.5-flash"
-						: settings.provider === "deepseek"
-							? "deepseek-chat"
-							: "faux-demo");
-				const extraInjections: DynamicInjection[] = (config.injects ?? [])
-					.filter((inj) => typeof inj.content === "string" && inj.content.trim().length > 0)
-					.map((inj, idx) => ({
-						role: inj.role ?? "system",
-						content: inj.content,
-						source: `tavern-helper.generate.inject.${idx}`,
-					}));
+			generate: generateCallback,
+		};
 
-				let compiled: CompiledPrompt;
-				if (mode === "raw") {
-					const rawCfg = config as GenerateRawConfig;
-					const rawBlocks: PromptMessage[] = [];
-					let includedUserInput = false;
-					if (Array.isArray(rawCfg.ordered_prompts) && rawCfg.ordered_prompts.length > 0) {
-						for (let idx = 0; idx < rawCfg.ordered_prompts.length; idx++) {
-							const item = rawCfg.ordered_prompts[idx];
-							if (typeof item === "string") {
-								if (item === "user_input") {
-									if (rawCfg.user_input?.trim()) {
-										rawBlocks.push({
-											role: "user",
-											content: rawCfg.user_input,
-											tier: 2,
-											source: "tavern-helper.generateRaw.user_input",
-										});
-										includedUserInput = true;
-									}
-								} else if (item === "chat_history") {
-									for (const msg of session.messages) {
-										rawBlocks.push({
-											role: msg.role,
-											content: msg.content,
-											tier: 2,
-											messageId: msg.id,
-											source: "tavern-helper.generateRaw.chat_history",
-										});
-									}
-								} else if (item.trim().length > 0) {
-									rawBlocks.push({
-										role: "user",
-										content: item,
-										tier: 2,
-										source: `tavern-helper.generateRaw.prompt.${idx}`,
-									});
-								}
-							} else if (item && typeof item === "object" && typeof item.content === "string") {
-								rawBlocks.push({
-									role: item.role,
-									content: item.content,
-									tier: 2,
-									source: `tavern-helper.generateRaw.prompt.${idx}`,
-								});
-							}
-						}
-					}
-					for (const inj of extraInjections) {
-						rawBlocks.push({
-							role: inj.role ?? "system",
-							content: inj.content,
-							tier: 2,
-							source: inj.source,
-						});
-					}
-					if (!includedUserInput && rawCfg.user_input?.trim()) {
-						rawBlocks.push({
-							role: "user",
-							content: rawCfg.user_input,
-							tier: 2,
-							source: "tavern-helper.generateRaw.user_input",
-						});
-					}
-					const emptyCanonical = canonicalizeMessages([]);
-					const emptyHash = sha256Hex(emptyCanonical);
-					const fullCanonical = canonicalizeMessages(rawBlocks);
-					const tier2Tokens = estimateMessagesTokens(rawBlocks);
-					compiled = {
-						tier0: {
-							blocks: [],
-							canonicalText: emptyCanonical,
-							prefixHash: emptyHash,
-							estimatedTokens: 0,
-						},
-						tier1: {
-							messages: [],
-							canonicalText: emptyCanonical,
-							historyHash: emptyHash,
-							combinedPrefixHash: emptyHash,
-							checkpointIndex: 0,
-							compacted: false,
-							estimatedTokens: 0,
-						},
-						tier2: {
-							blocks: rawBlocks,
-							triggeredLorebookIds: [],
-							estimatedTokens: tier2Tokens,
-						},
-						allMessages: rawBlocks,
-						stablePrefixCanonical: emptyCanonical,
-						stablePrefixHash: emptyHash,
-						fullCanonical,
-						cacheablePrefixTokens: 0,
-						totalEstimatedTokens: tier2Tokens,
-						warnings: [],
-					};
-				} else {
-					const maxContextTokens = resolvePresetMaxContextTokens(ctx.preset);
-					const compiler = new PromptCompiler();
-					let historyForGen = session.messages;
-					const normalCfg = config as GenerateConfig;
-					if (typeof normalCfg.max_chat_history === "number" && normalCfg.max_chat_history >= 0) {
-						historyForGen = normalCfg.max_chat_history === 0 ? [] : session.messages.slice(-normalCfg.max_chat_history);
-					}
-					compiled = compiler.compile({
-						character: ctx.character,
-						preset: ctx.preset,
-						lorebooks: runtimeLorebooks,
-						history: historyForGen,
-						userInput: config.user_input,
-						dynamicInjections: extraInjections.length > 0 ? extraInjections : undefined,
-						...(maxContextTokens ? { options: { maxContextTokens } } : {}),
-					});
-				}
-				const completion = await provider.complete({
-					compiledPrompt: compiled,
-					model,
-					temperature: ctx.preset?.temperature,
-					topP: ctx.preset?.topP,
-					topK: ctx.preset?.topK,
-					maxTokens: ctx.preset?.maxTokens,
-					stopSequences: ctx.preset?.stopSequences,
-					cache: {
-						enabled: mode === "raw" ? false : settings.provider === "gemini" ? settings.geminiExplicitCache : true,
-						sessionId: session.id,
-					},
-				});
-				return completion.content;
-			},
-		});
-		const chatState = this.getChatState(chatId);
+		let host: InMemoryTavernHost;
+		let helper: TavernHelper;
+		let rpcHost: IframeRpcHost;
+		if (chatState.tavernRuntime) {
+			host = chatState.tavernRuntime.host;
+			helper = chatState.tavernRuntime.helper;
+			rpcHost = chatState.tavernRuntime.rpcHost;
+			host.syncContext(syncOptions);
+		} else {
+			host = new InMemoryTavernHost({
+				...syncOptions,
+				eventBus: this.eventBus,
+			});
+			helper = new TavernHelper(host);
+			rpcHost = new IframeRpcHost(helper);
+			chatState.tavernRuntime = { host, helper, rpcHost };
+		}
+
 		if (chatState.dynamicInjections.length > 0) {
 			host.upsertPromptInjections(chatState.dynamicInjections);
 		}
 
-		const helper = new TavernHelper(host);
-		const rpcHost = new IframeRpcHost(helper);
 		return {
 			session,
 			character: ctx.character,

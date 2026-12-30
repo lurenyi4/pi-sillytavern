@@ -117,6 +117,8 @@ export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
 	"isInstalledExtension",
 	"importRawCharacter",
 	"reloadIframe",
+	"initializeGlobal",
+	"waitGlobalInitialized",
 	// Generation
 	"generate",
 	"generateRaw",

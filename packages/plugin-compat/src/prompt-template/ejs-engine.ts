@@ -2,9 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	type CharacterCard,
 	type ChatMessage,
+	createSafeRegExp,
 	createScopedVariables,
 	type Lorebook,
 	type MessageRole,
+	type Preset,
 	type ScopedVariables,
 	VARIABLE_SCOPE_ORDER,
 	type VariableMap,
@@ -287,12 +289,25 @@ export interface SetVarOptions {
 export interface EjsEvalContext {
 	variables?: ScopedVariables;
 	character?: CharacterCard;
+	preset?: Preset;
 	lorebooks?: Lorebook[];
 	userName?: string;
 	/** Optional chat session identifier exposed as `chatId`. */
 	chatId?: string;
 	/** Optional chat message history exposed via `getChatMessage` / `getChatMessages` / `last*Message*`. */
 	messages?: readonly ChatMessage[];
+	/** Whether this evaluation is a dry-run / preview compilation (`isDryRun`). Default: false. */
+	isDryRun?: boolean;
+	/** Execution trigger type (`runType`, e.g. "normal", "generate", "render", "swipe", "regenerate", "continue", "quiet"). */
+	runType?: string;
+	/** True when evaluating UI display hooks (`[RENDER:*]`). Default: false. */
+	isVisual?: boolean;
+	/** Whether the current chat is a group chat (`isGroup`). Default: false. */
+	isGroup?: boolean;
+	/** Optional group chat identifier (`groupId`). */
+	groupId?: string | null;
+	/** Optional group member names (`groupMembers`). */
+	groupMembers?: readonly string[];
 	/** Extra read-only globals exposed into the template scope. */
 	globals?: Record<string, unknown>;
 	/** Shared injection sink across multiple template evaluations in a single compile pass. */
@@ -650,21 +665,21 @@ export function compileEjsToCode(template: string): { code: string; hasEjsTags: 
  * Matches `text` against a key or list of keys (case-insensitive substring or `/regex/flags`).
  */
 export function matchKeys(text: string, keys: string | readonly string[]): boolean {
-	const haystack = String(text ?? "");
+	const haystack = typeof text === "string" ? text : String(text ?? "");
 	const list = typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : [];
 	for (const rawKey of list) {
-		const key = String(rawKey).trim();
+		const key = (typeof rawKey === "string" ? rawKey : String(rawKey ?? "")).trim();
 		if (!key) continue;
 		if (key.startsWith("/") && key.lastIndexOf("/") > 0) {
 			const lastSlash = key.lastIndexOf("/");
 			const pattern = key.slice(1, lastSlash);
 			const flags = key.slice(lastSlash + 1).replace(/[^gimsuyd]/g, "");
 			try {
-				if (new RegExp(pattern, flags).test(haystack)) {
+				if (createSafeRegExp(pattern, flags).test(haystack)) {
 					return true;
 				}
 			} catch {
-				// Invalid regex falls back to literal check
+				// Invalid or unsafe regex falls back to literal check
 			}
 		}
 		if (haystack.toLowerCase().includes(key.toLowerCase())) {
@@ -1131,11 +1146,18 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		if (lastUserMessageId !== -1 && lastCharMessageId !== -1) break;
 	}
 	const lastMessageId = messages.length - 1;
+	const lastMessage = messages.length > 0 ? messages[messages.length - 1].content : "";
 
 	const userName = context.userName ?? "User";
 	const charName = context.character?.name ?? "";
 	const chatId = context.chatId ?? "";
 	const characterId = context.character?.id ?? "";
+	const isDryRun = Boolean(context.isDryRun);
+	const isVisual = Boolean(context.isVisual);
+	const runType = context.runType ?? (isVisual ? "render" : "normal");
+	const isGroup = Boolean(context.isGroup);
+	const groupId = context.groupId ?? null;
+	const groupMembers = Object.freeze([...(context.groupMembers ?? [])]);
 
 	const readOnlyObjects = new WeakSet<object>();
 	const freezeReadOnlyDeep = <T>(value: T): T => {
@@ -1160,12 +1182,84 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	let cachedFormattedChat: readonly ReturnType<typeof formatChatMsg>[] | null = null;
 	let cachedCharacters: readonly CharacterCard[] | null = null;
 
+	const getFormattedChat = (): readonly ReturnType<typeof formatChatMsg>[] => {
+		if (cachedFormattedChat === null) {
+			cachedFormattedChat = freezeReadOnlyDeep(messages.map((m, i) => formatChatMsg(m, i)));
+		}
+		return cachedFormattedChat;
+	};
+
+	const getPreset = (field?: string): unknown => {
+		const preset = context.preset;
+		if (!preset) return undefined;
+		if (!field) return freezeReadOnlyDeep(cloneDeep(preset));
+		return freezeReadOnlyDeep(cloneDeep(pathGet(preset, field)));
+	};
+
+	const allVariablesFn = (): VariableMap => {
+		const frame = frameStorage.getStore();
+		for (const scope of VARIABLE_SCOPE_ORDER) {
+			frame?.accessedScopes.add(scope);
+		}
+		return allVariables(variables);
+	};
+
+	const evalTemplateFn = async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
+		const parentFrame = frameStorage.getStore();
+		if (parentFrame) {
+			parentFrame.budget.callDepth++;
+			if (parentFrame.budget.callDepth > parentFrame.budget.maxCallDepth) {
+				parentFrame.budget.callDepth--;
+				throw new RangeError(`Maximum call stack size exceeded (${parentFrame.budget.maxCallDepth})`);
+			}
+		}
+		try {
+			const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+			if (parentFrame) {
+				for (const [k, v] of Object.entries(parentFrame.callOverlay)) {
+					mergedGlobals[k] = v;
+				}
+			}
+			if (extraGlobals) {
+				for (const [k, v] of Object.entries(extraGlobals)) {
+					if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+						mergedGlobals[k] = v;
+					}
+				}
+			}
+			const res = await runEjs(String(nestedTemplate ?? ""), mergedGlobals, parentFrame?.budget);
+			if (parentFrame) {
+				for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
+				for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
+				for (const inj of res.injections) {
+					const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
+					if (existingIdx >= 0) {
+						parentFrame.localInjections[existingIdx] = inj;
+					} else {
+						parentFrame.localInjections.push(inj);
+					}
+				}
+			}
+			return res.output;
+		} finally {
+			if (parentFrame) {
+				parentFrame.budget.callDepth--;
+			}
+		}
+	};
+
+	const sandboxEjsTemplate = freezeReadOnlyDeep({
+		evalTemplate: evalTemplateFn,
+		allVariables: allVariablesFn,
+		parseJSON,
+		jsonPatch,
+		containsEjsTags,
+	});
+
 	const sillyTavernObject = freezeReadOnlyDeep({
 		getContext: () => {
 			frameStorage.getStore()?.accessedScopes.add("chat");
-			if (cachedFormattedChat === null) {
-				cachedFormattedChat = freezeReadOnlyDeep(messages.map((m, i) => formatChatMsg(m, i)));
-			}
+			const chatArr = getFormattedChat();
 			if (cachedCharacters === null) {
 				cachedCharacters = freezeReadOnlyDeep(context.character ? [cloneDeep(context.character)] : []);
 			}
@@ -1176,7 +1270,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 				name2: charName,
 				chatId,
 				characterId,
-				chat: cachedFormattedChat,
+				chat: chatArr,
 				characters: cachedCharacters,
 				chatMetadata,
 			});
@@ -1214,10 +1308,12 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		delMessageVar,
 		insMessageVar,
 		variables: variablesProxy,
+		allVariables: allVariablesFn,
 		getwi,
 		activewi: activateWorldInfo,
 		activateWorldInfo,
 		getchar,
+		getPreset,
 		getChatMessage,
 		getChatMessages,
 		getOriginalTurn,
@@ -1233,49 +1329,8 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			}
 			return value;
 		},
-		evalTemplate: async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
-			const parentFrame = frameStorage.getStore();
-			if (parentFrame) {
-				parentFrame.budget.callDepth++;
-				if (parentFrame.budget.callDepth > parentFrame.budget.maxCallDepth) {
-					parentFrame.budget.callDepth--;
-					throw new RangeError(`Maximum call stack size exceeded (${parentFrame.budget.maxCallDepth})`);
-				}
-			}
-			try {
-				const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
-				if (parentFrame) {
-					for (const [k, v] of Object.entries(parentFrame.callOverlay)) {
-						mergedGlobals[k] = v;
-					}
-				}
-				if (extraGlobals) {
-					for (const [k, v] of Object.entries(extraGlobals)) {
-						if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
-							mergedGlobals[k] = v;
-						}
-					}
-				}
-				const res = await runEjs(String(nestedTemplate ?? ""), mergedGlobals, parentFrame?.budget);
-				if (parentFrame) {
-					for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
-					for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
-					for (const inj of res.injections) {
-						const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
-						if (existingIdx >= 0) {
-							parentFrame.localInjections[existingIdx] = inj;
-						} else {
-							parentFrame.localInjections.push(inj);
-						}
-					}
-				}
-				return res.output;
-			} finally {
-				if (parentFrame) {
-					parentFrame.budget.callDepth--;
-				}
-			}
-		},
+		evalTemplate: evalTemplateFn,
+		EjsTemplate: sandboxEjsTemplate,
 		matchKeys,
 		_: lodashLite,
 		user: userName,
@@ -1285,6 +1340,14 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		assistantName: charName,
 		chatId,
 		characterId,
+		isDryRun,
+		runType,
+		isVisual,
+		isGroup,
+		groupId,
+		groupMembers,
+		chat: getFormattedChat(),
+		lastMessage,
 		lastUserMessage,
 		lastUserMessageId,
 		lastCharMessage,

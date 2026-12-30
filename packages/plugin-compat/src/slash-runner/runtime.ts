@@ -131,13 +131,13 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 	userName: string;
 	generate?: HostGenerateCallback;
 
-	private readonly session: ChatSession;
+	private session: ChatSession;
 	private readonly characters = new Map<string, CharacterCard>();
 	private activeCharacterName?: string;
 	private readonly presets = new Map<string, Preset>();
 	private activePresetName?: string;
 	private readonly lorebooks = new Map<string, Lorebook>();
-	private readonly variables: ScopedVariables;
+	private variables: ScopedVariables;
 	private regexScripts: RegexScript[];
 	private readonly characterRegexEnabled: boolean;
 	private scriptButtons: ScriptButton[];
@@ -204,6 +204,71 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 
 	getSession(): ChatSession {
 		return this.session;
+	}
+
+	/**
+	 * Refreshes session, character, preset, lorebooks, variables, regex scripts, and callbacks
+	 * from fresh storage snapshots while preserving stateful `scriptButtons` and `promptInjections`.
+	 */
+	syncContext(options: Omit<InMemoryTavernHostOptions, "eventBus" | "scriptButtons">): void {
+		if (options.userName !== undefined) {
+			this.userName = options.userName;
+		}
+		if (options.generate !== undefined) {
+			this.generate = options.generate;
+		}
+		if (options.session) {
+			this.session = options.session;
+		}
+
+		this.characters.clear();
+		this.activeCharacterName = undefined;
+		this.lorebooks.clear();
+
+		if (options.character) {
+			this.characters.set(options.character.name, options.character);
+			this.activeCharacterName = options.character.name;
+			if (options.character.characterBook) {
+				this.lorebooks.set(options.character.characterBook.name, options.character.characterBook);
+			}
+		}
+		if (options.characters) {
+			for (const char of options.characters) {
+				this.characters.set(char.name, char);
+				if (!this.activeCharacterName) this.activeCharacterName = char.name;
+			}
+		}
+
+		this.presets.clear();
+		this.activePresetName = undefined;
+		if (options.preset) {
+			this.presets.set(options.preset.name, options.preset);
+			this.activePresetName = options.preset.name;
+		}
+		if (options.presets) {
+			for (const preset of options.presets) {
+				this.presets.set(preset.name, preset);
+				if (!this.activePresetName) this.activePresetName = preset.name;
+			}
+		}
+
+		if (options.lorebooks) {
+			for (const book of options.lorebooks) {
+				this.lorebooks.set(book.name, book);
+			}
+		}
+
+		if (options.variables) {
+			this.variables = createScopedVariables({
+				...options.variables,
+				chat: { ...this.session.variables, ...(options.variables.chat ?? {}) },
+			});
+			this.session.variables = this.variables.chat;
+		}
+
+		if (options.regexScripts) {
+			this.regexScripts = [...options.regexScripts];
+		}
 	}
 
 	getCharacter(name?: string): CharacterCard | undefined {

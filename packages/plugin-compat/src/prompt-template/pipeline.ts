@@ -188,11 +188,35 @@ export interface PromptTemplatePluginOptions {
 	getLorebooks?: () => Lorebook[];
 	/** Reference to active preset (or getter). */
 	getPreset?: () => Preset | undefined;
+	/** Optional shared EventBus for emitting cross-plugin prompt-template hooks. */
+	eventBus?: EventBus;
 	/** User display name for template scope. */
 	userName?: string;
 	/** EJS sandbox execution timeout in milliseconds (default: 2000). */
 	timeoutMs?: number;
 }
+
+export type PrepareContextHook = (context: {
+	sessionId?: string;
+	runType: string;
+	isVisual: boolean;
+	isDryRun: boolean;
+	variables: ScopedVariables;
+	globals: Record<string, unknown>;
+}) => void | Promise<void>;
+
+export type TemplateEvalHook = (payload: {
+	sessionId?: string;
+	label: string;
+	stage: "generate" | "render";
+	content: string;
+}) => void | Promise<void>;
+
+export type RenderLifecycleHook = (payload: {
+	content: string;
+	meta: RenderMessageMeta;
+	variables: ScopedVariables;
+}) => void | Promise<void>;
 
 interface EvaluatedTemplateBlock {
 	content: string;
@@ -305,9 +329,95 @@ async function evaluateEntryOrBlock(
 export class PromptTemplatePlugin {
 	private readonly options: PromptTemplatePluginOptions;
 	private readonly compiler = new PromptCompiler();
+	private eventBus?: EventBus;
+	private readonly prepareContextHooks = new Set<PrepareContextHook>();
+	private readonly beforeEvalHooks = new Set<TemplateEvalHook>();
+	private readonly afterEvalHooks = new Set<TemplateEvalHook>();
+	private readonly beforeRenderHooks = new Set<RenderLifecycleHook>();
+	private readonly afterRenderHooks = new Set<RenderLifecycleHook>();
 
 	constructor(options: PromptTemplatePluginOptions = {}) {
 		this.options = options;
+		this.eventBus = options.eventBus;
+	}
+
+	onPrepareContext(hook: PrepareContextHook): () => void {
+		this.prepareContextHooks.add(hook);
+		return () => {
+			this.prepareContextHooks.delete(hook);
+		};
+	}
+
+	beforeEval(hook: TemplateEvalHook): () => void {
+		this.beforeEvalHooks.add(hook);
+		return () => {
+			this.beforeEvalHooks.delete(hook);
+		};
+	}
+
+	afterEval(hook: TemplateEvalHook): () => void {
+		this.afterEvalHooks.add(hook);
+		return () => {
+			this.afterEvalHooks.delete(hook);
+		};
+	}
+
+	beforeRender(hook: RenderLifecycleHook): () => void {
+		this.beforeRenderHooks.add(hook);
+		return () => {
+			this.beforeRenderHooks.delete(hook);
+		};
+	}
+
+	afterRender(hook: RenderLifecycleHook): () => void {
+		this.afterRenderHooks.add(hook);
+		return () => {
+			this.afterRenderHooks.delete(hook);
+		};
+	}
+
+	private async runPrepareContextHooks(payload: {
+		sessionId?: string;
+		runType: string;
+		isVisual: boolean;
+		isDryRun: boolean;
+		variables: ScopedVariables;
+		globals: Record<string, unknown>;
+	}): Promise<void> {
+		for (const hook of this.prepareContextHooks) {
+			await hook(payload);
+		}
+		if (this.eventBus) {
+			await this.eventBus.emit("PROMPT_TEMPLATE_PREPARE_CONTEXT", payload);
+		}
+	}
+
+	private async runBeforeEvalHooks(payload: {
+		sessionId?: string;
+		label: string;
+		stage: "generate" | "render";
+		content: string;
+	}): Promise<void> {
+		for (const hook of this.beforeEvalHooks) {
+			await hook(payload);
+		}
+		if (this.eventBus) {
+			await this.eventBus.emit("PROMPT_TEMPLATE_BEFORE_EVAL", payload);
+		}
+	}
+
+	private async runAfterEvalHooks(payload: {
+		sessionId?: string;
+		label: string;
+		stage: "generate" | "render";
+		content: string;
+	}): Promise<void> {
+		for (const hook of this.afterEvalHooks) {
+			await hook(payload);
+		}
+		if (this.eventBus) {
+			await this.eventBus.emit("PROMPT_TEMPLATE_AFTER_EVAL", payload);
+		}
 	}
 
 	/**
@@ -315,6 +425,7 @@ export class PromptTemplatePlugin {
 	 * onto `@pi-sillytavern/core`'s `EventBus`. Returns an `unregister()` callback.
 	 */
 	register(eventBus: EventBus): () => void {
+		this.eventBus = eventBus;
 		const offBefore = eventBus.on("BEFORE_PROMPT_BUILD", async (payload) => {
 			const character = this.options.getCharacter?.();
 			const preset = this.options.getPreset?.();
@@ -325,16 +436,30 @@ export class PromptTemplatePlugin {
 
 			// 2. Execute [GENERATE:BEFORE], [GENERATE:<index>], [GENERATE:AFTER], [GENERATE:REGEX]
 			const injections: TemplatePromptInjection[] = [];
+			const globals: Record<string, unknown> = {
+				userInput: payload.userInput ?? "",
+			};
+			await this.runPrepareContextHooks({
+				sessionId: payload.sessionId,
+				runType: "generate",
+				isVisual: false,
+				isDryRun: false,
+				variables: payload.variables,
+				globals,
+			});
 			const evalCtx: EjsEvalContext = {
 				variables: payload.variables,
 				character,
+				preset,
 				lorebooks,
 				userName: this.options.userName,
+				chatId: payload.sessionId,
+				runType: "generate",
+				isVisual: false,
+				isDryRun: false,
 				injections,
 				timeoutMs: this.options.timeoutMs,
-				globals: {
-					userInput: payload.userInput ?? "",
-				},
+				globals,
 			};
 
 			const hooks = this.collectGenerateHooks(lorebooks, preset?.promptBlocks);
@@ -413,7 +538,9 @@ export class PromptTemplatePlugin {
 	 * - `@INJECT` directives
 	 * - Cache-tier safety: static blocks stay in Tier 0; dynamic EJS blocks move to Tier 2.
 	 */
-	async compileWithTemplates(input: PromptCompileInput): Promise<CompiledPrompt> {
+	async compileWithTemplates(
+		input: PromptCompileInput & { runType?: string; isDryRun?: boolean; chatId?: string },
+	): Promise<CompiledPrompt> {
 		const variables = input.variables ?? createScopedVariables();
 		const allLorebooks = this.collectAllLorebooks(input.character, input.lorebooks);
 		const injections: TemplatePromptInjection[] = [];
@@ -423,17 +550,34 @@ export class PromptTemplatePlugin {
 		// 1. Seed [InitialVariables]
 		seedInitialVariables({ lorebooks: allLorebooks, promptBlocks: input.preset?.promptBlocks }, variables);
 
+		const runType = input.runType ?? "generate";
+		const isDryRun = Boolean(input.isDryRun);
+		const globals: Record<string, unknown> = {
+			userInput: input.userInput ?? "",
+		};
+		await this.runPrepareContextHooks({
+			sessionId: input.chatId,
+			runType,
+			isVisual: false,
+			isDryRun,
+			variables,
+			globals,
+		});
+
 		const evalCtx: EjsEvalContext = {
 			variables,
 			character: input.character,
+			preset: input.preset,
 			lorebooks: allLorebooks,
 			userName: this.options.userName,
+			chatId: input.chatId,
 			messages: input.history,
+			runType,
+			isVisual: false,
+			isDryRun,
 			injections,
 			timeoutMs: this.options.timeoutMs,
-			globals: {
-				userInput: input.userInput ?? "",
-			},
+			globals,
 		};
 
 		const sandbox = createPreparedEjsSandbox(evalCtx);
@@ -446,8 +590,23 @@ export class PromptTemplatePlugin {
 		const hookDynamicInjections: DynamicInjection[] = [...(input.dynamicInjections ?? [])];
 
 		for (const hook of beforeHooks) {
-			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, sandbox, variables, hook.decorators);
+			const beforePayload = {
+				sessionId: input.chatId,
+				label: hook.label,
+				stage: "generate" as const,
+				content: hook.content,
+			};
+			await this.runBeforeEvalHooks(beforePayload);
+			const res = await evaluateEntryOrBlock(hook.label, beforePayload.content, 2, sandbox, variables, hook.decorators);
 			if (!res.active || !res.evaluated) continue;
+			const afterPayload = {
+				sessionId: input.chatId,
+				label: hook.label,
+				stage: "generate" as const,
+				content: res.evaluated.content,
+			};
+			await this.runAfterEvalHooks(afterPayload);
+			res.evaluated.content = afterPayload.content;
 			pluginWarnings.push(...res.evaluated.warnings);
 			allDirectives.push(...res.evaluated.directives);
 			if (res.evaluated.content.trim()) {
@@ -694,10 +853,14 @@ export class PromptTemplatePlugin {
 			? createPreparedEjsSandbox({
 					variables,
 					character: context.character,
+					preset: context.preset,
 					lorebooks: allLorebooks,
 					userName: this.options.userName,
 					chatId: context.chatId,
 					messages: context.messages,
+					runType: "render",
+					isVisual: true,
+					isDryRun: false,
 					timeoutMs: this.options.timeoutMs,
 				})
 			: null;
@@ -720,7 +883,7 @@ export class PromptTemplatePlugin {
 		content: string,
 		meta: RenderMessageMeta = {},
 	): Promise<RenderMessageResult> {
-		if (!prepared.sandbox) {
+		if (!prepared.sandbox && this.beforeRenderHooks.size === 0 && this.afterRenderHooks.size === 0) {
 			return { content, isIframe: false, warnings: [] };
 		}
 
@@ -728,6 +891,25 @@ export class PromptTemplatePlugin {
 		let current = content;
 		let isIframe = false;
 		let iframeOptions: string | undefined;
+
+		if (this.beforeRenderHooks.size > 0) {
+			const renderPayload = { content: current, meta, variables: prepared.variables };
+			for (const hook of this.beforeRenderHooks) {
+				await hook(renderPayload);
+			}
+			current = renderPayload.content;
+		}
+
+		if (!prepared.sandbox) {
+			if (this.afterRenderHooks.size > 0) {
+				const renderPayload = { content: current, meta, variables: prepared.variables };
+				for (const hook of this.afterRenderHooks) {
+					await hook(renderPayload);
+				}
+				current = renderPayload.content;
+			}
+			return { content: current, isIframe: false, warnings };
+		}
 
 		if (prepared.trustMessageTemplates) {
 			const messageDecorators = parseDecorators(current);
@@ -792,6 +974,14 @@ export class PromptTemplatePlugin {
 			if (res.evaluated.content.trim()) {
 				current = `${current}\n${res.evaluated.content}`;
 			}
+		}
+
+		if (this.afterRenderHooks.size > 0) {
+			const renderPayload = { content: current, meta, variables: prepared.variables };
+			for (const hook of this.afterRenderHooks) {
+				await hook(renderPayload);
+			}
+			current = renderPayload.content;
 		}
 
 		return {

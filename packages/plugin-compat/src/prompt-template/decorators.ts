@@ -1,4 +1,4 @@
-import type { MessageRole } from "@pi-sillytavern/core";
+import { createSafeRegExp, type MessageRole } from "@pi-sillytavern/core";
 import type { PromptMessage, PromptTier } from "@pi-sillytavern/prompt-engine";
 
 export interface ParsedDecorators {
@@ -275,13 +275,13 @@ function parseRegexLiteral(raw: string): RegExp | null {
 		const pattern = trimmed.slice(1, last);
 		const flags = trimmed.slice(last + 1).replace(/[^gimsuyd]/g, "");
 		try {
-			return new RegExp(pattern, flags);
+			return createSafeRegExp(pattern, flags);
 		} catch {
 			return null;
 		}
 	}
 	try {
-		return new RegExp(trimmed, "g");
+		return createSafeRegExp(trimmed, "g");
 	} catch {
 		return null;
 	}

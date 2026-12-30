@@ -143,6 +143,10 @@ export class VirtualMessageList<T extends VirtualItem> {
 		items: T[],
 		options: { preserveScroll?: boolean; scrollToBottom?: boolean; sessionKey?: string; resetHeights?: boolean } = {},
 	): void {
+		if (this.rafId !== null) {
+			window.cancelAnimationFrame(this.rafId);
+			this.rafId = null;
+		}
 		const prevScrollTop = this.container.scrollTop;
 		if (options.resetHeights || (options.sessionKey !== undefined && options.sessionKey !== this.sessionKey)) {
 			this.heightCache.clear();
@@ -168,6 +172,9 @@ export class VirtualMessageList<T extends VirtualItem> {
 		this.container.innerHTML = "";
 
 		if (items.length < this.threshold) {
+			this.topSpacer = null;
+			this.itemsHost = null;
+			this.bottomSpacer = null;
 			// Direct render for short chats
 			const frag = document.createDocumentFragment();
 			const mounted: Array<{ el: HTMLElement; item: T; index: number }> = [];
@@ -199,15 +206,23 @@ export class VirtualMessageList<T extends VirtualItem> {
 
 			this.container.append(this.topSpacer, this.itemsHost, this.bottomSpacer);
 
+			const totalEst = this.getTotalEstimatedHeight();
+			const viewportHeight = this.container.clientHeight || 600;
+			let targetScrollTop: number | undefined;
 			if (options.scrollToBottom) {
-				// Position near bottom before computing initial window
-				const totalEst = this.getTotalEstimatedHeight();
+				// Position near bottom before computing initial window (use bottom viewport top edge so a full viewport renders)
 				this.topSpacer.style.height = `${totalEst}px`;
-				this.container.scrollTop = totalEst;
+				const bottomViewportTop = Math.max(0, totalEst - viewportHeight);
+				this.container.scrollTop = bottomViewportTop;
+				targetScrollTop = bottomViewportTop;
 			} else if (options.preserveScroll) {
-				this.container.scrollTop = prevScrollTop;
+				// Reserve total height before restoring scrollTop so browser does not clamp scrollTop to 0
+				this.topSpacer.style.height = `${totalEst}px`;
+				const clampedTarget = Math.max(0, Math.min(prevScrollTop, totalEst));
+				this.container.scrollTop = clampedTarget;
+				targetScrollTop = clampedTarget;
 			}
-			this.renderVisibleWindow(true);
+			this.renderVisibleWindow(true, targetScrollTop);
 		}
 
 		if (options.scrollToBottom) {
@@ -252,8 +267,9 @@ export class VirtualMessageList<T extends VirtualItem> {
 
 		if (this.items.length >= this.threshold) {
 			const offset = this.getOffsetForIndex(idx);
-			this.container.scrollTop = Math.max(0, offset - 40);
-			this.renderVisibleWindow(true);
+			const targetTop = Math.max(0, offset - 40);
+			this.container.scrollTop = targetTop;
+			this.renderVisibleWindow(true, targetTop);
 		}
 		const target = this.getMountedElement(messageId);
 		if (target) {
@@ -298,7 +314,7 @@ export class VirtualMessageList<T extends VirtualItem> {
 		return sum;
 	}
 
-	private renderVisibleWindow(force: boolean): void {
+	private renderVisibleWindow(force: boolean, explicitScrollTop?: number): void {
 		if (
 			!this.active ||
 			this.items.length < this.threshold ||
@@ -309,7 +325,7 @@ export class VirtualMessageList<T extends VirtualItem> {
 			return;
 		}
 
-		const scrollTop = this.container.scrollTop;
+		const scrollTop = explicitScrollTop ?? this.container.scrollTop;
 		const viewportHeight = this.container.clientHeight || 600;
 		const viewBottom = scrollTop + viewportHeight;
 

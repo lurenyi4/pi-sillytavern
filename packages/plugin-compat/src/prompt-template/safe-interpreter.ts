@@ -2397,8 +2397,7 @@ class Evaluator {
 						evalArgs.push(await this.evalExpr(a, scope, thisVal));
 					}
 				}
-				this.guardSafeCall(calleeFn, callThis, evalArgs);
-				return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, evalArgs);
+				return this.invokeGuardedCall(calleeFn, callThis, evalArgs);
 			}
 			case "NewExpression": {
 				const evalArgs: unknown[] = [];
@@ -2538,39 +2537,106 @@ class Evaluator {
 		}
 	}
 
-	private guardSafeCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): void {
-		if (typeof callThis === "string") {
+	private invokeGuardedCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): unknown {
+		// Intercept Function.prototype.call / apply / bind so detached/generic references
+		// to guarded String.prototype or Object.assign methods cannot bypass validation.
+		if (calleeFn === Function.prototype.call && typeof callThis === "function") {
+			const targetThis = evalArgs[0];
+			const targetArgs = evalArgs.slice(1);
+			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
+		}
+		if (calleeFn === Function.prototype.apply && typeof callThis === "function") {
+			const targetThis = evalArgs[0];
+			const rawArgArray = evalArgs[1];
+			const targetArgs =
+				rawArgArray === null || rawArgArray === undefined
+					? []
+					: Array.isArray(rawArgArray)
+						? [...rawArgArray]
+						: Array.from(rawArgArray as ArrayLike<unknown>);
+			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
+		}
+		if (calleeFn === Function.prototype.bind && typeof callThis === "function") {
+			const targetFn = callThis as (...a: unknown[]) => unknown;
+			const boundThis = evalArgs[0];
+			const boundArgs = evalArgs.slice(1);
+			return (...laterArgs: unknown[]) => this.invokeGuardedCall(targetFn, boundThis, [...boundArgs, ...laterArgs]);
+		}
+
+		let effectiveThis = callThis;
+		const effectiveArgs = [...evalArgs];
+
+		if (
+			calleeFn === String.prototype.repeat ||
+			calleeFn === String.prototype.padStart ||
+			calleeFn === String.prototype.padEnd ||
+			calleeFn === String.prototype.match ||
+			calleeFn === String.prototype.matchAll ||
+			calleeFn === String.prototype.search ||
+			calleeFn === String.prototype.replace ||
+			calleeFn === String.prototype.replaceAll ||
+			calleeFn === String.prototype.split
+		) {
+			if (effectiveThis === null || effectiveThis === undefined) {
+				throw sanitizeSandboxError(new TypeError("String.prototype method called on null or undefined"));
+			}
+			// Coerce receiver once to primitive string (closes detached/generic TOCTOU bypasses)
+			const strThis = typeof effectiveThis === "string" ? effectiveThis : String(effectiveThis);
+			effectiveThis = strThis;
+
 			if (calleeFn === String.prototype.repeat) {
-				const count = Number(evalArgs[0]);
-				if (Number.isFinite(count) && count > 0 && callThis.length * count > MAX_SANDBOX_STRING_LENGTH) {
-					throw new RangeError(`String.repeat result exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`);
+				const count = Number(effectiveArgs[0]);
+				if (Number.isFinite(count) && count > 0 && strThis.length * count > MAX_SANDBOX_STRING_LENGTH) {
+					throw sanitizeSandboxError(
+						new RangeError(`String.repeat result exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
+					);
 				}
+				effectiveArgs[0] = count;
 			} else if (calleeFn === String.prototype.padStart || calleeFn === String.prototype.padEnd) {
-				const targetLen = Number(evalArgs[0]);
+				const targetLen = Number(effectiveArgs[0]);
 				if (Number.isFinite(targetLen) && targetLen > MAX_SANDBOX_STRING_LENGTH) {
-					throw new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`);
+					throw sanitizeSandboxError(
+						new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
+					);
+				}
+				effectiveArgs[0] = targetLen;
+			} else if (
+				calleeFn === String.prototype.match ||
+				calleeFn === String.prototype.matchAll ||
+				calleeFn === String.prototype.search
+			) {
+				if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined && !(effectiveArgs[0] instanceof RegExp)) {
+					// Coerce pattern argument ONCE to primitive string before validating AND passing to native method
+					const coercedPattern = String(effectiveArgs[0]);
+					try {
+						assertSafeRegex(coercedPattern);
+					} catch (err) {
+						throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
+					}
+					effectiveArgs[0] = coercedPattern;
 				}
 			} else if (
-				(calleeFn === String.prototype.match ||
-					calleeFn === String.prototype.matchAll ||
-					calleeFn === String.prototype.search) &&
-				evalArgs.length > 0 &&
-				evalArgs[0] !== undefined &&
-				!(evalArgs[0] instanceof RegExp)
+				(calleeFn === String.prototype.replace ||
+					calleeFn === String.prototype.replaceAll ||
+					calleeFn === String.prototype.split) &&
+				effectiveArgs.length > 0 &&
+				effectiveArgs[0] !== undefined &&
+				!(effectiveArgs[0] instanceof RegExp) &&
+				typeof effectiveArgs[0] !== "string"
 			) {
-				try {
-					assertSafeRegex(String(evalArgs[0]));
-				} catch (err) {
-					throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
-				}
+				// Coerce non-RegExp search/separator argument once to prevent stateful toString() TOCTOU
+				effectiveArgs[0] = String(effectiveArgs[0]);
 			}
 		}
-		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && evalArgs.length > 0) {
-			const target = evalArgs[0];
+
+		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
+			const target = effectiveArgs[0];
 			if (target && typeof target === "object" && this.readOnlyObjects.has(target)) {
-				throw new TypeError("Cannot assign to read-only object");
+				throw sanitizeSandboxError(new TypeError("Cannot assign to read-only object"));
 			}
 		}
+
+		return (calleeFn as (...a: unknown[]) => unknown).apply(effectiveThis, effectiveArgs);
 	}
 
 	private evalBlockSync(stmts: Stmt[], scope: Scope, thisVal: unknown): Signal | undefined {
@@ -2955,8 +3021,7 @@ class Evaluator {
 						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
 					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
 				}
-				this.guardSafeCall(calleeFn, callThis, evalArgs);
-				return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, evalArgs);
+				return this.invokeGuardedCall(calleeFn, callThis, evalArgs);
 			}
 			case "NewExpression": {
 				const evalArgs: unknown[] = [];

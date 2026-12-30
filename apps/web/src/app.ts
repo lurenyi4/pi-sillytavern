@@ -1436,12 +1436,13 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		steerBtn.setAttribute("data-testid", "msg-steer-btn");
 		steerBtn.addEventListener("click", () => {
 			state.steeringMessageId = state.steeringMessageId === msg.id ? null : msg.id;
+			virtualList?.invalidateHeight(msg.id);
 			renderChat({ preserveScroll: true });
 			if (state.steeringMessageId === msg.id) {
 				const input = document.querySelector<HTMLInputElement>(
 					`.message[data-message-id="${CSS.escape(msg.id)}"] [data-testid="steer-retry-input"]`,
 				);
-				input?.focus();
+				input?.focus({ preventScroll: true });
 			}
 		});
 		actions.appendChild(steerBtn);
@@ -1482,11 +1483,12 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 			editBtn.setAttribute("data-testid", "msg-edit-btn");
 			editBtn.addEventListener("click", () => {
 				state.editingMessageId = msg.id;
+				virtualList?.invalidateHeight(msg.id);
 				renderChat({ preserveScroll: true });
 				const textarea = document.querySelector<HTMLTextAreaElement>(
 					`.message[data-message-id="${CSS.escape(msg.id)}"] [data-testid="msg-edit-textarea"]`,
 				);
-				textarea?.focus();
+				textarea?.focus({ preventScroll: true });
 			});
 
 			const delBtn = document.createElement("button");

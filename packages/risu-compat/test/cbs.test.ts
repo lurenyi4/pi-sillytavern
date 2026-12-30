@@ -142,4 +142,52 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		expect(staticMedia.isCacheSafe).toBe(true);
 		expect(staticMedia.usedVolatileMacros).toEqual([]);
 	});
+
+	it("evaluates #when compound boolean operators (and/or/not/chained), 4-part var checks, and keep whitespace preservation", () => {
+		const ctx = {
+			variables: { hp: "25", mp: "10", state: "alive", mode: "combat", and: "yes" },
+			tempVariables: { flag: "ready", score: "8" },
+		};
+
+		// 1. Compound `and` / `or` / chained conditions + precedence (`and` binds tighter than `or`)
+		const compound = evaluateCbs(
+			[
+				"{{#when::a::is::a::and::b::is::b}}AND_OK{{:else}}AND_FAIL{{/when}}",
+				"{{#when::a::is::a::and::b::is::c}}BAD{{:else}}AND_FALSE_OK{{/when}}",
+				"{{#when::1::is::2::or::3::is::3}}OR_OK{{:else}}OR_FAIL{{/when}}",
+				"{{#when::1::is::1::and::2::is::2::and::3::is::4}}CHAIN_BAD{{:else}}CHAIN_OK{{/when}}",
+				"{{#when::1::is::2::and::3::is::4::or::5::is::5}}PREC_OK{{:else}}PREC_FAIL{{/when}}",
+				"{{#when::a::is::a::and::not::b::is::c}}NOT_OK{{:else}}NOT_FAIL{{/when}}",
+			].join("|"),
+			ctx,
+		);
+		expect(compound.text).toBe("AND_OK|AND_FALSE_OK|OR_OK|CHAIN_OK|PREC_OK|NOT_OK");
+
+		// 2. 4-part var / tempvar comparisons & compound combinations
+		const varChecks = evaluateCbs(
+			[
+				"{{#when::var::hp::is::25}}V_IS{{/when}}",
+				"{{#when::var::hp::>::20::and::var::state::isnot::dead}}V_COMPOUND{{/when}}",
+				"{{#when::var::hp::<=::10::or::var::mp::>=::10}}V_OR{{/when}}",
+				"{{#when::var::and::is::yes}}V_NAMED_AND{{/when}}",
+				"{{#when::tvar::flag::is::ready::and::tempvar::score::>::5}}TVAR_OK{{/when}}",
+				"{{#when::var::hp::is::999}}NO{{:else}}V_ELSE{{/when}}",
+			].join("|"),
+			ctx,
+		);
+		expect(varChecks.text).toBe("V_IS|V_COMPOUND|V_OR|V_NAMED_AND|TVAR_OK|V_ELSE");
+		expect(varChecks.usedVolatileMacros).toContain("getvar");
+
+		// 3. `keep` modifier preserves leading/trailing whitespace & newlines vs default trim
+		const whitespace = evaluateCbs(
+			[
+				"[{{#when::1::is::1}}  trimmed  {{/when}}]",
+				"[{{#when::keep::1::is::1}}  kept  {{/when}}]",
+				"[{{#when::keep::var::hp::>::100}}no{{:else}}\n  kept-else  \n{{/when}}]",
+				"[{{#when::not::keep::1::is::2}}  kept-not  {{/when}}]",
+			].join("|"),
+			ctx,
+		);
+		expect(whitespace.text).toBe("[trimmed]|[  kept  ]|[\n  kept-else  \n]|[  kept-not  ]");
+	});
 });

@@ -65,6 +65,28 @@ export interface VariablesUpdatedPayload {
 	variables: ScopedVariables;
 }
 
+export interface PromptTemplatePrepareContextPayload {
+	sessionId?: string;
+	runType: string;
+	isVisual: boolean;
+	isDryRun: boolean;
+	variables: ScopedVariables;
+	globals: Record<string, unknown>;
+}
+
+export interface PromptTemplateEvalPayload {
+	sessionId?: string;
+	label: string;
+	stage: "generate" | "render";
+	content: string;
+}
+
+export interface MessageMutatedPayload {
+	sessionId: string;
+	messageId?: string;
+	messageIndex?: number;
+}
+
 export interface CoreEventMap {
 	BEFORE_PROMPT_BUILD: BeforePromptBuildPayload;
 	AFTER_PROMPT_BUILD: AfterPromptBuildPayload;
@@ -73,7 +95,13 @@ export interface CoreEventMap {
 	GENERATION_ENDED: GenerationEndedPayload;
 	MESSAGE_RECEIVED: MessageReceivedPayload;
 	MESSAGE_RENDERED: MessageRenderedPayload;
+	MESSAGE_EDITED: MessageMutatedPayload;
+	MESSAGE_DELETED: MessageMutatedPayload;
+	MESSAGE_SWIPED: MessageMutatedPayload;
 	VARIABLES_UPDATED: VariablesUpdatedPayload;
+	PROMPT_TEMPLATE_PREPARE_CONTEXT: PromptTemplatePrepareContextPayload;
+	PROMPT_TEMPLATE_BEFORE_EVAL: PromptTemplateEvalPayload;
+	PROMPT_TEMPLATE_AFTER_EVAL: PromptTemplateEvalPayload;
 }
 
 export type CoreEventName = keyof CoreEventMap;

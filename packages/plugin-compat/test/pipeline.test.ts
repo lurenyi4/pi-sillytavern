@@ -3,10 +3,13 @@ import { formatForDeepSeek, formatForGemini } from "@pi-sillytavern/prompt-engin
 import { describe, expect, it } from "vitest";
 import {
 	expandVariableMacros,
+	InMemoryTavernHost,
 	PromptTemplatePlugin,
 	parseInitialVariablesContent,
 	seedInitialVariables,
 	stripDollarMetaKeys,
+	TavernHelper,
+	tavern_events,
 } from "../src/index.ts";
 
 function createTestCharacter(characterBook?: Lorebook): CharacterCard {
@@ -523,5 +526,95 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 		});
 
 		expect(rendered.content).toContain("Chat=chat-99|Idx=1|Swipe=2/3|LastUser=First user line|Count=2");
+	});
+
+	it("invokes cross-plugin hooks (onPrepareContext, beforeEval, afterEval, beforeRender, afterRender) and bridges EventBus with session isolation", async () => {
+		const lorebook: Lorebook = {
+			id: "lb-hooks",
+			name: "HooksBook",
+			entries: [
+				{
+					uid: "gen-before-hook",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[GENERATE:BEFORE]",
+					content: "Injected=<%= pluginTag %>|run=<%= runType %>|vis=<%= isVisual %>",
+					constant: false,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+			],
+		};
+
+		const eventBus = new EventBus();
+		const eventsSeen: string[] = [];
+		eventBus.on("PROMPT_TEMPLATE_PREPARE_CONTEXT", (p) => {
+			eventsSeen.push(`bus:prepare:${p.runType}:${p.isVisual}`);
+			p.globals.pluginTag = "from-bus";
+		});
+		eventBus.on("PROMPT_TEMPLATE_BEFORE_EVAL", (p) => {
+			eventsSeen.push(`bus:beforeEval:${p.label}`);
+		});
+		eventBus.on("PROMPT_TEMPLATE_AFTER_EVAL", (p) => {
+			eventsSeen.push(`bus:afterEval:${p.label}`);
+			p.content = `${p.content}|post`;
+		});
+
+		const plugin = new PromptTemplatePlugin({ eventBus });
+		plugin.onPrepareContext((ctx) => {
+			eventsSeen.push(`hook:prepare:${ctx.runType}`);
+		});
+		plugin.beforeRender((p) => {
+			p.content = `[pre]${p.content}`;
+		});
+		plugin.afterRender((p) => {
+			p.content = `${p.content}[post]`;
+		});
+
+		const compiled = await plugin.compileWithTemplates({
+			character: createTestCharacter(lorebook),
+			history: [],
+			userInput: "Hi",
+			chatId: "chat-hooks-1",
+		});
+
+		expect(compiled.tier2.blocks.some((b) => b.content.includes("Injected=from-bus|run=generate|vis=false|post"))).toBe(
+			true,
+		);
+		expect(eventsSeen).toEqual([
+			"hook:prepare:generate",
+			"bus:prepare:generate:false",
+			"bus:beforeEval:[GENERATE:BEFORE]",
+			"bus:afterEval:[GENERATE:BEFORE]",
+		]);
+
+		const rendered = await plugin.renderMessage("Body", { character: createTestCharacter() });
+		expect(rendered.content).toBe("[pre]Body[post]");
+
+		// Verify TavernHelper bridges new core events (MESSAGE_RENDERED, BEFORE_PROMPT_BUILD, AFTER_PROMPT_BUILD) with session isolation
+		const hostA = new InMemoryTavernHost({
+			session: { id: "s-A", characterId: "c1", createdAt: 1, updatedAt: 1, messages: [], variables: {} },
+			eventBus,
+		});
+		const hostB = new InMemoryTavernHost({
+			session: { id: "s-B", characterId: "c1", createdAt: 1, updatedAt: 1, messages: [], variables: {} },
+			eventBus,
+		});
+		const helperA = new TavernHelper(hostA);
+		const helperB = new TavernHelper(hostB);
+		const receivedA: string[] = [];
+		const receivedB: string[] = [];
+		helperA.eventOn(tavern_events.MESSAGE_RENDERED, () => {
+			receivedA.push("rendered");
+		});
+		helperB.eventOn(tavern_events.MESSAGE_RENDERED, () => {
+			receivedB.push("rendered");
+		});
+		await eventBus.emit("MESSAGE_RENDERED", { sessionId: "s-A", messageId: "m1", renderedContent: "hi" });
+		expect(receivedA).toEqual(["rendered"]);
+		expect(receivedB).toEqual([]);
+		helperA.dispose();
+		helperB.dispose();
 	});
 });
