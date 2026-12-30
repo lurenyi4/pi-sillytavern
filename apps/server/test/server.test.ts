@@ -2000,7 +2000,7 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		expect(createRes.status).toBe(201);
 		const chat = (await createRes.json()) as { id: string };
 
-		// 1. executeRpc with __subscribeEvent must no-op and NOT leak targets or EventBus listeners
+		// 1. executeRpc with __subscribeEvent must fail closed with NOT_SUPPORTED and NOT leak targets or EventBus listeners
 		const listenersBefore = server.orchestrator.eventBus.listenerCount("MESSAGE_RECEIVED");
 		const subRes1 = await server.orchestrator.executeRpc(chat.id, {
 			__piStRpc: true,
@@ -2008,8 +2008,8 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 			method: "__subscribeEvent",
 			args: ["message_received"],
 		});
-		expect(subRes1.error).toBeUndefined();
-		expect(subRes1.result).toBe(true);
+		expect(subRes1.result).toBeUndefined();
+		expect(subRes1.error?.code).toBe("NOT_SUPPORTED");
 		expect(server.orchestrator.eventBus.listenerCount("MESSAGE_RECEIVED")).toBe(listenersBefore);
 
 		const chatStatesMap = (

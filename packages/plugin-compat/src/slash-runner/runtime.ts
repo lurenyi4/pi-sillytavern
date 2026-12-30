@@ -38,6 +38,35 @@ export interface WorkerHandle {
 	terminated: boolean;
 }
 
+export class NotSupportedError extends Error {
+	readonly code = "NOT_SUPPORTED" as const;
+
+	constructor(message: string) {
+		super(message);
+		this.name = "NotSupportedError";
+	}
+}
+
+export interface TavernAudioHost {
+	playAudio(
+		type: AudioChannel,
+		audio?: AudioTrack,
+	): Promise<{ playing: boolean; current?: AudioTrack }> | { playing: boolean; current?: AudioTrack };
+	pauseAudio(type: AudioChannel): { playing: boolean; current?: AudioTrack };
+	stopAudio(type: AudioChannel): { playing: boolean; current?: AudioTrack };
+	getAudioList(type: AudioChannel): AudioTrack[];
+	insertAudioList(type: AudioChannel, list: AudioTrack[]): AudioTrack[];
+	replaceAudioList(type: AudioChannel, list: AudioTrack[]): AudioTrack[];
+	getAudioSettings(type: AudioChannel): AudioSettings;
+	setAudioSettings(type: AudioChannel, settings: Partial<AudioSettings>): AudioSettings;
+}
+
+export interface TavernWorkerHost {
+	createWorker(scriptOrUrl: string): WorkerHandle;
+	postWorkerMessage(workerId: string, payload: unknown): Promise<{ delivered: boolean; workerId: string }>;
+	terminateWorker(workerId: string): boolean;
+}
+
 export interface SlashRunnerPromptInjection {
 	id: string;
 	position: "in_chat" | "none" | "before_prompt" | "after_prompt" | string;
@@ -104,6 +133,8 @@ export interface TavernRuntimeHost {
 	iframeName?: string;
 	getExtensionType?(name: string): ExtensionType | null;
 	importRawCharacter?(name: string, content: string | Record<string, unknown>): Promise<CharacterCard | null>;
+	audio?: TavernAudioHost;
+	worker?: TavernWorkerHost;
 	reloadIframe?(iframeName?: string): Promise<void> | void;
 }
 
@@ -130,6 +161,9 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 	readonly eventBus: EventBus;
 	userName: string;
 	generate?: HostGenerateCallback;
+	audio?: TavernAudioHost;
+	worker?: TavernWorkerHost;
+	reloadIframe?: (iframeName?: string) => Promise<void> | void;
 
 	private session: ChatSession;
 	private readonly characters = new Map<string, CharacterCard>();

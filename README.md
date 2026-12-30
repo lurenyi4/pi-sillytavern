@@ -48,62 +48,55 @@ Because Tier 2 is always placed strictly **after** the Tier 0 + Tier 1 boundary,
 
 | App | Description |
 | :--- | :--- |
-| `@pi-sillytavern/server` | Zero-Express Node 22 `node:http` + SSE server with file-backed storage, unified drag-and-drop `/api/import`, SSE streaming `/api/chats/:id/generate`, sandboxed iframe `/api/chats/:id/rpc`, and `/api/chats/:id/cache-diagnostics`. |
-| `@pi-sillytavern/web` | Zero-bundler, dark-mode vanilla TypeScript + HTML + CSS 3-pane UI with drag-and-drop importer, collapsible reasoning blocks, slash command input, sandboxed iframe renderer, Settings modal, and **Live Cache Hit-Rate HUD**. |
+| `@pi-sillytavern/server` | Zero-Express Node 22 `node:http` + SSE server with file-backed storage, unified drag-and-drop `/api/import`, SSE streaming `/api/chats/:id/generate`, sandboxed iframe `/api/chats/:id/rpc`, `/api/chats/:id/settle`, `/api/chats/:id/guide`, `/api/chats/:id/original-turns`, and `/api/chats/:id/cache-diagnostics`. |
+| `@pi-sillytavern/web` | Zero-bundler, dark-mode vanilla TypeScript + HTML + CSS 3-pane UI with drag-and-drop importer, collapsible reasoning blocks, slash command input, sandboxed iframe renderer, Session Guide, Original Turns viewer, Settle Turn, Fork & Export (JSON/MD), Global Search (`Ctrl+K`), Settings modal (API keys, model, user persona), and **Live Cache Hit-Rate HUD**. |
 | `@pi-sillytavern/cli` | Pi-inspired minimalist `pi-st` CLI (`serve`, `inspect`, `bench-cache`, `chat`). |
 
-## Quick Start
+## Quick Start (Zero-Setup Cold Start)
 
-Requires **Node.js >= 22** (macOS, Linux, and Windows).
+No `.env` file or API key is required to launch the Web UI. `pi-sillytavern` boots immediately with a built-in `faux` demo provider so you can explore the UI right away, and you can configure **Google Gemini** or **DeepSeek** API keys anytime inside the Web **Settings** modal (`Ctrl+,`).
+
+### Option 1: Docker Compose (Recommended for End Users)
+
+```bash
+docker compose up -d
+# Open http://127.0.0.1:8080 (persistent data stored in Docker volume `pi_st_data`)
+```
+
+### Option 2: Local Node.js (>= 22, macOS / Linux / Windows)
 
 ```bash
 # Install dependencies & build all packages + apps
 npm install
 npm run build
 
-# Run typecheck, Biome lint, and full Vitest suite
-npm run check
-npm test
-
-# Start the HTTP + SSE server and Web UI (http://127.0.0.1:8080)
+# Start the HTTP + SSE server and Web UI immediately (http://127.0.0.1:8080)
 npm start
 ```
 
-### Platform-Specific Startup (macOS / Linux / Windows)
-
-**macOS / Linux (`bash` / `zsh`):**
+Or run via the bundled CLI after building:
 
 ```bash
-GEMINI_API_KEY="your-key" PORT=8080 PI_ST_DATA_DIR="./data" npm start
+node apps/cli/dist/cli.js serve --port 8080 --data ./data
 ```
 
-**Windows (PowerShell):**
+To run typecheck, Biome lint, and tests:
 
-```powershell
-$env:GEMINI_API_KEY = "your-key"
-$env:PORT = "8080"
-$env:PI_ST_DATA_DIR = ".\data"
-npm start
+```bash
+npm run check
+npm test
 ```
 
-**Windows (Command Prompt / `cmd.exe`):**
-
-```cmd
-set GEMINI_API_KEY=your-key
-set PORT=8080
-set PI_ST_DATA_DIR=.\data
-npm start
-```
-
-### Environment Variables
+### Optional Environment Variables
 
 | Variable | Purpose |
 | :--- | :--- |
-| `GEMINI_API_KEY` | Google Gemini API key (enables `gemini-2.5-flash` / `gemini-2.5-pro` with explicit & implicit context caching). |
-| `DEEPSEEK_API_KEY` | DeepSeek API key (enables `deepseek-chat` / `deepseek-reasoner` with KV prefix caching & reasoning streaming). |
+| `GEMINI_API_KEY` | Optional Google Gemini API key (can also be configured in the Web Settings modal). |
+| `DEEPSEEK_API_KEY` | Optional DeepSeek API key (can also be configured in the Web Settings modal). |
 | `PORT` | Server port (default: `8080`). |
-| `HOST` | Server bind address (default: `127.0.0.1`). |
+| `HOST` | Server bind address (default: `127.0.0.1`; `0.0.0.0` in Docker). |
 | `PI_ST_DATA_DIR` | Data directory for characters, presets, lorebooks, assets, and JSONL chats (default: `./data`). |
+| `PI_ST_ALLOWED_HOSTS` | Comma-separated extra hostnames allowed in the HTTP `Host` header for LAN/reverse-proxy deployments. |
 
 ### CLI Examples (`pi-st`)
 

@@ -38,6 +38,7 @@ import {
 	type SlashRunnerPromptInjection,
 	seedInitialVariables,
 	TavernHelper,
+	tavern_events,
 	wrapIframeHtml,
 } from "@pi-sillytavern/plugin-compat";
 import {
@@ -306,6 +307,7 @@ export class ChatOrchestrator {
 	private readonly userName: string;
 	private readonly fauxProvider: FauxProvider;
 	private readonly chatStates = new Map<string, ChatRuntimeState>();
+	private readonly chatLocks = new Map<string, Promise<void>>();
 	private readonly activeControllers = new Map<string, Set<AbortController>>();
 	private readonly injectedProviders: ReadonlySet<string>;
 	private readonly providerCache = new Map<string, { cacheKey: string; provider: LLMProvider }>();
@@ -348,6 +350,50 @@ export class ChatOrchestrator {
 		this.aiClient = options.aiClient ?? new AIBridgeClient([this.fauxProvider]);
 		if (!this.aiClient.listProviders().includes("faux")) {
 			this.aiClient.register(this.fauxProvider);
+		}
+	}
+
+	private resolveUserIdentity(settings: ServerSettings): { activeUserName: string; activeUserPersona: string } {
+		const configuredName = settings.userName?.trim();
+		return {
+			activeUserName: configuredName && configuredName !== "User" ? configuredName : this.userName,
+			activeUserPersona: settings.userPersona?.trim() || "",
+		};
+	}
+
+	/**
+	 * Acquires a per-chat exclusive async lock and returns a release callback.
+	 * Guarantees serial execution of RPCs, message mutations, streaming turns, and settlement per chatId.
+	 */
+	private async acquireChatLock(chatId: string): Promise<() => void> {
+		const prev = this.chatLocks.get(chatId) ?? Promise.resolve();
+		let release!: () => void;
+		const next = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		const tail = prev.then(
+			() => next,
+			() => next,
+		);
+		this.chatLocks.set(chatId, tail);
+		await prev;
+		let released = false;
+		return () => {
+			if (released) return;
+			released = true;
+			release();
+			if (this.chatLocks.get(chatId) === tail) {
+				this.chatLocks.delete(chatId);
+			}
+		};
+	}
+
+	private async withChatLock<T>(chatId: string, fn: () => Promise<T>): Promise<T> {
+		const release = await this.acquireChatLock(chatId);
+		try {
+			return await fn();
+		} finally {
+			release();
 		}
 	}
 
@@ -422,12 +468,33 @@ export class ChatOrchestrator {
 	 */
 	disposeChat(chatId: string): void {
 		this.abortChat(chatId);
-		const state = this.chatStates.get(chatId);
-		if (state) {
-			state.triggerEngine.dispose();
-			state.tavernRuntime?.rpcHost.dispose();
-			state.tavernRuntime?.helper.dispose();
-			this.chatStates.delete(chatId);
+		const cleanupNow = () => {
+			const state = this.chatStates.get(chatId);
+			if (state) {
+				state.triggerEngine.dispose();
+				state.tavernRuntime?.rpcHost.dispose();
+				state.tavernRuntime?.helper.dispose();
+				this.chatStates.delete(chatId);
+			}
+		};
+		cleanupNow();
+		// If a locked operation is currently unwinding, ensure no residual state remains after it releases
+		const pendingLock = this.chatLocks.get(chatId);
+		if (pendingLock) {
+			const cleanupTail = pendingLock.then(
+				() => {
+					cleanupNow();
+				},
+				() => {
+					cleanupNow();
+				},
+			);
+			this.chatLocks.set(chatId, cleanupTail);
+			void cleanupTail.finally(() => {
+				if (this.chatLocks.get(chatId) === cleanupTail) {
+					this.chatLocks.delete(chatId);
+				}
+			});
 		}
 	}
 
@@ -588,9 +655,11 @@ export class ChatOrchestrator {
 			regexScripts?: RegexScript[];
 			triggerScripts: TriggerScript[];
 			variables: ScopedVariables;
+			activeUserName: string;
+			activeUserPersona: string;
 		},
 		triggerType: "start" | "input" | "output" | "manual",
-		options?: { triggerName?: string; data?: string },
+		options?: { triggerName?: string; data?: string; persistVariables?: boolean },
 	): Promise<TriggerRunResult> {
 		const chatState = this.getChatState(session.id);
 		const prevVarsJson = JSON.stringify(context.variables.chat);
@@ -598,16 +667,31 @@ export class ChatOrchestrator {
 		const prevMsgs = snapshotMessages(session.messages);
 		const host = this.createTriggerHost(session, context);
 		const result = await chatState.triggerEngine.runTriggers(triggerType, context.triggerScripts, host, options);
-		await syncTriggerMutations(
-			this.store,
-			session.id,
-			session,
-			context.variables.chat,
-			prevVarsJson,
-			prevMsgs,
-			context.variables.global,
-			prevGlobalJson,
-		);
+		if (options?.persistVariables === false) {
+			// Stage variable mutations in memory; only sync message mutations if any
+			session.variables = { ...context.variables.chat };
+			await syncTriggerMutations(
+				this.store,
+				session.id,
+				session,
+				context.variables.chat,
+				JSON.stringify(context.variables.chat),
+				prevMsgs,
+				context.variables.global,
+				JSON.stringify(context.variables.global),
+			);
+		} else {
+			await syncTriggerMutations(
+				this.store,
+				session.id,
+				session,
+				context.variables.chat,
+				prevVarsJson,
+				prevMsgs,
+				context.variables.global,
+				prevGlobalJson,
+			);
+		}
 		return result;
 	}
 
@@ -619,6 +703,8 @@ export class ChatOrchestrator {
 			lorebooks: Lorebook[];
 			regexScripts?: RegexScript[];
 			variables: ScopedVariables;
+			activeUserName: string;
+			activeUserPersona: string;
 		},
 		options: { readOnly?: boolean } = {},
 	): TriggerRuntimeHost {
@@ -720,7 +806,7 @@ export class ChatOrchestrator {
 				messages.push({
 					id: randomUUID(),
 					role: r,
-					name: r === "assistant" ? charName : r === "user" ? this.userName : "System",
+					name: r === "assistant" ? charName : r === "user" ? context.activeUserName : "System",
 					content: data,
 					swipes: [{ id: randomUUID(), content: data, createdAt: now }],
 					swipeId: 0,
@@ -735,7 +821,7 @@ export class ChatOrchestrator {
 				messages.splice(resolved, 0, {
 					id: randomUUID(),
 					role: r,
-					name: r === "assistant" ? charName : r === "user" ? this.userName : "System",
+					name: r === "assistant" ? charName : r === "user" ? context.activeUserName : "System",
 					content: data,
 					swipes: [{ id: randomUUID(), content: data, createdAt: now }],
 					swipeId: 0,
@@ -768,7 +854,7 @@ export class ChatOrchestrator {
 					messages.push({
 						id: randomUUID(),
 						role: r,
-						name: r === "assistant" ? charName : r === "user" ? this.userName : "System",
+						name: r === "assistant" ? charName : r === "user" ? context.activeUserName : "System",
 						content: item.data,
 						swipes: [{ id: randomUUID(), content: item.data, createdAt: item.time ?? now }],
 						swipeId: 0,
@@ -782,8 +868,8 @@ export class ChatOrchestrator {
 				charName = name;
 			},
 			getDescription: (): string => context.character.description,
-			getPersonaName: (): string => this.userName,
-			getPersonaDescription: (): string => "",
+			getPersonaName: (): string => context.activeUserName,
+			getPersonaDescription: (): string => context.activeUserPersona,
 			getLoreBooks: (search?: string): TriggerLorebookEntry[] => {
 				if (!search) return localLoreEntries.map((e) => ({ ...e }));
 				const q = search.toLowerCase();
@@ -837,7 +923,7 @@ export class ChatOrchestrator {
 			},
 			getCbsContext: () => ({
 				char: charName,
-				user: this.userName,
+				user: context.activeUserName,
 				variables: toCbsVariables(chatVars),
 				globalVariables: toCbsVariables(globalVars),
 				resolveAsset: createAssetResolver(context.character),
@@ -856,7 +942,7 @@ export class ChatOrchestrator {
 					lorebooks: context.lorebooks,
 					variables: context.variables,
 					regexScripts: context.regexScripts ?? [],
-					userName: this.userName,
+					userName: context.activeUserName,
 					generate: this.createTavernGenerateCallback(session, context.character, context.preset, context.lorebooks),
 				};
 				let host: InMemoryTavernHost;
@@ -922,6 +1008,9 @@ export class ChatOrchestrator {
 		triggerScripts: TriggerScript[];
 		variables: ScopedVariables;
 		backgroundHtml: string;
+		settings: ServerSettings;
+		activeUserName: string;
+		activeUserPersona: string;
 	}> {
 		const activePresetId = presetIdOverride ?? session.presetId;
 
@@ -935,6 +1024,7 @@ export class ChatOrchestrator {
 			initialCharVars,
 			initialPresetVars,
 			initialCharTriggers,
+			settings,
 		] = await Promise.all([
 			this.store.getCharacter(session.characterId),
 			activePresetId ? this.store.getPreset(activePresetId) : Promise.resolve(null),
@@ -944,7 +1034,10 @@ export class ChatOrchestrator {
 			this.store.getScopedVariables("character", session.characterId),
 			activePresetId ? this.store.getScopedVariables("preset", activePresetId) : Promise.resolve({}),
 			this.store.listTriggerScripts(session.characterId),
+			this.store.getSettings(),
 		]);
+
+		const { activeUserName, activeUserPersona } = this.resolveUserIdentity(settings);
 
 		let character = loadedCharacter;
 		let characterVars = initialCharVars;
@@ -989,7 +1082,18 @@ export class ChatOrchestrator {
 			message: activeMessageVars,
 		});
 
-		return { character, preset, lorebooks, regexScripts, triggerScripts, variables, backgroundHtml };
+		return {
+			character,
+			preset,
+			lorebooks,
+			regexScripts,
+			triggerScripts,
+			variables,
+			backgroundHtml,
+			settings,
+			activeUserName,
+			activeUserPersona,
+		};
 	}
 
 	private prepareDisplayContext(
@@ -1001,6 +1105,8 @@ export class ChatOrchestrator {
 			regexScripts: RegexScript[];
 			triggerScripts: TriggerScript[];
 			variables: ScopedVariables;
+			activeUserName: string;
+			activeUserPersona: string;
 		},
 	): {
 		plugin: PromptTemplatePlugin;
@@ -1020,7 +1126,7 @@ export class ChatOrchestrator {
 		readOnlyTriggerHost?: TriggerRuntimeHost;
 	} {
 		const plugin = new PromptTemplatePlugin({
-			userName: this.userName,
+			userName: context.activeUserName,
 			eventBus: this.eventBus,
 			getCharacter: () => context.character,
 			getPreset: () => context.preset,
@@ -1043,7 +1149,7 @@ export class ChatOrchestrator {
 		const resolveAsset = createAssetResolver(context.character);
 		const displayCbsContext = {
 			char: context.character.name,
-			user: this.userName,
+			user: context.activeUserName,
 			variables: toCbsVariables(context.variables.chat),
 			globalVariables: toCbsVariables(context.variables.global),
 			resolveAsset,
@@ -1136,6 +1242,8 @@ export class ChatOrchestrator {
 			regexScripts: RegexScript[];
 			triggerScripts: TriggerScript[];
 			variables: ScopedVariables;
+			activeUserName: string;
+			activeUserPersona: string;
 		},
 	): Promise<RenderedChatMessage> {
 		const prepared = this.prepareDisplayContext(session, context);
@@ -1153,6 +1261,8 @@ export class ChatOrchestrator {
 			triggerScripts: TriggerScript[];
 			variables: ScopedVariables;
 			backgroundHtml: string;
+			activeUserName: string;
+			activeUserPersona: string;
 		},
 	): Promise<RenderedChatView> {
 		const prepared = this.prepareDisplayContext(session, ctx);
@@ -1175,7 +1285,7 @@ export class ChatOrchestrator {
 
 	async createChat(input: { characterId?: string; presetId?: string; title?: string }): Promise<RenderedChatView> {
 		// Phase 1: Parallelize all independent reads
-		const [loadedCharacter, loadedPreset, modules, allStoredLorebooks, globalVars, initialPresetVars] =
+		const [loadedCharacter, loadedPreset, modules, allStoredLorebooks, globalVars, initialPresetVars, settings] =
 			await Promise.all([
 				input.characterId ? this.store.getCharacter(input.characterId) : Promise.resolve(null),
 				input.presetId ? this.store.getPreset(input.presetId) : Promise.resolve(null),
@@ -1183,7 +1293,10 @@ export class ChatOrchestrator {
 				this.store.listLorebooks(),
 				this.store.getGlobalVariables(),
 				input.presetId ? this.store.getScopedVariables("preset", input.presetId) : Promise.resolve({}),
+				this.store.getSettings(),
 			]);
+
+		const { activeUserName, activeUserPersona } = this.resolveUserIdentity(settings);
 
 		const character = loadedCharacter ?? (await this.ensureDemoCharacter());
 		const preset = loadedPreset ?? undefined;
@@ -1237,7 +1350,7 @@ export class ChatOrchestrator {
 		if (character.firstMes.trim()) {
 			const cbs = evaluateCbs(character.firstMes, {
 				char: character.name,
-				user: this.userName,
+				user: activeUserName,
 				variables: toCbsVariables(variables.chat),
 				globalVariables: toCbsVariables(variables.global),
 				resolveAsset: createAssetResolver(character),
@@ -1262,7 +1375,16 @@ export class ChatOrchestrator {
 		if (triggerScripts.length > 0) {
 			await this.runTriggersWithSync(
 				session,
-				{ character, preset, lorebooks, regexScripts, triggerScripts, variables },
+				{
+					character,
+					preset,
+					lorebooks,
+					regexScripts,
+					triggerScripts,
+					variables,
+					activeUserName,
+					activeUserPersona,
+				},
 				"start",
 			);
 		}
@@ -1276,6 +1398,8 @@ export class ChatOrchestrator {
 			triggerScripts,
 			variables,
 			backgroundHtml,
+			activeUserName,
+			activeUserPersona,
 		});
 	}
 
@@ -1409,15 +1533,17 @@ export class ChatOrchestrator {
 		chatId: string,
 		options: { triggerName?: string; data?: string } = {},
 	): Promise<{ chat: RenderedChatView; result: TriggerRunResult }> {
-		const session = await this.store.getChat(chatId);
-		if (!session) {
-			throw new Error(`Chat "${chatId}" not found`);
-		}
-		const ctx = await this.loadContextForSession(session);
-		const result = await this.runTriggersWithSync(session, ctx, "manual", options);
+		return this.withChatLock(chatId, async () => {
+			const session = await this.store.getChat(chatId);
+			if (!session) {
+				throw new Error(`Chat "${chatId}" not found`);
+			}
+			const ctx = await this.loadContextForSession(session);
+			const result = await this.runTriggersWithSync(session, ctx, "manual", options);
 
-		const chat = (await this.getChatView(chatId))!;
-		return { chat, result };
+			const chat = (await this.getChatView(chatId))!;
+			return { chat, result };
+		});
 	}
 
 	private async createTavernRuntime(chatId: string): Promise<{
@@ -1457,7 +1583,7 @@ export class ChatOrchestrator {
 			lorebooks: runtimeLorebooks,
 			variables: ctx.variables,
 			regexScripts: ctx.regexScripts,
-			userName: this.userName,
+			userName: ctx.activeUserName,
 			generate: generateCallback,
 		};
 
@@ -1663,142 +1789,164 @@ export class ChatOrchestrator {
 			command?: string;
 		},
 	): Promise<{ chat: RenderedChatView; slashResult?: string }> {
-		const session = await this.store.getChat(chatId);
-		if (!session) {
-			throw new Error(`Chat "${chatId}" not found`);
-		}
-
-		let slashResult: string | undefined;
-
-		if (body.action === "edit") {
-			if (!body.messageId || typeof body.content !== "string") {
-				throw new Error("edit action requires messageId and content");
+		return this.withChatLock(chatId, async () => {
+			const session = await this.store.getChat(chatId);
+			if (!session) {
+				throw new Error(`Chat "${chatId}" not found`);
 			}
-			const existing = session.messages.find((m) => m.id === body.messageId);
-			if (!existing) throw new Error(`Message "${body.messageId}" not found`);
-			const swipes = existing.swipes.map((s, i) => (i === existing.swipeId ? { ...s, content: body.content! } : s));
-			await this.store.chatStore.updateMessage(chatId, body.messageId, {
-				content: body.content,
-				swipes,
-			});
-		} else if (body.action === "delete") {
-			if (!body.messageId) throw new Error("delete action requires messageId");
-			await this.store.chatStore.deleteMessage(chatId, body.messageId);
-			const chatState = this.getChatState(chatId);
-			const remainingCount = session.messages.filter((m) => m.id !== body.messageId && !m.isHidden).length;
-			if (remainingCount < chatState.checkpointIndex) {
-				chatState.checkpointIndex = 0;
-			}
-		} else if (body.action === "swipe") {
-			if (!body.messageId) throw new Error("swipe action requires messageId");
-			const existing = session.messages.find((m) => m.id === body.messageId);
-			if (!existing || existing.swipes.length === 0) {
-				throw new Error(`Message "${body.messageId}" has no swipes`);
-			}
-			const targetIndex =
-				body.swipeId !== undefined
-					? Math.max(0, Math.min(existing.swipes.length - 1, body.swipeId))
-					: (existing.swipeId + (body.direction ?? 1) + existing.swipes.length) % existing.swipes.length;
-			const activeSwipe = existing.swipes[targetIndex];
-			await this.store.chatStore.updateMessage(chatId, body.messageId, {
-				swipeId: targetIndex,
-				content: activeSwipe.content,
-				reasoning: activeSwipe.reasoning,
-				variables: activeSwipe.variables ? structuredClone(activeSwipe.variables) : {},
-			});
-		} else if (body.action === "slash") {
-			if (!body.command) throw new Error("slash action requires command");
-			const {
-				session: runtimeSession,
-				character,
-				preset,
-				lorebooks,
-				helper,
-				host,
-			} = await this.createTavernRuntime(chatId);
-			const snapshot = captureRuntimeSnapshot(runtimeSession, host, character, lorebooks);
-			slashResult = await helper.triggerSlash(body.command);
 
-			if (this.chatStates.get(chatId)?.tavernRuntime?.host !== host) {
-				const disposedView = await this.getChatView(chatId);
-				if (!disposedView) {
-					throw new Error(`Chat "${chatId}" not found`);
+			let slashResult: string | undefined;
+
+			if (body.action === "edit") {
+				if (!body.messageId || typeof body.content !== "string") {
+					throw new Error("edit action requires messageId and content");
 				}
-				return { chat: disposedView, slashResult };
+				const existing = session.messages.find((m) => m.id === body.messageId);
+				if (!existing) throw new Error(`Message "${body.messageId}" not found`);
+				const swipes = existing.swipes.map((s, i) => (i === existing.swipeId ? { ...s, content: body.content! } : s));
+				await this.store.chatStore.updateMessage(chatId, body.messageId, {
+					content: body.content,
+					swipes,
+				});
+			} else if (body.action === "delete") {
+				if (!body.messageId) throw new Error("delete action requires messageId");
+				await this.store.chatStore.deleteMessage(chatId, body.messageId);
+				const chatState = this.getChatState(chatId);
+				const remainingCount = session.messages.filter((m) => m.id !== body.messageId && !m.isHidden).length;
+				if (remainingCount < chatState.checkpointIndex) {
+					chatState.checkpointIndex = 0;
+				}
+			} else if (body.action === "swipe") {
+				if (!body.messageId) throw new Error("swipe action requires messageId");
+				const existing = session.messages.find((m) => m.id === body.messageId);
+				if (!existing || existing.swipes.length === 0) {
+					throw new Error(`Message "${body.messageId}" has no swipes`);
+				}
+				const targetIndex =
+					body.swipeId !== undefined
+						? Math.max(0, Math.min(existing.swipes.length - 1, body.swipeId))
+						: (existing.swipeId + (body.direction ?? 1) + existing.swipes.length) % existing.swipes.length;
+				const activeSwipe = existing.swipes[targetIndex];
+				await this.store.chatStore.updateMessage(chatId, body.messageId, {
+					swipeId: targetIndex,
+					content: activeSwipe.content,
+					reasoning: activeSwipe.reasoning,
+					variables: activeSwipe.variables ? structuredClone(activeSwipe.variables) : {},
+				});
+			} else if (body.action === "slash") {
+				if (!body.command) throw new Error("slash action requires command");
+				const {
+					session: runtimeSession,
+					character,
+					preset,
+					lorebooks,
+					helper,
+					host,
+				} = await this.createTavernRuntime(chatId);
+				const snapshot = captureRuntimeSnapshot(runtimeSession, host, character, lorebooks);
+				slashResult = await helper.triggerSlash(body.command);
+
+				if (this.chatStates.get(chatId)?.tavernRuntime?.host !== host) {
+					const disposedView = await this.getChatView(chatId);
+					if (!disposedView) {
+						throw new Error(`Chat "${chatId}" not found`);
+					}
+					return { chat: disposedView, slashResult };
+				}
+
+				const chatState = this.getChatState(chatId);
+				chatState.dynamicInjections = host.getPromptInjections();
+				await persistRuntimeMutations(this.store, chatId, runtimeSession, host, character, preset?.id, snapshot);
+
+				const visibleCount = runtimeSession.messages.filter((m) => !m.isHidden).length;
+				if (visibleCount < chatState.checkpointIndex) {
+					chatState.checkpointIndex = 0;
+				}
+
+				if (slashResult.trim()) {
+					const now = Date.now();
+					await this.store.chatStore.appendMessage(
+						chatId,
+						{
+							id: randomUUID(),
+							role: "system",
+							name: "Slash",
+							content: slashResult,
+							swipes: [{ id: randomUUID(), content: slashResult, createdAt: now }],
+							swipeId: 0,
+							createdAt: now,
+						},
+						now,
+					);
+				}
 			}
 
+			const chat = (await this.getChatView(chatId))!;
+			return { chat, ...(slashResult !== undefined ? { slashResult } : {}) };
+		});
+	}
+
+	async executeRpc(chatId: string, rpcPayload: unknown): Promise<IframeRpcResponse> {
+		return this.withChatLock(chatId, async () => {
+			const { session, character, preset, lorebooks, host, helper, rpcHost } = await this.createTavernRuntime(chatId);
+			const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks);
+
+			// Capture server-originated mutation events to propagate cleanly back to the browser frontend
+			const propagatedEvents: Array<{ event: string; args: unknown[] }> = [];
+			const unsubVars = helper.eventOn(tavern_events.VARIABLES_UPDATED, (...args: unknown[]) => {
+				propagatedEvents.push({ event: tavern_events.VARIABLES_UPDATED, args });
+			});
+			const unsubWorldInfo = helper.eventOn(tavern_events.WORLDINFO_UPDATED, (...args: unknown[]) => {
+				propagatedEvents.push({ event: tavern_events.WORLDINFO_UPDATED, args });
+			});
+
+			let captured: IframeRpcResponse | null = null;
+			let response: IframeRpcResponse | null = null;
+			try {
+				response = await rpcHost.handleMessage(
+					rpcPayload,
+					{
+						postMessage(msg: unknown) {
+							captured = msg as IframeRpcResponse;
+						},
+					},
+					{ allowSubscriptions: false },
+				);
+			} finally {
+				unsubVars();
+				unsubWorldInfo();
+			}
+
+			const finalResponse = response ?? captured;
+			if (!finalResponse) {
+				return {
+					__piStRpc: true,
+					kind: "response",
+					id: "unknown",
+					error: { message: "Invalid RPC request payload", code: "INVALID_REQUEST" },
+				};
+			}
+
+			// Guard against disposeChat() racing during an in-flight RPC call
+			if (this.chatStates.get(chatId)?.tavernRuntime?.host !== host) {
+				return finalResponse;
+			}
+
+			// Persist ALL mutations triggered by the iframe RPC (messages, lorebooks, variables, regexes, prompt injections)
 			const chatState = this.getChatState(chatId);
 			chatState.dynamicInjections = host.getPromptInjections();
-			await persistRuntimeMutations(this.store, chatId, runtimeSession, host, character, preset?.id, snapshot);
+			await persistRuntimeMutations(this.store, chatId, session, host, character, preset?.id, snapshot);
 
-			const visibleCount = runtimeSession.messages.filter((m) => !m.isHidden).length;
+			const visibleCount = session.messages.filter((m) => !m.isHidden).length;
 			if (visibleCount < chatState.checkpointIndex) {
 				chatState.checkpointIndex = 0;
 			}
 
-			if (slashResult.trim()) {
-				const now = Date.now();
-				await this.store.chatStore.appendMessage(
-					chatId,
-					{
-						id: randomUUID(),
-						role: "system",
-						name: "Slash",
-						content: slashResult,
-						swipes: [{ id: randomUUID(), content: slashResult, createdAt: now }],
-						swipeId: 0,
-						createdAt: now,
-					},
-					now,
-				);
+			if (propagatedEvents.length > 0 && !finalResponse.error) {
+				return { ...finalResponse, events: propagatedEvents };
 			}
-		}
-
-		const chat = (await this.getChatView(chatId))!;
-		return { chat, ...(slashResult !== undefined ? { slashResult } : {}) };
-	}
-
-	async executeRpc(chatId: string, rpcPayload: unknown): Promise<IframeRpcResponse> {
-		const { session, character, preset, lorebooks, host, rpcHost } = await this.createTavernRuntime(chatId);
-		const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks);
-
-		let captured: IframeRpcResponse | null = null;
-		const response = await rpcHost.handleMessage(
-			rpcPayload,
-			{
-				postMessage(msg: unknown) {
-					captured = msg as IframeRpcResponse;
-				},
-			},
-			{ allowSubscriptions: false },
-		);
-
-		const finalResponse = response ?? captured;
-		if (!finalResponse) {
-			return {
-				__piStRpc: true,
-				kind: "response",
-				id: "unknown",
-				error: { message: "Invalid RPC request payload", code: "INVALID_REQUEST" },
-			};
-		}
-
-		// Guard against disposeChat() racing during an in-flight RPC call
-		if (this.chatStates.get(chatId)?.tavernRuntime?.host !== host) {
 			return finalResponse;
-		}
-
-		// Persist ALL mutations triggered by the iframe RPC (messages, lorebooks, variables, regexes, prompt injections)
-		const chatState = this.getChatState(chatId);
-		chatState.dynamicInjections = host.getPromptInjections();
-		await persistRuntimeMutations(this.store, chatId, session, host, character, preset?.id, snapshot);
-
-		const visibleCount = session.messages.filter((m) => !m.isHidden).length;
-		if (visibleCount < chatState.checkpointIndex) {
-			chatState.checkpointIndex = 0;
-		}
-
-		return finalResponse;
+		});
 	}
 
 	getCacheDiagnostics(chatId: string): {
@@ -1935,6 +2083,10 @@ export class ChatOrchestrator {
 	 * returns the `TurnSettlement` record.
 	 */
 	async settleTurn(chatId: string, options: SettleTurnOptions = {}): Promise<TurnSettlement> {
+		return this.withChatLock(chatId, () => this.settleTurnUnlocked(chatId, options));
+	}
+
+	private async settleTurnUnlocked(chatId: string, options: SettleTurnOptions = {}): Promise<TurnSettlement> {
 		const { controller, cleanup } = this.registerChatAbortController(chatId, options.signal);
 		try {
 			if (controller.signal.aborted) {
@@ -2136,20 +2288,24 @@ export class ChatOrchestrator {
 		options: GenerateOptions = {},
 	): AsyncGenerator<GenerateSseEvent, void, unknown> {
 		const { controller, cleanup } = this.registerChatAbortController(chatId, options.signal);
+		const releaseLock = await this.acquireChatLock(chatId);
+		let committed = false;
+		let rollbackPending: (() => Promise<void>) | undefined;
 		try {
+			if (controller.signal.aborted) {
+				yield { event: "error", data: { message: "Generation aborted" } };
+				return;
+			}
 			const session = await this.store.getChat(chatId);
 			if (!session) {
 				yield { event: "error", data: { message: `Chat "${chatId}" not found` } };
 				return;
 			}
 
-			const settings = await this.store.getSettings();
-			const activeUserName = settings.userName?.trim() || this.userName;
-			const activeUserPersona = settings.userPersona?.trim() || "";
+			const ctx = await this.loadContextForSession(session, options.presetId);
+			const { settings, activeUserName, activeUserPersona } = ctx;
 			const providerName = options.provider ?? settings.provider;
 			const model = resolveEffectiveModel(providerName, options.model, settings);
-
-			const ctx = await this.loadContextForSession(session, options.presetId);
 			const chatState = this.getChatState(chatId);
 			const triggerWarnings: string[] = [];
 			const triggerDynamicInjections: DynamicInjection[] = [];
@@ -2318,26 +2474,85 @@ export class ChatOrchestrator {
 				appendedUserMsgId = userMsg.id;
 			}
 
-			const rollbackAppendedUserMessage = async () => {
-				if (!appendedUserMsgId) return;
-				const msgId = appendedUserMsgId;
-				appendedUserMsgId = undefined;
-				try {
-					await this.store.chatStore.deleteMessage(chatId, msgId);
-				} catch (error) {
-					if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-						throw error;
-					}
+			const preTurnVariables = {
+				chat: structuredClone(ctx.variables.chat),
+				global: structuredClone(ctx.variables.global),
+				character: structuredClone(ctx.variables.character),
+				preset: structuredClone(ctx.variables.preset),
+				chatJson: JSON.stringify(ctx.variables.chat),
+				globalJson: JSON.stringify(ctx.variables.global),
+				characterJson: JSON.stringify(ctx.variables.character),
+				presetJson: JSON.stringify(ctx.variables.preset),
+			};
+			const preTurnCheckpointIndex = chatState.checkpointIndex;
+
+			const commitStagedVariables = async () => {
+				if (JSON.stringify(ctx.variables.chat) !== preTurnVariables.chatJson) {
+					session.variables = { ...ctx.variables.chat };
+					await this.store.chatStore.replaceVariables(chatId, ctx.variables.chat, "chat");
 				}
-				const idx = session.messages.findIndex((m) => m.id === msgId);
-				if (idx >= 0) {
-					session.messages.splice(idx, 1);
+				if (JSON.stringify(ctx.variables.global) !== preTurnVariables.globalJson) {
+					await this.store.saveGlobalVariables(ctx.variables.global);
+				}
+				if (JSON.stringify(ctx.variables.character) !== preTurnVariables.characterJson) {
+					await this.store.saveScopedVariables("character", ctx.character.id, ctx.variables.character);
+				}
+				if (ctx.preset?.id && JSON.stringify(ctx.variables.preset) !== preTurnVariables.presetJson) {
+					await this.store.saveScopedVariables("preset", ctx.preset.id, ctx.variables.preset);
 				}
 			};
 
-			// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput) and persist mutations
+			const rollbackAppendedUserMessage = async () => {
+				rollbackPending = undefined;
+				if (appendedUserMsgId) {
+					const msgId = appendedUserMsgId;
+					appendedUserMsgId = undefined;
+					try {
+						await this.store.chatStore.deleteMessage(chatId, msgId);
+					} catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+							throw error;
+						}
+					}
+					const idx = session.messages.findIndex((m) => m.id === msgId);
+					if (idx >= 0) {
+						session.messages.splice(idx, 1);
+					}
+				}
+				// Atomically restore all 4 variable scopes (chat, global, character, preset) and checkpoint index
+				const chatMutated = JSON.stringify(ctx.variables.chat) !== preTurnVariables.chatJson;
+				const globalMutated = JSON.stringify(ctx.variables.global) !== preTurnVariables.globalJson;
+				const charMutated = JSON.stringify(ctx.variables.character) !== preTurnVariables.characterJson;
+				const presetMutated = JSON.stringify(ctx.variables.preset) !== preTurnVariables.presetJson;
+
+				ctx.variables.chat = structuredClone(preTurnVariables.chat);
+				ctx.variables.global = structuredClone(preTurnVariables.global);
+				ctx.variables.character = structuredClone(preTurnVariables.character);
+				ctx.variables.preset = structuredClone(preTurnVariables.preset);
+				session.variables = structuredClone(preTurnVariables.chat);
+				chatState.checkpointIndex = preTurnCheckpointIndex;
+
+				// Restore disk state as well in case any pre-stream trigger slash command wrote to disk
+				if (chatMutated) {
+					await this.store.chatStore.replaceVariables(chatId, preTurnVariables.chat, "chat").catch((error) => {
+						if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+					});
+				}
+				if (globalMutated) {
+					await this.store.saveGlobalVariables(preTurnVariables.global);
+				}
+				if (charMutated) {
+					await this.store.saveScopedVariables("character", ctx.character.id, preTurnVariables.character);
+				}
+				if (ctx.preset?.id && presetMutated) {
+					await this.store.saveScopedVariables("preset", ctx.preset.id, preTurnVariables.preset);
+				}
+			};
+			rollbackPending = rollbackAppendedUserMessage;
+
+			// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput), staging variable mutations until turn commit
 			if (ctx.triggerScripts.length > 0 && !isRegenerate && !isContinue) {
-				const inputRes = await this.runTriggersWithSync(session, ctx, "input");
+				const inputRes = await this.runTriggersWithSync(session, ctx, "input", { persistVariables: false });
 				triggerWarnings.push(...inputRes.warnings);
 				for (const inj of inputRes.promptInjections) {
 					triggerDynamicInjections.push({
@@ -2347,6 +2562,8 @@ export class ChatOrchestrator {
 					});
 				}
 				if (inputRes.stopped) {
+					await commitStagedVariables();
+					committed = true;
 					yield {
 						event: "done",
 						data: {
@@ -2361,7 +2578,7 @@ export class ChatOrchestrator {
 				}
 			}
 
-			// 2. Seed [InitialVariables] and character.extensions.risuai.defaultVariables if needed
+			// 2. Seed [InitialVariables] and character.extensions.risuai.defaultVariables if needed (staged until turn commit)
 			const allLorebooks = ctx.character.characterBook
 				? [ctx.character.characterBook, ...ctx.lorebooks]
 				: ctx.lorebooks;
@@ -2372,7 +2589,6 @@ export class ChatOrchestrator {
 			const seededRisuDefaults = seedRisuDefaultVariables(ctx.character, ctx.variables);
 			if (seeded.changed || seededRisuDefaults) {
 				session.variables = { ...ctx.variables.chat };
-				await this.store.chatStore.replaceVariables(chatId, ctx.variables.chat, "chat");
 			}
 
 			// 3. Evaluate CBS macros on Tier 0 character fields in deterministicMode
@@ -2469,10 +2685,6 @@ export class ChatOrchestrator {
 					? Math.floor(options.maxContextTokens)
 					: undefined) ?? resolvePresetMaxContextTokens(ctx.preset);
 			const hudMaxContextTokens = configuredMaxContextTokens ?? 8192;
-			const prevChatVarsJson = JSON.stringify(ctx.variables.chat);
-			const prevGlobalVarsJson = JSON.stringify(ctx.variables.global);
-			const prevCharacterVarsJson = JSON.stringify(ctx.variables.character);
-			const prevPresetVarsJson = JSON.stringify(ctx.variables.preset);
 			const steeringInstruction = isRegenerate ? options.steeringInstruction?.trim() || undefined : undefined;
 			const compiled = await templatePlugin.compileWithTemplates({
 				character: cbsCharacter,
@@ -2501,19 +2713,7 @@ export class ChatOrchestrator {
 			}
 
 			chatState.checkpointIndex = compiled.tier1.checkpointIndex;
-			if (JSON.stringify(ctx.variables.chat) !== prevChatVarsJson) {
-				await this.store.chatStore.replaceVariables(chatId, ctx.variables.chat, "chat");
-				session.variables = { ...ctx.variables.chat };
-			}
-			if (JSON.stringify(ctx.variables.global) !== prevGlobalVarsJson) {
-				await this.store.saveGlobalVariables(ctx.variables.global);
-			}
-			if (JSON.stringify(ctx.variables.character) !== prevCharacterVarsJson) {
-				await this.store.saveScopedVariables("character", ctx.character.id, ctx.variables.character);
-			}
-			if (ctx.preset?.id && JSON.stringify(ctx.variables.preset) !== prevPresetVarsJson) {
-				await this.store.saveScopedVariables("preset", ctx.preset.id, ctx.variables.preset);
-			}
+			session.variables = { ...ctx.variables.chat };
 
 			// Apply editprocess regex scripts and Lua editRequest hooks to Tier 2 blocks only (preserving Tier 0/1 immutability)
 			if (ctx.regexScripts.length > 0) {
@@ -2523,7 +2723,7 @@ export class ChatOrchestrator {
 						isPrompt: true,
 						cbsContext: {
 							char: cbsCharacter.name,
-							user: this.userName,
+							user: activeUserName,
 							variables: toCbsVariables(ctx.variables.chat),
 						},
 					});
@@ -2645,7 +2845,7 @@ export class ChatOrchestrator {
 				stage: "editoutput",
 				cbsContext: {
 					char: cbsCharacter.name,
-					user: this.userName,
+					user: activeUserName,
 					variables: toCbsVariables(ctx.variables.chat),
 				},
 			});
@@ -2777,6 +2977,10 @@ export class ChatOrchestrator {
 				session.messages.push(assistantMsg);
 			}
 
+			// Atomically commit all staged pre-stream variable mutations across all 4 scopes
+			await commitStagedVariables();
+			committed = true;
+
 			// Run RisuAI `output` triggers (V1 + V2/Lua onOutput) and persist variable/state/chat mutations
 			if (ctx.triggerScripts.length > 0 && !controller.signal.aborted) {
 				await this.runTriggersWithSync(session, ctx, "output");
@@ -2819,7 +3023,7 @@ export class ChatOrchestrator {
 				try {
 					const settlementProvider = options.settlementProvider ?? providerName;
 					const settlementModel = options.settlementModel ?? (settlementProvider === providerName ? model : undefined);
-					settlement = await this.settleTurn(chatId, {
+					settlement = await this.settleTurnUnlocked(chatId, {
 						messageId: assistantMsg.id,
 						provider: settlementProvider,
 						model: settlementModel,
@@ -2852,7 +3056,14 @@ export class ChatOrchestrator {
 				},
 			};
 		} finally {
-			cleanup();
+			try {
+				if (!committed && rollbackPending) {
+					await rollbackPending();
+				}
+			} finally {
+				releaseLock();
+				cleanup();
+			}
 		}
 	}
 }

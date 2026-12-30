@@ -368,31 +368,31 @@ describe("JS-Slash-Runner TavernHelper Runtime API", () => {
 		helper.dispose();
 	});
 
-	it("supports audio, web_worker, iframe_globals, scripts_and_buttons, cross_plugin, and getLastValidVariable APIs", async () => {
-		const { helper } = createHostFixture();
+	it("fails closed with NotSupportedError for browser-owned APIs on headless host and delegates when host adapters are provided", async () => {
+		const { helper, host } = createHostFixture();
 
-		// Audio APIs
-		helper.insertAudioList("bgm", [{ url: "https://example.com/theme.mp3", name: "Theme" }]);
-		expect(helper.getAudioList("bgm")).toHaveLength(1);
-		helper.setAudioSettings("bgm", { volume: 0.5, mode: "single" });
-		expect(helper.getAudioSettings("bgm")).toEqual({ enabled: true, mode: "single", volume: 0.5 });
-		expect(helper.playAudio("bgm").playing).toBe(true);
-		expect(helper.pauseAudio("bgm").playing).toBe(false);
-		expect(helper.stopAudio("bgm").current).toBeUndefined();
-		helper.replaceAudioList("bgm", []);
-		expect(helper.getAudioList("bgm")).toEqual([]);
+		// Browser-owned Audio / Worker / reloadIframe APIs must fail closed with NOT_SUPPORTED on headless host
+		expect(() => helper.getAudioList("bgm")).toThrow(/browser-owned audio/i);
+		await expect(helper.playAudio("bgm")).rejects.toMatchObject({ code: "NOT_SUPPORTED" });
+		expect(() => helper.pauseAudio("bgm")).toThrow(/browser-owned audio/i);
+		expect(() => helper.stopAudio("bgm")).toThrow(/browser-owned audio/i);
+		expect(() => helper.createWorker("self.onmessage = () => {};")).toThrow(/browser-owned Web Worker/i);
+		await expect(helper.postWorkerMessage("w-1", { ping: 1 })).rejects.toMatchObject({ code: "NOT_SUPPORTED" });
+		expect(() => helper.terminateWorker("w-1")).toThrow(/browser-owned Web Worker/i);
+		await expect(helper.reloadIframe("TH-frame-1")).rejects.toMatchObject({ code: "NOT_SUPPORTED" });
 
-		// Web Worker APIs
-		const worker = helper.createWorker("self.onmessage = () => {};");
-		const workerMsgs: unknown[] = [];
-		helper.eventOn(`worker_message_${worker.id}`, (payload) => {
-			workerMsgs.push(payload);
+		// When a host supplies real browser adapters, TavernHelper delegates truthfully
+		const reloaded: string[] = [];
+		const reloadEvents: unknown[] = [];
+		host.reloadIframe = (name) => {
+			reloaded.push(name ?? "default");
+		};
+		helper.eventOn("iframe_reload_requested", (name) => {
+			reloadEvents.push(name);
 		});
-		const delivered = await helper.postWorkerMessage(worker.id, { ping: 1 });
-		expect(delivered.delivered).toBe(true);
-		expect(workerMsgs).toEqual([{ ping: 1 }]);
-		expect(helper.terminateWorker(worker.id)).toBe(true);
-		await expect(helper.postWorkerMessage(worker.id, { ping: 2 })).rejects.toThrow(/not active/);
+		await helper.reloadIframe("TH-frame-1");
+		expect(reloaded).toEqual(["TH-frame-1"]);
+		expect(reloadEvents).toEqual(["TH-frame-1"]);
 
 		// Iframe globals & Scripts/Buttons
 		expect(helper.getIframeName()).toBeTruthy();
@@ -426,12 +426,6 @@ describe("JS-Slash-Runner TavernHelper Runtime API", () => {
 		expect(helper.getExtensionType("JS-Slash-Runner")).toBe("system");
 		expect(helper.isInstalledExtension("JS-Slash-Runner")).toBe(true);
 		expect(helper.isInstalledExtension("non-existent-ext")).toBe(false);
-		const reloaded: unknown[] = [];
-		helper.eventOn("iframe_reload_requested", (name) => {
-			reloaded.push(name);
-		});
-		await helper.reloadIframe("TH-frame-1");
-		expect(reloaded).toEqual(["TH-frame-1"]);
 
 		helper.dispose();
 	});

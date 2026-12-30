@@ -195,6 +195,8 @@ export interface ChatSession {
 
 export type RegexPlacement = "user_input" | "ai_output" | "slash_command" | "world_info" | "prompt" | "translation";
 
+export type RegexScriptScope = "global" | `module:${string}` | `character:${string}`;
+
 export interface RegexScript {
 	id: string;
 	scriptName: string;
@@ -209,6 +211,8 @@ export interface RegexScript {
 	substituteRegex: number;
 	minDepth?: number;
 	maxDepth?: number;
+	/** Owning scope tag (`global`, `module:<id>`, or `character:<id>`) for partitioned persistence. */
+	scope?: RegexScriptScope;
 }
 
 export type TriggerScriptType = "start" | "manual" | "after" | "output" | "input" | "display" | "request";

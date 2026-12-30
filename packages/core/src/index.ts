@@ -67,6 +67,7 @@ export type {
 	PromptBlockTierHint,
 	RegexPlacement,
 	RegexScript,
+	RegexScriptScope,
 	ScopedVariables,
 	TriggerChatIndexCondition,
 	TriggerCommandEffect,

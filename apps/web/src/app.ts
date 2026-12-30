@@ -653,9 +653,75 @@ interface PluginIframeBinding {
 }
 
 const iframeBindings = new Map<Window, PluginIframeBinding>();
+const iframeEventSubscriptions = new Map<Window, Set<string>>();
+
+interface BrowserAudioTrack {
+	url: string;
+	name?: string;
+}
+
+interface BrowserAudioSettings {
+	enabled: boolean;
+	mode: "repeat" | "random" | "single" | "stop";
+	volume: number;
+}
+
+interface BrowserAudioChannelState {
+	element: HTMLAudioElement;
+	list: BrowserAudioTrack[];
+	settings: BrowserAudioSettings;
+	current?: BrowserAudioTrack;
+}
+
+function createAudioChannelState(channel: "bgm" | "ambient"): BrowserAudioChannelState {
+	const element = document.createElement("audio");
+	element.preload = "none";
+	element.dataset.audioChannel = channel;
+	element.style.display = "none";
+	document.body.appendChild(element);
+	return {
+		element,
+		list: [],
+		settings: { enabled: true, mode: "repeat", volume: 1 },
+	};
+}
+
+let browserAudioChannels: Record<"bgm" | "ambient", BrowserAudioChannelState> | null = null;
+
+function getBrowserAudioChannel(type: unknown): {
+	channel: "bgm" | "ambient";
+	state: BrowserAudioChannelState;
+} {
+	if (!browserAudioChannels) {
+		browserAudioChannels = {
+			bgm: createAudioChannelState("bgm"),
+			ambient: createAudioChannelState("ambient"),
+		};
+	}
+	const channel: "bgm" | "ambient" = type === "ambient" ? "ambient" : "bgm";
+	return { channel, state: browserAudioChannels[channel] };
+}
+
+const BROWSER_OWNED_RPC_METHODS = new Set([
+	"__subscribeEvent",
+	"__unsubscribeEvent",
+	"playAudio",
+	"pauseAudio",
+	"stopAudio",
+	"getAudioList",
+	"insertAudioList",
+	"replaceAudioList",
+	"getAudioSettings",
+	"setAudioSettings",
+	"createWorker",
+	"postWorkerMessage",
+	"terminateWorker",
+	"reloadIframe",
+]);
 
 function revokeIframeBindings(): void {
 	iframeBindings.clear();
+	iframeEventSubscriptions.clear();
 }
 
 function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSource?: Window | null): void {
@@ -663,14 +729,186 @@ function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSo
 		if (excludeSource && win === excludeSource) continue;
 		if (!binding.iframe.isConnected || binding.iframe.contentWindow !== win) {
 			iframeBindings.delete(win);
+			iframeEventSubscriptions.delete(win);
 			continue;
 		}
+		const subs = iframeEventSubscriptions.get(win);
+		if (!subs?.has(eventName)) continue;
 		try {
 			win.postMessage({ __piStRpc: true, kind: "event", event: eventName, args }, "*");
 		} catch {
 			// Ignore detached iframe postMessage errors
 		}
 	}
+}
+
+async function handleBrowserOwnedIframeRpc(
+	method: string,
+	args: unknown[],
+	source: Window,
+	binding: PluginIframeBinding,
+): Promise<{ result?: unknown; error?: { message: string; code: string } }> {
+	if (method === "__subscribeEvent") {
+		const eventName = String(args[0] ?? "").trim();
+		if (!eventName) {
+			return { error: { message: "Event name is required", code: "INVALID_REQUEST" } };
+		}
+		let subs = iframeEventSubscriptions.get(source);
+		if (!subs) {
+			subs = new Set();
+			iframeEventSubscriptions.set(source, subs);
+		}
+		subs.add(eventName);
+		return { result: true };
+	}
+
+	if (method === "__unsubscribeEvent") {
+		const eventName = String(args[0] ?? "").trim();
+		const subs = iframeEventSubscriptions.get(source);
+		if (subs) {
+			subs.delete(eventName);
+			if (subs.size === 0) iframeEventSubscriptions.delete(source);
+		}
+		return { result: true };
+	}
+
+	if (method === "createWorker" || method === "postWorkerMessage" || method === "terminateWorker") {
+		return {
+			error: {
+				message: `RPC method "${method}" is not supported for sandboxed iframes due to origin isolation`,
+				code: "NOT_SUPPORTED",
+			},
+		};
+	}
+
+	if (method === "reloadIframe") {
+		const requestedName = typeof args[0] === "string" && args[0].trim() ? args[0].trim() : undefined;
+		let targetBinding: PluginIframeBinding | undefined = binding;
+		if (requestedName) {
+			targetBinding = Array.from(iframeBindings.values()).find(
+				(b) =>
+					b.iframe.isConnected &&
+					(b.blockId === requestedName ||
+						b.iframe.title === requestedName ||
+						b.iframe.dataset.blockId === requestedName),
+			);
+		}
+		if (!targetBinding?.iframe.isConnected) {
+			return {
+				error: {
+					message: `Target iframe "${requestedName ?? binding.blockId}" not found`,
+					code: "NOT_SUPPORTED",
+				},
+			};
+		}
+		const targetIframe = targetBinding.iframe;
+		const nextCount = Number(targetIframe.dataset.reloadCount || "0") + 1;
+		targetIframe.dataset.reloadCount = String(nextCount);
+		const targetName = requestedName ?? targetBinding.blockId;
+		// Schedule DOM reload right after response delivery so callers receive truthful confirmation
+		setTimeout(() => {
+			if (targetIframe.isConnected) {
+				if (targetIframe.contentWindow) {
+					iframeEventSubscriptions.delete(targetIframe.contentWindow);
+				}
+				const currentSrcdoc = targetIframe.srcdoc;
+				targetIframe.srcdoc = currentSrcdoc;
+			}
+		}, 0);
+		broadcastIframeEvent("iframe_reload_requested", [targetName]);
+		return { result: { reloaded: true, iframeName: targetName, reloadCount: nextCount } };
+	}
+
+	// Browser-owned HTMLAudioElement capabilities
+	const { channel, state: audioState } = getBrowserAudioChannel(args[0]);
+	const audioEl = audioState.element;
+
+	if (method === "getAudioList") {
+		return { result: audioState.list.map((t) => ({ ...t })) };
+	}
+	if (method === "insertAudioList") {
+		const incoming = Array.isArray(args[1]) ? (args[1] as BrowserAudioTrack[]) : [];
+		const existingUrls = new Set(audioState.list.map((t) => t.url));
+		for (const item of incoming) {
+			if (item && typeof item.url === "string" && !existingUrls.has(item.url)) {
+				audioState.list.push({ url: item.url, ...(item.name ? { name: item.name } : {}) });
+				existingUrls.add(item.url);
+			}
+		}
+		return { result: audioState.list.map((t) => ({ ...t })) };
+	}
+	if (method === "replaceAudioList") {
+		const incoming = Array.isArray(args[1]) ? (args[1] as BrowserAudioTrack[]) : [];
+		audioState.list = incoming
+			.filter((item) => item && typeof item.url === "string")
+			.map((item) => ({ url: item.url, ...(item.name ? { name: item.name } : {}) }));
+		return { result: audioState.list.map((t) => ({ ...t })) };
+	}
+	if (method === "getAudioSettings") {
+		return { result: { ...audioState.settings } };
+	}
+	if (method === "setAudioSettings") {
+		const patch = (args[1] && typeof args[1] === "object" ? args[1] : {}) as Partial<BrowserAudioSettings>;
+		if (typeof patch.enabled === "boolean") audioState.settings.enabled = patch.enabled;
+		if (patch.mode && ["repeat", "random", "single", "stop"].includes(patch.mode)) {
+			audioState.settings.mode = patch.mode;
+		}
+		if (typeof patch.volume === "number" && Number.isFinite(patch.volume)) {
+			audioState.settings.volume = Math.max(0, Math.min(1, patch.volume));
+		}
+		audioEl.volume = audioState.settings.volume;
+		audioEl.muted = !audioState.settings.enabled;
+		audioEl.loop = audioState.settings.mode === "single" || audioState.settings.mode === "repeat";
+		return { result: { ...audioState.settings } };
+	}
+	if (method === "playAudio") {
+		const trackArg = args[1] as BrowserAudioTrack | undefined;
+		const track = trackArg?.url ? trackArg : (audioState.current ?? audioState.list[0]);
+		if (!track?.url) {
+			return { result: { playing: false, current: undefined } };
+		}
+		audioState.current = { url: track.url, ...(track.name ? { name: track.name } : {}) };
+		if (audioEl.src !== track.url) {
+			audioEl.src = track.url;
+		}
+		audioEl.volume = audioState.settings.volume;
+		audioEl.muted = !audioState.settings.enabled;
+		audioEl.loop = audioState.settings.mode === "single" || audioState.settings.mode === "repeat";
+		try {
+			await audioEl.play();
+		} catch (err) {
+			return {
+				error: {
+					message: `Audio playback failed: ${err instanceof Error ? err.message : String(err)}`,
+					code: "AUDIO_PLAY_FAILED",
+				},
+			};
+		}
+		const playing = !audioEl.paused;
+		broadcastIframeEvent("audio_play", [{ type: channel, audio: audioState.current }]);
+		return { result: { playing, current: { ...audioState.current } } };
+	}
+	if (method === "pauseAudio") {
+		audioEl.pause();
+		broadcastIframeEvent("audio_pause", [{ type: channel }]);
+		return {
+			result: {
+				playing: !audioEl.paused,
+				current: audioState.current ? { ...audioState.current } : undefined,
+			},
+		};
+	}
+	if (method === "stopAudio") {
+		audioEl.pause();
+		audioEl.currentTime = 0;
+		audioEl.removeAttribute("src");
+		audioEl.load();
+		audioState.current = undefined;
+		broadcastIframeEvent("audio_stop", [{ type: channel }]);
+		return { result: { playing: false, current: undefined } };
+	}
+
+	return { error: { message: `Unsupported browser RPC method "${method}"`, code: "NOT_SUPPORTED" } };
 }
 
 const BACKGROUND_HTML_CSP_META =
@@ -3095,16 +3333,43 @@ function setupIframeRpcRelay(): void {
 		}
 
 		try {
+			const args = Array.isArray(data.args) ? data.args : [];
+			if (BROWSER_OWNED_RPC_METHODS.has(method)) {
+				const browserResult = await handleBrowserOwnedIframeRpc(method, args, source, binding);
+				if (iframeBindings.get(source) === binding && binding.iframe.isConnected) {
+					source.postMessage(
+						{
+							__piStRpc: true,
+							kind: "response",
+							id: data.id,
+							...(browserResult.error ? { error: browserResult.error } : { result: browserResult.result }),
+						},
+						"*",
+					);
+				}
+				return;
+			}
+
 			const boundChatId = binding.chatId;
-			const response = await apiJson<Record<string, unknown>>(`/api/chats/${encodeURIComponent(boundChatId)}/rpc`, {
-				method: "POST",
-				body: JSON.stringify(data),
-			});
+			const response = await apiJson<Record<string, unknown> & { events?: Array<{ event: string; args: unknown[] }> }>(
+				`/api/chats/${encodeURIComponent(boundChatId)}/rpc`,
+				{
+					method: "POST",
+					body: JSON.stringify(data),
+				},
+			);
 			if (iframeBindings.get(source) === binding && binding.iframe.isConnected) {
 				source.postMessage(response, "*");
 			}
-			if (!response.error && method === "eventEmit" && Array.isArray(data.args) && typeof data.args[0] === "string") {
-				broadcastIframeEvent(data.args[0], data.args.slice(1));
+			if (!response.error && Array.isArray(response.events)) {
+				for (const ev of response.events) {
+					if (ev && typeof ev.event === "string") {
+						broadcastIframeEvent(ev.event, Array.isArray(ev.args) ? ev.args : []);
+					}
+				}
+			}
+			if (!response.error && method === "eventEmit" && typeof args[0] === "string") {
+				broadcastIframeEvent(args[0], args.slice(1));
 			}
 			if (
 				!response.error &&
