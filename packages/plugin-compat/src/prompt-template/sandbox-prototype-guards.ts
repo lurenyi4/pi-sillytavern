@@ -25,7 +25,7 @@ import {
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
 import { boundedArrayJoinWithBudget, withCoercionBudget } from "./sandbox-coercion.ts";
-import { createBoundedIterator } from "./sandbox-iterator-guards.ts";
+import { createBoundedArrayIterator, createBoundedIterator } from "./sandbox-iterator-guards.ts";
 import { boundedStringReplace } from "./sandbox-string-replace.ts";
 
 type AnyFn = (...args: unknown[]) => unknown;
@@ -484,10 +484,9 @@ export function guardArrayPrototypeCall(
 		calleeFn === Array.prototype.keys ||
 		calleeFn === Array.prototype.entries
 	) {
-		return {
-			handled: true,
-			result: createBoundedIterator((calleeFn as () => Iterator<unknown>).call(callThis), "Array iterator"),
-		};
+		const kind =
+			calleeFn === Array.prototype.keys ? "keys" : calleeFn === Array.prototype.entries ? "entries" : "values";
+		return { handled: true, result: createBoundedArrayIterator(callThis, kind) };
 	}
 
 	// All remaining Array.prototype methods (map, filter, toReversed, reverse, forEach, reduce,

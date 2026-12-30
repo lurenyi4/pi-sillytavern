@@ -270,5 +270,67 @@ describe("Prompt-template sandbox bounds (Pass 13: ES2025 Iterator.prototype hel
 				u: ["1", "2"],
 			});
 		});
+
+		it("preserves normal small array and array-like values/keys/entries iteration", async () => {
+			expect(
+				await run(`
+					const arr = ["a", "b"];
+					const like = { length: 2, 0: "x", 1: "y", values: [].values, keys: [].keys, entries: [].entries };
+					return {
+						arrValues: [...arr.values()],
+						arrKeys: [...arr.keys()],
+						arrEntries: [...arr.entries()],
+						likeValues: [...like.values()],
+						likeKeys: [...like.keys()],
+						likeEntries: [...like.entries()],
+					};
+				`),
+			).toEqual({
+				arrValues: ["a", "b"],
+				arrKeys: [0, 1],
+				arrEntries: [
+					[0, "a"],
+					[1, "b"],
+				],
+				likeValues: ["x", "y"],
+				likeKeys: [0, 1],
+				likeEntries: [
+					[0, "x"],
+					[1, "y"],
+				],
+			});
+		});
+	});
+
+	describe("P0 (Pass 15): Lazy o.length = dag TOCTOU on Array.prototype.{values,keys,entries}", () => {
+		it("blocks o.length = dag24 before it.next() across values, keys, and entries (< 150 ms)", async () => {
+			for (const method of ["values", "keys", "entries"]) {
+				const start = performance.now();
+				await expect(
+					run(`
+						let dag = ["x"];
+						for (let i = 0; i < 24; i++) dag = [dag, dag];
+						const o = { length: 1, 0: 1, m: [].${method} };
+						const it = o.m();
+						o.length = dag;
+						return it.next();
+					`),
+				).rejects.toThrow(RangeError);
+				expect(performance.now() - start).toBeLessThan(150);
+
+				const startMsg = performance.now();
+				await expect(
+					run(`
+						let dag = ["x"];
+						for (let i = 0; i < 24; i++) dag = [dag, dag];
+						const o = { length: 1, 0: 1, m: [].${method} };
+						const it = o.m();
+						o.length = dag;
+						return it.next();
+					`),
+				).rejects.toThrow(/sandbox limit/i);
+				expect(performance.now() - startMsg).toBeLessThan(150);
+			}
+		});
 	});
 });

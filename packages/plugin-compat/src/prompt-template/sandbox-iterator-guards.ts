@@ -9,6 +9,7 @@
 
 import {
 	assertSafeArrayLength,
+	getArrayLikeLength,
 	MAX_SANDBOX_ARRAY_LENGTH,
 	safeToNumber,
 	sanitizeSandboxError,
@@ -155,6 +156,43 @@ export function createBoundedIterator(
 			return { value: step.value, done: false };
 		},
 		() => closeIteratorSafely(record.iterator),
+	);
+}
+
+/**
+ * Pure-TS bounded array / array-like iterator for `Array.prototype.{values,keys,entries}`.
+ * Reads `.length` via `getArrayLikeLength` (`safeToNumber`) on each `.next()` step so
+ * mutating `o.length = dag` after iterator creation cannot trigger unguarded native C++
+ * `ToLength`/`ToNumber` DAG OOM.
+ */
+export function createBoundedArrayIterator(
+	target: unknown,
+	kind: "values" | "keys" | "entries",
+	maxSteps = MAX_SANDBOX_ARRAY_LENGTH,
+): IterableIterator<unknown> {
+	let index = 0;
+	let done = false;
+	const rec = target as Record<number, unknown>;
+
+	return makeHelperIterator(
+		() => {
+			if (done) return DONE_RESULT;
+			const len = Array.isArray(target) ? target.length : getArrayLikeLength(target);
+			if (index >= len) {
+				done = true;
+				return DONE_RESULT;
+			}
+			const i = index;
+			index++;
+			if (index > maxSteps) {
+				throw sanitizeSandboxError(new RangeError(`Array iterator exceeds maximum sandbox limit (${maxSteps})`));
+			}
+			const value = kind === "keys" ? i : kind === "entries" ? [i, rec[i]] : rec[i];
+			return { value, done: false };
+		},
+		() => {
+			done = true;
+		},
 	);
 }
 
