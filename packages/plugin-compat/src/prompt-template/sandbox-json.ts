@@ -6,6 +6,8 @@
  * `maxLength` instead of allocating unbounded strings in V8.
  */
 
+import { tickActiveExecution } from "./sandbox-coercion.ts";
+
 export interface BoundedJsonOptions {
 	maxLength: number;
 	maxNodes?: number;
@@ -43,6 +45,7 @@ function normalizePropertyList(replacer: unknown, options: BoundedJsonOptions): 
 	const seen = new Set<string>();
 	const out: string[] = [];
 	for (const item of replacer) {
+		tickActiveExecution();
 		let key: string | null = null;
 		if (typeof item === "string") key = assertJsonStringLength(item, options);
 		else if (typeof item === "number") key = String(item);
@@ -79,6 +82,9 @@ export function boundedJsonStringify(
 
 	const consumeNode = (): void => {
 		visitedNodes++;
+		if ((visitedNodes & 15) === 0) {
+			tickActiveExecution();
+		}
 		if (visitedNodes > maxNodes) {
 			throw options.sanitizeError(new RangeError(`JSON.stringify exceeds maximum sandbox limit (${maxNodes} nodes)`));
 		}
@@ -111,12 +117,14 @@ export function boundedJsonStringify(
 		if (val !== null && (typeof val === "object" || typeof val === "bigint")) {
 			const toJson = (val as Record<PropertyKey, unknown>).toJSON;
 			if (typeof toJson === "function") {
+				tickActiveExecution();
 				val = options.invokeToJson
 					? options.invokeToJson(toJson as (this: unknown, k: string) => unknown, val, key)
 					: (toJson as (this: unknown, k: string) => unknown).call(val, key);
 			}
 		}
 		if (replacerFn) {
+			tickActiveExecution();
 			val = replacerFn.call(holder, key, val);
 		}
 		if (val instanceof Number) return Number.prototype.valueOf.call(val);

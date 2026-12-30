@@ -12,6 +12,8 @@ import {
 	MAX_SANDBOX_STRING_LENGTH,
 	safeToString,
 	sanitizeSandboxError,
+	tickActiveExecution,
+	withCoercionBudget,
 } from "./sandbox-bounds.ts";
 import { createBoundedIterator } from "./sandbox-iterator-guards.ts";
 
@@ -39,6 +41,7 @@ function measureURLSearchParamsEncodedLength(params: URLSearchParams, context: s
 	let total = 0;
 	let count = 0;
 	for (const [k, v] of params) {
+		tickActiveExecution();
 		count++;
 		assertSafeArrayLength(count, context);
 		const pairLen = encodedPairLength(k, v);
@@ -83,6 +86,7 @@ export function createSafeURLSearchParams(init?: unknown): URLSearchParams {
 		const params = new URLSearchParams();
 		let total = 0;
 		for (const [k, v] of init) {
+			tickActiveExecution();
 			total = appendBoundedParam(params, k, v, total, "URLSearchParams");
 		}
 		return params;
@@ -91,40 +95,46 @@ export function createSafeURLSearchParams(init?: unknown): URLSearchParams {
 	if (init !== null && typeof init === "object") {
 		const iterMethod = (init as Record<PropertyKey, unknown>)[Symbol.iterator];
 		if (typeof iterMethod === "function") {
+			return withCoercionBudget(() => {
+				const params = new URLSearchParams();
+				let total = 0;
+				let count = 0;
+				const iter: Iterable<unknown> = {
+					[Symbol.iterator]: () => (iterMethod as () => Iterator<unknown>).call(init),
+				};
+				for (const entry of iter) {
+					tickActiveExecution();
+					count++;
+					if (count > MAX_SANDBOX_ARRAY_LENGTH) {
+						assertSafeArrayLength(count, "URLSearchParams");
+					}
+					const pair = boundedIterableToArray(entry, "URLSearchParams entry");
+					if (pair.length !== 2) {
+						throw sanitizeSandboxError(
+							new TypeError(
+								"Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements",
+							),
+						);
+					}
+					const k = safeToString(pair[0], "URLSearchParams key");
+					const v = safeToString(pair[1], "URLSearchParams value");
+					total = appendBoundedParam(params, k, v, total, "URLSearchParams");
+				}
+				return params;
+			});
+		}
+
+		return withCoercionBudget(() => {
 			const params = new URLSearchParams();
 			let total = 0;
-			let count = 0;
-			const iter: Iterable<unknown> = {
-				[Symbol.iterator]: () => (iterMethod as () => Iterator<unknown>).call(init),
-			};
-			for (const entry of iter) {
-				count++;
-				if (count > MAX_SANDBOX_ARRAY_LENGTH) {
-					assertSafeArrayLength(count, "URLSearchParams");
-				}
-				const pair = boundedIterableToArray(entry, "URLSearchParams entry");
-				if (pair.length !== 2) {
-					throw sanitizeSandboxError(
-						new TypeError(
-							"Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements",
-						),
-					);
-				}
-				const k = safeToString(pair[0], "URLSearchParams key");
-				const v = safeToString(pair[1], "URLSearchParams value");
+			const entries = boundedObjectEntries(init, "URLSearchParams");
+			for (const [k, rawVal] of entries) {
+				tickActiveExecution();
+				const v = safeToString(rawVal, "URLSearchParams value");
 				total = appendBoundedParam(params, k, v, total, "URLSearchParams");
 			}
 			return params;
-		}
-
-		const params = new URLSearchParams();
-		let total = 0;
-		const entries = boundedObjectEntries(init, "URLSearchParams");
-		for (const [k, rawVal] of entries) {
-			const v = safeToString(rawVal, "URLSearchParams value");
-			total = appendBoundedParam(params, k, v, total, "URLSearchParams");
-		}
-		return params;
+		});
 	}
 
 	const coerced = safeToString(init, "URLSearchParams");
@@ -168,6 +178,7 @@ export function guardURLSearchParamsPrototypeCall(
 		let remainingLen = 0;
 		let remainingCount = 0;
 		for (const [ek, ev] of params) {
+			tickActiveExecution();
 			if (ek === k) continue;
 			remainingCount++;
 			assertSafeArrayLength(remainingCount + 1, "URLSearchParams.set");

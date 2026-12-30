@@ -24,6 +24,24 @@ export interface ActiveCoercionState {
 }
 
 let activeCoercionState: ActiveCoercionState | null = null;
+let activeExecutionTick: (() => void) | undefined;
+
+export function withExecutionTick<T>(tick: (() => void) | undefined, fn: () => T): T {
+	if (tick === undefined || tick === activeExecutionTick) {
+		return fn();
+	}
+	const prev = activeExecutionTick;
+	activeExecutionTick = tick;
+	try {
+		return fn();
+	} finally {
+		activeExecutionTick = prev;
+	}
+}
+
+export function tickActiveExecution(): void {
+	activeExecutionTick?.();
+}
 
 export function withCoercionBudget<T>(fn: (state: ActiveCoercionState) => T): T {
 	if (activeCoercionState !== null) {
@@ -39,6 +57,15 @@ export function withCoercionBudget<T>(fn: (state: ActiveCoercionState) => T): T 
 	} finally {
 		activeCoercionState = null;
 	}
+}
+
+export function mapWithCoercionBudget<T, R>(items: readonly T[], fn: (item: T, index: number) => R): R[] {
+	return withCoercionBudget(() =>
+		items.map((item, i) => {
+			tickActiveExecution();
+			return fn(item, i);
+		}),
+	);
 }
 
 export function isGuardedCoercionFunction(rawFn: unknown): boolean {
@@ -142,6 +169,7 @@ function assertArrayCap(len: number, context: string, options: BoundedStringCoer
 }
 
 function consumeNodeBudget(budget: StringCoercionBudget, context: string, options: BoundedStringCoercionOptions): void {
+	tickActiveExecution();
 	budget.nodes++;
 	if (budget.nodes > options.maxArrayLength) {
 		throw options.sanitizeError(
@@ -187,6 +215,7 @@ export function boundedArrayJoinWithBudget(
 		const arrObj = target as Record<number, unknown>;
 		const parts: string[] = new Array(len);
 		for (let i = 0; i < len; i++) {
+			tickActiveExecution();
 			const el = arrObj[i];
 			if (el === null || el === undefined) {
 				parts[i] = "";

@@ -25,7 +25,12 @@ import {
 	sanitizeLocaleArgs,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
-import { boundedArrayJoinWithBudget, withCoercionBudget } from "./sandbox-coercion.ts";
+import {
+	boundedArrayJoinWithBudget,
+	mapWithCoercionBudget,
+	tickActiveExecution,
+	withCoercionBudget,
+} from "./sandbox-coercion.ts";
 import { createBoundedArrayIterator, createBoundedIterator } from "./sandbox-iterator-guards.ts";
 import { boundedStringReplace } from "./sandbox-string-replace.ts";
 
@@ -131,15 +136,18 @@ export function guardStringPrototypeCall(
 	}
 
 	if (calleeFn === String.prototype.concat) {
-		let totalLen = strThis.length;
-		const parts: string[] = new Array(effectiveArgs.length);
-		for (let i = 0; i < effectiveArgs.length; i++) {
-			const s = safeToString(effectiveArgs[i], "String.concat");
-			totalLen += s.length;
-			assertSafeStringLength(totalLen, "String.concat");
-			parts[i] = s;
-		}
-		return { handled: true, result: strThis.concat(...parts) };
+		return withCoercionBudget(() => {
+			let totalLen = strThis.length;
+			const parts: string[] = new Array(effectiveArgs.length);
+			for (let i = 0; i < effectiveArgs.length; i++) {
+				tickActiveExecution();
+				const s = safeToString(effectiveArgs[i], "String.concat");
+				totalLen += s.length;
+				assertSafeStringLength(totalLen, "String.concat");
+				parts[i] = s;
+			}
+			return { handled: true, result: strThis.concat(...parts) };
+		});
 	}
 
 	if (
@@ -233,7 +241,9 @@ export function guardStringPrototypeCall(
 
 	// Fallthrough for all other String.prototype methods (toLowerCase, toUpperCase, trim, indexOf,
 	// includes, slice, substring, startsWith, endsWith, charAt, at, normalize, etc.)
-	const coercedArgs = effectiveArgs.map((arg) => safeCoerceArrayOperand(arg, "String method argument"));
+	const coercedArgs = mapWithCoercionBudget(effectiveArgs, (arg) =>
+		safeCoerceArrayOperand(arg, "String method argument"),
+	);
 	const res = (calleeFn as (...a: unknown[]) => unknown).apply(strThis, coercedArgs);
 	if (typeof res === "string") {
 		assertSafeStringLength(res.length, "String method");

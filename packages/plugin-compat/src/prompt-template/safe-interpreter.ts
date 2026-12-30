@@ -28,6 +28,7 @@ import {
 	guardStringPrototypeCall,
 	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
+	mapWithCoercionBudget,
 	registerGuardedFunctionWrapper,
 	STRING_PROTOTYPE_FUNCTIONS,
 	safeAddOperator,
@@ -37,7 +38,10 @@ import {
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
+	tickActiveExecution,
 	unwrapGuardedFunction,
+	withCoercionBudget,
+	withExecutionTick,
 } from "./sandbox-bounds.ts";
 
 export { MAX_SANDBOX_ARRAY_LENGTH, MAX_SANDBOX_STRING_LENGTH };
@@ -1508,27 +1512,32 @@ const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 		if (entries === null || entries === undefined) {
 			throw sanitizeSandboxError(new TypeError("Object.fromEntries requires an iterable"));
 		}
-		const out: Record<string, unknown> = {};
-		let count = 0;
-		for (const entry of entries) {
-			count++;
-			assertSafeArrayLength(count, "Object.fromEntries");
-			if (entry === null || (typeof entry !== "object" && typeof entry !== "function")) {
-				throw sanitizeSandboxError(new TypeError(`Iterator value ${String(entry)} is not an entry object`));
+		return withCoercionBudget(() => {
+			const out: Record<string, unknown> = {};
+			let count = 0;
+			for (const entry of entries) {
+				tickActiveExecution();
+				count++;
+				assertSafeArrayLength(count, "Object.fromEntries");
+				if (entry === null || (typeof entry !== "object" && typeof entry !== "function")) {
+					throw sanitizeSandboxError(new TypeError(`Iterator value ${String(entry)} is not an entry object`));
+				}
+				const [k, v] = entry;
+				const key = safeToString(k, "Object.fromEntries key");
+				if (!FORBIDDEN_PROPERTY_NAMES.has(key)) out[key] = v;
 			}
-			const [k, v] = entry;
-			const key = safeToString(k, "Object.fromEntries key");
-			if (!FORBIDDEN_PROPERTY_NAMES.has(key)) out[key] = v;
-		}
-		return out;
+			return out;
+		});
 	},
 	assign: (target: Record<string, unknown>, ...sources: unknown[]) => {
 		if (!target || typeof target !== "object") throw new TypeError("Cannot convert undefined or null to object");
 		if (Object.isFrozen(target)) throw new TypeError("Cannot assign to read-only object");
 		const targetIsArray = Array.isArray(target);
 		for (const src of sources) {
+			tickActiveExecution();
 			if (!src || typeof src !== "object") continue;
 			for (const [k, v] of boundedObjectEntries(src, "Object.assign")) {
+				tickActiveExecution();
 				if (FORBIDDEN_PROPERTY_NAMES.has(k)) continue;
 				if (targetIsArray) {
 					if (k === "length") {
@@ -1603,6 +1612,7 @@ const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 					[Symbol.iterator]: () => (iteratorMethod as () => Iterator<unknown>).call(items),
 				};
 				for (const item of iterable) {
+					tickActiveExecution();
 					if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
 						throw new RangeError(`Array.from length exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
 					}
@@ -1618,6 +1628,7 @@ const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 			}
 			const out: unknown[] = new Array(safeLen);
 			for (let i = 0; i < safeLen; i++) {
+				tickActiveExecution();
 				const value = obj[i];
 				out[i] = mapFn ? mapFn.call(thisArg, value, i) : value;
 			}
@@ -1667,13 +1678,13 @@ const SAFE_MATH_BUILTIN = deepFreezeBuiltin({
 	exp: (x: unknown) => Math.exp(safeToNumber(x, "Math.exp")),
 	floor: (x: unknown) => Math.floor(safeToNumber(x, "Math.floor")),
 	fround: (x: unknown) => Math.fround(safeToNumber(x, "Math.fround")),
-	hypot: (...values: unknown[]) => Math.hypot(...values.map((v) => safeToNumber(v, "Math.hypot"))),
+	hypot: (...values: unknown[]) => Math.hypot(...mapWithCoercionBudget(values, (v) => safeToNumber(v, "Math.hypot"))),
 	imul: (a: unknown, b: unknown) => Math.imul(safeToNumber(a, "Math.imul"), safeToNumber(b, "Math.imul")),
 	log: (x: unknown) => Math.log(safeToNumber(x, "Math.log")),
 	log10: (x: unknown) => Math.log10(safeToNumber(x, "Math.log10")),
 	log2: (x: unknown) => Math.log2(safeToNumber(x, "Math.log2")),
-	max: (...values: unknown[]) => Math.max(...values.map((v) => safeToNumber(v, "Math.max"))),
-	min: (...values: unknown[]) => Math.min(...values.map((v) => safeToNumber(v, "Math.min"))),
+	max: (...values: unknown[]) => Math.max(...mapWithCoercionBudget(values, (v) => safeToNumber(v, "Math.max"))),
+	min: (...values: unknown[]) => Math.min(...mapWithCoercionBudget(values, (v) => safeToNumber(v, "Math.min"))),
 	pow: (x: unknown, y: unknown) => safeToNumber(x, "Math.pow") ** safeToNumber(y, "Math.pow"),
 	random: () => Math.random(),
 	round: (x: unknown) => Math.round(safeToNumber(x, "Math.round")),
@@ -2588,7 +2599,7 @@ class Evaluator {
 				if (expr.callee.type === "Identifier") {
 					const ctor = SAFE_CONSTRUCTORS[expr.callee.name];
 					if (ctor) {
-						return ctor(...evalArgs);
+						return withExecutionTick(this.nativeTick, () => ctor(...evalArgs));
 					}
 				}
 				throw new Error(
@@ -2714,64 +2725,66 @@ class Evaluator {
 	}
 
 	private invokeGuardedCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): unknown {
-		const rawCallee = unwrapGuardedFunction(calleeFn);
-		// Intercept Function.prototype.call / apply / bind so detached/generic references
-		// to guarded String.prototype or Object.assign methods cannot bypass validation.
-		if (rawCallee === Function.prototype.call && typeof callThis === "function") {
-			const targetThis = evalArgs[0];
-			const targetArgs = evalArgs.slice(1);
-			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
-		}
-		if (rawCallee === Function.prototype.apply && typeof callThis === "function") {
-			const targetThis = evalArgs[0];
-			const rawArgArray = evalArgs[1];
-			const targetArgs =
-				rawArgArray === null || rawArgArray === undefined
-					? []
-					: boundedIterableToArray(rawArgArray, "Function.apply arguments");
-			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
-		}
-		if (rawCallee === Function.prototype.bind && typeof callThis === "function") {
-			const targetFn = callThis as (...a: unknown[]) => unknown;
-			const boundThis = evalArgs[0];
-			const boundArgs = evalArgs.slice(1);
-			return (...laterArgs: unknown[]) => this.invokeGuardedCall(targetFn, boundThis, [...boundArgs, ...laterArgs]);
-		}
-
-		const effectiveArgs = [...evalArgs];
-
-		const strGuard = guardStringPrototypeCall(rawCallee, callThis, effectiveArgs, assertSafeRegex, this.nativeTick);
-		if (strGuard.handled) {
-			return strGuard.result;
-		}
-
-		const arrGuard = guardArrayPrototypeCall(rawCallee, callThis, effectiveArgs, this.nativeTick);
-		if (arrGuard.handled) {
-			return arrGuard.result;
-		}
-
-		const builtinGuard = guardBuiltinPrototypeCall(rawCallee, callThis, effectiveArgs, this.nativeTick);
-		if (builtinGuard.handled) {
-			return builtinGuard.result;
-		}
-
-		if (rawCallee === SAFE_ARRAY_BUILTIN.from && typeof effectiveArgs[1] === "function") {
-			const origMapFn = effectiveArgs[1] as (...a: unknown[]) => unknown;
-			const tick = this.nativeTick;
-			effectiveArgs[1] = function (this: unknown, ...cbArgs: unknown[]): unknown {
-				tick();
-				return origMapFn.apply(this, cbArgs);
-			};
-		}
-
-		if (rawCallee === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
-			const target = effectiveArgs[0];
-			if (target && typeof target === "object" && this.readOnlyObjects.has(target)) {
-				throw sanitizeSandboxError(new TypeError("Cannot assign to read-only object"));
+		return withExecutionTick(this.nativeTick, () => {
+			const rawCallee = unwrapGuardedFunction(calleeFn);
+			// Intercept Function.prototype.call / apply / bind so detached/generic references
+			// to guarded String.prototype or Object.assign methods cannot bypass validation.
+			if (rawCallee === Function.prototype.call && typeof callThis === "function") {
+				const targetThis = evalArgs[0];
+				const targetArgs = evalArgs.slice(1);
+				return this.invokeGuardedCall(callThis, targetThis, targetArgs);
 			}
-		}
+			if (rawCallee === Function.prototype.apply && typeof callThis === "function") {
+				const targetThis = evalArgs[0];
+				const rawArgArray = evalArgs[1];
+				const targetArgs =
+					rawArgArray === null || rawArgArray === undefined
+						? []
+						: boundedIterableToArray(rawArgArray, "Function.apply arguments");
+				return this.invokeGuardedCall(callThis, targetThis, targetArgs);
+			}
+			if (rawCallee === Function.prototype.bind && typeof callThis === "function") {
+				const targetFn = callThis as (...a: unknown[]) => unknown;
+				const boundThis = evalArgs[0];
+				const boundArgs = evalArgs.slice(1);
+				return (...laterArgs: unknown[]) => this.invokeGuardedCall(targetFn, boundThis, [...boundArgs, ...laterArgs]);
+			}
 
-		return (rawCallee as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs);
+			const effectiveArgs = [...evalArgs];
+
+			const strGuard = guardStringPrototypeCall(rawCallee, callThis, effectiveArgs, assertSafeRegex, this.nativeTick);
+			if (strGuard.handled) {
+				return strGuard.result;
+			}
+
+			const arrGuard = guardArrayPrototypeCall(rawCallee, callThis, effectiveArgs, this.nativeTick);
+			if (arrGuard.handled) {
+				return arrGuard.result;
+			}
+
+			const builtinGuard = guardBuiltinPrototypeCall(rawCallee, callThis, effectiveArgs, this.nativeTick);
+			if (builtinGuard.handled) {
+				return builtinGuard.result;
+			}
+
+			if (rawCallee === SAFE_ARRAY_BUILTIN.from && typeof effectiveArgs[1] === "function") {
+				const origMapFn = effectiveArgs[1] as (...a: unknown[]) => unknown;
+				const tick = this.nativeTick;
+				effectiveArgs[1] = function (this: unknown, ...cbArgs: unknown[]): unknown {
+					tick();
+					return origMapFn.apply(this, cbArgs);
+				};
+			}
+
+			if (rawCallee === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
+				const target = effectiveArgs[0];
+				if (target && typeof target === "object" && this.readOnlyObjects.has(target)) {
+					throw sanitizeSandboxError(new TypeError("Cannot assign to read-only object"));
+				}
+			}
+
+			return (rawCallee as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs);
+		});
 	}
 
 	private evalBlockSync(stmts: Stmt[], scope: Scope, thisVal: unknown): Signal | undefined {
@@ -3187,7 +3200,8 @@ class Evaluator {
 					}
 				}
 				if (expr.callee.type === "Identifier" && SAFE_CONSTRUCTORS[expr.callee.name]) {
-					return SAFE_CONSTRUCTORS[expr.callee.name](...evalArgs);
+					const ctor = SAFE_CONSTRUCTORS[expr.callee.name];
+					return withExecutionTick(this.nativeTick, () => ctor(...evalArgs));
 				}
 				throw new Error("Constructor is not allowed in template sandbox");
 			}

@@ -10,10 +10,13 @@ import { guardBuiltinPrototypeCall } from "./sandbox-builtin-guards.ts";
 import {
 	dispatchKnownCoercionMethod,
 	isGuardedCoercionFunction,
+	mapWithCoercionBudget,
 	registerGuardedFunctionWrapper,
 	safeToStringWithBudget,
+	tickActiveExecution,
 	unwrapGuardedFunction,
 	withCoercionBudget,
+	withExecutionTick,
 } from "./sandbox-coercion.ts";
 import { boundedJsonStringify } from "./sandbox-json.ts";
 
@@ -33,7 +36,14 @@ export {
 	guardStringPrototypeCall,
 	STRING_PROTOTYPE_FUNCTIONS,
 } from "./sandbox-prototype-guards.ts";
-export { registerGuardedFunctionWrapper, unwrapGuardedFunction };
+export {
+	mapWithCoercionBudget,
+	registerGuardedFunctionWrapper,
+	tickActiveExecution,
+	unwrapGuardedFunction,
+	withCoercionBudget,
+	withExecutionTick,
+};
 
 export const MAX_SANDBOX_ARRAY_LENGTH = 10_000;
 export const MAX_SANDBOX_STRING_LENGTH = 1_000_000;
@@ -237,6 +247,7 @@ export function appendSpreadIntoArray(target: unknown[], iterable: unknown, cont
 		[Symbol.iterator]: () => (iteratorMethod as () => Iterator<unknown>).call(iterable),
 	};
 	for (const item of iter) {
+		tickActiveExecution();
 		if (target.length >= MAX_SANDBOX_ARRAY_LENGTH) {
 			assertSafeArrayLength(target.length + 1, context);
 		}
@@ -330,6 +341,7 @@ export function isConcatSpreadable(val: unknown): boolean {
 const MAX_FLAT_RECURSION_DEPTH = 512;
 
 function consumeFlatNode(budget: { nodes: number }): void {
+	tickActiveExecution();
 	budget.nodes++;
 	if (budget.nodes > MAX_SANDBOX_ARRAY_LENGTH) {
 		throw sanitizeSandboxError(

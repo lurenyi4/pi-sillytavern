@@ -45,6 +45,7 @@ import {
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
+	withExecutionTick,
 } from "./sandbox-bounds.ts";
 
 const BUILTIN_GUARDED_PROTOTYPE_SET: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
@@ -855,7 +856,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 						return (...args: unknown[]) => {
 							const activeBudget = frameStorage.getStore()?.budget;
 							const onTick = activeBudget ? () => tickExecutionBudget(activeBudget, true) : undefined;
-							const guarded = guardBuiltinPrototypeCall(inner, target, args, onTick);
+							const guarded = withExecutionTick(onTick, () => guardBuiltinPrototypeCall(inner, target, args, onTick));
 							if (guarded.handled) {
 								if (
 									(target instanceof URLSearchParams &&

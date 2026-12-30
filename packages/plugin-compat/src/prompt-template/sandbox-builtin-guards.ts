@@ -21,6 +21,8 @@ import {
 import {
 	boundedErrorToStringWithBudget,
 	boundedRegExpToStringWithBudget,
+	mapWithCoercionBudget,
+	tickActiveExecution,
 	withCoercionBudget,
 } from "./sandbox-coercion.ts";
 import {
@@ -130,51 +132,55 @@ export const BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS: ReadonlyArray<BuiltinFn> = [
 
 export function sanitizeLocaleArgs(args: unknown[], context: string): unknown[] {
 	if (args.length === 0) return [];
-	const out: unknown[] = [];
-	const rawLocales = args[0];
-	if (rawLocales === undefined) {
-		out.push(undefined);
-	} else if (typeof rawLocales === "string") {
-		assertSafeStringLength(rawLocales.length, context);
-		out.push(rawLocales);
-	} else if (rawLocales !== null && typeof rawLocales === "object") {
-		if (typeof Intl !== "undefined" && typeof Intl.Locale === "function" && rawLocales instanceof Intl.Locale) {
-			const tag = rawLocales.toString();
-			assertSafeStringLength(tag.length, context);
-			out.push(tag);
-		} else {
-			const len = getArrayLikeLength(rawLocales);
-			assertSafeArrayLength(len, context);
-			const locales: string[] = [];
-			const obj = rawLocales as Record<number, unknown>;
-			for (let i = 0; i < len; i++) {
-				if (!(i in obj)) continue;
-				const item = obj[i];
-				if (typeof item !== "string" && (item === null || typeof item !== "object")) {
-					throw sanitizeSandboxError(new TypeError("Language ID should be string or object"));
+	return withCoercionBudget(() => {
+		const out: unknown[] = [];
+		const rawLocales = args[0];
+		if (rawLocales === undefined) {
+			out.push(undefined);
+		} else if (typeof rawLocales === "string") {
+			assertSafeStringLength(rawLocales.length, context);
+			out.push(rawLocales);
+		} else if (rawLocales !== null && typeof rawLocales === "object") {
+			if (typeof Intl !== "undefined" && typeof Intl.Locale === "function" && rawLocales instanceof Intl.Locale) {
+				const tag = rawLocales.toString();
+				assertSafeStringLength(tag.length, context);
+				out.push(tag);
+			} else {
+				const len = getArrayLikeLength(rawLocales);
+				assertSafeArrayLength(len, context);
+				const locales: string[] = [];
+				const obj = rawLocales as Record<number, unknown>;
+				for (let i = 0; i < len; i++) {
+					tickActiveExecution();
+					if (!(i in obj)) continue;
+					const item = obj[i];
+					if (typeof item !== "string" && (item === null || typeof item !== "object")) {
+						throw sanitizeSandboxError(new TypeError("Language ID should be string or object"));
+					}
+					locales.push(safeToString(item, context));
 				}
-				locales.push(safeToString(item, context));
+				out.push(locales);
 			}
-			out.push(locales);
-		}
-	} else {
-		out.push(rawLocales);
-	}
-
-	if (args.length > 1) {
-		const rawOptions = args[1];
-		if (rawOptions !== null && typeof rawOptions === "object") {
-			const entries = boundedObjectEntries(rawOptions, context);
-			const safeOpts: Record<string, unknown> = {};
-			for (const [k, v] of entries) {
-				safeOpts[k] = safeCoerceArrayOperand(v, context);
-			}
-			out.push(safeOpts);
 		} else {
-			out.push(rawOptions);
+			out.push(rawLocales);
 		}
-	}
-	return out;
+
+		if (args.length > 1) {
+			const rawOptions = args[1];
+			if (rawOptions !== null && typeof rawOptions === "object") {
+				const entries = boundedObjectEntries(rawOptions, context);
+				const safeOpts: Record<string, unknown> = {};
+				for (const [k, v] of entries) {
+					tickActiveExecution();
+					safeOpts[k] = safeCoerceArrayOperand(v, context);
+				}
+				out.push(safeOpts);
+			} else {
+				out.push(rawOptions);
+			}
+		}
+		return out;
+	});
 }
 
 export function guardBuiltinPrototypeCall(
@@ -296,29 +302,26 @@ export function guardBuiltinPrototypeCall(
 					const coerced = safeCoerceArrayOperand(obj, "Date.toJSON");
 					if (coerced !== obj) {
 						tv = coerced;
-					} else if (typeof obj.valueOf === "function") {
-						const valRes = (obj.valueOf as () => unknown).call(obj);
-						if (valRes === null || (typeof valRes !== "object" && typeof valRes !== "function")) {
-							tv = valRes;
-						} else if (typeof obj.toString === "function") {
-							const strRes = (obj.toString as () => unknown).call(obj);
-							if (strRes === null || (typeof strRes !== "object" && typeof strRes !== "function")) {
-								tv = strRes;
-							} else {
-								throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
-							}
-						} else {
-							throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
-						}
-					} else if (typeof obj.toString === "function") {
-						const strRes = (obj.toString as () => unknown).call(obj);
-						if (strRes === null || (typeof strRes !== "object" && typeof strRes !== "function")) {
-							tv = strRes;
-						} else {
-							throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
-						}
 					} else {
-						throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
+						const isPrim = (v: unknown) => v === null || (typeof v !== "object" && typeof v !== "function");
+						let resolved = false;
+						if (typeof obj.valueOf === "function") {
+							const valRes = (obj.valueOf as () => unknown).call(obj);
+							if (isPrim(valRes)) {
+								tv = valRes;
+								resolved = true;
+							}
+						}
+						if (!resolved && typeof obj.toString === "function") {
+							const strRes = (obj.toString as () => unknown).call(obj);
+							if (isPrim(strRes)) {
+								tv = strRes;
+								resolved = true;
+							}
+						}
+						if (!resolved) {
+							throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
+						}
 					}
 				}
 				if (typeof tv === "number" && !Number.isFinite(tv)) {
@@ -337,7 +340,7 @@ export function guardBuiltinPrototypeCall(
 		if (!(callThis instanceof Date)) {
 			throw sanitizeSandboxError(new TypeError("Date.prototype method called on incompatible receiver"));
 		}
-		const coercedArgs = effectiveArgs.map((arg) => safeToNumber(arg, "Date.prototype setter"));
+		const coercedArgs = mapWithCoercionBudget(effectiveArgs, (arg) => safeToNumber(arg, "Date.prototype setter"));
 		return {
 			handled: true,
 			result: (calleeFn as (...a: number[]) => number).apply(callThis, coercedArgs),

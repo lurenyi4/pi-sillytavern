@@ -4,9 +4,11 @@ import {
 	boundedObjectKeys,
 	boundedObjectValues,
 	MAX_SANDBOX_ARRAY_LENGTH,
+	mapWithCoercionBudget,
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
+	tickActiveExecution,
 } from "./sandbox-bounds.ts";
 
 /**
@@ -22,6 +24,7 @@ interface CloneBudget {
 }
 
 function consumeCloneBudget(budget: CloneBudget, count: number, context: string): void {
+	tickActiveExecution();
 	if (!Number.isFinite(count) || count < 0 || budget.nodes + count > MAX_CLONE_NODES) {
 		throw sanitizeSandboxError(
 			new RangeError(`${context} exceeds maximum sandbox object graph limit (${MAX_CLONE_NODES} nodes)`),
@@ -52,7 +55,7 @@ export type PathInput = string | readonly (string | number)[];
 export function parsePath(path: PathInput): string[] {
 	if (Array.isArray(path)) {
 		assertSafeArrayLength(path.length, "_.parsePath");
-		const segments = path.map((seg) => safeToString(seg, "_.parsePath"));
+		const segments = mapWithCoercionBudget(path, (seg) => safeToString(seg, "_.parsePath"));
 		for (const seg of segments) {
 			if (FORBIDDEN_PATH_SEGMENTS.has(seg)) {
 				throw new Error(`Forbidden property path segment: "${seg}"`);
