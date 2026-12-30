@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createServer, type PiSillyTavernServer } from "../src/index.ts";
 
-describe("Stateful Iframe RPC Persistence Across Requests", () => {
+describe("Stateful Iframe RPC Truthfulness & Persistence Across Requests", () => {
 	let tempDir: string | null = null;
 	let server: PiSillyTavernServer | null = null;
 
@@ -32,10 +32,14 @@ describe("Stateful Iframe RPC Persistence Across Requests", () => {
 			}),
 		});
 		expect(res.status).toBe(200);
-		return (await res.json()) as { result?: unknown; error?: { message: string; code: string } };
+		return (await res.json()) as {
+			result?: unknown;
+			error?: { message: string; code: string };
+			events?: Array<{ event: string; args: unknown[] }>;
+		};
 	}
 
-	it("persists audio, worker, macro, script button, and event/global state across sequential iframe RPC calls per chat", async () => {
+	it("fails closed with NOT_SUPPORTED for browser-owned RPCs on headless server while persisting server-owned state and emitting mutation events", async () => {
 		tempDir = await mkdtemp(join(tmpdir(), "pi-st-stateful-rpc-"));
 		server = createServer({ dataDir: tempDir, port: 0, host: "127.0.0.1" });
 		const { url: baseUrl } = await server.start();
@@ -54,46 +58,42 @@ describe("Stateful Iframe RPC Persistence Across Requests", () => {
 		});
 		const chatB = (await chatBRes.json()) as { id: string };
 
-		// 1. Audio state persists across RPC calls on Chat A, isolated from Chat B
-		await postRpc(baseUrl, chatA.id, "replaceAudioList", ["bgm", [{ url: "/bgm/theme.mp3", name: "Theme" }]]);
-		await postRpc(baseUrl, chatA.id, "setAudioSettings", ["bgm", { volume: 0.4, mode: "single" }]);
-		const playRes = await postRpc(baseUrl, chatA.id, "playAudio", ["bgm"]);
-		expect((playRes.result as { playing: boolean; current?: { name?: string } }).playing).toBe(true);
-		expect((playRes.result as { current?: { name?: string } }).current?.name).toBe("Theme");
+		// 1. Browser-owned capabilities (audio, workers, reloadIframe, __subscribeEvent) MUST fail closed with NOT_SUPPORTED on headless HTTP RPC
+		const browserOwnedCalls: Array<[string, unknown[]]> = [
+			["playAudio", ["bgm", { url: "/bgm/theme.mp3", name: "Theme" }]],
+			["pauseAudio", ["bgm"]],
+			["stopAudio", ["bgm"]],
+			["getAudioList", ["bgm"]],
+			["replaceAudioList", ["bgm", [{ url: "/bgm/theme.mp3", name: "Theme" }]]],
+			["getAudioSettings", ["bgm"]],
+			["setAudioSettings", ["bgm", { volume: 0.4, mode: "single" }]],
+			["createWorker", ["console.log('tick')"]],
+			["postWorkerMessage", ["worker-1", { step: 1 }]],
+			["terminateWorker", ["worker-1"]],
+			["reloadIframe", ["TH-frame-1"]],
+			["__subscribeEvent", ["custom_hud_ping"]],
+			["__unsubscribeEvent", ["custom_hud_ping"]],
+		];
+		for (const [method, args] of browserOwnedCalls) {
+			const res = await postRpc(baseUrl, chatA.id, method, args);
+			expect(res.result, `${method} must not return synthetic success`).toBeUndefined();
+			expect(res.error?.code, `${method} must fail closed with NOT_SUPPORTED`).toBe("NOT_SUPPORTED");
+		}
 
-		const audioListA = await postRpc(baseUrl, chatA.id, "getAudioList", ["bgm"]);
-		expect(audioListA.result).toEqual([{ url: "/bgm/theme.mp3", name: "Theme" }]);
-		const audioSettingsA = await postRpc(baseUrl, chatA.id, "getAudioSettings", ["bgm"]);
-		expect(audioSettingsA.result).toEqual({ enabled: true, mode: "single", volume: 0.4 });
-		// Chat B must remain isolated
-		const audioListB = await postRpc(baseUrl, chatB.id, "getAudioList", ["bgm"]);
-		expect(audioListB.result).toEqual([]);
-
-		// 2. Worker lifecycle persists across RPC calls
-		const createdWorker = await postRpc(baseUrl, chatA.id, "createWorker", ["console.log('tick')"]);
-		const workerId = (createdWorker.result as { id: string }).id;
-		expect(workerId).toBeTruthy();
-
-		const posted = await postRpc(baseUrl, chatA.id, "postWorkerMessage", [workerId, { step: 1 }]);
-		expect(posted.result).toEqual({ delivered: true, workerId });
-
-		const terminated = await postRpc(baseUrl, chatA.id, "terminateWorker", [workerId]);
-		expect(terminated.result).toBe(true);
-
-		const afterTerminate = await postRpc(baseUrl, chatA.id, "postWorkerMessage", [workerId, { step: 2 }]);
-		expect(afterTerminate.error?.code).toBe("EXECUTION_ERROR");
-
-		// 3. Macro-like registrations persist across RPC calls (and reject unsafe ReDoS regexes)
+		// 2. Macro-like registrations persist across RPC calls (and reject unsafe ReDoS regexes)
 		const badMacro = await postRpc(baseUrl, chatA.id, "registerMacroLike", ["(a+)+$", "BOOM"]);
 		expect(badMacro.error?.code).toBe("EXECUTION_ERROR");
 
 		await postRpc(baseUrl, chatA.id, "registerMacroLike", ["\\[HERO\\]", "Aria"]);
-		const expanded = await postRpc(baseUrl, chatA.id, "substitudeMacros", ["Welcome [HERO]!"]);
-		expect(expanded.result).toBe("Welcome Aria!");
+		const expandedA = await postRpc(baseUrl, chatA.id, "substitudeMacros", ["Welcome [HERO]!"]);
+		expect(expandedA.result).toBe("Welcome Aria!");
+		// Chat B must remain isolated
+		const expandedB = await postRpc(baseUrl, chatB.id, "substitudeMacros", ["Welcome [HERO]!"]);
+		expect(expandedB.result).toBe("Welcome [HERO]!");
 		const unregistered = await postRpc(baseUrl, chatA.id, "unregisterMacroLike", ["\\[HERO\\]"]);
 		expect(unregistered.result).toBe(true);
 
-		// 4. Script buttons persist across RPC calls
+		// 3. Script buttons persist across RPC calls
 		await postRpc(baseUrl, chatA.id, "replaceScriptButtons", [[{ name: "Status", visible: true }]]);
 		await postRpc(baseUrl, chatA.id, "appendInexistentScriptButtons", [[{ name: "Inventory", visible: true }]]);
 		const buttons = await postRpc(baseUrl, chatA.id, "getScriptButtons");
@@ -102,14 +102,18 @@ describe("Stateful Iframe RPC Persistence Across Requests", () => {
 			{ name: "Inventory", visible: true },
 		]);
 
-		// 5. Initialized globals & event subscriptions persist across RPC calls
+		// 4. Initialized globals persist across RPC calls
 		await postRpc(baseUrl, chatA.id, "initializeGlobal", ["hudReady", { version: 2 }]);
 		const waited = await postRpc(baseUrl, chatA.id, "waitGlobalInitialized", ["hudReady", 500]);
 		expect(waited.result).toEqual({ version: 2 });
 
-		const subRes = await postRpc(baseUrl, chatA.id, "__subscribeEvent", ["custom_hud_ping"]);
-		expect(subRes.result).toBe(true);
-		const emitRes = await postRpc(baseUrl, chatA.id, "eventEmit", ["custom_hud_ping", { ok: true }]);
-		expect(emitRes.error).toBeUndefined();
+		// 5. Server-originated mutation events (variables_updated, worldinfo_updated) propagate in response.events
+		const varRes = await postRpc(baseUrl, chatA.id, "insertOrAssignVariables", [{ hp: 99 }, { type: "chat" }]);
+		expect(varRes.error).toBeUndefined();
+		expect(varRes.events?.some((e) => e.event === "variables_updated")).toBe(true);
+
+		const wbRes = await postRpc(baseUrl, chatA.id, "createWorldbook", ["Codex"]);
+		expect(wbRes.error).toBeUndefined();
+		expect(wbRes.events?.some((e) => e.event === "worldinfo_updated")).toBe(true);
 	});
 });

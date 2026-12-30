@@ -1,4 +1,4 @@
-import type { CharacterCard, ChatMessage, ChatSession, Lorebook } from "@pi-sillytavern/core";
+import type { CharacterCard, ChatMessage, ChatSession, Lorebook, RegexScript } from "@pi-sillytavern/core";
 import type { InMemoryTavernHost } from "@pi-sillytavern/plugin-compat";
 import type { FileDataStore } from "./store.ts";
 
@@ -25,7 +25,26 @@ export interface RuntimeMutationSnapshot {
 	characterBookName?: string;
 	characterBookId?: string;
 	characterBookJson?: string;
-	regexScriptsJson: string;
+	characterRegexScriptsJson: string;
+	globalRegexScriptsJson: string;
+}
+
+function partitionRegexScripts(
+	scripts: readonly RegexScript[],
+	characterId: string,
+): { characterScripts: RegexScript[]; globalScripts: RegexScript[] } {
+	const charScope = `character:${characterId}`;
+	const characterScripts: RegexScript[] = [];
+	const globalScripts: RegexScript[] = [];
+	for (const script of scripts) {
+		if (script.scope === "global") {
+			globalScripts.push(script);
+		} else if (!script.scope?.startsWith("module:") && (!script.scope || script.scope === charScope)) {
+			// Module-owned regex scripts are owned by their module file and never copied into character files
+			characterScripts.push(script);
+		}
+	}
+	return { characterScripts, globalScripts };
 }
 
 function snapshotMessageFull(msg: ChatMessage): MessageFullSnapshot {
@@ -65,6 +84,11 @@ export function captureRuntimeSnapshot(
 		externalLorebooksById.set(book.id, { name: book.name, json: JSON.stringify(book) });
 	}
 
+	const { characterScripts: initCharRegex, globalScripts: initGlobalRegex } = partitionRegexScripts(
+		host.getRegexScripts(),
+		character.id,
+	);
+
 	return {
 		messageOrder,
 		messagesById,
@@ -76,7 +100,8 @@ export function captureRuntimeSnapshot(
 		characterBookName: character.characterBook?.name,
 		characterBookId: character.characterBook?.id,
 		characterBookJson: character.characterBook ? JSON.stringify(character.characterBook) : undefined,
-		regexScriptsJson: JSON.stringify(host.getRegexScripts()),
+		characterRegexScriptsJson: JSON.stringify(initCharRegex),
+		globalRegexScriptsJson: JSON.stringify(initGlobalRegex),
 	};
 }
 
@@ -218,9 +243,24 @@ export async function persistRuntimeMutations(
 		}
 	}
 
-	// 4. Regex scripts (`replaceTavernRegexes`)
+	// 4. Regex scripts (`replaceTavernRegexes`) — strictly partitioned by owning scope
 	const nextRegexScripts = host.getRegexScripts();
-	if (JSON.stringify(nextRegexScripts) !== snapshot.regexScriptsJson) {
-		await store.saveRegexScripts(character.id, nextRegexScripts);
+	const { characterScripts: nextCharRegex, globalScripts: nextGlobalRegex } = partitionRegexScripts(
+		nextRegexScripts,
+		character.id,
+	);
+	if (JSON.stringify(nextCharRegex) !== snapshot.characterRegexScriptsJson) {
+		const taggedCharRegex: RegexScript[] = nextCharRegex.map((s) => ({
+			...s,
+			scope: `character:${character.id}` as const,
+		}));
+		await store.saveRegexScripts(character.id, taggedCharRegex);
+	}
+	if (JSON.stringify(nextGlobalRegex) !== snapshot.globalRegexScriptsJson) {
+		const taggedGlobalRegex: RegexScript[] = nextGlobalRegex.map((s) => ({
+			...s,
+			scope: "global" as const,
+		}));
+		await store.saveRegexScripts("global", taggedGlobalRegex);
 	}
 }

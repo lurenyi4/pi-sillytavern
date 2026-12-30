@@ -15,6 +15,8 @@ export interface IframeRpcResponse {
 	id: string;
 	result?: unknown;
 	error?: { message: string; code?: string };
+	/** Server-originated mutation events (e.g. variables_updated, worldinfo_updated) to propagate to subscribed browser iframes. */
+	events?: Array<{ event: string; args: unknown[] }>;
 }
 
 export interface IframeRpcEventPush {
@@ -230,7 +232,15 @@ export class IframeRpcHost {
 		try {
 			if (data.method === "__subscribeEvent") {
 				if (options?.allowSubscriptions === false) {
-					return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
+					return sendResponse({
+						__piStRpc: true,
+						kind: "response",
+						id: data.id,
+						error: {
+							message: "Event subscriptions are not supported on stateless RPC; subscribe in the browser host",
+							code: "NOT_SUPPORTED",
+						},
+					});
 				}
 				const eventName = String(args[0] ?? "");
 				const targetId = options?.targetId ?? this.findOrAssignTargetId(sourceTarget);
@@ -240,7 +250,16 @@ export class IframeRpcHost {
 
 			if (data.method === "__unsubscribeEvent") {
 				if (options?.allowSubscriptions === false) {
-					return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
+					return sendResponse({
+						__piStRpc: true,
+						kind: "response",
+						id: data.id,
+						error: {
+							message:
+								"Event unsubscriptions are not supported on stateless RPC; manage subscriptions in the browser host",
+							code: "NOT_SUPPORTED",
+						},
+					});
 				}
 				const eventName = String(args[0] ?? "");
 				const targetId = options?.targetId ?? this.findTargetId(sourceTarget);
@@ -279,11 +298,15 @@ export class IframeRpcHost {
 			});
 		} catch (err) {
 			const message = err instanceof Error ? err.message : String(err);
+			const code =
+				err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+					? (err as { code: string }).code
+					: "EXECUTION_ERROR";
 			return sendResponse({
 				__piStRpc: true,
 				kind: "response",
 				id: data.id,
-				error: { message, code: "EXECUTION_ERROR" },
+				error: { message, code },
 			});
 		}
 	}

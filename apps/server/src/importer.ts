@@ -75,8 +75,12 @@ async function saveParsedRisumModule(
 		});
 	}
 
-	if (parsed.regexScripts.length > 0) {
-		await store.saveRegexScripts(modId, parsed.regexScripts);
+	const scopedModuleRegex = parsed.regexScripts.map((script) => ({
+		...script,
+		scope: `module:${modId}` as const,
+	}));
+	if (scopedModuleRegex.length > 0) {
+		await store.saveRegexScripts(modId, scopedModuleRegex);
 	}
 	if (parsed.triggerScripts.length > 0) {
 		await store.saveTriggerScripts(modId, parsed.triggerScripts);
@@ -135,8 +139,12 @@ async function saveParsedCharacterBundle(
 	for (const mod of bundle.modules) {
 		allRegex.push(...mod.regexScripts);
 	}
-	if (allRegex.length > 0) {
-		await store.saveRegexScripts(savedCard.id, allRegex);
+	const scopedCharRegex = allRegex.map((script) => ({
+		...script,
+		scope: `character:${savedCard.id}` as const,
+	}));
+	if (scopedCharRegex.length > 0) {
+		await store.saveRegexScripts(savedCard.id, scopedCharRegex);
 	}
 	if (bundle.triggerScripts.length > 0) {
 		await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);

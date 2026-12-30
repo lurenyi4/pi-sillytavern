@@ -16,17 +16,18 @@ import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern
 import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
 import { cloneDeep, isPlainObject, merge, get as pathGet, unset } from "../prompt-template/lodash-lite.ts";
 import { expandVariableMacros } from "../prompt-template/variable-macros.ts";
-import type {
-	AudioChannel,
-	AudioSettings,
-	AudioTrack,
-	ExtensionType,
-	GenerateConfig,
-	GenerateRawConfig,
-	ScriptButton,
-	SlashRunnerPromptInjection,
-	TavernRuntimeHost,
-	WorkerHandle,
+import {
+	type AudioChannel,
+	type AudioSettings,
+	type AudioTrack,
+	type ExtensionType,
+	type GenerateConfig,
+	type GenerateRawConfig,
+	NotSupportedError,
+	type ScriptButton,
+	type SlashRunnerPromptInjection,
+	type TavernRuntimeHost,
+	type WorkerHandle,
 } from "./runtime.ts";
 
 /**
@@ -262,17 +263,6 @@ export class TavernHelper {
 	private readonly detachBeforePromptBuild: () => void;
 	private messageIdCounter = 0;
 	private currentMessageIdOverride?: number;
-	private readonly audioLists: Record<AudioChannel, AudioTrack[]> = { bgm: [], ambient: [] };
-	private readonly audioSettings: Record<AudioChannel, AudioSettings> = {
-		bgm: { enabled: true, mode: "repeat", volume: 1 },
-		ambient: { enabled: true, mode: "repeat", volume: 1 },
-	};
-	private readonly audioPlaying: Record<AudioChannel, { playing: boolean; current?: AudioTrack }> = {
-		bgm: { playing: false },
-		ambient: { playing: false },
-	};
-	private readonly workers = new Map<string, { id: string; script: string; terminated: boolean }>();
-	private workerIdCounter = 0;
 	private readonly initializedGlobals = new Map<string, unknown>();
 	private readonly globalWaiters = new Map<
 		string,
@@ -299,10 +289,6 @@ export class TavernHelper {
 	dispose(): void {
 		this.detachBeforePromptBuild();
 		this.eventClearAll();
-		for (const w of this.workers.values()) {
-			w.terminated = true;
-		}
-		this.workers.clear();
 		const pendingWaiters = Array.from(this.globalWaiters.values()).flat();
 		this.globalWaiters.clear();
 		for (const waiter of pendingWaiters) {
@@ -578,22 +564,67 @@ export class TavernHelper {
 		scope?: "all" | "global" | "character";
 		enable_state?: "all" | "enabled" | "disabled";
 	}): RegexScript[] {
-		const list = cloneDeep(this.host.getRegexScripts());
+		let list = cloneDeep(this.host.getRegexScripts());
+		const scope = option?.scope ?? "all";
+		if (scope === "global") {
+			list = list.filter((r) => r.scope === "global");
+		} else if (scope === "character") {
+			const activeCharId = this.host.getActiveCharacter()?.id;
+			const expectedScope = activeCharId ? `character:${activeCharId}` : undefined;
+			list = list.filter(
+				(r) => !r.scope || (expectedScope ? r.scope === expectedScope : r.scope.startsWith("character:")),
+			);
+		}
 		const enableState = option?.enable_state ?? "all";
 		if (enableState === "enabled") return list.filter((r) => !r.disabled);
 		if (enableState === "disabled") return list.filter((r) => r.disabled);
 		return list;
 	}
 
-	replaceTavernRegexes(regexes: RegexScript[], _option?: { scope?: string }): RegexScript[] {
-		const cloned = cloneDeep(regexes);
-		if (this.host.setRegexScripts) {
-			this.host.setRegexScripts(cloned);
+	replaceTavernRegexes(regexes: RegexScript[], option?: { scope?: string }): RegexScript[] {
+		const activeCharId = this.host.getActiveCharacter()?.id;
+		const charScope = activeCharId ? (`character:${activeCharId}` as const) : undefined;
+		const targetScope = option?.scope;
+		const existing = cloneDeep(this.host.getRegexScripts());
+
+		let next: RegexScript[];
+		if (targetScope === "character") {
+			const nonChar = existing.filter((r) => r.scope === "global" || r.scope?.startsWith("module:"));
+			const incomingChar = cloneDeep(regexes).map((r) => ({
+				...r,
+				...(charScope ? { scope: charScope } : {}),
+			}));
+			next = [...nonChar, ...incomingChar];
+		} else if (targetScope === "global") {
+			const nonGlobal = existing.filter((r) => r.scope !== "global");
+			const incomingGlobal = cloneDeep(regexes).map((r) => ({
+				...r,
+				scope: "global" as const,
+			}));
+			next = [...incomingGlobal, ...nonGlobal];
 		} else {
-			const existing = this.host.getRegexScripts();
-			existing.splice(0, existing.length, ...cloned);
+			// Preserve existing scope tags on known global/module scripts; tag untagged scripts as character-scoped
+			const existingScopeById = new Map<string, RegexScript["scope"]>();
+			for (const prev of existing) {
+				if (prev.scope) {
+					existingScopeById.set(prev.id, prev.scope);
+				}
+			}
+			next = cloneDeep(regexes).map((r) => {
+				if (r.scope) return r;
+				const preserved = existingScopeById.get(r.id);
+				if (preserved) return { ...r, scope: preserved };
+				return charScope ? { ...r, scope: charScope } : r;
+			});
 		}
-		return cloneDeep(cloned);
+
+		if (this.host.setRegexScripts) {
+			this.host.setRegexScripts(next);
+		} else {
+			const hostList = this.host.getRegexScripts();
+			hostList.splice(0, hostList.length, ...next);
+		}
+		return cloneDeep(next);
 	}
 
 	updateTavernRegexesWith(
@@ -1440,94 +1471,82 @@ export class TavernHelper {
 
 	// ==================== AUDIO ====================
 
-	playAudio(type: AudioChannel = "bgm", audio?: AudioTrack): { playing: boolean; current?: AudioTrack } {
+	private requireAudioHost(method: string) {
+		if (!this.host.audio) {
+			throw new NotSupportedError(
+				`"${method}" is a browser-owned audio capability not supported by this headless host`,
+			);
+		}
+		return this.host.audio;
+	}
+
+	async playAudio(type: AudioChannel = "bgm", audio?: AudioTrack): Promise<{ playing: boolean; current?: AudioTrack }> {
 		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
-		const track = audio ?? this.audioPlaying[channel].current ?? this.audioLists[channel][0];
-		this.audioPlaying[channel] = { playing: Boolean(track), current: track ? { ...track } : undefined };
-		void this.eventEmit("audio_play", { type: channel, audio: track });
-		return { ...this.audioPlaying[channel] };
+		const res = await this.requireAudioHost("playAudio").playAudio(channel, audio);
+		await this.eventEmit("audio_play", { type: channel, audio: res.current });
+		return res;
 	}
 
 	pauseAudio(type: AudioChannel = "bgm"): { playing: boolean; current?: AudioTrack } {
 		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
-		this.audioPlaying[channel].playing = false;
+		const res = this.requireAudioHost("pauseAudio").pauseAudio(channel);
 		void this.eventEmit("audio_pause", { type: channel });
-		return { ...this.audioPlaying[channel] };
+		return res;
 	}
 
 	stopAudio(type: AudioChannel = "bgm"): { playing: boolean; current?: AudioTrack } {
 		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
-		this.audioPlaying[channel] = { playing: false, current: undefined };
+		const res = this.requireAudioHost("stopAudio").stopAudio(channel);
 		void this.eventEmit("audio_stop", { type: channel });
-		return { ...this.audioPlaying[channel] };
+		return res;
 	}
 
 	getAudioList(type: AudioChannel = "bgm"): AudioTrack[] {
 		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
-		return this.audioLists[channel].map((t) => ({ ...t }));
+		return this.requireAudioHost("getAudioList").getAudioList(channel);
 	}
 
 	insertAudioList(type: AudioChannel = "bgm", list: AudioTrack[] = []): AudioTrack[] {
 		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
-		const existingUrls = new Set(this.audioLists[channel].map((t) => t.url));
-		for (const item of list) {
-			if (item && typeof item.url === "string" && !existingUrls.has(item.url)) {
-				this.audioLists[channel].push({ url: item.url, ...(item.name ? { name: item.name } : {}) });
-				existingUrls.add(item.url);
-			}
-		}
-		return this.getAudioList(channel);
+		return this.requireAudioHost("insertAudioList").insertAudioList(channel, list);
 	}
 
 	replaceAudioList(type: AudioChannel = "bgm", list: AudioTrack[] = []): AudioTrack[] {
 		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
-		this.audioLists[channel] = list
-			.filter((item) => item && typeof item.url === "string")
-			.map((item) => ({ url: item.url, ...(item.name ? { name: item.name } : {}) }));
-		return this.getAudioList(channel);
+		return this.requireAudioHost("replaceAudioList").replaceAudioList(channel, list);
 	}
 
 	getAudioSettings(type: AudioChannel = "bgm"): AudioSettings {
 		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
-		return { ...this.audioSettings[channel] };
+		return this.requireAudioHost("getAudioSettings").getAudioSettings(channel);
 	}
 
 	setAudioSettings(type: AudioChannel = "bgm", settings: Partial<AudioSettings> = {}): AudioSettings {
 		const channel: AudioChannel = type === "ambient" ? "ambient" : "bgm";
-		const current = this.audioSettings[channel];
-		if (typeof settings.enabled === "boolean") current.enabled = settings.enabled;
-		if (settings.mode && ["repeat", "random", "single", "stop"].includes(settings.mode)) {
-			current.mode = settings.mode;
-		}
-		if (typeof settings.volume === "number" && Number.isFinite(settings.volume)) {
-			current.volume = Math.max(0, Math.min(1, settings.volume));
-		}
-		return { ...current };
+		return this.requireAudioHost("setAudioSettings").setAudioSettings(channel, settings);
 	}
 
 	// ==================== WEB WORKER ====================
 
+	private requireWorkerHost(method: string) {
+		if (!this.host.worker) {
+			throw new NotSupportedError(`"${method}" is a browser-owned Web Worker capability not supported by this host`);
+		}
+		return this.host.worker;
+	}
+
 	createWorker(scriptOrUrl: string): WorkerHandle {
-		const id = `worker-${++this.workerIdCounter}`;
-		this.workers.set(id, { id, script: String(scriptOrUrl ?? ""), terminated: false });
-		return { id, terminated: false };
+		return this.requireWorkerHost("createWorker").createWorker(scriptOrUrl);
 	}
 
 	async postWorkerMessage(workerId: string, payload: unknown): Promise<{ delivered: boolean; workerId: string }> {
-		const worker = this.workers.get(workerId);
-		if (!worker || worker.terminated) {
-			throw new Error(`Worker "${workerId}" is not active`);
-		}
+		const res = await this.requireWorkerHost("postWorkerMessage").postWorkerMessage(workerId, payload);
 		await this.eventEmit(`worker_message_${workerId}`, payload);
-		return { delivered: true, workerId };
+		return res;
 	}
 
 	terminateWorker(workerId: string): boolean {
-		const worker = this.workers.get(workerId);
-		if (!worker) return false;
-		worker.terminated = true;
-		this.workers.delete(workerId);
-		return true;
+		return this.requireWorkerHost("terminateWorker").terminateWorker(workerId);
 	}
 
 	// ==================== IFRAME GLOBALS & SCRIPTS/BUTTONS ====================
@@ -1659,10 +1678,11 @@ export class TavernHelper {
 	}
 
 	async reloadIframe(iframeName?: string): Promise<void> {
-		const target = iframeName ?? this.getIframeName();
-		if (this.host.reloadIframe) {
-			await this.host.reloadIframe(target);
+		if (!this.host.reloadIframe) {
+			throw new NotSupportedError('"reloadIframe" is a browser-owned capability not supported by this headless host');
 		}
+		const target = iframeName ?? this.getIframeName();
+		await this.host.reloadIframe(target);
 		await this.eventEmit("iframe_reload_requested", target);
 	}
 }

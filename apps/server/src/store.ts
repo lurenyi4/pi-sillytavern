@@ -680,10 +680,25 @@ export class FileDataStore {
 
 	// ---- Regex Scripts ----
 
+	private async resolveRegexOwnerScope(
+		ownerId: string,
+		characterIds?: ReadonlySet<string>,
+		moduleIds?: ReadonlySet<string>,
+	): Promise<"global" | `module:${string}` | `character:${string}`> {
+		if (ownerId === "global") return "global";
+		if (characterIds?.has(ownerId)) return `character:${ownerId}`;
+		if (moduleIds?.has(ownerId)) return `module:${ownerId}`;
+		const [char, mod] = await Promise.all([this.getCharacter(ownerId), this.getModule(ownerId)]);
+		if (char) return `character:${ownerId}`;
+		if (mod) return `module:${ownerId}`;
+		return "global";
+	}
+
 	/**
 	 * Lists regex scripts applicable to a specific character:
 	 * global regex scripts + enabled module regex scripts + the active character's own regex scripts.
 	 * Strictly excludes regex scripts owned by other characters or disabled modules.
+	 * Each returned script is tagged with its owning `scope` (`global`, `module:<id>`, or `character:<id>`).
 	 */
 	async listRegexScriptsForCharacter(
 		characterId: string,
@@ -691,11 +706,13 @@ export class FileDataStore {
 	): Promise<RegexScript[]> {
 		assertSafeId(characterId);
 		const excludeOwnerIds = new Set<string>(disabledModuleIds ?? []);
+		const characterIds = new Set<string>([characterId]);
 		try {
 			const charFiles = await readdir(this.charactersDir);
 			for (const name of charFiles) {
 				if (!name.endsWith(".json")) continue;
 				const otherId = name.slice(0, -".json".length);
+				characterIds.add(otherId);
 				if (otherId !== characterId) {
 					excludeOwnerIds.add(otherId);
 				}
@@ -703,31 +720,48 @@ export class FileDataStore {
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 		}
-		return this.listRegexScripts(undefined, excludeOwnerIds);
+		const moduleIds = new Set<string>();
+		try {
+			const modFiles = await readdir(this.modulesDir);
+			for (const name of modFiles) {
+				if (name.endsWith(".json")) {
+					moduleIds.add(name.slice(0, -".json".length));
+				}
+			}
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+		}
+		return this.listRegexScripts(undefined, excludeOwnerIds, { characterIds, moduleIds });
 	}
 
-	async listRegexScripts(ownerId?: string, excludeOwnerIds?: ReadonlySet<string>): Promise<RegexScript[]> {
+	async listRegexScripts(
+		ownerId?: string,
+		excludeOwnerIds?: ReadonlySet<string>,
+		knownOwners?: { characterIds?: ReadonlySet<string>; moduleIds?: ReadonlySet<string> },
+	): Promise<RegexScript[]> {
 		if (ownerId) {
 			assertSafeId(ownerId);
 			if (excludeOwnerIds?.has(ownerId)) return [];
 			const saved = await readJsonFile<RegexScript[]>(join(this.regexDir, `${ownerId}.json`));
-			return saved ?? [];
-		}
-		if (!excludeOwnerIds || excludeOwnerIds.size === 0) {
-			const allLists = await listJsonCollection<RegexScript[]>(this.regexDir);
-			return allLists.flat();
+			if (!saved) return [];
+			const scope = await this.resolveRegexOwnerScope(ownerId, knownOwners?.characterIds, knownOwners?.moduleIds);
+			return saved.map((script) => ({ ...script, scope }));
 		}
 		try {
 			const entries = (await readdir(this.regexDir))
-				.filter((name) => name.endsWith(".json") && !excludeOwnerIds.has(name.slice(0, -".json".length)))
+				.filter((name) => name.endsWith(".json") && !excludeOwnerIds?.has(name.slice(0, -".json".length)))
 				.sort();
 			if (entries.length === 0) return [];
-			const lists = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, (name) =>
-				readJsonFile<RegexScript[]>(join(this.regexDir, name)),
-			);
+			const lists = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, async (name) => {
+				const fileOwnerId = name.slice(0, -".json".length);
+				const parsed = await readJsonFile<RegexScript[]>(join(this.regexDir, name));
+				if (!parsed) return [];
+				const scope = await this.resolveRegexOwnerScope(fileOwnerId, knownOwners?.characterIds, knownOwners?.moduleIds);
+				return parsed.map((script) => ({ ...script, scope }));
+			});
 			const results: RegexScript[] = [];
 			for (const parsed of lists) {
-				if (parsed) results.push(...parsed);
+				results.push(...parsed);
 			}
 			return results;
 		} catch (error) {

@@ -99,9 +99,12 @@ export {
 	type HostGenerateCallback,
 	InMemoryTavernHost,
 	type InMemoryTavernHostOptions,
+	NotSupportedError,
 	type ScriptButton,
 	type SlashRunnerPromptInjection,
+	type TavernAudioHost,
 	type TavernRuntimeHost,
+	type TavernWorkerHost,
 	type WorkerHandle,
 } from "./slash-runner/runtime.ts";
 export {
