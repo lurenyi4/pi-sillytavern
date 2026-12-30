@@ -118,6 +118,15 @@ export function safeToStringWithBudget(
 		}
 		return boundedArrayJoinWithBudget(value, ",", context, budget, visited, false, [], options);
 	}
+	if (value instanceof URLSearchParams) {
+		let count = 0;
+		for (const [k, v] of value) {
+			count++;
+			assertArrayCap(count, context, options);
+			addLen((count > 1 ? 1 : 0) + new URLSearchParams([[k, v]]).toString().length);
+		}
+		return value.toString();
+	}
 	if (typeof value === "object") {
 		const obj = value as Record<PropertyKey, unknown>;
 		if (obj.toString === Array.prototype.toString) {

@@ -35,13 +35,71 @@ export interface DeepSeekProviderOptions {
 }
 
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+const JSON_CONTENT_TYPE_RE = /^application\/(?:[\w.+-]+\+)?json\b/i;
+const SSE_CONTENT_TYPE_RE = /^text\/event-stream\b/i;
 
-function createNoRedirectFetch(baseFetch: typeof fetch): typeof fetch {
-	return ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
-		return baseFetch(input, {
+function extractJsonErrorMessage(parsed: unknown): string | undefined {
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+	const errField = (parsed as Record<string, unknown>).error;
+	if (errField === undefined || errField === null || errField === false) return undefined;
+	if (typeof errField === "string") {
+		return errField.trim() || "Provider returned error payload";
+	}
+	if (typeof errField === "object") {
+		const msg = (errField as Record<string, unknown>).message;
+		if (typeof msg === "string" && msg.trim().length > 0) return msg.trim();
+	}
+	return "Provider returned error payload";
+}
+
+function createFailClosedErrorResponse(message: string): Response {
+	return new Response(JSON.stringify({ error: { message } }), {
+		status: 502,
+		statusText: "Bad Gateway",
+		headers: {
+			"content-type": "application/json",
+			"x-should-retry": "false",
+		},
+	});
+}
+
+function createStrictProviderFetch(baseFetch: typeof fetch): typeof fetch {
+	return (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
+		const res = await baseFetch(input, {
 			...init,
 			redirect: "error",
 		});
+		if (!res.ok) {
+			return res;
+		}
+		const contentType = (res.headers.get("content-type") ?? "").trim();
+		if (SSE_CONTENT_TYPE_RE.test(contentType)) {
+			return res;
+		}
+		if (JSON_CONTENT_TYPE_RE.test(contentType)) {
+			const rawBody = await res.text();
+			if (rawBody.trim().length === 0) {
+				return createFailClosedErrorResponse("Provider returned HTTP 200 with empty JSON response body");
+			}
+			let parsed: unknown;
+			try {
+				parsed = JSON.parse(rawBody);
+			} catch {
+				return createFailClosedErrorResponse("Provider returned HTTP 200 with invalid JSON response body");
+			}
+			const embeddedError = extractJsonErrorMessage(parsed);
+			if (embeddedError) {
+				return createFailClosedErrorResponse(`Provider returned HTTP 200 error payload: ${embeddedError}`);
+			}
+			return new Response(rawBody, {
+				status: res.status,
+				statusText: res.statusText,
+				headers: res.headers,
+			});
+		}
+		return createFailClosedErrorResponse(
+			`Provider returned HTTP ${res.status} with unexpected Content-Type "${contentType || "missing"}"`,
+		);
 	}) as typeof fetch;
 }
 
@@ -60,7 +118,7 @@ export class DeepSeekProvider implements LLMProvider {
 
 	constructor(options: DeepSeekProviderOptions = {}) {
 		this.name = options.providerName ?? "deepseek";
-		const wrappedFetch = createNoRedirectFetch(options.fetch ?? globalThis.fetch);
+		const wrappedFetch = createStrictProviderFetch(options.fetch ?? globalThis.fetch);
 		this.client =
 			options.client ??
 			(new OpenAI({
@@ -99,6 +157,7 @@ export class DeepSeekProvider implements LLMProvider {
 		let reasoning = "";
 		let finishReason: string | undefined;
 		let latestUsage: UsageMetrics = createEmptyUsage();
+		let chunkCount = 0;
 
 		try {
 			const responseStream = await this.client.chat.completions.create(params, {
@@ -106,6 +165,7 @@ export class DeepSeekProvider implements LLMProvider {
 			});
 
 			for await (const chunk of responseStream) {
+				chunkCount++;
 				if (request.signal?.aborted) {
 					throw new Error("Generation aborted");
 				}
@@ -137,6 +197,10 @@ export class DeepSeekProvider implements LLMProvider {
 					});
 					yield { type: "usage", usage: latestUsage };
 				}
+			}
+
+			if (chunkCount === 0) {
+				throw new Error("Provider returned an empty stream response");
 			}
 
 			yield {

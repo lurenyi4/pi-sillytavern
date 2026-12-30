@@ -173,4 +173,71 @@ describe("DeepSeekProvider", () => {
 		expect(customFetch).toHaveBeenCalledTimes(1);
 		expect(seenRedirects).toEqual(["error"]);
 	});
+
+	it("fails closed on HTTP 200 text/html, empty body, invalid JSON, and embedded { error } payloads", async () => {
+		const compiled = compiler.compile({
+			character: makeCharacter(),
+			history: [],
+			userInput: "Ping",
+		});
+
+		const cases: Array<{ name: string; response: () => Response; expectedError: RegExp }> = [
+			{
+				name: "HTTP 200 text/html",
+				response: () =>
+					new Response("<html><body>Login required</body></html>", {
+						status: 200,
+						headers: { "content-type": "text/html" },
+					}),
+				expectedError: /unexpected Content-Type/i,
+			},
+			{
+				name: "HTTP 200 empty JSON body",
+				response: () =>
+					new Response("", {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					}),
+				expectedError: /empty JSON response body/i,
+			},
+			{
+				name: "HTTP 200 invalid JSON body",
+				response: () =>
+					new Response("{invalid", {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					}),
+				expectedError: /invalid JSON response body/i,
+			},
+			{
+				name: "HTTP 200 embedded { error } JSON payload",
+				response: () =>
+					new Response(JSON.stringify({ error: { message: "Invalid API key" } }), {
+						status: 200,
+						headers: { "content-type": "application/json" },
+					}),
+				expectedError: /Invalid API key/i,
+			},
+			{
+				name: "HTTP 200 empty SSE stream",
+				response: () =>
+					new Response("", {
+						status: 200,
+						headers: { "content-type": "text/event-stream" },
+					}),
+				expectedError: /empty stream response/i,
+			},
+		];
+
+		for (const tc of cases) {
+			const provider = new DeepSeekProvider({
+				apiKey: "dummy-test-key",
+				baseURL: "https://api.example.com/v1",
+				fetch: vi.fn(async () => tc.response()) as typeof fetch,
+			});
+			await expect(provider.complete({ compiledPrompt: compiled, model: "deepseek-chat" }), tc.name).rejects.toThrow(
+				tc.expectedError,
+			);
+		}
+	});
 });

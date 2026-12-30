@@ -18,11 +18,15 @@ import {
 	appendTemplatePart,
 	assertSafeArrayLength,
 	assertSafeStringLength,
+	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
 	boundedIterableToArray,
+	createSafeURLSearchParams,
 	guardArrayPrototypeCall,
+	guardBuiltinPrototypeCall,
 	guardStringPrototypeCall,
 	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
+	STRING_PROTOTYPE_FUNCTIONS,
 	safeAddOperator,
 	safeCoerceArrayOperand,
 	safeJsonStringify,
@@ -1616,32 +1620,32 @@ const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
 });
 
 const SAFE_MATH_BUILTIN = deepFreezeBuiltin({
-	abs: (x: number) => Math.abs(x),
-	acos: (x: number) => Math.acos(x),
-	asin: (x: number) => Math.asin(x),
-	atan: (x: number) => Math.atan(x),
-	atan2: (y: number, x: number) => Math.atan2(y, x),
-	ceil: (x: number) => Math.ceil(x),
-	clz32: (x: number) => Math.clz32(x),
-	cos: (x: number) => Math.cos(x),
-	exp: (x: number) => Math.exp(x),
-	floor: (x: number) => Math.floor(x),
-	fround: (x: number) => Math.fround(x),
-	hypot: (...values: number[]) => Math.hypot(...values),
-	imul: (a: number, b: number) => Math.imul(a, b),
-	log: (x: number) => Math.log(x),
-	log10: (x: number) => Math.log10(x),
-	log2: (x: number) => Math.log2(x),
-	max: (...values: number[]) => Math.max(...values),
-	min: (...values: number[]) => Math.min(...values),
-	pow: (x: number, y: number) => x ** y,
+	abs: (x: unknown) => Math.abs(safeToNumber(x, "Math.abs")),
+	acos: (x: unknown) => Math.acos(safeToNumber(x, "Math.acos")),
+	asin: (x: unknown) => Math.asin(safeToNumber(x, "Math.asin")),
+	atan: (x: unknown) => Math.atan(safeToNumber(x, "Math.atan")),
+	atan2: (y: unknown, x: unknown) => Math.atan2(safeToNumber(y, "Math.atan2"), safeToNumber(x, "Math.atan2")),
+	ceil: (x: unknown) => Math.ceil(safeToNumber(x, "Math.ceil")),
+	clz32: (x: unknown) => Math.clz32(safeToNumber(x, "Math.clz32")),
+	cos: (x: unknown) => Math.cos(safeToNumber(x, "Math.cos")),
+	exp: (x: unknown) => Math.exp(safeToNumber(x, "Math.exp")),
+	floor: (x: unknown) => Math.floor(safeToNumber(x, "Math.floor")),
+	fround: (x: unknown) => Math.fround(safeToNumber(x, "Math.fround")),
+	hypot: (...values: unknown[]) => Math.hypot(...values.map((v) => safeToNumber(v, "Math.hypot"))),
+	imul: (a: unknown, b: unknown) => Math.imul(safeToNumber(a, "Math.imul"), safeToNumber(b, "Math.imul")),
+	log: (x: unknown) => Math.log(safeToNumber(x, "Math.log")),
+	log10: (x: unknown) => Math.log10(safeToNumber(x, "Math.log10")),
+	log2: (x: unknown) => Math.log2(safeToNumber(x, "Math.log2")),
+	max: (...values: unknown[]) => Math.max(...values.map((v) => safeToNumber(v, "Math.max"))),
+	min: (...values: unknown[]) => Math.min(...values.map((v) => safeToNumber(v, "Math.min"))),
+	pow: (x: unknown, y: unknown) => safeToNumber(x, "Math.pow") ** safeToNumber(y, "Math.pow"),
 	random: () => Math.random(),
-	round: (x: number) => Math.round(x),
-	sign: (x: number) => Math.sign(x),
-	sin: (x: number) => Math.sin(x),
-	sqrt: (x: number) => Math.sqrt(x),
-	tan: (x: number) => Math.tan(x),
-	trunc: (x: number) => Math.trunc(x),
+	round: (x: unknown) => Math.round(safeToNumber(x, "Math.round")),
+	sign: (x: unknown) => Math.sign(safeToNumber(x, "Math.sign")),
+	sin: (x: unknown) => Math.sin(safeToNumber(x, "Math.sin")),
+	sqrt: (x: unknown) => Math.sqrt(safeToNumber(x, "Math.sqrt")),
+	tan: (x: unknown) => Math.tan(safeToNumber(x, "Math.tan")),
+	trunc: (x: unknown) => Math.trunc(safeToNumber(x, "Math.trunc")),
 	E: Math.E,
 	LN2: Math.LN2,
 	LN10: Math.LN10,
@@ -1671,7 +1675,16 @@ const SAFE_NUMBER_BUILTIN = deepFreezeBuiltin(
 );
 
 const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepFreezeBuiltin({
-	Date: (...args) => (args.length === 0 ? new Date() : new Date(...(args as [string | number | Date]))),
+	Date: (...args) => {
+		if (args.length === 0) return new Date();
+		if (args.length === 1) {
+			const first = args[0];
+			if (first instanceof Date) return new Date(first);
+			return new Date(safeCoerceArrayOperand(first, "Date") as string | number);
+		}
+		const nums = args.slice(0, 7).map((a) => safeToNumber(a, "Date"));
+		return new Date(nums[0], nums[1], ...(nums.slice(2) as [number?, number?, number?, number?, number?]));
+	},
 	RegExp: (...args) => createSandboxRegExp(args[0], args[1]),
 	Map: (...args) => new Map(args[0] as Iterable<readonly [unknown, unknown]> | undefined),
 	Set: (...args) => new Set(args[0] as Iterable<unknown> | undefined),
@@ -1683,7 +1696,7 @@ const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepF
 		sanitizeSandboxError(new TypeError(args[0] !== undefined ? safeToString(args[0], "TypeError") : undefined)),
 	RangeError: (...args) =>
 		sanitizeSandboxError(new RangeError(args[0] !== undefined ? safeToString(args[0], "RangeError") : undefined)),
-	URLSearchParams: (...args) => new URLSearchParams(args[0] as string | Record<string, string> | undefined),
+	URLSearchParams: (...args) => createSafeURLSearchParams(args[0]),
 	Promise: (...args) => {
 		const executor = args[0];
 		if (typeof executor !== "function") {
@@ -1708,12 +1721,15 @@ function createSafeBuiltins(): Record<string, unknown> {
 	builtins.String = (...args: unknown[]) => (args.length === 0 ? "" : safeToString(args[0], "String"));
 	builtins.Boolean = (v: unknown) => Boolean(v);
 	builtins.Date = Object.assign(
-		(...args: unknown[]) => (args.length === 0 ? Date() : new Date(args[0] as string | number).toString()),
+		(...args: unknown[]) => (args.length === 0 ? Date() : (SAFE_CONSTRUCTORS.Date(...args) as Date).toString()),
 		{
 			now: () => Date.now(),
 			parse: (s: unknown) => Date.parse(safeToString(s, "Date.parse")),
-			UTC: (year: number, monthIndex: number, ...rest: number[]) =>
-				Date.UTC(year, monthIndex, ...(rest as [number?, number?, number?, number?, number?])),
+			UTC: (...args: unknown[]) => {
+				if (args.length === 0) return Number.NaN;
+				const nums = args.slice(0, 7).map((a) => safeToNumber(a, "Date.UTC"));
+				return Date.UTC(nums[0], ...(nums.slice(1) as [number?, number?, number?, number?, number?, number?]));
+			},
 		},
 	);
 	builtins.RegExp = (pattern: unknown, flags?: unknown) => createSandboxRegExp(pattern, flags);
@@ -1773,17 +1789,9 @@ function createSafeBuiltins(): Record<string, unknown> {
 type GuardedFn = (...args: unknown[]) => unknown;
 
 const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
-	String.prototype.repeat,
-	String.prototype.padStart,
-	String.prototype.padEnd,
-	String.prototype.concat,
-	String.prototype.match,
-	String.prototype.matchAll,
-	String.prototype.search,
-	String.prototype.replace,
-	String.prototype.replaceAll,
-	String.prototype.split,
+	...STRING_PROTOTYPE_FUNCTIONS,
 	...ARRAY_PROTOTYPE_FUNCTIONS,
+	...BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
 	Function.prototype.call,
 	Function.prototype.apply,
 	Function.prototype.bind,
@@ -2692,6 +2700,11 @@ class Evaluator {
 		const arrGuard = guardArrayPrototypeCall(calleeFn, callThis, effectiveArgs);
 		if (arrGuard.handled) {
 			return arrGuard.result;
+		}
+
+		const builtinGuard = guardBuiltinPrototypeCall(calleeFn, callThis, effectiveArgs);
+		if (builtinGuard.handled) {
+			return builtinGuard.result;
 		}
 
 		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
