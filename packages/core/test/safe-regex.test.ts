@@ -28,5 +28,33 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("(.+?)\\n(.+?)", "")).toEqual({ safe: true });
 		expect(validateSafeRegex("(?:foo|bar){2}", "")).toEqual({ safe: true });
 		expect(validateSafeRegex("(?:http|https):\\/\\/\\S+", "i")).toEqual({ safe: true });
+		expect(validateSafeRegex("a+b+a+", "")).toEqual({ safe: true });
+	});
+
+	it("structurally rejects all backreferences, lookarounds, separated polynomial quantifier chains, and unclosed constructs", () => {
+		// Unquantified & named backreferences (non-regular, NP-complete matching)
+		expect(validateSafeRegex("(\\w+)\\1", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^(a+)\\1$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(?<word>\\w+)\\k<word>", "")).toMatchObject({ safe: false });
+
+		// All lookarounds (positive/negative lookahead & lookbehind)
+		expect(validateSafeRegex("(?=a+)a+b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(?!a+)b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(?<=a+)b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(?<!a+)b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(?=(a+))\\1", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(?:(?=a)a)+$", "")).toMatchObject({ safe: false });
+
+		// Non-adjacent / separated polynomial ReDoS chains (O(N^2) / O(N^k))
+		expect(validateSafeRegex(".*a.*b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex(".*a.*a.*a.*b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("\\w+a\\w+a\\w+b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("a+b*a+", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(.+?)\\n(.+?)", "s")).toMatchObject({ safe: false });
+
+		// Unclosed / malformed syntax
+		expect(validateSafeRegex("(abc", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("[abc", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("abc)", "")).toMatchObject({ safe: false });
 	});
 });

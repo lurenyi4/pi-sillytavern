@@ -1,0 +1,199 @@
+import { describe, expect, it } from "vitest";
+import {
+	evaluateSafeProgram,
+	MAX_SANDBOX_ARRAY_LENGTH,
+	MAX_SANDBOX_STRING_LENGTH,
+} from "../src/prompt-template/safe-interpreter.ts";
+
+describe("SafeInterpreter sandbox memory DoS bounds", () => {
+	it("enforces MAX_SANDBOX_STRING_LENGTH on +, +=, template literals, concat, repeat, padStart/padEnd, join, replaceAll, and JSON.stringify", async () => {
+		expect(MAX_SANDBOX_STRING_LENGTH).toBe(1_000_000);
+
+		// Exponential string doubling via binary `+`
+		await expect(
+			evaluateSafeProgram(
+				`let s = "a";
+				for (let i = 0; i < 25; i++) { s = s + s; }
+				return s.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Exponential string doubling via compound `+=`
+		await expect(
+			evaluateSafeProgram(
+				`let s = "a";
+				for (let i = 0; i < 25; i++) { s += s; }
+				return s.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Exponential string doubling via template literal
+		await expect(
+			evaluateSafeProgram(
+				`let s = "a";
+				for (let i = 0; i < 25; i++) { s = \`\${s}\${s}\`; }
+				return s.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// String.prototype.concat doubling
+		await expect(
+			evaluateSafeProgram(
+				`let s = "a";
+				for (let i = 0; i < 25; i++) { s = s.concat(s); }
+				return s.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// String.prototype.repeat, padStart, padEnd
+		await expect(evaluateSafeProgram(`return "x".repeat(2_000_000);`, {})).rejects.toThrow(/sandbox limit/i);
+		await expect(evaluateSafeProgram(`return "x".padStart(2_000_000, "0");`, {})).rejects.toThrow(/sandbox limit/i);
+		await expect(evaluateSafeProgram(`return "x".padEnd(2_000_000, "0");`, {})).rejects.toThrow(/sandbox limit/i);
+
+		// Array.prototype.join string amplification (both element-driven and separator-driven)
+		await expect(evaluateSafeProgram(`return new Array(5000).fill("x".repeat(300)).join("");`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(evaluateSafeProgram(`return new Array(5000).join("x".repeat(300));`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+
+		// String.prototype.replaceAll amplification
+		await expect(evaluateSafeProgram(`return "a".repeat(5000).replaceAll("a", "b".repeat(300));`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+
+		// JSON.stringify amplification
+		await expect(
+			evaluateSafeProgram(`const arr = new Array(5000).fill("x".repeat(300)); return JSON.stringify(arr);`, {}),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Sync callback fast-path also enforces string bounds
+		await expect(
+			evaluateSafeProgram(
+				`return [1].map(() => {
+					let s = "a";
+					for (let i = 0; i < 25; i++) { s += s; }
+					return s;
+				});`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+	});
+
+	it("enforces MAX_SANDBOX_ARRAY_LENGTH on spread, concat, push/unshift/splice, fill, flat/flatMap, Array.from, and split", async () => {
+		expect(MAX_SANDBOX_ARRAY_LENGTH).toBe(10_000);
+
+		// Array spread doubling `[...a, ...a]`
+		await expect(
+			evaluateSafeProgram(
+				`let a = [1];
+				for (let i = 0; i < 16; i++) { a = [...a, ...a]; }
+				return a.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Spreading a large string into an array literal
+		await expect(evaluateSafeProgram(`return [..."a".repeat(20000)].length;`, {})).rejects.toThrow(/sandbox limit/i);
+
+		// Array.prototype.concat doubling
+		await expect(
+			evaluateSafeProgram(
+				`let a = [1];
+				for (let i = 0; i < 16; i++) { a = a.concat(a); }
+				return a.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Array.prototype.push / unshift / splice exceeding cap
+		await expect(
+			evaluateSafeProgram(
+				`const a = new Array(6000).fill(1);
+				a.push(...a);
+				return a.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+		await expect(
+			evaluateSafeProgram(
+				`const a = new Array(6000).fill(1);
+				a.unshift(...a);
+				return a.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+		await expect(
+			evaluateSafeProgram(
+				`const a = new Array(6000).fill(1);
+				a.splice(0, 0, ...a);
+				return a.length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Array.prototype.fill on huge array-like object via detached method reference
+		await expect(
+			evaluateSafeProgram(`const obj = { length: 1_000_000, fill: [].fill }; return obj.fill(0);`, {}),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Array.prototype.flat and flatMap exceeding cap
+		await expect(
+			evaluateSafeProgram(`const chunk = new Array(200).fill(1); return new Array(100).fill(chunk).flat().length;`, {}),
+		).rejects.toThrow(/sandbox limit/i);
+		await expect(
+			evaluateSafeProgram(
+				`const chunk = new Array(200).fill(1); return new Array(100).fill(0).flatMap(() => chunk).length;`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Array.from oversized array-like and iterable
+		await expect(evaluateSafeProgram(`return Array.from({ length: 50000 }).length;`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(evaluateSafeProgram(`return Array.from("a".repeat(20000)).length;`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+
+		// String.prototype.split exceeding array cap
+		await expect(evaluateSafeProgram(`return "a".repeat(20000).split("").length;`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+
+		// Sync callback fast-path also enforces array spread bounds
+		await expect(
+			evaluateSafeProgram(
+				`return [1].map(() => {
+					let a = [1];
+					for (let i = 0; i < 16; i++) { a = [...a, ...a]; }
+					return a.length;
+				});`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+	});
+
+	it("preserves normal bounded string and array operations", async () => {
+		const res = await evaluateSafeProgram(
+			`const base = ["a", "b", "c"];
+			const combined = [...base, "d"].concat(["e"]);
+			combined.push("f");
+			const joined = combined.join("-");
+			const padded = joined.padStart(15, "*");
+			const msg = \`[\${padded}]\` + "!";
+			return { len: combined.length, msg, flat: [[1, 2], [3]].flat() };`,
+			{},
+		);
+		expect(res).toEqual({
+			len: 6,
+			msg: "[****a-b-c-d-e-f]!",
+			flat: [1, 2, 3],
+		});
+	});
+});

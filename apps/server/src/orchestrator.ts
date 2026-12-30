@@ -1924,6 +1924,23 @@ export class ChatOrchestrator {
 					},
 					{ allowSubscriptions: false },
 				);
+			} catch (err) {
+				const code =
+					err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+						? (err as { code: string }).code
+						: "EXECUTION_ERROR";
+				const reqId =
+					rpcPayload && typeof rpcPayload === "object" && "id" in rpcPayload && typeof rpcPayload.id === "string"
+						? rpcPayload.id
+						: "unknown";
+				const message =
+					code === "HOST_DISPOSED" ? "TavernHelper disposed" : err instanceof Error ? err.message : String(err);
+				response = {
+					__piStRpc: true,
+					kind: "response",
+					id: reqId,
+					error: { message, code },
+				};
 			} finally {
 				unsubVars();
 				unsubWorldInfo();

@@ -12,6 +12,21 @@
  */
 
 import { assertSafeRegex, createSafeRegExp } from "@pi-sillytavern/risu-compat";
+import {
+	appendSpreadIntoArray,
+	appendTemplatePart,
+	assertSafeArrayLength,
+	assertSafeStringLength,
+	boundedIterableToArray,
+	guardArrayPrototypeCall,
+	guardStringPrototypeCall,
+	MAX_SANDBOX_ARRAY_LENGTH,
+	MAX_SANDBOX_STRING_LENGTH,
+	safeAddOperator,
+	sanitizeSandboxError,
+} from "./sandbox-bounds.ts";
+
+export { MAX_SANDBOX_ARRAY_LENGTH, MAX_SANDBOX_STRING_LENGTH };
 
 export const FORBIDDEN_PROPERTY_NAMES: ReadonlySet<string> = new Set([
 	"constructor",
@@ -76,18 +91,6 @@ export interface SafeInterpreterOptions {
 	budget?: ExecutionBudget;
 	/** Read-only object references whose properties cannot be mutated by interpreted code. */
 	readOnlyObjects?: WeakSet<object>;
-}
-
-const MAX_SANDBOX_ARRAY_LENGTH = 10_000;
-const MAX_SANDBOX_STRING_LENGTH = 1_000_000;
-
-function sanitizeSandboxError<T extends Error>(err: T): T {
-	try {
-		err.stack = `${err.name}: ${err.message}\n    at <sandbox>`;
-	} catch {
-		// Ignore non-writable stack properties
-	}
-	return err;
 }
 
 function createSandboxRegExp(pattern: unknown, flags?: unknown): RegExp {
@@ -1580,8 +1583,13 @@ const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
 
 const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
 	parse: (text: string) => JSON.parse(text) as unknown,
-	stringify: (val: unknown, replacer?: unknown, space?: string | number) =>
-		JSON.stringify(val, replacer as never, space),
+	stringify: (val: unknown, replacer?: unknown, space?: string | number) => {
+		const res = JSON.stringify(val, replacer as never, space);
+		if (typeof res === "string") {
+			assertSafeStringLength(res.length, "JSON.stringify");
+		}
+		return res;
+	},
 });
 
 const SAFE_MATH_BUILTIN = deepFreezeBuiltin({
@@ -1726,12 +1734,21 @@ const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
 	String.prototype.repeat,
 	String.prototype.padStart,
 	String.prototype.padEnd,
+	String.prototype.concat,
 	String.prototype.match,
 	String.prototype.matchAll,
 	String.prototype.search,
 	String.prototype.replace,
 	String.prototype.replaceAll,
 	String.prototype.split,
+	Array.prototype.join,
+	Array.prototype.concat,
+	Array.prototype.fill,
+	Array.prototype.push,
+	Array.prototype.unshift,
+	Array.prototype.splice,
+	Array.prototype.flat,
+	Array.prototype.flatMap,
 	Function.prototype.call,
 	Function.prototype.apply,
 	Function.prototype.bind,
@@ -1850,7 +1867,7 @@ class Evaluator {
 				const arr = Array.isArray(value)
 					? value
 					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
-						? Array.from(value as Iterable<unknown>)
+						? boundedIterableToArray(value, "Array destructuring")
 						: [];
 				for (let i = 0; i < pattern.elements.length; i++) {
 					const el = pattern.elements[i];
@@ -1907,7 +1924,7 @@ class Evaluator {
 				const arr = Array.isArray(value)
 					? value
 					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
-						? Array.from(value as Iterable<unknown>)
+						? boundedIterableToArray(value, "Array destructuring")
 						: [];
 				for (let i = 0; i < pattern.elements.length; i++) {
 					const el = pattern.elements[i];
@@ -2237,9 +2254,10 @@ class Evaluator {
 				return thisVal;
 			case "TemplateLiteral": {
 				let out = expr.quasis[0] ?? "";
+				assertSafeStringLength(out.length, "Template literal");
 				for (let i = 0; i < expr.expressions.length; i++) {
 					const val = await this.evalExpr(expr.expressions[i], scope, thisVal);
-					out += String(val) + (expr.quasis[i + 1] ?? "");
+					out = appendTemplatePart(out, val, expr.quasis[i + 1] ?? "");
 				}
 				return out;
 			}
@@ -2247,11 +2265,13 @@ class Evaluator {
 				const out: unknown[] = [];
 				for (const el of expr.elements) {
 					if (el === null) {
+						assertSafeArrayLength(out.length + 1, "Array literal");
 						out.push(undefined);
 					} else if (el.type === "SpreadElement") {
-						const iter = (await this.evalExpr(el.argument, scope, thisVal)) as Iterable<unknown>;
-						out.push(...iter);
+						const iter = await this.evalExpr(el.argument, scope, thisVal);
+						appendSpreadIntoArray(out, iter, "Array spread");
 					} else {
+						assertSafeArrayLength(out.length + 1, "Array literal");
 						out.push(await this.evalExpr(el, scope, thisVal));
 					}
 				}
@@ -2367,7 +2387,7 @@ class Evaluator {
 						case "=":
 							return next;
 						case "+=":
-							return (cur as any) + (next as any);
+							return safeAddOperator(cur, next);
 						case "-=":
 							return (cur as number) - (next as number);
 						case "*=":
@@ -2456,9 +2476,10 @@ class Evaluator {
 				const evalArgs: unknown[] = [];
 				for (const a of expr.arguments) {
 					if (a.type === "SpreadElement") {
-						const iter = (await this.evalExpr(a.argument, scope, thisVal)) as Iterable<unknown>;
-						evalArgs.push(...iter);
+						const iter = await this.evalExpr(a.argument, scope, thisVal);
+						appendSpreadIntoArray(evalArgs, iter, "Call argument spread");
 					} else {
+						assertSafeArrayLength(evalArgs.length + 1, "Call arguments");
 						evalArgs.push(await this.evalExpr(a, scope, thisVal));
 					}
 				}
@@ -2468,9 +2489,10 @@ class Evaluator {
 				const evalArgs: unknown[] = [];
 				for (const a of expr.arguments) {
 					if (a.type === "SpreadElement") {
-						const iter = (await this.evalExpr(a.argument, scope, thisVal)) as Iterable<unknown>;
-						evalArgs.push(...iter);
+						const iter = await this.evalExpr(a.argument, scope, thisVal);
+						appendSpreadIntoArray(evalArgs, iter, "Constructor argument spread");
 					} else {
+						assertSafeArrayLength(evalArgs.length + 1, "Constructor arguments");
 						evalArgs.push(await this.evalExpr(a, scope, thisVal));
 					}
 				}
@@ -2561,7 +2583,7 @@ class Evaluator {
 				const arr = Array.isArray(value)
 					? value
 					: value && typeof (value as Iterable<unknown>)[Symbol.iterator] === "function"
-						? Array.from(value as Iterable<unknown>)
+						? boundedIterableToArray(value, "Array destructuring")
 						: [];
 				for (let i = 0; i < pattern.elements.length; i++) {
 					const el = pattern.elements[i];
@@ -2616,9 +2638,7 @@ class Evaluator {
 			const targetArgs =
 				rawArgArray === null || rawArgArray === undefined
 					? []
-					: Array.isArray(rawArgArray)
-						? [...rawArgArray]
-						: Array.from(rawArgArray as ArrayLike<unknown>);
+					: boundedIterableToArray(rawArgArray, "Function.apply arguments");
 			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
 		}
 		if (calleeFn === Function.prototype.bind && typeof callThis === "function") {
@@ -2628,70 +2648,16 @@ class Evaluator {
 			return (...laterArgs: unknown[]) => this.invokeGuardedCall(targetFn, boundThis, [...boundArgs, ...laterArgs]);
 		}
 
-		let effectiveThis = callThis;
 		const effectiveArgs = [...evalArgs];
 
-		if (
-			calleeFn === String.prototype.repeat ||
-			calleeFn === String.prototype.padStart ||
-			calleeFn === String.prototype.padEnd ||
-			calleeFn === String.prototype.match ||
-			calleeFn === String.prototype.matchAll ||
-			calleeFn === String.prototype.search ||
-			calleeFn === String.prototype.replace ||
-			calleeFn === String.prototype.replaceAll ||
-			calleeFn === String.prototype.split
-		) {
-			if (effectiveThis === null || effectiveThis === undefined) {
-				throw sanitizeSandboxError(new TypeError("String.prototype method called on null or undefined"));
-			}
-			// Coerce receiver once to primitive string (closes detached/generic TOCTOU bypasses)
-			const strThis = typeof effectiveThis === "string" ? effectiveThis : String(effectiveThis);
-			effectiveThis = strThis;
+		const strGuard = guardStringPrototypeCall(calleeFn, callThis, effectiveArgs, assertSafeRegex);
+		if (strGuard.handled) {
+			return strGuard.result;
+		}
 
-			if (calleeFn === String.prototype.repeat) {
-				const count = Number(effectiveArgs[0]);
-				if (Number.isFinite(count) && count > 0 && strThis.length * count > MAX_SANDBOX_STRING_LENGTH) {
-					throw sanitizeSandboxError(
-						new RangeError(`String.repeat result exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
-					);
-				}
-				effectiveArgs[0] = count;
-			} else if (calleeFn === String.prototype.padStart || calleeFn === String.prototype.padEnd) {
-				const targetLen = Number(effectiveArgs[0]);
-				if (Number.isFinite(targetLen) && targetLen > MAX_SANDBOX_STRING_LENGTH) {
-					throw sanitizeSandboxError(
-						new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
-					);
-				}
-				effectiveArgs[0] = targetLen;
-			} else if (
-				calleeFn === String.prototype.match ||
-				calleeFn === String.prototype.matchAll ||
-				calleeFn === String.prototype.search
-			) {
-				if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined && !(effectiveArgs[0] instanceof RegExp)) {
-					// Coerce pattern argument ONCE to primitive string before validating AND passing to native method
-					const coercedPattern = String(effectiveArgs[0]);
-					try {
-						assertSafeRegex(coercedPattern);
-					} catch (err) {
-						throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
-					}
-					effectiveArgs[0] = coercedPattern;
-				}
-			} else if (
-				(calleeFn === String.prototype.replace ||
-					calleeFn === String.prototype.replaceAll ||
-					calleeFn === String.prototype.split) &&
-				effectiveArgs.length > 0 &&
-				effectiveArgs[0] !== undefined &&
-				!(effectiveArgs[0] instanceof RegExp) &&
-				typeof effectiveArgs[0] !== "string"
-			) {
-				// Coerce non-RegExp search/separator argument once to prevent stateful toString() TOCTOU
-				effectiveArgs[0] = String(effectiveArgs[0]);
-			}
+		const arrGuard = guardArrayPrototypeCall(calleeFn, callThis, effectiveArgs);
+		if (arrGuard.handled) {
+			return arrGuard.result;
 		}
 
 		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
@@ -2701,7 +2667,7 @@ class Evaluator {
 			}
 		}
 
-		return (calleeFn as (...a: unknown[]) => unknown).apply(effectiveThis, effectiveArgs);
+		return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs);
 	}
 
 	private evalBlockSync(stmts: Stmt[], scope: Scope, thisVal: unknown): Signal | undefined {
@@ -2900,18 +2866,28 @@ class Evaluator {
 				return thisVal;
 			case "TemplateLiteral": {
 				let out = expr.quasis[0] ?? "";
+				assertSafeStringLength(out.length, "Template literal");
 				for (let i = 0; i < expr.expressions.length; i++) {
-					out += String(this.evalExprSync(expr.expressions[i], scope, thisVal)) + (expr.quasis[i + 1] ?? "");
+					out = appendTemplatePart(
+						out,
+						this.evalExprSync(expr.expressions[i], scope, thisVal),
+						expr.quasis[i + 1] ?? "",
+					);
 				}
 				return out;
 			}
 			case "ArrayExpression": {
 				const out: unknown[] = [];
 				for (const el of expr.elements) {
-					if (el === null) out.push(undefined);
-					else if (el.type === "SpreadElement")
-						out.push(...(this.evalExprSync(el.argument, scope, thisVal) as Iterable<unknown>));
-					else out.push(this.evalExprSync(el, scope, thisVal));
+					if (el === null) {
+						assertSafeArrayLength(out.length + 1, "Array literal");
+						out.push(undefined);
+					} else if (el.type === "SpreadElement") {
+						appendSpreadIntoArray(out, this.evalExprSync(el.argument, scope, thisVal), "Array spread");
+					} else {
+						assertSafeArrayLength(out.length + 1, "Array literal");
+						out.push(this.evalExprSync(el, scope, thisVal));
+					}
 				}
 				return out;
 			}
@@ -3010,7 +2986,7 @@ class Evaluator {
 			case "AssignmentExpression": {
 				const combine = (cur: unknown, rVal: unknown) => {
 					if (expr.operator === "=") return rVal;
-					if (expr.operator === "+=") return (cur as any) + (rVal as any);
+					if (expr.operator === "+=") return safeAddOperator(cur, rVal);
 					if (expr.operator === "-=") return (cur as number) - (rVal as number);
 					if (expr.operator === "*=") return (cur as number) * (rVal as number);
 					if (expr.operator === "/=") return (cur as number) / (rVal as number);
@@ -3082,18 +3058,28 @@ class Evaluator {
 				if (typeof calleeFn !== "function") throw new TypeError("Value is not a function");
 				const evalArgs: unknown[] = [];
 				for (const a of expr.arguments) {
-					if (a.type === "SpreadElement")
-						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
-					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
+					if (a.type === "SpreadElement") {
+						appendSpreadIntoArray(evalArgs, this.evalExprSync(a.argument, scope, thisVal), "Call argument spread");
+					} else {
+						assertSafeArrayLength(evalArgs.length + 1, "Call arguments");
+						evalArgs.push(this.evalExprSync(a, scope, thisVal));
+					}
 				}
 				return this.invokeGuardedCall(calleeFn, callThis, evalArgs);
 			}
 			case "NewExpression": {
 				const evalArgs: unknown[] = [];
 				for (const a of expr.arguments) {
-					if (a.type === "SpreadElement")
-						evalArgs.push(...(this.evalExprSync(a.argument, scope, thisVal) as Iterable<unknown>));
-					else evalArgs.push(this.evalExprSync(a, scope, thisVal));
+					if (a.type === "SpreadElement") {
+						appendSpreadIntoArray(
+							evalArgs,
+							this.evalExprSync(a.argument, scope, thisVal),
+							"Constructor argument spread",
+						);
+					} else {
+						assertSafeArrayLength(evalArgs.length + 1, "Constructor arguments");
+						evalArgs.push(this.evalExprSync(a, scope, thisVal));
+					}
 				}
 				if (expr.callee.type === "Identifier" && SAFE_CONSTRUCTORS[expr.callee.name]) {
 					return SAFE_CONSTRUCTORS[expr.callee.name](...evalArgs);
@@ -3112,7 +3098,7 @@ class Evaluator {
 function applyBinaryOp(operator: string, l: unknown, r: unknown): unknown {
 	switch (operator) {
 		case "+":
-			return (l as any) + (r as any);
+			return safeAddOperator(l, r);
 		case "-":
 			return (l as number) - (r as number);
 		case "*":

@@ -328,4 +328,137 @@ describe("Sandboxed Iframe RPC Bridge & HTML Block Extractor", () => {
 		rpcHost.dispose();
 		helper.dispose();
 	});
+
+	it("rejects in-flight RPC promises and cleans up message listeners, targets, and subscriptions on dispose/disconnect", async () => {
+		const host = new InMemoryTavernHost();
+		const helper = new TavernHelper(host);
+		const rpcHost = new IframeRpcHost(helper);
+
+		// Track attached message listeners on a mock window
+		const attachedListeners = new Set<
+			(event: { data: unknown; origin?: string; source?: PostMessageTarget | null }) => void
+		>();
+		const mockEventSource = {
+			addEventListener(
+				_type: "message",
+				fn: (event: { data: unknown; origin?: string; source?: PostMessageTarget | null }) => void,
+			) {
+				attachedListeners.add(fn);
+			},
+			removeEventListener(
+				_type: "message",
+				fn: (event: { data: unknown; origin?: string; source?: PostMessageTarget | null }) => void,
+			) {
+				attachedListeners.delete(fn);
+			},
+		};
+		rpcHost.attachMessageTarget(mockEventSource);
+		expect(attachedListeners.size).toBe(1);
+
+		const postedA: unknown[] = [];
+		const postedB: unknown[] = [];
+		const targetA: PostMessageTarget = { postMessage: (msg) => postedA.push(msg) };
+		const targetB: PostMessageTarget = { postMessage: (msg) => postedB.push(msg) };
+
+		rpcHost.registerTarget("iframe-a", targetA);
+		// Subscribe targetB with explicit targetId WITHOUT calling registerTarget (previously leaked on dispose)
+		await rpcHost.handleMessage(
+			{ __piStRpc: true, kind: "request", id: "sub-b", method: "__subscribeEvent", args: ["status_ping"] },
+			targetB,
+			{ targetId: "iframe-b" },
+		);
+		await rpcHost.handleMessage(
+			{ __piStRpc: true, kind: "request", id: "sub-a", method: "__subscribeEvent", args: ["status_ping"] },
+			targetA,
+			{ targetId: "iframe-a" },
+		);
+		expect(rpcHost.targetCount).toBe(2);
+		expect(rpcHost.subscriptionCount).toBe(2);
+
+		// Start in-flight RPCs on both targetA and targetB
+		const inFlightA = rpcHost.handleMessage(
+			{ __piStRpc: true, kind: "request", id: "wait-a", method: "waitGlobalInitialized", args: ["NeverA", 30_000] },
+			targetA,
+			{ targetId: "iframe-a" },
+		);
+		const inFlightB = rpcHost.handleMessage(
+			{ __piStRpc: true, kind: "request", id: "wait-b", method: "waitGlobalInitialized", args: ["NeverB", 30_000] },
+			targetB,
+			{ targetId: "iframe-b" },
+		);
+		expect(rpcHost.pendingRequestCount).toBe(2);
+
+		// Disconnecting targetA must reject inFlightA cleanly while keeping targetB alive
+		rpcHost.unregisterTarget("iframe-a");
+		await expect(inFlightA).rejects.toMatchObject({ code: "TARGET_DISCONNECTED" });
+		expect(rpcHost.targetCount).toBe(1);
+		expect(rpcHost.subscriptionCount).toBe(1);
+		expect(rpcHost.pendingRequestCount).toBe(1);
+
+		// Disposing host must reject inFlightB, detach message listener, and clear all targets & subscriptions
+		const postedBBeforeDispose = postedB.length;
+		rpcHost.dispose();
+		await expect(inFlightB).rejects.toMatchObject({ code: "HOST_DISPOSED" });
+		expect(rpcHost.isDisposed).toBe(true);
+		expect(attachedListeners.size).toBe(0);
+		expect(rpcHost.targetCount).toBe(0);
+		expect(rpcHost.subscriptionCount).toBe(0);
+		expect(rpcHost.pendingRequestCount).toBe(0);
+
+		// Emitting events after dispose must NOT deliver anything to disconnected targets
+		await helper.eventEmit("status_ping", "after-dispose");
+		expect(postedB.length).toBe(postedBBeforeDispose);
+
+		// Calling handleMessage or registerTarget after dispose fails closed
+		await expect(
+			rpcHost.handleMessage(
+				{ __piStRpc: true, kind: "request", id: "after", method: "getVariables", args: [] },
+				targetB,
+			),
+		).rejects.toMatchObject({ code: "HOST_DISPOSED" });
+		expect(() => rpcHost.registerTarget("late", targetB)).toThrow(/disposed/i);
+
+		helper.dispose();
+	});
+
+	it("cleans up client shim message listeners and rejects pending promises on dispose", async () => {
+		const messageListeners = new Set<(evt: { data: unknown }) => void>();
+		const pagehideListeners = new Set<() => void>();
+		const fakeWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (...args: unknown[]) => void) {
+				if (type === "message") messageListeners.add(fn as (evt: { data: unknown }) => void);
+				if (type === "pagehide") pagehideListeners.add(fn as () => void);
+			},
+			removeEventListener(type: string, fn: (...args: unknown[]) => void) {
+				if (type === "message") messageListeners.delete(fn as (evt: { data: unknown }) => void);
+				if (type === "pagehide") pagehideListeners.delete(fn as () => void);
+			},
+			parent: {
+				postMessage() {
+					// Intentionally never respond to simulate an in-flight RPC
+				},
+			},
+		};
+
+		const iframeCtx = vm.createContext({
+			window: fakeWindow,
+			Map,
+			Array,
+			Promise,
+			Error,
+			Date,
+			setTimeout,
+			clearTimeout,
+		});
+		vm.runInContext(generateIframeClientShim({ timeoutMs: 30_000 }), iframeCtx);
+		expect(messageListeners.size).toBe(1);
+		expect(pagehideListeners.size).toBe(1);
+
+		const pendingRpc = vm.runInContext("window.getVariables()", iframeCtx);
+		vm.runInContext("window.__piStDispose()", iframeCtx);
+
+		await expect(pendingRpc).rejects.toThrow(/disposed/i);
+		expect(messageListeners.size).toBe(0);
+		expect(pagehideListeners.size).toBe(0);
+	});
 });
