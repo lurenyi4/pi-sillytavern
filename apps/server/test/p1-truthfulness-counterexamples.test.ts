@@ -9,8 +9,10 @@ import {
 	type StreamEvent,
 } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Preset, RegexScript, TriggerScript } from "@pi-sillytavern/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { InMemoryTavernHost, PromptTemplatePlugin, TavernHelper } from "@pi-sillytavern/plugin-compat";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createServer, type PiSillyTavernServer } from "../src/index.ts";
+import { captureRuntimeSnapshot, persistRuntimeMutations } from "../src/rpc-persistence.ts";
 
 describe("P1 Truthfulness & Ontology Counterexamples", () => {
 	let tempDir: string | null = null;
@@ -532,5 +534,271 @@ end
 		expect(capturedPromptText).toContain("Veteran starship navigator");
 		expect(doneMsg?.content).toContain("out:Captain Nova");
 		expect(doneMsg?.displayContent).toContain("disp:Captain Nova");
+	});
+
+	it("prevents updateTavernRegexesWith from duplicating global or module scripts into character or global regex files", async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "pi-st-p1-update-regex-scope-"));
+		server = createServer({ dataDir: tempDir, port: 0, host: "127.0.0.1" });
+		await server.store.init();
+
+		const char: CharacterCard = {
+			id: "update-regex-char",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "UpdateRegexAria",
+			description: "Test",
+			personality: "",
+			scenario: "",
+			firstMes: "Hi",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "test",
+			characterVersion: "1.0",
+			extensions: {},
+		};
+		await server.store.saveCharacter(char);
+
+		const makeRegex = (id: string, name: string): RegexScript => ({
+			id,
+			scriptName: name,
+			findRegex: id,
+			replaceString: `${id}-replaced`,
+			trimStrings: [],
+			placement: ["ai_output"],
+			disabled: false,
+			markdownOnly: false,
+			promptOnly: false,
+			runOnEdit: false,
+			substituteRegex: 0,
+		});
+
+		const globalScript = makeRegex("rx-global", "Global Rule");
+		const moduleScript = makeRegex("rx-mod", "Module Rule");
+		const charScript = makeRegex("rx-char", "Char Rule");
+
+		await server.store.saveRegexScripts("global", [globalScript]);
+		await server.store.saveModule({
+			id: "mod-update-1",
+			name: "Mod Update 1",
+			description: "",
+			enabled: true,
+			regexScripts: [moduleScript],
+			triggerScripts: [],
+			assetKeys: [],
+			createdAt: Date.now(),
+		});
+		await server.store.saveRegexScripts("mod-update-1", [moduleScript]);
+		await server.store.saveRegexScripts(char.id, [charScript]);
+
+		const chat = await server.orchestrator.createChat({ characterId: char.id, title: "Update Regex Scope Chat" });
+		const session = (await server.store.getChat(chat.id))!;
+		const loadedScripts = await server.store.listRegexScriptsForCharacter(char.id);
+
+		const host = new InMemoryTavernHost({
+			session,
+			character: char,
+			regexScripts: loadedScripts,
+		});
+		const helper = new TavernHelper(host);
+
+		// 1. Scoped character update must only see character scripts and must NOT duplicate global/module scripts into <character.id>.json
+		const charSnapshot = captureRuntimeSnapshot(session, host, char, []);
+		let seenCharIds: string[] = [];
+		helper.updateTavernRegexesWith(
+			(list) => {
+				seenCharIds = list.map((s) => s.id);
+				return list;
+			},
+			{ scope: "character" },
+		);
+		await persistRuntimeMutations(server.store, chat.id, session, host, char, undefined, charSnapshot);
+
+		expect(seenCharIds).toEqual(["rx-char"]);
+		expect((await server.store.listRegexScripts(char.id)).map((s) => s.id)).toEqual(["rx-char"]);
+		expect((await server.store.listRegexScripts("global")).map((s) => s.id)).toEqual(["rx-global"]);
+
+		// 2. Scoped global update must only see global scripts and must NOT duplicate character/module scripts into global.json
+		const globalSnapshot = captureRuntimeSnapshot(session, host, char, []);
+		let seenGlobalIds: string[] = [];
+		helper.updateTavernRegexesWith(
+			(list) => {
+				seenGlobalIds = list.map((s) => s.id);
+				return list;
+			},
+			{ scope: "global" },
+		);
+		await persistRuntimeMutations(server.store, chat.id, session, host, char, undefined, globalSnapshot);
+
+		expect(seenGlobalIds).toEqual(["rx-global"]);
+		expect((await server.store.listRegexScripts("global")).map((s) => s.id)).toEqual(["rx-global"]);
+		expect((await server.store.listRegexScripts(char.id)).map((s) => s.id)).toEqual(["rx-char"]);
+		expect(host.getRegexScripts().map((s) => s.id)).toEqual(["rx-global", "rx-mod", "rx-char"]);
+	});
+
+	it("rolls back appended user message and all 4 variable scopes on early generator break and pre-stream template throw", async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "pi-st-p1-finally-rollback-"));
+
+		const streamingProvider: LLMProvider = {
+			name: "faux",
+			async complete(_req: GenerateRequest): Promise<GenerateResult> {
+				return {
+					content: "ok",
+					provider: "faux",
+					model: "faux-demo",
+					usage: {
+						inputTokens: 10,
+						outputTokens: 2,
+						cacheReadTokens: 0,
+						cacheWriteTokens: 0,
+						totalTokens: 12,
+						cacheHitRate: 0,
+					},
+				};
+			},
+			async *stream(_req: GenerateRequest): AsyncGenerator<StreamEvent, void, unknown> {
+				yield { type: "text_delta", text: "First chunk" };
+				yield { type: "text_delta", text: " second chunk" };
+				yield {
+					type: "done",
+					content: "First chunk second chunk",
+					usage: {
+						inputTokens: 10,
+						outputTokens: 4,
+						cacheReadTokens: 0,
+						cacheWriteTokens: 0,
+						totalTokens: 14,
+						cacheHitRate: 0,
+					},
+				};
+			},
+		};
+
+		const aiClient = new AIBridgeClient([streamingProvider]);
+		server = createServer({ dataDir: tempDir, port: 0, host: "127.0.0.1", aiClient });
+		await server.store.init();
+
+		const char: CharacterCard = {
+			id: "finally-tx-char",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "FinallyAria",
+			description: "Test character",
+			personality: "",
+			scenario: "",
+			firstMes: "Hello",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "test",
+			characterVersion: "1.0",
+			extensions: {},
+		};
+		await server.store.saveCharacter(char);
+
+		const inputTrigger: TriggerScript = {
+			comment: "Increment input counter",
+			type: "input",
+			conditions: [],
+			effect: [{ type: "setvar", operator: "+=", var: "input_hits", value: "1" }],
+		};
+		await server.store.saveTriggerScripts(char.id, [inputTrigger]);
+
+		const preset: Preset = {
+			id: "finally-tx-preset",
+			name: "FinallyTxPreset",
+			promptBlocks: [
+				{
+					identifier: "ejs-mutator",
+					name: "EJS Mutator",
+					role: "system",
+					enabled: true,
+					tier: 2,
+					content: [
+						"<% setvar('gold', Number(getvar('gold') || 100) - 10); %>",
+						"<% setvar('global_turns', Number(getvar('global_turns', { scope: 'global' }) || 0) + 1, { scope: 'global' }); %>",
+						"<% setvar('char_xp', Number(getvar('char_xp', { scope: 'character' }) || 0) + 5, { scope: 'character' }); %>",
+						"<% setvar('preset_uses', Number(getvar('preset_uses', { scope: 'preset' }) || 0) + 1, { scope: 'preset' }); %>",
+						"Gold now: <%= getvar('gold') %>",
+					].join("\n"),
+				},
+			],
+		};
+		await server.store.savePreset(preset);
+
+		await server.store.saveGlobalVariables({ global_turns: 10 });
+		await server.store.saveScopedVariables("character", char.id, { char_xp: 20 });
+		await server.store.saveScopedVariables("preset", preset.id, { preset_uses: 30 });
+
+		const chat = await server.orchestrator.createChat({
+			characterId: char.id,
+			presetId: preset.id,
+			title: "Finally Rollback Test",
+		});
+		await server.store.chatStore.replaceVariables(chat.id, { gold: 100, input_hits: 0 }, "chat");
+		const initialMessages = (await server.store.getChat(chat.id))!.messages.length;
+
+		// 1. Early `break` out of generateStream without aborting options.signal -> must roll back user message & all 4 variable scopes
+		let sawToken = false;
+		for await (const ev of server.orchestrator.generateStream(chat.id, { userInput: "Early break turn" })) {
+			if (ev.event === "token") {
+				sawToken = true;
+				break;
+			}
+		}
+		expect(sawToken).toBe(true);
+		expect((await server.store.getChat(chat.id))!.messages.length).toBe(initialMessages);
+		expect((await server.store.getChat(chat.id))!.variables).toEqual({ gold: 100, input_hits: 0 });
+		expect(await server.store.getGlobalVariables()).toEqual({ global_turns: 10 });
+		expect(await server.store.getScopedVariables("character", char.id)).toEqual({ char_xp: 20 });
+		expect(await server.store.getScopedVariables("preset", preset.id)).toEqual({ preset_uses: 30 });
+
+		// 2. Pre-stream template/hook throw after appending user message & mutating all 4 scopes -> must roll back cleanly
+		const compileSpy = vi
+			.spyOn(PromptTemplatePlugin.prototype, "compileWithTemplates")
+			.mockImplementationOnce(async (input) => {
+				if (input.variables) {
+					input.variables.chat.gold = 42;
+					input.variables.global.global_turns = 99;
+					input.variables.character.char_xp = 99;
+					input.variables.preset.preset_uses = 99;
+				}
+				throw new Error("Simulated pre-stream template failure");
+			});
+		try {
+			await expect(
+				(async () => {
+					for await (const _ev of server.orchestrator.generateStream(chat.id, { userInput: "Throwing turn" })) {
+						// consume
+					}
+				})(),
+			).rejects.toThrow("Simulated pre-stream template failure");
+		} finally {
+			compileSpy.mockRestore();
+		}
+
+		expect((await server.store.getChat(chat.id))!.messages.length).toBe(initialMessages);
+		expect((await server.store.getChat(chat.id))!.variables).toEqual({ gold: 100, input_hits: 0 });
+		expect(await server.store.getGlobalVariables()).toEqual({ global_turns: 10 });
+		expect(await server.store.getScopedVariables("character", char.id)).toEqual({ char_xp: 20 });
+		expect(await server.store.getScopedVariables("preset", preset.id)).toEqual({ preset_uses: 30 });
+
+		// 3. Subsequent normal turn still acquires lock and commits mutations exactly once
+		const okEvents: string[] = [];
+		for await (const ev of server.orchestrator.generateStream(chat.id, { userInput: "Committed turn" })) {
+			okEvents.push(ev.event);
+		}
+		expect(okEvents).toContain("done");
+		expect((await server.store.getChat(chat.id))!.messages.length).toBe(initialMessages + 2);
+		expect((await server.store.getChat(chat.id))!.variables).toEqual({ gold: 90, input_hits: "1" });
+		expect(await server.store.getGlobalVariables()).toEqual({ global_turns: 11 });
+		expect(await server.store.getScopedVariables("character", char.id)).toEqual({ char_xp: 25 });
+		expect(await server.store.getScopedVariables("preset", preset.id)).toEqual({ preset_uses: 31 });
 	});
 });

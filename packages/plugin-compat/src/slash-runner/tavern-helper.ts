@@ -631,7 +631,8 @@ export class TavernHelper {
 		updater: ((regexes: RegexScript[]) => RegexScript[] | undefined) | ((regexes: RegexScript[]) => void),
 		option?: { scope?: string },
 	): RegexScript[] {
-		const working = this.getTavernRegexes();
+		const scope = option?.scope === "global" || option?.scope === "character" ? option.scope : "all";
+		const working = this.getTavernRegexes({ scope });
 		const returned = updater(working);
 		const next = returned !== undefined ? returned : working;
 		return this.replaceTavernRegexes(next, option);

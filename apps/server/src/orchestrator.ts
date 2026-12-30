@@ -2289,6 +2289,8 @@ export class ChatOrchestrator {
 	): AsyncGenerator<GenerateSseEvent, void, unknown> {
 		const { controller, cleanup } = this.registerChatAbortController(chatId, options.signal);
 		const releaseLock = await this.acquireChatLock(chatId);
+		let committed = false;
+		let rollbackPending: (() => Promise<void>) | undefined;
 		try {
 			if (controller.signal.aborted) {
 				yield { event: "error", data: { message: "Generation aborted" } };
@@ -2501,6 +2503,7 @@ export class ChatOrchestrator {
 			};
 
 			const rollbackAppendedUserMessage = async () => {
+				rollbackPending = undefined;
 				if (appendedUserMsgId) {
 					const msgId = appendedUserMsgId;
 					appendedUserMsgId = undefined;
@@ -2545,6 +2548,7 @@ export class ChatOrchestrator {
 					await this.store.saveScopedVariables("preset", ctx.preset.id, preTurnVariables.preset);
 				}
 			};
+			rollbackPending = rollbackAppendedUserMessage;
 
 			// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput), staging variable mutations until turn commit
 			if (ctx.triggerScripts.length > 0 && !isRegenerate && !isContinue) {
@@ -2559,6 +2563,7 @@ export class ChatOrchestrator {
 				}
 				if (inputRes.stopped) {
 					await commitStagedVariables();
+					committed = true;
 					yield {
 						event: "done",
 						data: {
@@ -2974,6 +2979,7 @@ export class ChatOrchestrator {
 
 			// Atomically commit all staged pre-stream variable mutations across all 4 scopes
 			await commitStagedVariables();
+			committed = true;
 
 			// Run RisuAI `output` triggers (V1 + V2/Lua onOutput) and persist variable/state/chat mutations
 			if (ctx.triggerScripts.length > 0 && !controller.signal.aborted) {
@@ -3050,8 +3056,14 @@ export class ChatOrchestrator {
 				},
 			};
 		} finally {
-			releaseLock();
-			cleanup();
+			try {
+				if (!committed && rollbackPending) {
+					await rollbackPending();
+				}
+			} finally {
+				releaseLock();
+				cleanup();
+			}
 		}
 	}
 }
