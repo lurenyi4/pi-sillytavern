@@ -22,6 +22,7 @@ import {
 	safeToString,
 	sanitizeLocaleArgs,
 	sanitizeSandboxError,
+	unwrapGuardedFunction,
 } from "./sandbox-bounds.ts";
 import { boundedArrayJoinWithBudget, withCoercionBudget } from "./sandbox-coercion.ts";
 import { boundedStringReplace } from "./sandbox-string-replace.ts";
@@ -113,6 +114,20 @@ function coerceNumericArgPositions(args: unknown[], positions: readonly number[]
 	return coerced;
 }
 
+function assertSafeRegExpArg(rx: RegExp, context: string): void {
+	if (Object.hasOwn(rx, "exec")) {
+		const rawExec = unwrapGuardedFunction((rx as unknown as Record<PropertyKey, unknown>).exec);
+		if (rawExec !== RegExp.prototype.exec) {
+			throw sanitizeSandboxError(new TypeError(`${context} does not allow overridden RegExp.exec in sandbox`));
+		}
+	}
+	if (typeof rx.lastIndex !== "number") {
+		const rawLastIndex = safeToNumber(rx.lastIndex, context);
+		rx.lastIndex =
+			Number.isNaN(rawLastIndex) || rawLastIndex <= 0 ? 0 : Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
+	}
+}
+
 export function guardStringPrototypeCall(
 	calleeFn: unknown,
 	callThis: unknown,
@@ -174,14 +189,24 @@ export function guardStringPrototypeCall(
 		calleeFn === String.prototype.matchAll ||
 		calleeFn === String.prototype.search
 	) {
-		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined && !(effectiveArgs[0] instanceof RegExp)) {
-			const coercedPattern = safeToString(effectiveArgs[0], "String.match pattern");
-			try {
-				assertSafeRegexFn(coercedPattern);
-			} catch (err) {
-				throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
+		const ctx =
+			calleeFn === String.prototype.match
+				? "String.match"
+				: calleeFn === String.prototype.matchAll
+					? "String.matchAll"
+					: "String.search";
+		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined) {
+			if (effectiveArgs[0] instanceof RegExp) {
+				assertSafeRegExpArg(effectiveArgs[0], ctx);
+			} else {
+				const coercedPattern = safeToString(effectiveArgs[0], "String.match pattern");
+				try {
+					assertSafeRegexFn(coercedPattern);
+				} catch (err) {
+					throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
+				}
+				effectiveArgs[0] = coercedPattern;
 			}
-			effectiveArgs[0] = coercedPattern;
 		}
 		const res = (calleeFn as (...a: unknown[]) => unknown).apply(strThis, effectiveArgs);
 		if (Array.isArray(res)) {
@@ -200,19 +225,19 @@ export function guardStringPrototypeCall(
 				maxLength: MAX_SANDBOX_STRING_LENGTH,
 				sanitizeError: sanitizeSandboxError,
 				coerceToString: safeToString,
+				coerceToNumber: safeToNumber,
 			},
 		);
 		return { handled: true, result };
 	}
 
 	if (calleeFn === String.prototype.split) {
-		if (
-			effectiveArgs.length > 0 &&
-			effectiveArgs[0] !== undefined &&
-			!(effectiveArgs[0] instanceof RegExp) &&
-			typeof effectiveArgs[0] !== "string"
-		) {
-			effectiveArgs[0] = safeToString(effectiveArgs[0], "String.split separator");
+		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined) {
+			if (effectiveArgs[0] instanceof RegExp) {
+				assertSafeRegExpArg(effectiveArgs[0], "String.split");
+			} else if (typeof effectiveArgs[0] !== "string") {
+				effectiveArgs[0] = safeToString(effectiveArgs[0], "String.split separator");
+			}
 		}
 		if (effectiveArgs.length > 1 && effectiveArgs[1] !== undefined) {
 			effectiveArgs[1] = safeToNumber(effectiveArgs[1], "String.split limit");
@@ -400,8 +425,9 @@ export function guardArrayPrototypeCall(
 	}
 
 	if (calleeFn === Array.prototype.sort || (ARRAY_TO_SORTED && calleeFn === ARRAY_TO_SORTED)) {
-		if (effectiveArgs[0] === undefined) {
-			const ctx = ARRAY_TO_SORTED && calleeFn === ARRAY_TO_SORTED ? "Array.toSorted" : "Array.sort";
+		const ctx = ARRAY_TO_SORTED && calleeFn === ARRAY_TO_SORTED ? "Array.toSorted" : "Array.sort";
+		const compareArg = effectiveArgs[0];
+		if (compareArg === undefined) {
 			const boundedDefaultComparator = (a: unknown, b: unknown): number => {
 				const sa = safeToString(a, ctx);
 				const sb = safeToString(b, ctx);
@@ -412,6 +438,14 @@ export function guardArrayPrototypeCall(
 			return {
 				handled: true,
 				result: (calleeFn as (...a: unknown[]) => unknown).call(callThis, boundedDefaultComparator),
+			};
+		}
+		if (typeof compareArg === "function") {
+			const boundedCustomComparator = (a: unknown, b: unknown): number =>
+				safeToNumber((compareArg as (x: unknown, y: unknown) => unknown)(a, b), ctx);
+			return {
+				handled: true,
+				result: (calleeFn as (...a: unknown[]) => unknown).call(callThis, boundedCustomComparator),
 			};
 		}
 		return {

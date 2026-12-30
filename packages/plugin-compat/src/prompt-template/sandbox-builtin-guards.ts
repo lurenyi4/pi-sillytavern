@@ -15,6 +15,7 @@ import {
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
+	unwrapGuardedFunction,
 } from "./sandbox-bounds.ts";
 import {
 	boundedErrorToStringWithBudget,
@@ -97,6 +98,7 @@ export const BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS: ReadonlyArray<BuiltinFn> = [
 	Object.prototype.hasOwnProperty,
 	Object.prototype.propertyIsEnumerable,
 	Object.prototype.toLocaleString,
+	Date.prototype.toJSON,
 	...DATE_SETTER_FUNCTIONS,
 	...DATE_LOCALE_FUNCTIONS,
 	...SET_ALGEBRA_FUNCTIONS,
@@ -189,6 +191,13 @@ export function guardBuiltinPrototypeCall(
 			throw sanitizeSandboxError(new TypeError("RegExp.prototype method called on incompatible receiver"));
 		}
 		const ctx = calleeFn === RegExp.prototype.test ? "RegExp.test" : "RegExp.exec";
+		if (typeof callThis.lastIndex !== "number") {
+			const rawLastIndex = safeToNumber(callThis.lastIndex, ctx);
+			callThis.lastIndex =
+				Number.isNaN(rawLastIndex) || rawLastIndex <= 0
+					? 0
+					: Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
+		}
 		const input = safeToString(effectiveArgs[0], ctx);
 		return {
 			handled: true,
@@ -241,6 +250,60 @@ export function guardBuiltinPrototypeCall(
 		const res = (calleeFn as (...a: unknown[]) => string).apply(callThis, coercedArgs);
 		assertSafeStringLength(res.length, "Number.toLocaleString");
 		return { handled: true, result: res };
+	}
+
+	if (calleeFn === Date.prototype.toJSON) {
+		if (callThis === null || callThis === undefined) {
+			throw sanitizeSandboxError(new TypeError("Cannot convert undefined or null to object"));
+		}
+		return {
+			handled: true,
+			result: withCoercionBudget(() => {
+				const obj = Object(callThis) as Record<PropertyKey, unknown>;
+				let tv: unknown;
+				if (typeof callThis !== "object" && typeof callThis !== "function") {
+					tv = callThis;
+				} else if (callThis instanceof Date && unwrapGuardedFunction(obj.valueOf) === Date.prototype.valueOf) {
+					tv = Date.prototype.valueOf.call(callThis);
+				} else {
+					const coerced = safeCoerceArrayOperand(obj, "Date.toJSON");
+					if (coerced !== obj) {
+						tv = coerced;
+					} else if (typeof obj.valueOf === "function") {
+						const valRes = (obj.valueOf as () => unknown).call(obj);
+						if (valRes === null || (typeof valRes !== "object" && typeof valRes !== "function")) {
+							tv = valRes;
+						} else if (typeof obj.toString === "function") {
+							const strRes = (obj.toString as () => unknown).call(obj);
+							if (strRes === null || (typeof strRes !== "object" && typeof strRes !== "function")) {
+								tv = strRes;
+							} else {
+								throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
+							}
+						} else {
+							throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
+						}
+					} else if (typeof obj.toString === "function") {
+						const strRes = (obj.toString as () => unknown).call(obj);
+						if (strRes === null || (typeof strRes !== "object" && typeof strRes !== "function")) {
+							tv = strRes;
+						} else {
+							throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
+						}
+					} else {
+						throw sanitizeSandboxError(new TypeError("Cannot convert object to primitive value"));
+					}
+				}
+				if (typeof tv === "number" && !Number.isFinite(tv)) {
+					return null;
+				}
+				const toISOString = obj.toISOString;
+				if (typeof toISOString !== "function") {
+					throw sanitizeSandboxError(new TypeError("toISOString is not a function"));
+				}
+				return (toISOString as () => unknown).call(obj);
+			}),
+		};
 	}
 
 	if (DATE_SETTER_FUNCTIONS.has(calleeFn as BuiltinFn)) {

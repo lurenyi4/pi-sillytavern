@@ -10,6 +10,7 @@ export interface BoundedJsonOptions {
 	maxLength: number;
 	maxNodes?: number;
 	sanitizeError: <T extends Error>(err: T) => T;
+	invokeToJson?: (toJson: (this: unknown, key: string) => unknown, receiver: unknown, key: string) => unknown;
 }
 
 const MAX_JSON_DEPTH = 512;
@@ -110,7 +111,9 @@ export function boundedJsonStringify(
 		if (val !== null && (typeof val === "object" || typeof val === "bigint")) {
 			const toJson = (val as Record<PropertyKey, unknown>).toJSON;
 			if (typeof toJson === "function") {
-				val = (toJson as (this: unknown, k: string) => unknown).call(val, key);
+				val = options.invokeToJson
+					? options.invokeToJson(toJson as (this: unknown, k: string) => unknown, val, key)
+					: (toJson as (this: unknown, k: string) => unknown).call(val, key);
 			}
 		}
 		if (replacerFn) {

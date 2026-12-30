@@ -11,6 +11,7 @@ export interface BoundedReplaceOptions {
 	maxLength: number;
 	sanitizeError: <T extends Error>(err: T) => T;
 	coerceToString: (val: unknown, context: string) => string;
+	coerceToNumber?: (val: unknown, context: string) => number;
 }
 
 interface CharBudget {
@@ -201,7 +202,7 @@ export function boundedStringReplace(
 			rx.lastIndex = 0;
 			let lastCopy = 0;
 			while (true) {
-				const match = rx.exec(str);
+				const match = RegExp.prototype.exec.call(rx, str);
 				if (!match) break;
 				const matchIndex = match.index;
 				const matched = match[0];
@@ -215,7 +216,14 @@ export function boundedStringReplace(
 			pushSlice(chunks, str, lastCopy, str.length, budget);
 			return chunks.join("");
 		}
-		const match = rx.exec(str);
+		if (typeof rx.lastIndex !== "number") {
+			const rawLastIndex = options.coerceToNumber ? options.coerceToNumber(rx.lastIndex, context) : 0;
+			rx.lastIndex =
+				Number.isNaN(rawLastIndex) || rawLastIndex <= 0
+					? 0
+					: Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
+		}
+		const match = RegExp.prototype.exec.call(rx, str);
 		if (!match) return str;
 		const matchIndex = match.index;
 		const matched = match[0];

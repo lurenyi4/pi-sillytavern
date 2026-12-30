@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createPreparedEjsSandbox, jsonPatch } from "../src/prompt-template/ejs-engine.ts";
 import { createExecutionBudget, evaluateSafeProgram } from "../src/prompt-template/safe-interpreter.ts";
-import { safeToNumber, safeToString } from "../src/prompt-template/sandbox-bounds.ts";
+import { safeJsonStringify, safeToNumber, safeToString } from "../src/prompt-template/sandbox-bounds.ts";
 
 function run(code: string) {
 	return evaluateSafeProgram(code, {}, createExecutionBudget({ maxSteps: 100_000, timeoutMs: 2_000 }));
@@ -169,6 +169,161 @@ describe("Prompt-template sandbox bounds (Pass 10: length coercion, deepEqual, e
 			const sandbox = createPreparedEjsSandbox();
 			const res = await sandbox.evaluateEjs(`<%= await EjsTemplate.evalTemplate("<%= x + 1 %>", { x: 41 }) %>`);
 			expect(res.output).toBe("42");
+		});
+	});
+
+	describe("P0: Array.prototype.sort / toSorted custom comparator return coercion", () => {
+		it("fails fast (< 50 ms) on [1, 2].sort(() => emptyDagDepth22)", async () => {
+			const start = performance.now();
+			await expect(
+				run(`
+					let d = [""];
+					for (let i = 0; i < 22; i++) d = [d, d];
+					return [1, 2].sort(() => d);
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+			expect(performance.now() - start).toBeLessThan(50);
+		});
+
+		it("fails fast (< 50 ms) on [1, 2].toSorted(() => nonEmptyDagDepth20)", async () => {
+			const start = performance.now();
+			await expect(
+				run(`
+					let d = ["x"];
+					for (let i = 0; i < 20; i++) d = [d, d];
+					return [1, 2].toSorted(() => d);
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+			expect(performance.now() - start).toBeLessThan(50);
+		});
+
+		it("preserves normal numeric custom comparators in sort and toSorted", async () => {
+			expect(await run(`return [3, 1, 2].sort((a, b) => a - b);`)).toEqual([1, 2, 3]);
+			expect(await run(`return [3, 1, 2].toSorted((a, b) => b - a);`)).toEqual([3, 2, 1]);
+		});
+	});
+
+	describe("P0: Date.prototype.toJSON receiver ToPrimitive bounds", () => {
+		it("fails fast (< 50 ms) on d.toJSON = (new Date()).toJSON; d.toJSON()", async () => {
+			const start = performance.now();
+			await expect(
+				run(`
+					let d = ["x"];
+					for (let i = 0; i < 20; i++) d = [d, d];
+					d.toJSON = (new Date()).toJSON;
+					return d.toJSON();
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+			expect(performance.now() - start).toBeLessThan(50);
+		});
+
+		it("fails fast (< 50 ms) on JSON.stringify(d) with d.toJSON = (new Date()).toJSON", async () => {
+			const start = performance.now();
+			await expect(
+				run(`
+					let d = ["x"];
+					for (let i = 0; i < 20; i++) d = [d, d];
+					d.toJSON = (new Date()).toJSON;
+					return JSON.stringify(d);
+				`),
+			).rejects.toThrow(/sandbox limit/i);
+			expect(performance.now() - start).toBeLessThan(50);
+		});
+
+		it("fails fast (< 50 ms) on direct safeJsonStringify with unwrapped Date.prototype.toJSON", () => {
+			let d: unknown[] = ["x"];
+			for (let i = 0; i < 20; i++) d = [d, d];
+			(d as unknown as Record<string, unknown>).toJSON = Date.prototype.toJSON;
+			const start = performance.now();
+			expect(() => safeJsonStringify(d)).toThrow(/sandbox limit/i);
+			expect(performance.now() - start).toBeLessThan(50);
+		});
+
+		it("preserves normal Date.prototype.toJSON and custom toISOString semantics", async () => {
+			expect(await run(`return new Date(0).toJSON();`)).toBe("1970-01-01T00:00:00.000Z");
+			expect(await run(`return new Date(NaN).toJSON();`)).toBeNull();
+			expect(await run(`return JSON.stringify(new Date(0));`)).toBe('"1970-01-01T00:00:00.000Z"');
+			expect(
+				await run(`
+					const o = { valueOf() { return "ok"; }, toISOString() { return "custom-iso"; }, toJSON: (new Date()).toJSON };
+					return o.toJSON();
+				`),
+			).toBe("custom-iso");
+		});
+	});
+
+	describe("P0: Overridden RegExp.exec and DAG RegExp.lastIndex bounds", () => {
+		it("blocks overridden RegExp.exec returning Array DAG in String.prototype.match (< 50 ms)", async () => {
+			const start = performance.now();
+			await expect(
+				run(`
+					let d = ["x"];
+					for (let i = 0; i < 20; i++) d = [d, d];
+					const r = /a/g;
+					let done = false;
+					r.exec = () => { if (done) return null; done = true; return { 0: d }; };
+					return "a".match(r);
+				`),
+			).rejects.toThrow(/overridden RegExp\.exec/i);
+			expect(performance.now() - start).toBeLessThan(50);
+		});
+
+		it("blocks overridden RegExp.exec in matchAll, search, and split (< 50 ms)", async () => {
+			for (const expr of [`"a".matchAll(r)`, `"a".search(r)`, `"a".split(r)`]) {
+				const start = performance.now();
+				await expect(
+					run(`
+						const r = /a/g;
+						r.exec = () => null;
+						return ${expr};
+					`),
+				).rejects.toThrow(/overridden RegExp\.exec/i);
+				expect(performance.now() - start).toBeLessThan(50);
+			}
+		});
+
+		it("ignores overridden RegExp.exec in boundedStringReplace (replace / replaceAll) without DAG expansion", async () => {
+			const start = performance.now();
+			const single = await run(`
+				let d = ["x"];
+				for (let i = 0; i < 20; i++) d = [d, d];
+				const r = /a/;
+				r.exec = () => { const m = [d]; m.index = 0; return m; };
+				return "a".replace(r, "$&");
+			`);
+			expect(single).toBe("a");
+
+			const all = await run(`
+				let d = ["x"];
+				for (let i = 0; i < 20; i++) d = [d, d];
+				const r = /a/g;
+				r.exec = () => { const m = [d]; m.index = 0; return m; };
+				return "aa".replaceAll(r, "$&");
+			`);
+			expect(all).toBe("aa");
+			expect(performance.now() - start).toBeLessThan(50);
+		});
+
+		it("fails fast (< 50 ms) on DAG RegExp.lastIndex across exec, test, match, and replace", async () => {
+			for (const expr of [`r.exec("a")`, `r.test("a")`, `"a".match(r)`, `"a".replace(r, "b")`]) {
+				const start = performance.now();
+				await expect(
+					run(`
+						let d = ["x"];
+						for (let i = 0; i < 20; i++) d = [d, d];
+						const r = /a/;
+						r.lastIndex = d;
+						return ${expr};
+					`),
+				).rejects.toThrow(/sandbox limit/i);
+				expect(performance.now() - start).toBeLessThan(50);
+			}
+		});
+
+		it("preserves normal RegExp match, replace, and split behavior", async () => {
+			expect(await run(`return "aba".match(/a/g);`)).toEqual(["a", "a"]);
+			expect(await run(`return "abc".replace(/b/, "X");`)).toBe("aXc");
+			expect(await run(`return "a,b,c".split(/,/);`)).toEqual(["a", "b", "c"]);
 		});
 	});
 });

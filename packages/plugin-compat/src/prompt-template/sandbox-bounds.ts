@@ -6,6 +6,7 @@
  * and native String/Array prototype methods so untrusted templates cannot OOM.
  */
 
+import { guardBuiltinPrototypeCall } from "./sandbox-builtin-guards.ts";
 import {
 	dispatchKnownCoercionMethod,
 	isGuardedCoercionFunction,
@@ -166,6 +167,13 @@ export function safeJsonStringify(val: unknown, replacer?: unknown, space?: stri
 		maxLength: MAX_SANDBOX_STRING_LENGTH,
 		maxNodes: MAX_SANDBOX_ARRAY_LENGTH * 10,
 		sanitizeError: sanitizeSandboxError,
+		invokeToJson: (toJson, receiver, key) => {
+			if (unwrapGuardedFunction(toJson) === Date.prototype.toJSON) {
+				const guarded = guardBuiltinPrototypeCall(Date.prototype.toJSON, receiver, [key]);
+				if (guarded.handled) return guarded.result;
+			}
+			return toJson.call(receiver, key);
+		},
 	});
 }
 
