@@ -1,7 +1,9 @@
+import { deflateSync, gzipSync } from "node:zlib";
 import {
 	decryptRisuBuffer,
 	encodeMsgpack,
 	encodeRisup,
+	encodeRPack,
 	encryptRisuBuffer,
 	parsePreset,
 } from "@pi-sillytavern/risu-compat";
@@ -219,5 +221,18 @@ describe("Preset parser (.risup, .risupreset, SillyTavern OpenAI JSON)", () => {
 		const byId = new Map(parsed.preset.promptBlocks.map((b) => [b.identifier, b]));
 		expect(byId.get("main")?.tier).toBe(0);
 		expect(byId.get("jailbreak")?.tier).toBe(2);
+	});
+
+	it("rejects synthetic high-compression preset bombs (.risup and .risupreset) without OOM", () => {
+		// 20 MiB of zeros compresses to ~20 KiB, exceeding 16 MiB preset decompression cap
+		const zeros = new Uint8Array(20 * 1024 * 1024);
+		const zlibBomb = new Uint8Array(deflateSync(zeros));
+		const risupBomb = encodeRPack(zlibBomb);
+		expect(() => parsePreset(risupBomb, "bomb.risup")).toThrow(/Invalid preset: decompressed payload exceeds maximum/i);
+
+		const gzipBomb = new Uint8Array(gzipSync(zeros));
+		expect(() => parsePreset(gzipBomb, "bomb.risupreset")).toThrow(
+			/Invalid preset: decompressed payload exceeds maximum/i,
+		);
 	});
 });

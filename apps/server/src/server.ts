@@ -128,17 +128,16 @@ function buildAllowedApiHostnames(boundHost: string): Set<string> {
 	return allowed;
 }
 
-function validateMutatingApiRequest(
+function validateApiRequest(
 	req: IncomingMessage,
 	pathname: string,
 	allowedHostnames: ReadonlySet<string>,
 ): { status: number; message: string } | null {
-	const method = (req.method ?? "GET").toUpperCase();
-	if (!pathname.startsWith("/api/") || !MUTATING_METHODS.has(method)) {
+	if (!pathname.startsWith("/api/")) {
 		return null;
 	}
 
-	// 1. Validate Host header syntax & allowlist (DNS rebinding protection)
+	// 1. Validate Host header syntax & allowlist on ALL /api/* requests (DNS rebinding protection)
 	if (req.headers.host === undefined) {
 		return { status: 403, message: "Missing Host header" };
 	}
@@ -149,6 +148,12 @@ function validateMutatingApiRequest(
 	if (!allowedHostnames.has(parsedHost.hostname)) {
 		return { status: 403, message: `Disallowed Host header "${parsedHost.hostname}"` };
 	}
+
+	const method = (req.method ?? "GET").toUpperCase();
+	if (!MUTATING_METHODS.has(method)) {
+		return null;
+	}
+
 	const normalizedHost = parsedHost.host;
 
 	// 2. Reject cross-site Sec-Fetch-Site requests (CSRF protection)
@@ -487,11 +492,11 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 	const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
 		await ensureInit();
 		const method = (req.method ?? "GET").toUpperCase();
-		const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+		const parsedUrl = new URL(req.url ?? "/", "http://localhost");
 		const pathname = parsedUrl.pathname;
 
 		const allowedHostnames = buildAllowedApiHostnames(host);
-		const securityViolation = validateMutatingApiRequest(req, pathname, allowedHostnames);
+		const securityViolation = validateApiRequest(req, pathname, allowedHostnames);
 		if (securityViolation) {
 			sendError(res, securityViolation.status, securityViolation.message);
 			return;

@@ -78,21 +78,43 @@ export function decryptRisuBuffer(ciphertextWithTag: Uint8Array, password = RISU
 	return new Uint8Array(Buffer.concat([decrypted, final]));
 }
 
-function tryDecompress(data: Uint8Array): Uint8Array {
+const MAX_PRESET_DECOMPRESSED_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+class PresetDecompressionLimitError extends Error {
+	constructor(maxBytes: number) {
+		super(`Invalid preset: decompressed payload exceeds maximum allowed size (${maxBytes} bytes)`);
+		this.name = "PresetDecompressionLimitError";
+	}
+}
+
+function isDecompressionLimitError(err: unknown): boolean {
+	return err instanceof RangeError || (err as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE";
+}
+
+function tryDecompress(data: Uint8Array, maxOutputLength = MAX_PRESET_DECOMPRESSED_BYTES): Uint8Array {
 	// Try zlib (RFC 1950), raw deflate (RFC 1951), then gzip (RFC 1952)
 	try {
-		return new Uint8Array(inflateSync(data));
-	} catch {
+		return new Uint8Array(inflateSync(data, { maxOutputLength }));
+	} catch (err) {
+		if (isDecompressionLimitError(err)) {
+			throw new PresetDecompressionLimitError(maxOutputLength);
+		}
 		// fall through
 	}
 	try {
-		return new Uint8Array(inflateRawSync(data));
-	} catch {
+		return new Uint8Array(inflateRawSync(data, { maxOutputLength }));
+	} catch (err) {
+		if (isDecompressionLimitError(err)) {
+			throw new PresetDecompressionLimitError(maxOutputLength);
+		}
 		// fall through
 	}
 	try {
-		return new Uint8Array(gunzipSync(data));
-	} catch {
+		return new Uint8Array(gunzipSync(data, { maxOutputLength }));
+	} catch (err) {
+		if (isDecompressionLimitError(err)) {
+			throw new PresetDecompressionLimitError(maxOutputLength);
+		}
 		return data;
 	}
 }
@@ -477,7 +499,10 @@ export function parsePreset(input: Uint8Array | string, filename?: string): Pars
 					return mapRisuPreset(innerRec, "risup");
 				}
 			}
-		} catch {
+		} catch (err) {
+			if (err instanceof PresetDecompressionLimitError) {
+				throw err;
+			}
 			// Fall through to .risupreset pipeline
 		}
 	}

@@ -149,4 +149,44 @@ describe("Regex / Edit Script Engine", () => {
 		expect(res.emotions).toEqual(["happy"]);
 		expect(res.injections).toEqual(["Keep tone happy"]);
 	});
+
+	it("rejects catastrophic-backtracking ReDoS regexes immediately (<50ms) while preserving legitimate scripts", () => {
+		const redosScripts = normalizeRegexScripts([
+			{
+				comment: "Nested quantifier bomb",
+				in: "(a+)+$",
+				out: "BOOM",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{
+				comment: "Overlapping alternation bomb",
+				in: "(a|aa)+$",
+				out: "BOOM",
+				type: "editoutput",
+				flag: "g",
+				ableFlag: true,
+			},
+			{
+				comment: "Legitimate script",
+				in: "hello",
+				out: "greetings",
+				type: "editoutput",
+				flag: "gi",
+				ableFlag: true,
+			},
+		]);
+
+		const evilInput = `${"a".repeat(24)}!`;
+		const start = performance.now();
+		const out = applyRegexScripts(evilInput, redosScripts, { stage: "editoutput" });
+		const elapsedMs = performance.now() - start;
+
+		expect(out).toBe(evilInput);
+		expect(elapsedMs).toBeLessThan(50);
+
+		// Legitimate script still executes normally
+		expect(applyRegexScripts("hello world", redosScripts, { stage: "editoutput" })).toBe("greetings world");
+	});
 });

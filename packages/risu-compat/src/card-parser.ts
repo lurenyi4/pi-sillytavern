@@ -8,8 +8,14 @@ import { type ParsedRisumModule, parseRisum } from "./risum-parser.ts";
 import { normalizeTriggerScripts } from "./trigger-engine.ts";
 
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+const MAX_PNG_TEXT_DECOMPRESSED_BYTES = 16 * 1024 * 1024; // 16 MiB per chunk
+const MAX_PNG_TOTAL_TEXT_BYTES = 32 * 1024 * 1024; // 32 MiB cumulative text chunks
 const textDecoder = new TextDecoder("utf-8");
 const textEncoder = new TextEncoder();
+
+function isDecompressionLimitError(err: unknown): boolean {
+	return err instanceof RangeError || (err as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE";
+}
 
 export type CharacterCardSourceFormat = "png-v3" | "png-v2" | "charx" | "json-v3" | "json-v2" | "json-v1";
 
@@ -98,13 +104,46 @@ function parsePngChunks(data: Uint8Array): PngChunk[] {
 	return chunks;
 }
 
-function parseTextChunk(chunk: PngChunk): { keyword: string; text: string } | null {
+function parseTextChunk(
+	chunk: PngChunk,
+	maxOutputLength = MAX_PNG_TEXT_DECOMPRESSED_BYTES,
+): { keyword: string; text: string; byteLength: number } | null {
 	if (chunk.type === "tEXt") {
 		const nulIdx = chunk.data.indexOf(0);
 		if (nulIdx === -1) return null;
 		const keyword = Buffer.from(chunk.data.subarray(0, nulIdx)).toString("latin1");
-		const text = Buffer.from(chunk.data.subarray(nulIdx + 1)).toString("latin1");
-		return { keyword, text };
+		const textBytes = chunk.data.subarray(nulIdx + 1);
+		if (textBytes.length > maxOutputLength) {
+			throw new Error(
+				`Invalid PNG tEXt chunk "${keyword}": text payload exceeds maximum allowed size (${maxOutputLength} bytes)`,
+			);
+		}
+		const text = Buffer.from(textBytes).toString("latin1");
+		return { keyword, text, byteLength: textBytes.length };
+	}
+
+	if (chunk.type === "zTXt") {
+		const nulIdx = chunk.data.indexOf(0);
+		if (nulIdx === -1 || nulIdx + 2 > chunk.data.length) return null;
+		const keyword = Buffer.from(chunk.data.subarray(0, nulIdx)).toString("latin1");
+		const compressionMethod = chunk.data[nulIdx + 1];
+		if (compressionMethod !== 0) return null;
+		const compressedBytes = chunk.data.subarray(nulIdx + 2);
+		let inflated: Uint8Array;
+		try {
+			inflated =
+				compressedBytes.length === 0
+					? new Uint8Array(0)
+					: new Uint8Array(inflateSync(compressedBytes, { maxOutputLength: Math.max(1, maxOutputLength) }));
+		} catch (err) {
+			if (isDecompressionLimitError(err)) {
+				throw new Error(
+					`Invalid PNG zTXt chunk "${keyword}": decompressed text exceeds maximum allowed size (${maxOutputLength} bytes)`,
+				);
+			}
+			throw err;
+		}
+		return { keyword, text: Buffer.from(inflated).toString("latin1"), byteLength: inflated.length };
 	}
 
 	if (chunk.type === "iTXt") {
@@ -118,11 +157,29 @@ function parseTextChunk(chunk: PngChunk): { keyword: string; text: string } | nu
 		const nul3 = chunk.data.indexOf(0, nul2 + 1);
 		if (nul3 === -1) return null;
 		const textBytes = chunk.data.subarray(nul3 + 1);
-		const text =
-			compressionFlag === 1
-				? textDecoder.decode(new Uint8Array(inflateSync(textBytes)))
-				: textDecoder.decode(textBytes);
-		return { keyword, text };
+		if (compressionFlag === 1) {
+			let inflated: Uint8Array;
+			try {
+				inflated =
+					textBytes.length === 0
+						? new Uint8Array(0)
+						: new Uint8Array(inflateSync(textBytes, { maxOutputLength: Math.max(1, maxOutputLength) }));
+			} catch (err) {
+				if (isDecompressionLimitError(err)) {
+					throw new Error(
+						`Invalid PNG iTXt chunk "${keyword}": decompressed text exceeds maximum allowed size (${maxOutputLength} bytes)`,
+					);
+				}
+				throw err;
+			}
+			return { keyword, text: textDecoder.decode(inflated), byteLength: inflated.length };
+		}
+		if (textBytes.length > maxOutputLength) {
+			throw new Error(
+				`Invalid PNG iTXt chunk "${keyword}": text payload exceeds maximum allowed size (${maxOutputLength} bytes)`,
+			);
+		}
+		return { keyword, text: textDecoder.decode(textBytes), byteLength: textBytes.length };
 	}
 
 	return null;
@@ -364,10 +421,19 @@ function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 	let charaText: string | null = null;
 	const assets = new Map<string, Uint8Array>();
 
+	let totalTextBytes = 0;
+
 	for (const chunk of chunks) {
-		if (chunk.type !== "tEXt" && chunk.type !== "iTXt") continue;
-		const parsed = parseTextChunk(chunk);
+		if (chunk.type !== "tEXt" && chunk.type !== "iTXt" && chunk.type !== "zTXt") continue;
+		const remaining = MAX_PNG_TOTAL_TEXT_BYTES - totalTextBytes;
+		if (remaining <= 0) {
+			throw new Error(
+				`Invalid PNG: cumulative text chunk size exceeds maximum allowed (${MAX_PNG_TOTAL_TEXT_BYTES} bytes)`,
+			);
+		}
+		const parsed = parseTextChunk(chunk, Math.min(MAX_PNG_TEXT_DECOMPRESSED_BYTES, remaining));
 		if (!parsed) continue;
+		totalTextBytes += parsed.byteLength;
 		const lowerKey = parsed.keyword.toLowerCase();
 		if (lowerKey === "ccv3") {
 			ccv3Text = parsed.text;
@@ -622,7 +688,7 @@ export function writeCharacterCardPng(
 
 	for (const chunk of chunks) {
 		// Strip existing chara / ccv3 text chunks
-		if (chunk.type === "tEXt" || chunk.type === "iTXt") {
+		if (chunk.type === "tEXt" || chunk.type === "iTXt" || chunk.type === "zTXt") {
 			const parsed = parseTextChunk(chunk);
 			const lower = parsed?.keyword.toLowerCase();
 			if (lower === "chara" || lower === "ccv3") {
