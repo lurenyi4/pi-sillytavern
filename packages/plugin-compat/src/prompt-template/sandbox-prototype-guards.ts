@@ -20,6 +20,7 @@ import {
 	safeCoerceArrayOperand,
 	safeToNumber,
 	safeToString,
+	sanitizeLocaleArgs,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
 import { boundedArrayJoinWithBudget, boundedStringReplace } from "./sandbox-string-replace.ts";
@@ -235,6 +236,7 @@ export function guardArrayPrototypeCall(
 			: calleeFn === Array.prototype.toString
 				? "Array.toString"
 				: "Array.join";
+		const safeLocaleArgs = isLocale ? sanitizeLocaleArgs(effectiveArgs, ctx) : [];
 		return {
 			handled: true,
 			result: boundedArrayJoinWithBudget(
@@ -244,7 +246,7 @@ export function guardArrayPrototypeCall(
 				{ total: 0 },
 				new Set(),
 				isLocale,
-				isLocale ? effectiveArgs : [],
+				safeLocaleArgs,
 				STRING_COERCION_OPTIONS,
 			),
 		};

@@ -13,6 +13,7 @@ export {
 	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
 	createSafeURLSearchParams,
 	guardBuiltinPrototypeCall,
+	sanitizeLocaleArgs,
 	URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS,
 } from "./sandbox-builtin-guards.ts";
 export {
@@ -66,7 +67,14 @@ export function safeToString(value: unknown, context = "String"): string {
 export function safeCoerceArrayOperand(value: unknown, context = "Value coercion"): unknown {
 	if (value === null || typeof value !== "object") return value;
 	const obj = value as Record<PropertyKey, unknown>;
-	if (Array.isArray(value) || obj.toString === Array.prototype.toString) {
+	if (
+		Array.isArray(value) ||
+		value instanceof Error ||
+		value instanceof URLSearchParams ||
+		obj.toString === Array.prototype.toString ||
+		obj.toString === Error.prototype.toString ||
+		obj.toString === RegExp.prototype.toString
+	) {
 		if (typeof obj.valueOf === "function" && obj.valueOf !== Object.prototype.valueOf) {
 			const prim = (obj.valueOf as () => unknown).call(value);
 			if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
@@ -117,7 +125,15 @@ export function safeAddOperator(l: unknown, r: unknown): unknown {
 		assertSafeStringLength(ls.length + rs.length, "String concatenation");
 		return ls + rs;
 	}
-	const res = (l as any) + (r as any);
+	const cl = safeCoerceArrayOperand(l, "String concatenation");
+	const cr = safeCoerceArrayOperand(r, "String concatenation");
+	if (typeof cl === "string" || typeof cr === "string") {
+		const ls = typeof cl === "string" ? cl : safeToString(cl, "String concatenation");
+		const rs = typeof cr === "string" ? cr : safeToString(cr, "String concatenation");
+		assertSafeStringLength(ls.length + rs.length, "String concatenation");
+		return ls + rs;
+	}
+	const res = (cl as any) + (cr as any);
 	if (typeof res === "string") {
 		assertSafeStringLength(res.length, "String concatenation");
 	}

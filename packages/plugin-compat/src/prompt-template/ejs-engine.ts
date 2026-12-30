@@ -807,9 +807,10 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 							const guarded = guardBuiltinPrototypeCall(inner, target, args);
 							if (guarded.handled) {
 								if (
-									target instanceof URLSearchParams &&
-									typeof prop === "string" &&
-									(prop === "append" || prop === "set" || prop === "delete" || prop === "sort")
+									(target instanceof URLSearchParams &&
+										typeof prop === "string" &&
+										(prop === "append" || prop === "set" || prop === "delete" || prop === "sort")) ||
+									(target instanceof Date && typeof prop === "string" && prop.startsWith("set"))
 								) {
 									frameStorage.getStore()?.mutatedScopes.add(scope);
 								}

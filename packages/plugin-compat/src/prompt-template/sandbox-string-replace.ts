@@ -81,6 +81,65 @@ export function boundedArrayJoinWithBudget(
 	}
 }
 
+function addBudgetLength(
+	budget: { total: number },
+	delta: number,
+	context: string,
+	options: BoundedStringCoercionOptions,
+): void {
+	budget.total += delta;
+	if (budget.total > options.maxStringLength) {
+		throw options.sanitizeError(
+			new RangeError(`${context} exceeds maximum sandbox limit (${options.maxStringLength} chars)`),
+		);
+	}
+}
+
+function boundedErrorToStringWithBudget(
+	obj: Record<PropertyKey, unknown>,
+	context: string,
+	budget: { total: number },
+	visited: Set<object>,
+	options: BoundedStringCoercionOptions,
+): string {
+	if (visited.has(obj)) return "";
+	visited.add(obj);
+	try {
+		const rawName = obj.name;
+		const name = rawName === undefined ? "Error" : safeToStringWithBudget(rawName, context, budget, visited, options);
+		if (rawName === undefined) {
+			addBudgetLength(budget, name.length, context, options);
+		}
+		const rawMsg = obj.message;
+		const msg = rawMsg === undefined ? "" : safeToStringWithBudget(rawMsg, context, budget, visited, options);
+		if (name === "") return msg;
+		if (msg === "") return name;
+		addBudgetLength(budget, 2, context, options);
+		return `${name}: ${msg}`;
+	} finally {
+		visited.delete(obj);
+	}
+}
+
+function boundedRegExpToStringWithBudget(
+	obj: Record<PropertyKey, unknown>,
+	context: string,
+	budget: { total: number },
+	visited: Set<object>,
+	options: BoundedStringCoercionOptions,
+): string {
+	if (visited.has(obj)) return "";
+	visited.add(obj);
+	try {
+		const source = safeToStringWithBudget(obj.source, context, budget, visited, options);
+		const flags = safeToStringWithBudget(obj.flags, context, budget, visited, options);
+		addBudgetLength(budget, 2, context, options);
+		return `/${source}/${flags}`;
+	} finally {
+		visited.delete(obj);
+	}
+}
+
 export function safeToStringWithBudget(
 	value: unknown,
 	context: string,
@@ -88,14 +147,7 @@ export function safeToStringWithBudget(
 	visited: Set<object>,
 	options: BoundedStringCoercionOptions,
 ): string {
-	const addLen = (delta: number) => {
-		budget.total += delta;
-		if (budget.total > options.maxStringLength) {
-			throw options.sanitizeError(
-				new RangeError(`${context} exceeds maximum sandbox limit (${options.maxStringLength} chars)`),
-			);
-		}
-	};
+	const addLen = (delta: number) => addBudgetLength(budget, delta, context, options);
 	if (typeof value === "string") {
 		addLen(value.length);
 		return value;
@@ -131,6 +183,15 @@ export function safeToStringWithBudget(
 		const obj = value as Record<PropertyKey, unknown>;
 		if (obj.toString === Array.prototype.toString) {
 			return boundedArrayJoinWithBudget(obj, ",", context, budget, visited, false, [], options);
+		}
+		if (obj.toString === Error.prototype.toString) {
+			return boundedErrorToStringWithBudget(obj, context, budget, visited, options);
+		}
+		if (obj.toString === RegExp.prototype.toString) {
+			return boundedRegExpToStringWithBudget(obj, context, budget, visited, options);
+		}
+		if (value instanceof Error && typeof obj.toString === "function") {
+			return safeToStringWithBudget((obj.toString as () => unknown).call(value), context, budget, visited, options);
 		}
 	}
 	const s = String(value);

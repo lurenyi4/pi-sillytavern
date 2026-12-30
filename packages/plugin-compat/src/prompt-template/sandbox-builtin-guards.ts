@@ -1,146 +1,149 @@
 /**
  * Builtin prototype and constructor guards for `RegExp.prototype`,
- * `Number.prototype`, `Object.prototype.hasOwnProperty`, and `URLSearchParams`
- * in the pure-TypeScript prompt-template sandbox interpreter.
+ * `Error.prototype`, `Date.prototype`, `Number.prototype`, `Object.prototype`,
+ * `Set.prototype`, and `URLSearchParams` in the pure-TypeScript prompt-template
+ * sandbox interpreter.
  */
 
 import {
 	assertSafeArrayLength,
 	assertSafeStringLength,
-	boundedIterableToArray,
-	MAX_SANDBOX_ARRAY_LENGTH,
-	MAX_SANDBOX_STRING_LENGTH,
+	getArrayLikeLength,
+	safeCoerceArrayOperand,
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
+import {
+	createSafeURLSearchParams,
+	guardURLSearchParamsPrototypeCall,
+	URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS,
+} from "./sandbox-url-params-guards.ts";
 
-export const URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
-	Object.getOwnPropertyNames(URLSearchParams.prototype)
-		.filter((name) => name !== "constructor")
-		.map((name) => Object.getOwnPropertyDescriptor(URLSearchParams.prototype, name)?.value)
-		.filter((val): val is (...args: unknown[]) => unknown => typeof val === "function"),
-);
+export { createSafeURLSearchParams, URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS };
 
-export const BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS: ReadonlyArray<(...args: unknown[]) => unknown> = [
+type BuiltinFn = (...args: unknown[]) => unknown;
+
+function collectPrototypeFunctions(proto: object, names: readonly string[]): ReadonlySet<BuiltinFn> {
+	const set = new Set<BuiltinFn>();
+	for (const name of names) {
+		const fn = Object.getOwnPropertyDescriptor(proto, name)?.value;
+		if (typeof fn === "function") {
+			set.add(fn as BuiltinFn);
+		}
+	}
+	return set;
+}
+
+const REGEXP_COMPILE: BuiltinFn | undefined = (RegExp.prototype as { compile?: BuiltinFn }).compile;
+
+const DATE_SETTER_FUNCTIONS: ReadonlySet<BuiltinFn> = collectPrototypeFunctions(Date.prototype, [
+	"setTime",
+	"setFullYear",
+	"setMonth",
+	"setDate",
+	"setHours",
+	"setMinutes",
+	"setSeconds",
+	"setMilliseconds",
+	"setUTCFullYear",
+	"setUTCMonth",
+	"setUTCDate",
+	"setUTCHours",
+	"setUTCMinutes",
+	"setUTCSeconds",
+	"setUTCMilliseconds",
+	"setYear",
+]);
+
+const DATE_LOCALE_FUNCTIONS: ReadonlySet<BuiltinFn> = collectPrototypeFunctions(Date.prototype, [
+	"toLocaleString",
+	"toLocaleDateString",
+	"toLocaleTimeString",
+]);
+
+const SET_ALGEBRA_FUNCTIONS: ReadonlySet<BuiltinFn> = collectPrototypeFunctions(Set.prototype, [
+	"union",
+	"intersection",
+	"difference",
+	"symmetricDifference",
+	"isSubsetOf",
+	"isSupersetOf",
+	"isDisjointFrom",
+]);
+
+const SET_UNION: BuiltinFn | undefined = (Set.prototype as { union?: BuiltinFn }).union;
+const SET_SYMMETRIC_DIFFERENCE: BuiltinFn | undefined = (Set.prototype as { symmetricDifference?: BuiltinFn })
+	.symmetricDifference;
+
+export const BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS: ReadonlyArray<BuiltinFn> = [
 	RegExp.prototype.test,
 	RegExp.prototype.exec,
+	RegExp.prototype.toString,
+	...(REGEXP_COMPILE ? [REGEXP_COMPILE] : []),
+	Error.prototype.toString,
 	Number.prototype.toFixed,
 	Number.prototype.toPrecision,
 	Number.prototype.toExponential,
 	Number.prototype.toString,
+	Number.prototype.toLocaleString,
 	Object.prototype.hasOwnProperty,
+	Object.prototype.propertyIsEnumerable,
+	Object.prototype.toLocaleString,
+	...DATE_SETTER_FUNCTIONS,
+	...DATE_LOCALE_FUNCTIONS,
+	...SET_ALGEBRA_FUNCTIONS,
 	...URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS,
-] as Array<(...args: unknown[]) => unknown>;
+] as BuiltinFn[];
 
-const urlParamsEncodedLengthCache = new WeakMap<URLSearchParams, number>();
-
-function encodedPairLength(key: string, value: string): number {
-	return new URLSearchParams([[key, value]]).toString().length;
-}
-
-function measureURLSearchParamsEncodedLength(params: URLSearchParams, context: string): number {
-	const cached = urlParamsEncodedLengthCache.get(params);
-	if (cached !== undefined) {
-		assertSafeStringLength(cached, context);
-		return cached;
-	}
-	let total = 0;
-	let count = 0;
-	for (const [k, v] of params) {
-		count++;
-		assertSafeArrayLength(count, context);
-		const pairLen = encodedPairLength(k, v);
-		total += (count > 1 ? 1 : 0) + pairLen;
-		assertSafeStringLength(total, context);
-	}
-	urlParamsEncodedLengthCache.set(params, total);
-	return total;
-}
-
-function appendBoundedParam(
-	params: URLSearchParams,
-	key: string,
-	value: string,
-	currentLen: number,
-	context: string,
-): number {
-	assertSafeArrayLength(params.size + 1, context);
-	const pairLen = encodedPairLength(key, value);
-	const nextLen = currentLen + (params.size > 0 ? 1 : 0) + pairLen;
-	assertSafeStringLength(nextLen, context);
-	params.append(key, value);
-	urlParamsEncodedLengthCache.set(params, nextLen);
-	return nextLen;
-}
-
-export function createSafeURLSearchParams(init?: unknown): URLSearchParams {
-	if (init === undefined) {
-		const params = new URLSearchParams();
-		urlParamsEncodedLengthCache.set(params, 0);
-		return params;
-	}
-
-	if (typeof init === "string") {
-		assertSafeStringLength(init.length, "URLSearchParams");
-		const params = new URLSearchParams(init);
-		measureURLSearchParamsEncodedLength(params, "URLSearchParams");
-		return params;
-	}
-
-	if (init instanceof URLSearchParams) {
-		const params = new URLSearchParams();
-		let total = 0;
-		for (const [k, v] of init) {
-			total = appendBoundedParam(params, k, v, total, "URLSearchParams");
-		}
-		return params;
-	}
-
-	if (init !== null && typeof init === "object") {
-		const iterMethod = (init as Record<PropertyKey, unknown>)[Symbol.iterator];
-		if (typeof iterMethod === "function") {
-			const params = new URLSearchParams();
-			let total = 0;
-			let count = 0;
-			const iter: Iterable<unknown> = {
-				[Symbol.iterator]: () => (iterMethod as () => Iterator<unknown>).call(init),
-			};
-			for (const entry of iter) {
-				count++;
-				if (count > MAX_SANDBOX_ARRAY_LENGTH) {
-					assertSafeArrayLength(count, "URLSearchParams");
+export function sanitizeLocaleArgs(args: unknown[], context: string): unknown[] {
+	if (args.length === 0) return [];
+	const out: unknown[] = [];
+	const rawLocales = args[0];
+	if (rawLocales === undefined) {
+		out.push(undefined);
+	} else if (typeof rawLocales === "string") {
+		assertSafeStringLength(rawLocales.length, context);
+		out.push(rawLocales);
+	} else if (rawLocales !== null && typeof rawLocales === "object") {
+		if (typeof Intl !== "undefined" && typeof Intl.Locale === "function" && rawLocales instanceof Intl.Locale) {
+			const tag = rawLocales.toString();
+			assertSafeStringLength(tag.length, context);
+			out.push(tag);
+		} else {
+			const len = getArrayLikeLength(rawLocales);
+			assertSafeArrayLength(len, context);
+			const locales: string[] = [];
+			const obj = rawLocales as Record<number, unknown>;
+			for (let i = 0; i < len; i++) {
+				if (!(i in obj)) continue;
+				const item = obj[i];
+				if (typeof item !== "string" && (item === null || typeof item !== "object")) {
+					throw sanitizeSandboxError(new TypeError("Language ID should be string or object"));
 				}
-				const pair = boundedIterableToArray(entry, "URLSearchParams entry");
-				if (pair.length !== 2) {
-					throw sanitizeSandboxError(
-						new TypeError(
-							"Failed to construct 'URLSearchParams': Sequence initializer must only contain pair elements",
-						),
-					);
-				}
-				const k = safeToString(pair[0], "URLSearchParams key");
-				const v = safeToString(pair[1], "URLSearchParams value");
-				total = appendBoundedParam(params, k, v, total, "URLSearchParams");
+				locales.push(safeToString(item, context));
 			}
-			return params;
+			out.push(locales);
 		}
-
-		const params = new URLSearchParams();
-		let total = 0;
-		const entries = Object.entries(init as Record<string, unknown>);
-		assertSafeArrayLength(entries.length, "URLSearchParams");
-		for (const [k, rawVal] of entries) {
-			const v = safeToString(rawVal, "URLSearchParams value");
-			total = appendBoundedParam(params, k, v, total, "URLSearchParams");
-		}
-		return params;
+	} else {
+		out.push(rawLocales);
 	}
 
-	const coerced = safeToString(init, "URLSearchParams");
-	const params = new URLSearchParams(coerced);
-	measureURLSearchParamsEncodedLength(params, "URLSearchParams");
-	return params;
+	if (args.length > 1) {
+		const rawOptions = args[1];
+		if (rawOptions !== null && typeof rawOptions === "object") {
+			const entries = Object.entries(rawOptions as Record<string, unknown>);
+			assertSafeArrayLength(entries.length, context);
+			const safeOpts: Record<string, unknown> = {};
+			for (const [k, v] of entries) {
+				safeOpts[k] = safeCoerceArrayOperand(v, context);
+			}
+			out.push(safeOpts);
+		} else {
+			out.push(rawOptions);
+		}
+	}
+	return out;
 }
 
 export function guardBuiltinPrototypeCall(
@@ -148,6 +151,26 @@ export function guardBuiltinPrototypeCall(
 	callThis: unknown,
 	effectiveArgs: unknown[],
 ): { handled: boolean; result?: unknown } {
+	if (REGEXP_COMPILE && calleeFn === REGEXP_COMPILE) {
+		throw sanitizeSandboxError(new TypeError("RegExp.prototype.compile is disabled in sandbox"));
+	}
+
+	if (calleeFn === RegExp.prototype.toString) {
+		if (callThis === null || typeof callThis !== "object") {
+			throw sanitizeSandboxError(new TypeError("RegExp.prototype.toString requires that 'this' be an Object"));
+		}
+		if (callThis instanceof RegExp) {
+			const str = RegExp.prototype.toString.call(callThis);
+			assertSafeStringLength(str.length, "RegExp.toString");
+			return { handled: true, result: str };
+		}
+		const obj = callThis as Record<PropertyKey, unknown>;
+		const source = safeToString(obj.source, "RegExp.toString");
+		const flags = safeToString(obj.flags, "RegExp.toString");
+		assertSafeStringLength(source.length + flags.length + 2, "RegExp.toString");
+		return { handled: true, result: `/${source}/${flags}` };
+	}
+
 	if (calleeFn === RegExp.prototype.test || calleeFn === RegExp.prototype.exec) {
 		if (!(callThis instanceof RegExp)) {
 			throw sanitizeSandboxError(new TypeError("RegExp.prototype method called on incompatible receiver"));
@@ -158,6 +181,19 @@ export function guardBuiltinPrototypeCall(
 			handled: true,
 			result: (calleeFn as (s: string) => unknown).call(callThis, input),
 		};
+	}
+
+	if (calleeFn === Error.prototype.toString) {
+		if (callThis === null || typeof callThis !== "object") {
+			throw sanitizeSandboxError(new TypeError("Error.prototype.toString requires that 'this' be an Object"));
+		}
+		const obj = callThis as Record<PropertyKey, unknown>;
+		const name = obj.name === undefined ? "Error" : safeToString(obj.name, "Error.toString");
+		const msg = obj.message === undefined ? "" : safeToString(obj.message, "Error.toString");
+		if (name === "") return { handled: true, result: msg };
+		if (msg === "") return { handled: true, result: name };
+		assertSafeStringLength(name.length + 2 + msg.length, "Error.toString");
+		return { handled: true, result: `${name}: ${msg}` };
 	}
 
 	if (
@@ -179,113 +215,123 @@ export function guardBuiltinPrototypeCall(
 		};
 	}
 
-	if (calleeFn === Object.prototype.hasOwnProperty) {
+	if (calleeFn === Number.prototype.toLocaleString) {
+		if (typeof callThis !== "number" && !(callThis instanceof Number)) {
+			throw sanitizeSandboxError(new TypeError("Number.prototype method called on incompatible receiver"));
+		}
+		const coercedArgs = sanitizeLocaleArgs(effectiveArgs, "Number.toLocaleString");
+		const res = (calleeFn as (...a: unknown[]) => string).apply(callThis, coercedArgs);
+		assertSafeStringLength(res.length, "Number.toLocaleString");
+		return { handled: true, result: res };
+	}
+
+	if (DATE_SETTER_FUNCTIONS.has(calleeFn as BuiltinFn)) {
+		if (!(callThis instanceof Date)) {
+			throw sanitizeSandboxError(new TypeError("Date.prototype method called on incompatible receiver"));
+		}
+		const coercedArgs = effectiveArgs.map((arg) => safeToNumber(arg, "Date.prototype setter"));
+		return {
+			handled: true,
+			result: (calleeFn as (...a: number[]) => number).apply(callThis, coercedArgs),
+		};
+	}
+
+	if (DATE_LOCALE_FUNCTIONS.has(calleeFn as BuiltinFn)) {
+		if (!(callThis instanceof Date)) {
+			throw sanitizeSandboxError(new TypeError("Date.prototype method called on incompatible receiver"));
+		}
+		const coercedArgs = sanitizeLocaleArgs(effectiveArgs, "Date.toLocaleString");
+		const res = (calleeFn as (...a: unknown[]) => string).apply(callThis, coercedArgs);
+		assertSafeStringLength(res.length, "Date.toLocaleString");
+		return { handled: true, result: res };
+	}
+
+	if (calleeFn === Object.prototype.hasOwnProperty || calleeFn === Object.prototype.propertyIsEnumerable) {
 		if (callThis === null || callThis === undefined) {
 			throw sanitizeSandboxError(new TypeError("Cannot convert undefined or null to object"));
 		}
+		const ctx = calleeFn === Object.prototype.hasOwnProperty ? "Object.hasOwnProperty" : "Object.propertyIsEnumerable";
 		const rawKey = effectiveArgs[0];
-		const key: PropertyKey = typeof rawKey === "symbol" ? rawKey : safeToString(rawKey, "Object.hasOwnProperty");
+		const key: PropertyKey = typeof rawKey === "symbol" ? rawKey : safeToString(rawKey, ctx);
 		return {
 			handled: true,
-			result: Object.hasOwn(callThis, key),
+			result:
+				calleeFn === Object.prototype.hasOwnProperty
+					? Object.hasOwn(callThis, key)
+					: Object.prototype.propertyIsEnumerable.call(callThis, key),
 		};
 	}
 
-	if (URL_SEARCH_PARAMS_PROTOTYPE_FUNCTIONS.has(calleeFn as (...args: unknown[]) => unknown)) {
-		if (!(callThis instanceof URLSearchParams)) {
-			throw sanitizeSandboxError(new TypeError("URLSearchParams.prototype method called on incompatible receiver"));
+	if (calleeFn === Object.prototype.toLocaleString) {
+		if (callThis === null || callThis === undefined) {
+			throw sanitizeSandboxError(new TypeError("Cannot convert undefined or null to object"));
 		}
-		const params = callThis;
-
-		if (calleeFn === URLSearchParams.prototype.append) {
-			if (effectiveArgs.length < 2) {
-				throw sanitizeSandboxError(new TypeError("URLSearchParams.append requires 2 arguments"));
-			}
-			const k = safeToString(effectiveArgs[0], "URLSearchParams.append");
-			const v = safeToString(effectiveArgs[1], "URLSearchParams.append");
-			const currentLen = measureURLSearchParamsEncodedLength(params, "URLSearchParams.append");
-			appendBoundedParam(params, k, v, currentLen, "URLSearchParams.append");
-			return { handled: true, result: undefined };
-		}
-
-		if (calleeFn === URLSearchParams.prototype.set) {
-			if (effectiveArgs.length < 2) {
-				throw sanitizeSandboxError(new TypeError("URLSearchParams.set requires 2 arguments"));
-			}
-			const k = safeToString(effectiveArgs[0], "URLSearchParams.set");
-			const v = safeToString(effectiveArgs[1], "URLSearchParams.set");
-			const newPairLen = encodedPairLength(k, v);
-			let remainingLen = 0;
-			let remainingCount = 0;
-			for (const [ek, ev] of params) {
-				if (ek === k) continue;
-				remainingCount++;
-				assertSafeArrayLength(remainingCount + 1, "URLSearchParams.set");
-				remainingLen += (remainingCount > 1 ? 1 : 0) + encodedPairLength(ek, ev);
-				assertSafeStringLength(remainingLen, "URLSearchParams.set");
-			}
-			const nextLen = remainingLen + (remainingCount > 0 ? 1 : 0) + newPairLen;
-			assertSafeStringLength(nextLen, "URLSearchParams.set");
-			params.set(k, v);
-			urlParamsEncodedLengthCache.set(params, nextLen);
-			return { handled: true, result: undefined };
-		}
-
-		if (calleeFn === URLSearchParams.prototype.get || calleeFn === URLSearchParams.prototype.getAll) {
-			const ctx = calleeFn === URLSearchParams.prototype.get ? "URLSearchParams.get" : "URLSearchParams.getAll";
-			if (effectiveArgs.length < 1) {
-				throw sanitizeSandboxError(new TypeError(`${ctx} requires 1 argument`));
-			}
-			const k = safeToString(effectiveArgs[0], ctx);
-			const res = calleeFn === URLSearchParams.prototype.get ? params.get(k) : params.getAll(k);
-			if (Array.isArray(res)) {
-				assertSafeArrayLength(res.length, ctx);
-			}
-			return { handled: true, result: res };
-		}
-
-		if (calleeFn === URLSearchParams.prototype.has) {
-			if (effectiveArgs.length < 1) {
-				throw sanitizeSandboxError(new TypeError("URLSearchParams.has requires 1 argument"));
-			}
-			const k = safeToString(effectiveArgs[0], "URLSearchParams.has");
-			if (effectiveArgs.length > 1 && effectiveArgs[1] !== undefined) {
-				const v = safeToString(effectiveArgs[1], "URLSearchParams.has");
-				return { handled: true, result: params.has(k, v) };
-			}
-			return { handled: true, result: params.has(k) };
-		}
-
-		if (calleeFn === URLSearchParams.prototype.delete) {
-			if (effectiveArgs.length < 1) {
-				throw sanitizeSandboxError(new TypeError("URLSearchParams.delete requires 1 argument"));
-			}
-			const k = safeToString(effectiveArgs[0], "URLSearchParams.delete");
-			if (effectiveArgs.length > 1 && effectiveArgs[1] !== undefined) {
-				const v = safeToString(effectiveArgs[1], "URLSearchParams.delete");
-				params.delete(k, v);
-			} else {
-				params.delete(k);
-			}
-			urlParamsEncodedLengthCache.delete(params);
-			return { handled: true, result: undefined };
-		}
-
-		if (calleeFn === URLSearchParams.prototype.toString) {
-			measureURLSearchParamsEncodedLength(params, "URLSearchParams.toString");
-			const str = params.toString();
-			assertSafeStringLength(str.length, "URLSearchParams.toString");
-			if (str.length <= MAX_SANDBOX_STRING_LENGTH) {
-				urlParamsEncodedLengthCache.set(params, str.length);
-			}
-			return { handled: true, result: str };
-		}
-
 		return {
 			handled: true,
-			result: (calleeFn as (...a: unknown[]) => unknown).apply(params, effectiveArgs),
+			result: safeToString(callThis, "Object.toLocaleString"),
 		};
 	}
 
-	return { handled: false };
+	if (SET_ALGEBRA_FUNCTIONS.has(calleeFn as BuiltinFn)) {
+		if (!(callThis instanceof Set)) {
+			throw sanitizeSandboxError(new TypeError("Set.prototype method called on incompatible receiver"));
+		}
+		assertSafeArrayLength(callThis.size, "Set receiver");
+		const other = effectiveArgs[0];
+		if (other === null || (typeof other !== "object" && typeof other !== "function")) {
+			throw sanitizeSandboxError(new TypeError("Set.prototype method argument must be an object"));
+		}
+		const otherRec = other as Record<PropertyKey, unknown>;
+		const numSize = safeToNumber(otherRec.size, "Set.prototype method");
+		if (Number.isNaN(numSize)) {
+			throw sanitizeSandboxError(new TypeError("Set record size is NaN"));
+		}
+		const intSize = numSize === Number.POSITIVE_INFINITY ? Number.POSITIVE_INFINITY : Math.trunc(numSize);
+		if (intSize < 0) {
+			throw sanitizeSandboxError(new RangeError("Set record size must be non-negative"));
+		}
+		const hasFn = otherRec.has;
+		if (typeof hasFn !== "function") {
+			throw sanitizeSandboxError(new TypeError("Set record .has is not a function"));
+		}
+		const keysFn = otherRec.keys;
+		if (typeof keysFn !== "function") {
+			throw sanitizeSandboxError(new TypeError("Set record .keys is not a function"));
+		}
+		if (calleeFn === SET_UNION || calleeFn === SET_SYMMETRIC_DIFFERENCE) {
+			assertSafeArrayLength(intSize, "Set.prototype method");
+		}
+		const boundedOther = {
+			size: intSize,
+			has: (v: unknown) => Boolean((hasFn as (x: unknown) => unknown).call(other, v)),
+			keys: () => {
+				const rawIter = (keysFn as () => Iterator<unknown>).call(other);
+				if (rawIter === null || (typeof rawIter !== "object" && typeof rawIter !== "function")) {
+					throw sanitizeSandboxError(new TypeError("Set record .keys() did not return an object"));
+				}
+				const nextFn = (rawIter as { next?: unknown }).next;
+				if (typeof nextFn !== "function") {
+					throw sanitizeSandboxError(new TypeError("Set record iterator .next is not a function"));
+				}
+				let count = 0;
+				return {
+					next: () => {
+						const step = (nextFn as () => IteratorResult<unknown>).call(rawIter);
+						if (step && !step.done) {
+							count++;
+							assertSafeArrayLength(count, "Set.prototype method");
+						}
+						return step;
+					},
+				};
+			},
+		};
+		const res = (calleeFn as (o: unknown) => unknown).call(callThis, boundedOther);
+		if (res instanceof Set) {
+			assertSafeArrayLength(res.size, "Set.prototype method");
+		}
+		return { handled: true, result: res };
+	}
+
+	return guardURLSearchParamsPrototypeCall(calleeFn, callThis, effectiveArgs);
 }
