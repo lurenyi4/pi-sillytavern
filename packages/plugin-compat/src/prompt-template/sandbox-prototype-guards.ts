@@ -10,8 +10,6 @@
 
 import {
 	assertSafeArrayLength,
-	assertSafeRegExpArg,
-	assertSafeRegexInputLength,
 	assertSafeStringLength,
 	boundedFlatInto,
 	boundedIterableToArray,
@@ -33,6 +31,7 @@ import {
 	withCoercionBudget,
 } from "./sandbox-coercion.ts";
 import { createBoundedArrayIterator, createBoundedIterator } from "./sandbox-iterator-guards.ts";
+import { timedStringMatch, timedStringMatchAll, timedStringSearch, timedStringSplit } from "./sandbox-regex-exec.ts";
 import { boundedStringReplace } from "./sandbox-string-replace.ts";
 
 type AnyFn = (...args: unknown[]) => unknown;
@@ -151,42 +150,16 @@ export function guardStringPrototypeCall(
 		});
 	}
 
-	if (
-		calleeFn === String.prototype.match ||
-		calleeFn === String.prototype.matchAll ||
-		calleeFn === String.prototype.search
-	) {
-		const ctx =
-			calleeFn === String.prototype.match
-				? "String.match"
-				: calleeFn === String.prototype.matchAll
-					? "String.matchAll"
-					: "String.search";
-		assertSafeRegexInputLength(strThis.length, ctx);
-		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined) {
-			if (effectiveArgs[0] instanceof RegExp) {
-				assertSafeRegExpArg(effectiveArgs[0], ctx);
-			} else {
-				const coercedPattern = safeToString(effectiveArgs[0], "String.match pattern");
-				try {
-					assertSafeRegexFn(coercedPattern);
-				} catch (err) {
-					throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
-				}
-				effectiveArgs[0] = coercedPattern;
-			}
-		}
-		const res = (calleeFn as (...a: unknown[]) => unknown).apply(strThis, effectiveArgs);
-		if (calleeFn === String.prototype.matchAll && res !== null && typeof res === "object") {
-			return {
-				handled: true,
-				result: createBoundedIterator(res as Iterator<unknown>, "String.matchAll", MAX_SANDBOX_ARRAY_LENGTH, onTick),
-			};
-		}
-		if (Array.isArray(res)) {
-			assertSafeArrayLength(res.length, "String.match");
-		}
-		return { handled: true, result: res };
+	if (calleeFn === String.prototype.match) {
+		return { handled: true, result: timedStringMatch(strThis, effectiveArgs[0], assertSafeRegexFn, onTick) };
+	}
+
+	if (calleeFn === String.prototype.matchAll) {
+		return { handled: true, result: timedStringMatchAll(strThis, effectiveArgs[0], assertSafeRegexFn, onTick) };
+	}
+
+	if (calleeFn === String.prototype.search) {
+		return { handled: true, result: timedStringSearch(strThis, effectiveArgs[0], assertSafeRegexFn) };
 	}
 
 	if (calleeFn === String.prototype.replace || calleeFn === String.prototype.replaceAll) {
@@ -207,19 +180,7 @@ export function guardStringPrototypeCall(
 	}
 
 	if (calleeFn === String.prototype.split) {
-		if (effectiveArgs.length > 1 && effectiveArgs[1] !== undefined) {
-			effectiveArgs[1] = safeToNumber(effectiveArgs[1], "String.split limit");
-		}
-		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined) {
-			if (effectiveArgs[0] instanceof RegExp) {
-				assertSafeRegExpArg(effectiveArgs[0], "String.split", strThis.length);
-			} else if (typeof effectiveArgs[0] !== "string") {
-				effectiveArgs[0] = safeToString(effectiveArgs[0], "String.split separator");
-			}
-		}
-		const splitResult = (calleeFn as (...a: unknown[]) => unknown[]).apply(strThis, effectiveArgs);
-		assertSafeArrayLength(splitResult.length, "String.split");
-		return { handled: true, result: splitResult };
+		return { handled: true, result: timedStringSplit(strThis, effectiveArgs[0], effectiveArgs[1], onTick) };
 	}
 
 	if (calleeFn === String.prototype.toLocaleLowerCase || calleeFn === String.prototype.toLocaleUpperCase) {

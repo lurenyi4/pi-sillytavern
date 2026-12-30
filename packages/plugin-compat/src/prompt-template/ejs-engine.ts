@@ -51,6 +51,7 @@ import {
 	withCoercionBudget,
 	withExecutionTick,
 } from "./sandbox-bounds.ts";
+import { timedRegexTest } from "./sandbox-regex-exec.ts";
 
 const BUILTIN_GUARDED_PROTOTYPE_SET: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
 	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
@@ -870,12 +871,14 @@ export function matchKeys(text: string, keys: string | readonly string[]): boole
 				const pattern = key.slice(1, lastSlash);
 				const flags = key.slice(lastSlash + 1).replace(/[^gimsuyd]/g, "");
 				assertSafeRegexInputLength(haystack.length, "matchKeys");
+				let rx: RegExp | null = null;
 				try {
-					if (createSafeRegExp(pattern, flags).test(haystack)) {
-						return true;
-					}
+					rx = createSafeRegExp(pattern, flags);
 				} catch {
 					// Invalid or unsafe regex falls back to literal check
+				}
+				if (rx && timedRegexTest(rx, haystack)) {
+					return true;
 				}
 			}
 			if (lowerHaystack === undefined) {
@@ -982,7 +985,12 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 						return (...args: unknown[]) => {
 							const activeBudget = frameStorage.getStore()?.budget;
 							const onTick = activeBudget ? () => tickExecutionBudget(activeBudget, true) : undefined;
-							const guarded = withExecutionTick(onTick, () => guardBuiltinPrototypeCall(inner, target, args, onTick));
+							const getRemainingMs = activeBudget ? () => activeBudget.deadlineMs - Date.now() : undefined;
+							const guarded = withExecutionTick(
+								onTick,
+								() => guardBuiltinPrototypeCall(inner, target, args, onTick),
+								getRemainingMs,
+							);
 							if (guarded.handled) {
 								if (
 									(target instanceof URLSearchParams &&
@@ -1624,6 +1632,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		const { code, hasEjsTags, hasEscapeBlocks } = withExecutionTick(
 			() => tickExecutionBudget(budget, true),
 			() => compileEjsCached(template),
+			() => budget.deadlineMs - Date.now(),
 		);
 
 		if (!hasEjsTags && !hasEscapeBlocks) {
@@ -1734,6 +1743,7 @@ export async function evaluateEjs(template: string, context: EjsEvalContext = {}
 	const { hasEjsTags, hasEscapeBlocks } = withExecutionTick(
 		() => tickExecutionBudget(compileBudget, true),
 		() => compileEjsCached(template),
+		() => compileBudget.deadlineMs - Date.now(),
 	);
 	if (!hasEjsTags && !hasEscapeBlocks) {
 		return {

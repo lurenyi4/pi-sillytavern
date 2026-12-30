@@ -8,6 +8,7 @@
  */
 
 import { MAX_REGEX_INPUT_LENGTH } from "@pi-sillytavern/core";
+import { timedRegexExec } from "./sandbox-regex-exec.ts";
 
 export interface BoundedReplaceOptions {
 	maxLength: number;
@@ -230,7 +231,7 @@ export function boundedStringReplace(
 			while (true) {
 				options.onTick?.();
 				sanitizeRegExpLastIndex(rx, context, options.coerceToNumber);
-				const match = RegExp.prototype.exec.call(rx, str);
+				const match = timedRegexExec(rx, str);
 				if (!match) break;
 				const matchIndex = match.index;
 				const matched = match[0];
@@ -246,7 +247,7 @@ export function boundedStringReplace(
 			return chunks.join("");
 		}
 		sanitizeRegExpLastIndex(rx, context, options.coerceToNumber);
-		const match = RegExp.prototype.exec.call(rx, str);
+		const match = timedRegexExec(rx, str);
 		if (!match) return str;
 		const matchIndex = match.index;
 		const matched = match[0];

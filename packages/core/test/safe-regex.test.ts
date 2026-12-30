@@ -117,10 +117,12 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("a{0,101}b", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("a{0,21}b", "")).toMatchObject({ safe: false });
 
-		// Legitimate small variable ranges and exact {N} bounds remain allowed
+		// Legitimate small variable ranges and exact {N} bounds up to 1,000 remain allowed
 		expect(validateSafeRegex("a{1,20}b", "")).toEqual({ safe: true });
 		expect(validateSafeRegex("a{0,20}b", "")).toEqual({ safe: true });
 		expect(validateSafeRegex("a{1000}b", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("a{1001}b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("a{10000}b", "")).toMatchObject({ safe: false });
 	});
 
 	it("Pass 21: bounds ambiguous choices, capturing groups, and capture-weighted variable quantifier work", () => {

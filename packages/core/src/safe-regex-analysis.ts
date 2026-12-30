@@ -11,7 +11,7 @@
  * - Bounds cumulative ambiguous branching complexity (`a?a?...`, `(a|a)(a|a)...`)
  */
 
-export const MAX_REGEX_QUANTIFIER_BOUND = 10_000;
+export const MAX_REGEX_QUANTIFIER_BOUND = 1_000;
 export const MAX_REGEX_VARIABLE_QUANTIFIER_SPAN = 20;
 export const MAX_REGEX_AMBIGUOUS_CHOICES = 3;
 export const MAX_REGEX_CAPTURING_GROUPS = 16;

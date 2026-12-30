@@ -25,22 +25,32 @@ export interface ActiveCoercionState {
 
 let activeCoercionState: ActiveCoercionState | null = null;
 let activeExecutionTick: (() => void) | undefined;
+let activeExecutionRemainingMs: (() => number) | undefined;
 
-export function withExecutionTick<T>(tick: (() => void) | undefined, fn: () => T): T {
-	if (tick === undefined || tick === activeExecutionTick) {
+export function withExecutionTick<T>(tick: (() => void) | undefined, fn: () => T, getRemainingMs?: () => number): T {
+	const nextTick = tick ?? activeExecutionTick;
+	const nextRemaining = getRemainingMs ?? activeExecutionRemainingMs;
+	if (nextTick === activeExecutionTick && nextRemaining === activeExecutionRemainingMs) {
 		return fn();
 	}
-	const prev = activeExecutionTick;
-	activeExecutionTick = tick;
+	const prevTick = activeExecutionTick;
+	const prevRemaining = activeExecutionRemainingMs;
+	activeExecutionTick = nextTick;
+	activeExecutionRemainingMs = nextRemaining;
 	try {
 		return fn();
 	} finally {
-		activeExecutionTick = prev;
+		activeExecutionTick = prevTick;
+		activeExecutionRemainingMs = prevRemaining;
 	}
 }
 
 export function tickActiveExecution(): void {
 	activeExecutionTick?.();
+}
+
+export function getActiveExecutionRemainingMs(): number | undefined {
+	return activeExecutionRemainingMs?.();
 }
 
 export function withCoercionBudget<T>(fn: (state: ActiveCoercionState) => T): T {

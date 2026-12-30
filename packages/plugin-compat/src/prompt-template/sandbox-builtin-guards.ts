@@ -7,7 +7,6 @@
 
 import {
 	assertSafeArrayLength,
-	assertSafeRegexInputLength,
 	assertSafeStringLength,
 	boundedObjectEntries,
 	getArrayLikeLength,
@@ -31,6 +30,7 @@ import {
 	guardIteratorPrototypeCall,
 	ITERATOR_PROTOTYPE_FUNCTIONS,
 } from "./sandbox-iterator-guards.ts";
+import { guardRegExpPrototypeExecOrTest } from "./sandbox-regex-exec.ts";
 import {
 	createSafeURLSearchParams,
 	guardURLSearchParamsPrototypeCall,
@@ -218,25 +218,9 @@ export function guardBuiltinPrototypeCall(
 	}
 
 	if (calleeFn === RegExp.prototype.test || calleeFn === RegExp.prototype.exec) {
-		if (!(callThis instanceof RegExp)) {
-			throw sanitizeSandboxError(new TypeError("RegExp.prototype method called on incompatible receiver"));
-		}
-		const ctx = calleeFn === RegExp.prototype.test ? "RegExp.test" : "RegExp.exec";
-		const input = safeToString(effectiveArgs[0], ctx);
-		assertSafeRegexInputLength(input.length, ctx);
-		if (typeof callThis.lastIndex !== "number") {
-			const rawLastIndex = safeToNumber(callThis.lastIndex, ctx);
-			callThis.lastIndex =
-				Number.isNaN(rawLastIndex) || rawLastIndex <= 0
-					? 0
-					: Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
-			if (typeof callThis.lastIndex !== "number") {
-				throw sanitizeSandboxError(new TypeError(`${ctx} requires numeric RegExp.lastIndex in sandbox`));
-			}
-		}
 		return {
 			handled: true,
-			result: (calleeFn as (s: string) => unknown).call(callThis, input),
+			result: guardRegExpPrototypeExecOrTest(calleeFn === RegExp.prototype.test, callThis, effectiveArgs),
 		};
 	}
 

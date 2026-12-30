@@ -10,6 +10,7 @@ import { MAX_REGEX_INPUT_LENGTH } from "@pi-sillytavern/core";
 import { guardBuiltinPrototypeCall } from "./sandbox-builtin-guards.ts";
 import {
 	dispatchKnownCoercionMethod,
+	getActiveExecutionRemainingMs,
 	isGuardedCoercionFunction,
 	mapWithCoercionBudget,
 	registerGuardedFunctionWrapper,
@@ -38,6 +39,7 @@ export {
 	STRING_PROTOTYPE_FUNCTIONS,
 } from "./sandbox-prototype-guards.ts";
 export {
+	getActiveExecutionRemainingMs,
 	mapWithCoercionBudget,
 	registerGuardedFunctionWrapper,
 	tickActiveExecution,
