@@ -11,16 +11,24 @@ import {
 	type CharSet,
 	emptyCharSet,
 	MAX_REGEX_AMBIGUOUS_CHOICES,
+	MAX_REGEX_CAPTURING_GROUPS,
 	MAX_REGEX_QUANTIFIER_BOUND,
+	MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK,
 	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
 	type RegexNode,
 	unionCharSets,
 } from "./safe-regex-analysis.ts";
 
-export { MAX_REGEX_AMBIGUOUS_CHOICES, MAX_REGEX_QUANTIFIER_BOUND, MAX_REGEX_VARIABLE_QUANTIFIER_SPAN };
+export {
+	MAX_REGEX_AMBIGUOUS_CHOICES,
+	MAX_REGEX_CAPTURING_GROUPS,
+	MAX_REGEX_QUANTIFIER_BOUND,
+	MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK,
+	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
+};
 
 export const MAX_REGEX_PATTERN_LENGTH = 2_048;
-export const MAX_REGEX_INPUT_LENGTH = 200_000;
+export const MAX_REGEX_INPUT_LENGTH = 100_000;
 export const MAX_REGEX_GROUP_DEPTH = 32;
 
 export type SafeRegexValidationResult = { safe: true } | { safe: false; reason: string };
@@ -195,17 +203,20 @@ class RegexSafetyParser {
 				this.unsafeReason ??= `Regex group nesting depth exceeds maximum (${MAX_REGEX_GROUP_DEPTH})`;
 			}
 			let lookaround = false;
+			let capturing = true;
 			const prevIgnoreCase = this.ignoreCase;
 			const prevDotAll = this.dotAll;
 			if (this.src[this.pos] === "?") {
 				const next = this.src[this.pos + 1];
 				if (next === ":" || next === "=" || next === "!") {
 					lookaround = next === "=" || next === "!";
+					capturing = false;
 					this.pos += 2;
 				} else if (next === "<") {
 					const third = this.src[this.pos + 2];
 					if (third === "=" || third === "!") {
 						lookaround = true;
+						capturing = false;
 						this.pos += 3;
 					} else {
 						// Named capturing group (?<name>...)
@@ -218,6 +229,7 @@ class RegexSafetyParser {
 					}
 				} else {
 					// Modifier group (?ims-ims:...)
+					capturing = false;
 					const colon = this.src.indexOf(":", this.pos + 1);
 					if (colon !== -1 && colon < this.pos + 12) {
 						const modStr = this.src.slice(this.pos + 1, colon);
@@ -243,7 +255,7 @@ class RegexSafetyParser {
 				this.unsafeReason ??= "Unclosed group in regular expression";
 			}
 			this.depth--;
-			return { kind: "group", body, lookaround };
+			return { kind: "group", body, lookaround, capturing };
 		}
 
 		if (ch === "[") {

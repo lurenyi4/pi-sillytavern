@@ -115,11 +115,33 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("a{1,1000}b", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("a{1,2000}b", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("a{0,101}b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("a{0,21}b", "")).toMatchObject({ safe: false });
 
 		// Legitimate small variable ranges and exact {N} bounds remain allowed
 		expect(validateSafeRegex("a{1,20}b", "")).toEqual({ safe: true });
-		expect(validateSafeRegex("a{0,50}b", "")).toEqual({ safe: true });
-		expect(validateSafeRegex("a{0,100}b", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("a{0,20}b", "")).toEqual({ safe: true });
 		expect(validateSafeRegex("a{1000}b", "")).toEqual({ safe: true });
+	});
+
+	it("Pass 21: bounds ambiguous choices, capturing groups, and capture-weighted variable quantifier work", () => {
+		// Finding 1: tightly bounded MAX_REGEX_AMBIGUOUS_CHOICES (3) + multi-capture amplification penalty
+		expect(validateSafeRegex(`${"a?".repeat(16)}a{16}b`, "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex(`${"a?".repeat(4)}a{4}b`, "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("((((a))))?((((a))))?a{2}b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("((((a)))){0,7}a{7}b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex(`${"a?".repeat(3)}a{3}b`, "")).toEqual({ safe: true });
+		expect(validateSafeRegex("(a)?(a)?(a)?a{3}b", "")).toEqual({ safe: true });
+
+		// Finding 3: capturing group cap (16) and capture-weighted variable quantifier work (span * (1 + captures) <= 40)
+		expect(validateSafeRegex(`${"(".repeat(30)}a${")".repeat(30)}{1,100}b`, "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex(`${"(".repeat(25)}a${")".repeat(25)}{1,100}b`, "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex(`${"(a)".repeat(17)}b`, "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("((((a)))){1,10}b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("((((((((((a)))))))))){1,20}b", "")).toMatchObject({ safe: false });
+
+		// Legitimate bounded capturing and non-capturing quantifiers remain allowed
+		expect(validateSafeRegex("(a){1,20}b", "")).toEqual({ safe: true });
+		expect(validateSafeRegex("((((a)))){1,9}b", "")).toEqual({ safe: true });
+		expect(validateSafeRegex(`${"(?:".repeat(10)}a${")".repeat(10)}{1,20}b`, "")).toEqual({ safe: true });
 	});
 });

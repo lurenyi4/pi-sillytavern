@@ -162,7 +162,7 @@ export function guardStringPrototypeCall(
 				: calleeFn === String.prototype.matchAll
 					? "String.matchAll"
 					: "String.search";
-		if (calleeFn !== String.prototype.matchAll) assertSafeRegexInputLength(strThis.length, ctx);
+		assertSafeRegexInputLength(strThis.length, ctx);
 		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined) {
 			if (effectiveArgs[0] instanceof RegExp) {
 				assertSafeRegExpArg(effectiveArgs[0], ctx);

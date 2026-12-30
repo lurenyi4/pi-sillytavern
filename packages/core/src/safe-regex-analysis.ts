@@ -12,8 +12,10 @@
  */
 
 export const MAX_REGEX_QUANTIFIER_BOUND = 10_000;
-export const MAX_REGEX_VARIABLE_QUANTIFIER_SPAN = 100;
-export const MAX_REGEX_AMBIGUOUS_CHOICES = 16;
+export const MAX_REGEX_VARIABLE_QUANTIFIER_SPAN = 20;
+export const MAX_REGEX_AMBIGUOUS_CHOICES = 3;
+export const MAX_REGEX_CAPTURING_GROUPS = 16;
+export const MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK = 40;
 
 export interface CharSet {
 	w0: number; // ASCII 0..31
@@ -28,7 +30,7 @@ export type RegexNode =
 	| { kind: "anchor" }
 	| { kind: "seq"; items: RegexNode[] }
 	| { kind: "alt"; branches: RegexNode[] }
-	| { kind: "group"; body: RegexNode; lookaround: boolean }
+	| { kind: "group"; body: RegexNode; lookaround: boolean; capturing?: boolean }
 	| { kind: "quant"; body: RegexNode; min: number; max: number };
 
 export function emptyCharSet(): CharSet {
@@ -175,6 +177,28 @@ function hasOverlappingOptional(node: RegexNode, followSet: CharSet): boolean {
 	}
 }
 
+function countCapturingGroups(node: RegexNode): number {
+	switch (node.kind) {
+		case "atom":
+		case "anchor":
+			return 0;
+		case "group":
+			return (node.capturing ? 1 : 0) + (node.lookaround ? 0 : countCapturingGroups(node.body));
+		case "seq": {
+			let total = 0;
+			for (const item of node.items) total += countCapturingGroups(item);
+			return total;
+		}
+		case "alt": {
+			let total = 0;
+			for (const branch of node.branches) total += countCapturingGroups(branch);
+			return total;
+		}
+		case "quant":
+			return countCapturingGroups(node.body);
+	}
+}
+
 function charSetsEqual(a: CharSet, b: CharSet): boolean {
 	return a.w0 === b.w0 && a.w1 === b.w1 && a.w2 === b.w2 && a.w3 === b.w3 && a.nonAscii === b.nonAscii;
 }
@@ -264,7 +288,8 @@ function analyzeNode(
 				branchFirsts.push(fs);
 			}
 			if (overlappingOrNullableCount > 0) {
-				state.ambiguousChoices += Math.max(1, Math.ceil(Math.log2(overlappingOrNullableCount + 1)));
+				const capturePenalty = countCapturingGroups(node) > 1 ? 1 : 0;
+				state.ambiguousChoices += Math.max(1, Math.ceil(Math.log2(overlappingOrNullableCount + 1))) + capturePenalty;
 				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
 					return {
 						error: `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`,
@@ -313,15 +338,21 @@ function analyzeNode(
 				};
 			}
 
-			if (
-				Number.isFinite(node.max) &&
-				node.max > node.min &&
-				node.max - node.min > MAX_REGEX_VARIABLE_QUANTIFIER_SPAN
-			) {
-				return {
-					error: `Regex variable quantifier span exceeds maximum (${MAX_REGEX_VARIABLE_QUANTIFIER_SPAN})`,
-					outgoingActive: [],
-				};
+			if (Number.isFinite(node.max) && node.max > node.min) {
+				const span = node.max - node.min;
+				if (span > MAX_REGEX_VARIABLE_QUANTIFIER_SPAN) {
+					return {
+						error: `Regex variable quantifier span exceeds maximum (${MAX_REGEX_VARIABLE_QUANTIFIER_SPAN})`,
+						outgoingActive: [],
+					};
+				}
+				const captureWork = span * (1 + countCapturingGroups(node.body));
+				if (captureWork > MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK) {
+					return {
+						error: `Regex variable quantifier capture work (${captureWork}) exceeds maximum (${MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK})`,
+						outgoingActive: [],
+					};
+				}
 			}
 
 			const isRepeating = node.max > 1;
@@ -363,7 +394,8 @@ function analyzeNode(
 
 			if (node.max > node.min && charSetsOverlap(firstCharSet(node.body), followSet)) {
 				const choiceBits = Number.isFinite(node.max) ? Math.max(1, Math.ceil(Math.log2(node.max - node.min + 1))) : 1;
-				state.ambiguousChoices += choiceBits;
+				const capturePenalty = countCapturingGroups(node.body) > 1 ? 1 : 0;
+				state.ambiguousChoices += choiceBits + capturePenalty;
 				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
 					return {
 						error: `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`,
@@ -397,5 +429,9 @@ function analyzeNode(
 }
 
 export function analyzeRegexAst(ast: RegexNode): string | null {
+	const totalCaptures = countCapturingGroups(ast);
+	if (totalCaptures > MAX_REGEX_CAPTURING_GROUPS) {
+		return `Regex capturing group count (${totalCaptures}) exceeds maximum (${MAX_REGEX_CAPTURING_GROUPS})`;
+	}
 	return analyzeNode(ast, false, emptyCharSet(), [], { ambiguousChoices: 0 }).error;
 }

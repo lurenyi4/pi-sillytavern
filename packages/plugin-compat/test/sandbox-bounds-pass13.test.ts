@@ -1,3 +1,4 @@
+import { MAX_REGEX_INPUT_LENGTH } from "@pi-sillytavern/core";
 import { describe, expect, it } from "vitest";
 import { createExecutionBudget, evaluateSafeProgram } from "../src/prompt-template/safe-interpreter.ts";
 
@@ -248,12 +249,22 @@ describe("Prompt-template sandbox bounds (Pass 13: ES2025 Iterator.prototype hel
 			});
 		});
 
-		it("allows bounded take() on matchAll over a large string", async () => {
+		it("allows bounded take() on matchAll over a large string within MAX_REGEX_INPUT_LENGTH", async () => {
 			expect(
 				await run(`
-					return "a".repeat(1000000).matchAll(/a/g).take(3).map((m) => m[0]).toArray();
+					return "a".repeat(${MAX_REGEX_INPUT_LENGTH}).matchAll(/a/g).take(3).map((m) => m[0]).toArray();
 				`),
 			).toEqual(["a", "a", "a"]);
+		});
+
+		it("rejects matchAll on strings exceeding MAX_REGEX_INPUT_LENGTH with RangeError", async () => {
+			const start = performance.now();
+			await expect(
+				run(`
+					return "a".repeat(${MAX_REGEX_INPUT_LENGTH + 1}).matchAll(/a/g).next().done;
+				`),
+			).rejects.toThrow(RangeError);
+			expect(performance.now() - start).toBeLessThan(100);
 		});
 
 		it("preserves Set, Map, and URLSearchParams iterators with helpers", async () => {

@@ -1,3 +1,4 @@
+import { MAX_REGEX_INPUT_LENGTH } from "@pi-sillytavern/core";
 import { describe, expect, it } from "vitest";
 import { EjsTemplate, evaluateEjs, matchKeys, parseJSON } from "../src/prompt-template/ejs-engine.ts";
 import { parseInitialVariablesContent } from "../src/prompt-template/pipeline.ts";
@@ -24,19 +25,20 @@ describe("Prompt-template sandbox bounds — Pass 20 (R14 Ontology Audit P0/P1 h
 			);
 			expect(performance.now() - start3).toBeLessThan(200);
 
-			// On <= 200k input, unsafe regex key in matchKeys fails safely without hanging
+			// On <= MAX_REGEX_INPUT_LENGTH input, unsafe regex key in matchKeys fails safely without hanging
 			const start4 = performance.now();
-			expect(matchKeys("a".repeat(200_000), ["/a{1,1000}b/"])).toBe(false);
+			expect(matchKeys("a".repeat(MAX_REGEX_INPUT_LENGTH), ["/a{1,1000}b/"])).toBe(false);
 			expect(performance.now() - start4).toBeLessThan(200);
 		});
 
 		it("enforces MAX_REGEX_INPUT_LENGTH across RegExp and String regex methods while allowing small inputs", async () => {
 			const cases = [
-				`<%= /a{1,50}b/.test("a".repeat(250000)) %>`,
-				`<%= /a{1,50}b/.exec("a".repeat(250000)) %>`,
-				`<%= "a".repeat(250000).match(/a{1,50}b/) %>`,
-				`<%= "a".repeat(250000).match("a{1,50}b") %>`,
-				`<%= "a".repeat(250000).search(/a{1,50}b/) %>`,
+				`<%= /a{1,20}b/.test("a".repeat(250000)) %>`,
+				`<%= /a{1,20}b/.exec("a".repeat(250000)) %>`,
+				`<%= "a".repeat(250000).match(/a{1,20}b/) %>`,
+				`<%= "a".repeat(250000).match("a{1,20}b") %>`,
+				`<%= "a".repeat(250000).search(/a{1,20}b/) %>`,
+				`<%= "a".repeat(250000).matchAll(/a{1,20}b/g) %>`,
 				`<%= "a".repeat(250000).split(/b/) %>`,
 				`<%= "a".repeat(250000).replace(/b/, "c") %>`,
 				`<%= "a".repeat(250000).replaceAll(/b/g, "c") %>`,
@@ -126,6 +128,77 @@ describe("Prompt-template sandbox bounds — Pass 20 (R14 Ontology Audit P0/P1 h
 				/timed out|maximum step limit|sandbox limit/i,
 			);
 			expect(performance.now() - start).toBeLessThan(400);
+		});
+	});
+
+	describe("Pass 21 (R15 Ontology Audit): synchronous V8 regex backtracking hardening", () => {
+		it("Finding 1 [P0]: rejects ambiguous choice backtracking (a?^16 a{16}b) in sandbox and matchKeys in < 100ms", async () => {
+			const start1 = performance.now();
+			await expect(
+				evaluateEjs(`<%= /${"a?".repeat(16)}a{16}b/.test("a".repeat(100)) %>`, { timeoutMs: 200 }),
+			).rejects.toThrow(/Unsafe regular expression|ambiguous branching complexity/i);
+			expect(performance.now() - start1).toBeLessThan(100);
+
+			const start2 = performance.now();
+			await expect(
+				evaluateEjs(`<%= /${"a?".repeat(16)}a{16}b/.test("a".repeat(500)) %>`, { timeoutMs: 200 }),
+			).rejects.toThrow(/Unsafe regular expression|ambiguous branching complexity/i);
+			expect(performance.now() - start2).toBeLessThan(100);
+
+			const start3 = performance.now();
+			expect(matchKeys("a".repeat(500), [`/${"a?".repeat(16)}a{16}b/`])).toBe(false);
+			expect(performance.now() - start3).toBeLessThan(100);
+		});
+
+		it("Finding 2 [P1]: enforces MAX_REGEX_INPUT_LENGTH on String.prototype.matchAll in < 100ms", async () => {
+			const start1 = performance.now();
+			await expect(
+				evaluateEjs(`<%= "a".repeat(999999).matchAll(/((((((((((a)))))))))){1,100}b/g).next().done %>`, {
+					timeoutMs: 200,
+				}),
+			).rejects.toThrow(/Unsafe regular expression|regex input exceeds maximum sandbox limit/i);
+			expect(performance.now() - start1).toBeLessThan(100);
+
+			const start2 = performance.now();
+			await expect(
+				evaluateEjs(`<%= "a".repeat(${MAX_REGEX_INPUT_LENGTH + 1}).matchAll(/a/g).next().done %>`, {
+					timeoutMs: 200,
+				}),
+			).rejects.toThrow(/regex input exceeds maximum sandbox limit/i);
+			expect(performance.now() - start2).toBeLessThan(100);
+		});
+
+		it("Finding 3 [P1]: rejects nested capture-register thrashing on variable quantifiers in < 100ms", async () => {
+			const start1 = performance.now();
+			await expect(
+				evaluateEjs(`<%= /${"(".repeat(30)}a${")".repeat(30)}{1,100}b/.test("a".repeat(200000)) %>`, {
+					timeoutMs: 200,
+				}),
+			).rejects.toThrow(/Unsafe regular expression|capturing group count|span exceeds maximum|capture work/i);
+			expect(performance.now() - start1).toBeLessThan(100);
+
+			const start2 = performance.now();
+			await expect(
+				evaluateEjs(`<%= /${"(".repeat(25)}a${")".repeat(25)}{1,100}b/.test("a".repeat(100000)) %>`, {
+					timeoutMs: 200,
+				}),
+			).rejects.toThrow(/Unsafe regular expression|capturing group count|span exceeds maximum|capture work/i);
+			expect(performance.now() - start2).toBeLessThan(100);
+		});
+
+		it("completes worst-case valid combined regex (max ambiguous choices + variable quantifier + captures) in < 200ms", async () => {
+			const cases = [
+				`<%= /(a)?(a)?(a)?a{3}b/.test("a".repeat(${MAX_REGEX_INPUT_LENGTH})) %>`,
+				`<%= /(a){1,20}b/.test("a".repeat(${MAX_REGEX_INPUT_LENGTH})) %>`,
+				`<%= /((((a)))){1,9}b/.test("a".repeat(${MAX_REGEX_INPUT_LENGTH})) %>`,
+				`<%= /(a){1,20}(b)?(b)?(b)?b{3}c/.test(("a".repeat(20) + "b".repeat(10)).repeat(3333)) %>`,
+			];
+			for (const tpl of cases) {
+				const start = performance.now();
+				const res = await evaluateEjs(tpl, { timeoutMs: 200 });
+				expect(res.output).toBe("false");
+				expect(performance.now() - start).toBeLessThan(200);
+			}
 		});
 	});
 });
