@@ -9,11 +9,13 @@ import {
 	assertSafeArrayLength,
 	assertSafeStringLength,
 	getArrayLikeLength,
+	STRING_COERCION_OPTIONS,
 	safeCoerceArrayOperand,
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
+import { boundedErrorToStringWithBudget, boundedRegExpToStringWithBudget } from "./sandbox-string-replace.ts";
 import {
 	createSafeURLSearchParams,
 	guardURLSearchParamsPrototypeCall,
@@ -164,11 +166,16 @@ export function guardBuiltinPrototypeCall(
 			assertSafeStringLength(str.length, "RegExp.toString");
 			return { handled: true, result: str };
 		}
-		const obj = callThis as Record<PropertyKey, unknown>;
-		const source = safeToString(obj.source, "RegExp.toString");
-		const flags = safeToString(obj.flags, "RegExp.toString");
-		assertSafeStringLength(source.length + flags.length + 2, "RegExp.toString");
-		return { handled: true, result: `/${source}/${flags}` };
+		return {
+			handled: true,
+			result: boundedRegExpToStringWithBudget(
+				callThis as Record<PropertyKey, unknown>,
+				"RegExp.toString",
+				{ total: 0, nodes: 0 },
+				new Set(),
+				STRING_COERCION_OPTIONS,
+			),
+		};
 	}
 
 	if (calleeFn === RegExp.prototype.test || calleeFn === RegExp.prototype.exec) {
@@ -187,13 +194,16 @@ export function guardBuiltinPrototypeCall(
 		if (callThis === null || typeof callThis !== "object") {
 			throw sanitizeSandboxError(new TypeError("Error.prototype.toString requires that 'this' be an Object"));
 		}
-		const obj = callThis as Record<PropertyKey, unknown>;
-		const name = obj.name === undefined ? "Error" : safeToString(obj.name, "Error.toString");
-		const msg = obj.message === undefined ? "" : safeToString(obj.message, "Error.toString");
-		if (name === "") return { handled: true, result: msg };
-		if (msg === "") return { handled: true, result: name };
-		assertSafeStringLength(name.length + 2 + msg.length, "Error.toString");
-		return { handled: true, result: `${name}: ${msg}` };
+		return {
+			handled: true,
+			result: boundedErrorToStringWithBudget(
+				callThis as Record<PropertyKey, unknown>,
+				"Error.toString",
+				{ total: 0, nodes: 0 },
+				new Set(),
+				STRING_COERCION_OPTIONS,
+			),
+		};
 	}
 
 	if (

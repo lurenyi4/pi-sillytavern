@@ -13,6 +13,11 @@ export interface BoundedStringCoercionOptions {
 	sanitizeError: <T extends Error>(err: T) => T;
 }
 
+export interface StringCoercionBudget {
+	total: number;
+	nodes: number;
+}
+
 function getArrayLikeLengthLocal(target: unknown): number {
 	if (Array.isArray(target)) return target.length;
 	if (target === null || target === undefined) return 0;
@@ -27,16 +32,26 @@ function assertArrayCap(len: number, context: string, options: BoundedStringCoer
 	}
 }
 
+function consumeNodeBudget(budget: StringCoercionBudget, context: string, options: BoundedStringCoercionOptions): void {
+	budget.nodes++;
+	if (budget.nodes > options.maxArrayLength) {
+		throw options.sanitizeError(
+			new RangeError(`${context} exceeds maximum sandbox limit (${options.maxArrayLength} nodes)`),
+		);
+	}
+}
+
 export function boundedArrayJoinWithBudget(
 	target: unknown,
 	sep: string,
 	context: string,
-	budget: { total: number },
+	budget: StringCoercionBudget,
 	visited: Set<object>,
 	useLocale: boolean,
 	localeArgs: unknown[],
 	options: BoundedStringCoercionOptions,
 ): string {
+	consumeNodeBudget(budget, context, options);
 	const len = getArrayLikeLengthLocal(target);
 	assertArrayCap(len, context, options);
 	const objRef = typeof target === "object" && target !== null ? target : null;
@@ -44,16 +59,8 @@ export function boundedArrayJoinWithBudget(
 		if (visited.has(objRef)) return "";
 		visited.add(objRef);
 	}
-	const addLen = (delta: number) => {
-		budget.total += delta;
-		if (budget.total > options.maxStringLength) {
-			throw options.sanitizeError(
-				new RangeError(`${context} exceeds maximum sandbox limit (${options.maxStringLength} chars)`),
-			);
-		}
-	};
 	try {
-		if (len > 1) addLen((len - 1) * sep.length);
+		if (len > 1) addBudgetLength(budget, (len - 1) * sep.length, context, options);
 		const arrObj = target as Record<number, unknown>;
 		const parts: string[] = new Array(len);
 		for (let i = 0; i < len; i++) {
@@ -107,7 +114,7 @@ export function boundedArrayJoinWithBudget(
 }
 
 function addBudgetLength(
-	budget: { total: number },
+	budget: StringCoercionBudget,
 	delta: number,
 	context: string,
 	options: BoundedStringCoercionOptions,
@@ -120,13 +127,14 @@ function addBudgetLength(
 	}
 }
 
-function boundedErrorToStringWithBudget(
+export function boundedErrorToStringWithBudget(
 	obj: Record<PropertyKey, unknown>,
 	context: string,
-	budget: { total: number },
+	budget: StringCoercionBudget,
 	visited: Set<object>,
 	options: BoundedStringCoercionOptions,
 ): string {
+	consumeNodeBudget(budget, context, options);
 	if (visited.has(obj)) return "";
 	visited.add(obj);
 	try {
@@ -146,13 +154,14 @@ function boundedErrorToStringWithBudget(
 	}
 }
 
-function boundedRegExpToStringWithBudget(
+export function boundedRegExpToStringWithBudget(
 	obj: Record<PropertyKey, unknown>,
 	context: string,
-	budget: { total: number },
+	budget: StringCoercionBudget,
 	visited: Set<object>,
 	options: BoundedStringCoercionOptions,
 ): string {
+	consumeNodeBudget(budget, context, options);
 	if (visited.has(obj)) return "";
 	visited.add(obj);
 	try {
@@ -168,7 +177,7 @@ function boundedRegExpToStringWithBudget(
 export function safeToStringWithBudget(
 	value: unknown,
 	context: string,
-	budget: { total: number },
+	budget: StringCoercionBudget,
 	visited: Set<object>,
 	options: BoundedStringCoercionOptions,
 ): string {
@@ -191,14 +200,17 @@ export function safeToStringWithBudget(
 	}
 	if (Array.isArray(value)) {
 		if (value.toString !== Array.prototype.toString && typeof value.toString === "function") {
+			consumeNodeBudget(budget, context, options);
 			return safeToStringWithBudget(value.toString(), context, budget, visited, options);
 		}
 		return boundedArrayJoinWithBudget(value, ",", context, budget, visited, false, [], options);
 	}
 	if (value instanceof URLSearchParams) {
+		consumeNodeBudget(budget, context, options);
 		let count = 0;
 		for (const [k, v] of value) {
 			count++;
+			consumeNodeBudget(budget, context, options);
 			assertArrayCap(count, context, options);
 			addLen((count > 1 ? 1 : 0) + new URLSearchParams([[k, v]]).toString().length);
 		}
@@ -215,6 +227,7 @@ export function safeToStringWithBudget(
 		if (obj.toString === RegExp.prototype.toString) {
 			return boundedRegExpToStringWithBudget(obj, context, budget, visited, options);
 		}
+		consumeNodeBudget(budget, context, options);
 		if (value instanceof Error && typeof obj.toString === "function") {
 			return safeToStringWithBudget((obj.toString as () => unknown).call(value), context, budget, visited, options);
 		}

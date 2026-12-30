@@ -262,7 +262,7 @@ export function guardArrayPrototypeCall(
 				callThis,
 				sep,
 				ctx,
-				{ total: 0 },
+				{ total: 0, nodes: 0 },
 				new Set(),
 				isLocale,
 				safeLocaleArgs,

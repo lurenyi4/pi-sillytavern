@@ -8,10 +8,12 @@
 
 export interface BoundedJsonOptions {
 	maxLength: number;
+	maxNodes?: number;
 	sanitizeError: <T extends Error>(err: T) => T;
 }
 
 const MAX_JSON_DEPTH = 512;
+const DEFAULT_MAX_JSON_NODES = 100_000;
 
 function normalizeGap(space: unknown): string {
 	if (typeof space === "number" || space instanceof Number) {
@@ -58,7 +60,16 @@ export function boundedJsonStringify(
 
 	const chunks: string[] = [];
 	let totalLen = 0;
+	let visitedNodes = 0;
+	const maxNodes = options.maxNodes ?? DEFAULT_MAX_JSON_NODES;
 	const ancestors = new Set<object>();
+
+	const consumeNode = (): void => {
+		visitedNodes++;
+		if (visitedNodes > maxNodes) {
+			throw options.sanitizeError(new RangeError(`JSON.stringify exceeds maximum sandbox limit (${maxNodes} nodes)`));
+		}
+	};
 
 	const failLimit = (): never => {
 		throw options.sanitizeError(
@@ -100,6 +111,7 @@ export function boundedJsonStringify(
 	};
 
 	const serializePrepared = (val: unknown, indent: string, depth: number): void => {
+		consumeNode();
 		if (val === null) {
 			emit("null");
 			return;
@@ -164,6 +176,7 @@ export function boundedJsonStringify(
 			emit("{");
 			let first = true;
 			for (const k of keys) {
+				consumeNode();
 				const prepared = prepareValue(record, k, record[k]);
 				if (isOmittedJsonValue(prepared)) continue;
 				if (!first) emit(",");

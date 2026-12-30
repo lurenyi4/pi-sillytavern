@@ -295,7 +295,9 @@ function mergeInternal<T extends Record<string, unknown>>(
 					if (isPlainObject(srcVal) && isPlainObject(dstVal)) {
 						mergeInternal(dstVal, [srcVal], active, budget);
 					} else {
-						(target as Record<string, unknown>)[key] = cloneDeepInternal(srcVal, active, budget);
+						const clonedVal = cloneDeepInternal(srcVal, active, budget);
+						assertSafeArrayIndexAssignment(target, key, clonedVal, "_.merge");
+						(target as Record<string, unknown>)[key] = clonedVal;
 					}
 				}
 			} finally {

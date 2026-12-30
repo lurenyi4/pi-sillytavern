@@ -1686,8 +1686,20 @@ const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepF
 		return new Date(nums[0], nums[1], ...(nums.slice(2) as [number?, number?, number?, number?, number?]));
 	},
 	RegExp: (...args) => createSandboxRegExp(args[0], args[1]),
-	Map: (...args) => new Map(args[0] as Iterable<readonly [unknown, unknown]> | undefined),
-	Set: (...args) => new Set(args[0] as Iterable<unknown> | undefined),
+	Map: (...args) => {
+		const iterable = args[0];
+		if (iterable === undefined || iterable === null) return new Map();
+		const entries: unknown[] = [];
+		appendSpreadIntoArray(entries, iterable, "Map");
+		return new Map(entries as Iterable<readonly [unknown, unknown]>);
+	},
+	Set: (...args) => {
+		const iterable = args[0];
+		if (iterable === undefined || iterable === null) return new Set();
+		const items: unknown[] = [];
+		appendSpreadIntoArray(items, iterable, "Set");
+		return new Set(items);
+	},
 	Array: (...args) => createSafeArray(...args),
 	Object: (...args) => (args.length === 0 ? {} : Object(args[0])),
 	Error: (...args) =>

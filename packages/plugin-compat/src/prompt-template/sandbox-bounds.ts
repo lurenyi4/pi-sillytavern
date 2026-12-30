@@ -61,7 +61,7 @@ export const STRING_COERCION_OPTIONS = {
 };
 
 export function safeToString(value: unknown, context = "String"): string {
-	return safeToStringWithBudget(value, context, { total: 0 }, new Set(), STRING_COERCION_OPTIONS);
+	return safeToStringWithBudget(value, context, { total: 0, nodes: 0 }, new Set(), STRING_COERCION_OPTIONS);
 }
 
 export function safeCoerceArrayOperand(value: unknown, context = "Value coercion"): unknown {
@@ -108,6 +108,7 @@ export function safeLooseEquals(l: unknown, r: unknown): boolean {
 export function safeJsonStringify(val: unknown, replacer?: unknown, space?: string | number): string | undefined {
 	return boundedJsonStringify(val, replacer, space, {
 		maxLength: MAX_SANDBOX_STRING_LENGTH,
+		maxNodes: MAX_SANDBOX_ARRAY_LENGTH * 10,
 		sanitizeError: sanitizeSandboxError,
 	});
 }
