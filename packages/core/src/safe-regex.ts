@@ -293,11 +293,17 @@ class RegexSafetyParser {
 				return { kind: "atom", charSet: NON_SPACE_SET };
 			case "p":
 			case "P": {
-				if (this.src[this.pos] === "{") {
+				if (this.unicode && this.src[this.pos] === "{") {
 					const end = this.src.indexOf("}", this.pos + 1);
-					if (end !== -1) this.pos = end + 1;
+					if (end !== -1) {
+						const propExpr = this.src.slice(this.pos + 1, end);
+						if (/^[A-Za-z0-9_=]+$/.test(propExpr)) {
+							this.pos = end + 1;
+							return { kind: "atom", charSet: fullCharSet() };
+						}
+					}
 				}
-				return { kind: "atom", charSet: fullCharSet() };
+				return this.singleCharAtom(esc.charCodeAt(0));
 			}
 			case "k": {
 				// Named backreference \k<name>
@@ -342,12 +348,12 @@ class RegexSafetyParser {
 				return this.singleCharAtom("x".charCodeAt(0));
 			}
 			case "u": {
-				if (this.src[this.pos] === "{") {
+				if (this.unicode && this.src[this.pos] === "{") {
 					const end = this.src.indexOf("}", this.pos + 1);
 					if (end !== -1) {
 						const hex = this.src.slice(this.pos + 1, end);
-						this.pos = end + 1;
 						if (/^[0-9a-fA-F]+$/.test(hex)) {
+							this.pos = end + 1;
 							return this.singleCharAtom(Number.parseInt(hex, 16));
 						}
 					}
@@ -449,11 +455,17 @@ class RegexSafetyParser {
 				return { code: null, set: NON_SPACE_SET };
 			case "p":
 			case "P": {
-				if (this.src[this.pos] === "{") {
+				if (this.unicode && this.src[this.pos] === "{") {
 					const end = this.src.indexOf("}", this.pos + 1);
-					if (end !== -1) this.pos = end + 1;
+					if (end !== -1) {
+						const propExpr = this.src.slice(this.pos + 1, end);
+						if (/^[A-Za-z0-9_=]+$/.test(propExpr)) {
+							this.pos = end + 1;
+							return { code: null, set: fullCharSet() };
+						}
+					}
 				}
-				return { code: null, set: fullCharSet() };
+				return { code: esc.charCodeAt(0), set: null };
 			}
 			case "n":
 				return { code: 10, set: null };
@@ -478,12 +490,12 @@ class RegexSafetyParser {
 				return { code: "x".charCodeAt(0), set: null };
 			}
 			case "u": {
-				if (this.src[this.pos] === "{") {
+				if (this.unicode && this.src[this.pos] === "{") {
 					const end = this.src.indexOf("}", this.pos + 1);
 					if (end !== -1) {
 						const hex = this.src.slice(this.pos + 1, end);
-						this.pos = end + 1;
 						if (/^[0-9a-fA-F]+$/.test(hex)) {
+							this.pos = end + 1;
 							return { code: Number.parseInt(hex, 16), set: null };
 						}
 					}

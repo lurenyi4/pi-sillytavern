@@ -59,9 +59,12 @@ export interface CbsEvalResult {
 }
 
 const TRIM_SENTINEL = "\uE000TRIM\uE001";
+export const MAX_CBS_EACH_ITERATIONS = 10_000;
+export const MAX_CBS_OUTPUT_LENGTH = 1_000_000;
+const MAX_CBS_EVAL_DEPTH = 64;
 
 function toStringRecord(input?: Record<string, string | number | boolean>): Record<string, string> {
-	const out: Record<string, string> = {};
+	const out: Record<string, string> = Object.create(null) as Record<string, string>;
 	if (!input) return out;
 	for (const [k, v] of Object.entries(input)) {
 		if (v !== undefined && v !== null) {
@@ -615,6 +618,9 @@ class CbsEvaluator {
 	private readonly volatileSet = new Set<string>();
 	private readonly volatileOrder: string[] = [];
 	private readonly seed: string;
+	private totalIterations = 0;
+	private totalOutputLength = 0;
+	private evalDepth = 0;
 
 	constructor(ctx: CbsContext) {
 		this.ctx = ctx;
@@ -654,6 +660,15 @@ class CbsEvaluator {
 		return 0;
 	}
 
+	private appendBounded(current: string, chunk: string): string {
+		if (chunk.length === 0) return current;
+		this.totalOutputLength += chunk.length;
+		if (this.totalOutputLength > MAX_CBS_OUTPUT_LENGTH || current.length + chunk.length > MAX_CBS_OUTPUT_LENGTH) {
+			throw new RangeError(`CBS evaluation exceeded maximum output length (${MAX_CBS_OUTPUT_LENGTH} chars)`);
+		}
+		return current + chunk;
+	}
+
 	private evalWhenCondition(rawCond: string): { passed: boolean; keepWhitespace: boolean } {
 		return evaluateWhenCondition(rawCond, {
 			evalSegment: (seg) => this.evalSegment(seg),
@@ -662,9 +677,9 @@ class CbsEvaluator {
 			toNumber,
 			getVariable: (name) => {
 				this.markVolatile("getvar");
-				return this.variables[name] ?? "";
+				return Object.hasOwn(this.variables, name) ? this.variables[name] : "";
 			},
-			getTempVariable: (name) => this.tempVariables[name] ?? "",
+			getTempVariable: (name) => (Object.hasOwn(this.tempVariables, name) ? this.tempVariables[name] : ""),
 		});
 	}
 
@@ -684,97 +699,115 @@ class CbsEvaluator {
 	}
 
 	private evalSegment(input: string): string {
-		let out = "";
-		let i = 0;
-
-		while (i < input.length) {
-			const openIdx = input.indexOf("{{", i);
-			if (openIdx === -1) {
-				out += input.slice(i);
-				break;
-			}
-
-			out += input.slice(i, openIdx);
-			const closeIdx = findMatchingClose(input, openIdx);
-			if (closeIdx === -1) {
-				out += input.slice(openIdx);
-				break;
-			}
-
-			const inner = input.slice(openIdx + 2, closeIdx);
-			const trimmedInner = inner.trim();
-
-			// Handle comments {{// ...}}
-			if (trimmedInner.startsWith("//")) {
-				i = closeIdx + 2;
-				continue;
-			}
-
-			// Handle block conditionals {{#if ...}}, {{#if_pure ...}}, {{#when ...}}
-			const ifPureMatch = /^#if_pure(?:\s+([\s\S]*))?$/i.exec(trimmedInner);
-			const ifMatch = !ifPureMatch ? /^#if(?:\s+([\s\S]*))?$/i.exec(trimmedInner) : null;
-			const whenMatch = !ifPureMatch && !ifMatch ? /^#when((?:\s+|::)[\s\S]*)?$/i.exec(trimmedInner) : null;
-
-			if (ifPureMatch || ifMatch || whenMatch) {
-				const isPure = Boolean(ifPureMatch);
-				const condExpr = (ifPureMatch ? ifPureMatch[1] : ifMatch ? ifMatch[1] : whenMatch?.[1]) ?? "";
-				const block = findMatchingIfEnd(input, closeIdx + 2);
-				if (block) {
-					let passed: boolean;
-					let keepWhitespace = isPure;
-					if (whenMatch) {
-						const whenRes = this.evalWhenCondition(condExpr);
-						passed = whenRes.passed;
-						keepWhitespace = keepWhitespace || whenRes.keepWhitespace;
-					} else {
-						passed = isTruthy(this.evalSegment(condExpr));
-					}
-					const chosenBranch = passed ? block.trueBranch : block.falseBranch;
-					const evaluatedBranch = this.evalSegment(chosenBranch);
-					out += keepWhitespace ? evaluatedBranch : evaluatedBranch.trim();
-					i = block.endIndex;
-					continue;
-				}
-			}
-
-			// Handle iteration block {{#each <array> [itemVar]}}...{{/each}}
-			const eachMatch = /^#each((?:\s+|::)[\s\S]*)?$/i.exec(trimmedInner);
-			if (eachMatch) {
-				const block = findMatchingEachEnd(input, closeIdx + 2);
-				if (block) {
-					const { arrayExpr, itemVar } = parseEachHeader(eachMatch[1] ?? "");
-					const evaluatedArray = this.evalSegment(arrayExpr);
-					const items = parseCbsArray(evaluatedArray);
-					const hasPrevTemp = itemVar ? Object.hasOwn(this.tempVariables, itemVar) : false;
-					const prevTemp = itemVar ? this.tempVariables[itemVar] : undefined;
-
-					for (const item of items) {
-						this.loopStack.push({ value: item, itemVar });
-						if (itemVar) {
-							this.tempVariables[itemVar] = stringifyCbsValue(item);
-						}
-						out += this.evalSegment(block.body);
-						this.loopStack.pop();
-					}
-
-					if (itemVar) {
-						if (hasPrevTemp && prevTemp !== undefined) {
-							this.tempVariables[itemVar] = prevTemp;
-						} else {
-							delete this.tempVariables[itemVar];
-						}
-					}
-
-					i = block.endIndex;
-					continue;
-				}
-			}
-
-			out += this.evalMacro(inner);
-			i = closeIdx + 2;
+		this.evalDepth++;
+		if (this.evalDepth > MAX_CBS_EVAL_DEPTH) {
+			this.evalDepth--;
+			throw new RangeError(`CBS evaluation exceeded maximum nesting depth (${MAX_CBS_EVAL_DEPTH})`);
 		}
+		try {
+			let out = "";
+			let i = 0;
 
-		return out;
+			while (i < input.length) {
+				const openIdx = input.indexOf("{{", i);
+				if (openIdx === -1) {
+					out = this.appendBounded(out, input.slice(i));
+					break;
+				}
+
+				out = this.appendBounded(out, input.slice(i, openIdx));
+				const closeIdx = findMatchingClose(input, openIdx);
+				if (closeIdx === -1) {
+					out = this.appendBounded(out, input.slice(openIdx));
+					break;
+				}
+
+				const inner = input.slice(openIdx + 2, closeIdx);
+				const trimmedInner = inner.trim();
+
+				// Handle comments {{// ...}}
+				if (trimmedInner.startsWith("//")) {
+					i = closeIdx + 2;
+					continue;
+				}
+
+				// Handle block conditionals {{#if ...}}, {{#if_pure ...}}, {{#when ...}}
+				const ifPureMatch = /^#if_pure(?:\s+([\s\S]*))?$/i.exec(trimmedInner);
+				const ifMatch = !ifPureMatch ? /^#if(?:\s+([\s\S]*))?$/i.exec(trimmedInner) : null;
+				const whenMatch = !ifPureMatch && !ifMatch ? /^#when((?:\s+|::)[\s\S]*)?$/i.exec(trimmedInner) : null;
+
+				if (ifPureMatch || ifMatch || whenMatch) {
+					const isPure = Boolean(ifPureMatch);
+					const condExpr = (ifPureMatch ? ifPureMatch[1] : ifMatch ? ifMatch[1] : whenMatch?.[1]) ?? "";
+					const block = findMatchingIfEnd(input, closeIdx + 2);
+					if (block) {
+						let passed: boolean;
+						let keepWhitespace = isPure;
+						if (whenMatch) {
+							const whenRes = this.evalWhenCondition(condExpr);
+							passed = whenRes.passed;
+							keepWhitespace = keepWhitespace || whenRes.keepWhitespace;
+						} else {
+							passed = isTruthy(this.evalSegment(condExpr));
+						}
+						const chosenBranch = passed ? block.trueBranch : block.falseBranch;
+						const evaluatedBranch = this.evalSegment(chosenBranch);
+						out = this.appendBounded(out, keepWhitespace ? evaluatedBranch : evaluatedBranch.trim());
+						i = block.endIndex;
+						continue;
+					}
+				}
+
+				// Handle iteration block {{#each <array> [itemVar]}}...{{/each}}
+				const eachMatch = /^#each((?:\s+|::)[\s\S]*)?$/i.exec(trimmedInner);
+				if (eachMatch) {
+					const block = findMatchingEachEnd(input, closeIdx + 2);
+					if (block) {
+						const { arrayExpr, itemVar } = parseEachHeader(eachMatch[1] ?? "");
+						const evaluatedArray = this.evalSegment(arrayExpr);
+						const items = parseCbsArray(evaluatedArray);
+						const hasPrevTemp = itemVar ? Object.hasOwn(this.tempVariables, itemVar) : false;
+						const prevTemp = itemVar && hasPrevTemp ? this.tempVariables[itemVar] : undefined;
+
+						try {
+							for (const item of items) {
+								this.totalIterations++;
+								if (this.totalIterations > MAX_CBS_EACH_ITERATIONS) {
+									throw new RangeError(`CBS #each exceeded maximum iteration limit (${MAX_CBS_EACH_ITERATIONS})`);
+								}
+								this.loopStack.push({ value: item, itemVar });
+								try {
+									if (itemVar) {
+										this.tempVariables[itemVar] = stringifyCbsValue(item);
+									}
+									out = this.appendBounded(out, this.evalSegment(block.body));
+								} finally {
+									this.loopStack.pop();
+								}
+							}
+						} finally {
+							if (itemVar) {
+								if (hasPrevTemp && prevTemp !== undefined) {
+									this.tempVariables[itemVar] = prevTemp;
+								} else {
+									delete this.tempVariables[itemVar];
+								}
+							}
+						}
+
+						i = block.endIndex;
+						continue;
+					}
+				}
+
+				out = this.appendBounded(out, this.evalMacro(inner));
+				i = closeIdx + 2;
+			}
+
+			return out;
+		} finally {
+			this.evalDepth--;
+		}
 	}
 
 	private evalMacro(rawInner: string): string {
@@ -826,7 +859,7 @@ class CbsEvaluator {
 				return String(this.ctx.firstMsgIndex ?? 0);
 			case "position": {
 				const key = (args[0] ?? "").trim();
-				return key ? (this.ctx.positions?.[key] ?? "") : "";
+				return key && this.ctx.positions && Object.hasOwn(this.ctx.positions, key) ? this.ctx.positions[key] : "";
 			}
 
 			// Safe math
@@ -842,7 +875,7 @@ class CbsEvaluator {
 			}
 			case "dict":
 			case "makedict": {
-				const obj: Record<string, string> = {};
+				const obj: Record<string, string> = Object.create(null) as Record<string, string>;
 				for (const entry of args) {
 					const eqIdx = entry.indexOf("=");
 					if (eqIdx !== -1) {
@@ -916,7 +949,12 @@ class CbsEvaluator {
 				const from = args[1] ?? "";
 				const to = args[2] ?? "";
 				if (!from) return str;
-				return str.split(from).join(to);
+				const parts = str.split(from);
+				const nextLen = str.length - (parts.length - 1) * from.length + (parts.length - 1) * to.length;
+				if (nextLen > MAX_CBS_OUTPUT_LENGTH) {
+					throw new RangeError(`CBS replace exceeded maximum output length (${MAX_CBS_OUTPUT_LENGTH} chars)`);
+				}
+				return parts.join(to);
 			}
 			case "split": {
 				const str = args[0] ?? "";
@@ -926,7 +964,15 @@ class CbsEvaluator {
 			case "join": {
 				const arr = parseCbsArray(args[0] ?? "");
 				const sep = args[1] ?? ",";
-				return arr.map(stringifyCbsValue).join(sep);
+				const parts = arr.map(stringifyCbsValue);
+				let totalLen = parts.length > 1 ? (parts.length - 1) * sep.length : 0;
+				for (const part of parts) {
+					totalLen += part.length;
+					if (totalLen > MAX_CBS_OUTPUT_LENGTH) {
+						throw new RangeError(`CBS join exceeded maximum output length (${MAX_CBS_OUTPUT_LENGTH} chars)`);
+					}
+				}
+				return parts.join(sep);
 			}
 			case "lower":
 				return (args[0] ?? "").toLowerCase();
@@ -966,7 +1012,7 @@ class CbsEvaluator {
 			case "getvar": {
 				this.markVolatile("getvar");
 				const key = (args[0] ?? "").trim();
-				return this.variables[key] ?? "";
+				return key && Object.hasOwn(this.variables, key) ? this.variables[key] : "";
 			}
 			case "setvar": {
 				this.markVolatile("setvar");
@@ -982,7 +1028,7 @@ class CbsEvaluator {
 				const key = (args[0] ?? "").trim();
 				const delta = toNumber(args[1] ?? "0");
 				if (key) {
-					const current = toNumber(this.variables[key] ?? "0");
+					const current = toNumber(Object.hasOwn(this.variables, key) ? this.variables[key] : "0");
 					this.variables[key] = String(current + delta);
 				}
 				return "";
@@ -990,12 +1036,12 @@ class CbsEvaluator {
 			case "getglobalvar": {
 				this.markVolatile("getglobalvar");
 				const key = (args[0] ?? "").trim();
-				return this.globalVariables[key] ?? "";
+				return key && Object.hasOwn(this.globalVariables, key) ? this.globalVariables[key] : "";
 			}
 			case "tempvar":
 			case "gettempvar": {
 				const key = (args[0] ?? "").trim();
-				return this.tempVariables[key] ?? "";
+				return key && Object.hasOwn(this.tempVariables, key) ? this.tempVariables[key] : "";
 			}
 			case "settempvar": {
 				const key = (args[0] ?? "").trim();

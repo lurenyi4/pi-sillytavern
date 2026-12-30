@@ -30,6 +30,20 @@ import {
 	evaluateSafeProgram,
 	FORBIDDEN_IDENTIFIERS,
 } from "./safe-interpreter.ts";
+import {
+	ARRAY_PROTOTYPE_FUNCTIONS,
+	assertSafeStringLength,
+	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
+	guardBuiltinPrototypeCall,
+	MAX_SANDBOX_STRING_LENGTH,
+	STRING_PROTOTYPE_FUNCTIONS,
+	safeToNumber,
+	safeToString,
+} from "./sandbox-bounds.ts";
+
+const BUILTIN_GUARDED_PROTOTYPE_SET: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
+	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
+);
 
 export interface JsonPatchOperation {
 	op: "add" | "remove" | "replace" | "move" | "copy" | "test";
@@ -232,7 +246,9 @@ export function jsonPatch<T>(target: T, operations: readonly JsonPatchOperation[
 				break;
 			}
 			default:
-				throw new Error(`Unsupported JSON Patch operation: "${String((op as { op?: unknown }).op)}"`);
+				throw new Error(
+					`Unsupported JSON Patch operation: "${safeToString((op as { op?: unknown }).op, "jsonPatch")}"`,
+				);
 		}
 	}
 
@@ -349,7 +365,20 @@ const CHARACTER_FIELD_ALIASES: Record<string, keyof CharacterCard> = {
 
 function escapeHtml(value: unknown): string {
 	if (value === null || value === undefined) return "";
-	return String(value)
+	const raw = safeToString(value, "EJS escaped output");
+	let escapedLen = raw.length;
+	for (let i = 0; i < raw.length; i++) {
+		const code = raw.charCodeAt(i);
+		if (code === 38) escapedLen += 4;
+		else if (code === 60 || code === 62) escapedLen += 3;
+		else if (code === 34) escapedLen += 5;
+		else if (code === 39) escapedLen += 4;
+		if (escapedLen > MAX_SANDBOX_STRING_LENGTH) {
+			assertSafeStringLength(escapedLen, "EJS escaped output");
+		}
+	}
+	if (escapedLen === raw.length) return raw;
+	return raw
 		.replace(/&/g, "&amp;")
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")
@@ -359,7 +388,7 @@ function escapeHtml(value: unknown): string {
 
 function rawOutput(value: unknown): string {
 	if (value === null || value === undefined) return "";
-	return String(value);
+	return safeToString(value, "EJS raw output");
 }
 
 interface EjsToken {
@@ -374,7 +403,8 @@ interface EjsToken {
  * Checks whether a string contains any EJS tags (outside `<#escape-ejs>...</#escape-ejs>`).
  */
 export function containsEjsTags(template: string): boolean {
-	const stripped = template.replace(ESCAPE_EJS_BLOCK_RE, "");
+	const str = typeof template === "string" ? template : safeToString(template ?? "", "containsEjsTags");
+	const stripped = str.replace(ESCAPE_EJS_BLOCK_RE, "");
 	return stripped.includes("<%");
 }
 
@@ -665,10 +695,10 @@ export function compileEjsToCode(template: string): { code: string; hasEjsTags: 
  * Matches `text` against a key or list of keys (case-insensitive substring or `/regex/flags`).
  */
 export function matchKeys(text: string, keys: string | readonly string[]): boolean {
-	const haystack = typeof text === "string" ? text : String(text ?? "");
+	const haystack = typeof text === "string" ? text : safeToString(text ?? "", "matchKeys");
 	const list = typeof keys === "string" ? [keys] : Array.isArray(keys) ? keys : [];
 	for (const rawKey of list) {
-		const key = (typeof rawKey === "string" ? rawKey : String(rawKey ?? "")).trim();
+		const key = (typeof rawKey === "string" ? rawKey : safeToString(rawKey ?? "", "matchKeys")).trim();
 		if (!key) continue;
 		if (key.startsWith("/") && key.lastIndexOf("/") > 0) {
 			const lastSlash = key.lastIndexOf("/");
@@ -765,24 +795,38 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			get(target, prop, receiver) {
 				const inner = Reflect.get(target, prop, receiver);
 				if (typeof inner === "function") {
-					if (Array.isArray(target)) {
-						const mutatingArrayMethods = new Set([
-							"push",
-							"pop",
-							"shift",
-							"unshift",
-							"splice",
-							"sort",
-							"reverse",
-							"fill",
-							"copyWithin",
-						]);
-						if (typeof prop === "string" && mutatingArrayMethods.has(prop)) {
-							return (...args: unknown[]) => {
-								frameStorage.getStore()?.mutatedScopes.add(scope);
-								return (inner as (...a: unknown[]) => unknown).apply(target, args);
-							};
-						}
+					if (
+						ARRAY_PROTOTYPE_FUNCTIONS.has(inner as (...args: unknown[]) => unknown) ||
+						STRING_PROTOTYPE_FUNCTIONS.has(inner as (...args: unknown[]) => unknown) ||
+						inner === Object.prototype.hasOwnProperty
+					) {
+						return inner;
+					}
+					if (BUILTIN_GUARDED_PROTOTYPE_SET.has(inner as (...args: unknown[]) => unknown)) {
+						return (...args: unknown[]) => {
+							const guarded = guardBuiltinPrototypeCall(inner, target, args);
+							if (guarded.handled) {
+								if (
+									target instanceof URLSearchParams &&
+									typeof prop === "string" &&
+									(prop === "append" || prop === "set" || prop === "delete" || prop === "sort")
+								) {
+									frameStorage.getStore()?.mutatedScopes.add(scope);
+								}
+								return guarded.result;
+							}
+							return (inner as (...a: unknown[]) => unknown).apply(target, args);
+						};
+					}
+					if (
+						(target instanceof Map || target instanceof Set) &&
+						typeof prop === "string" &&
+						(prop === "set" || prop === "add" || prop === "delete" || prop === "clear")
+					) {
+						return (...args: unknown[]) => {
+							frameStorage.getStore()?.mutatedScopes.add(scope);
+							return (inner as (...a: unknown[]) => unknown).apply(target, args);
+						};
 					}
 					return inner.bind(target);
 				}
@@ -836,15 +880,15 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		const frame = frameStorage.getStore();
 		frame?.accessedScopes.add(scope);
 		frame?.mutatedScopes.add(scope);
-		const cur = Number(pathGet(variables[scope], path) ?? 0);
-		const delta = Number(amount);
+		const cur = safeToNumber(pathGet(variables[scope], path) ?? 0, "incvar");
+		const delta = safeToNumber(amount, "incvar");
 		const next = (Number.isFinite(cur) ? cur : 0) + (Number.isFinite(delta) ? delta : 1);
 		pathSet(variables[scope], path, next);
 		return next;
 	};
 
 	const decvar = (path: string, amount = 1, options?: SetVarOptions): number => {
-		return incvar(path, -Number(amount), options);
+		return incvar(path, -safeToNumber(amount, "decvar"), options);
 	};
 
 	const delvar = (path: string, options?: SetVarOptions): boolean => {
@@ -969,10 +1013,10 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	);
 
 	const getwi = (lorebookName: string, entryNameOrUid: string): string => {
-		const targetBook = String(lorebookName ?? "")
+		const targetBook = safeToString(lorebookName ?? "", "getwi")
 			.trim()
 			.toLowerCase();
-		const targetEntry = String(entryNameOrUid ?? "").trim();
+		const targetEntry = safeToString(entryNameOrUid ?? "", "getwi").trim();
 
 		for (const book of allBooks) {
 			if (targetBook && targetBook !== "*" && book.name.trim().toLowerCase() !== targetBook) {
@@ -1001,9 +1045,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	const injectPrompt = (content: string, options?: InjectPromptOptions): TemplatePromptInjection => {
 		autoInjectCounter++;
 		const injection: TemplatePromptInjection = {
-			id: options?.id ?? `ejs-inject-${autoInjectCounter}`,
+			id: options?.id !== undefined ? safeToString(options.id, "injectPrompt") : `ejs-inject-${autoInjectCounter}`,
 			role: options?.role ?? "system",
-			content: String(content ?? ""),
+			content: safeToString(content ?? "", "injectPrompt"),
 			position: options?.position ?? "in_chat",
 			depth: options?.depth ?? 0,
 			order: options?.order ?? 100,
@@ -1035,7 +1079,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		const content = getwi(lorebookName, entryNameOrUid);
 		if (content) {
 			injectPrompt(content, {
-				id: options?.id ?? `wi-${lorebookName}-${entryNameOrUid}`,
+				id:
+					options?.id ??
+					`wi-${safeToString(lorebookName ?? "", "activateWorldInfo")}-${safeToString(entryNameOrUid ?? "", "activateWorldInfo")}`,
 				role: options?.role ?? "system",
 				position: options?.position ?? "in_chat",
 				depth: options?.depth ?? 0,
@@ -1227,7 +1273,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 					}
 				}
 			}
-			const res = await runEjs(String(nestedTemplate ?? ""), mergedGlobals, parentFrame?.budget);
+			const res = await runEjs(safeToString(nestedTemplate ?? "", "evalTemplate"), mergedGlobals, parentFrame?.budget);
 			if (parentFrame) {
 				for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
 				for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
@@ -1322,7 +1368,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		getPromptsInjected,
 		hasPromptsInjected,
 		define: (name: string, value: unknown): unknown => {
-			const key = String(name ?? "").trim();
+			const key = safeToString(name ?? "", "define").trim();
 			const frame = frameStorage.getStore();
 			if (frame && key && !SANDBOX_FORBIDDEN_DEFINE_KEYS.has(key)) {
 				frame.callOverlay[key] = value;
@@ -1433,7 +1479,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			hasEjsTags && (readMutableScope || mutatedList.length > 0 || frame.localInjections.length > 0);
 
 		return {
-			output: String(output ?? ""),
+			output: safeToString(output ?? "", "EJS output"),
 			injections: frame.localInjections,
 			accessedScopes: accessedList,
 			mutatedScopes: mutatedList,

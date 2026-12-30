@@ -276,4 +276,43 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		);
 		expect(nested.text).toBe("CRLF_NESTED_OK|COND_NESTED_OK|CHAINED_NOT_OK");
 	});
+
+	it("guards CBS variable and position lookups against Object.prototype properties", () => {
+		const res = evaluateCbs(
+			[
+				"{{#when::var::toString}}LEAK{{:else}}SAFE_WHEN_VAR{{/when}}",
+				"{{#when::tempvar::constructor}}LEAK{{:else}}SAFE_WHEN_TEMP{{/when}}",
+				"[{{getvar::toString}}]",
+				"[{{getglobalvar::constructor}}]",
+				"[{{gettempvar::valueOf}}]",
+				"[{{position::toString}}]",
+				"{{addvar::toString::1}}{{getvar::toString}}",
+			].join("|"),
+			{ positions: { main: "ok" } },
+		);
+		expect(res.text).toBe("SAFE_WHEN_VAR|SAFE_WHEN_TEMP|[]|[]|[]|[]|1");
+	});
+
+	it("fails closed on nested {{#each}} iteration bombs and unbounded output growth", () => {
+		const ten = "a,b,c,d,e,f,g,h,i,j";
+		const nestedBomb = [
+			`{{#each ${ten}}}`,
+			`{{#each ${ten}}}`,
+			`{{#each ${ten}}}`,
+			`{{#each ${ten}}}`,
+			`{{#each ${ten}}}x{{/each}}`,
+			`{{/each}}`,
+			`{{/each}}`,
+			`{{/each}}`,
+			`{{/each}}`,
+		].join("");
+		expect(() => evaluateCbs(nestedBomb)).toThrow(/maximum iteration limit/i);
+
+		const bigChunk = "x".repeat(50_000);
+		const outputBomb = `{{#each 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21}}${bigChunk}{{/each}}`;
+		expect(() => evaluateCbs(outputBomb)).toThrow(/maximum output length/i);
+
+		const replaceBomb = `{{replace::${"a".repeat(2000)}::a::${"b".repeat(1000)}}}`;
+		expect(() => evaluateCbs(replaceBomb)).toThrow(/maximum output length/i);
+	});
 });

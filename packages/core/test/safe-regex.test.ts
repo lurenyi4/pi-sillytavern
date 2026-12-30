@@ -76,6 +76,17 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("(\\u017f|s)+$", "u")).toEqual({ safe: true });
 		expect(validateSafeRegex("(\\u017f|s)+$", "i")).toEqual({ safe: true });
 
+		// Non-Unicode \u{...} / \p{...} / \P{...} parser desync (without 'u', brace is a V8 quantifier)
+		expect(validateSafeRegex("^(\\u{1,})+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^(\\p{1,})+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("^(\\P{1,})+$", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("[\\p{](a+)+}]", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("[\\P{](a+)+}]", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("[\\u{](a+)+}]", "")).toMatchObject({ safe: false });
+		// Legitimate Unicode property and code-point escapes with 'u' flag remain allowed
+		expect(validateSafeRegex("^\\p{L}+$", "u")).toEqual({ safe: true });
+		expect(validateSafeRegex("^[\\p{L}\\u{41}]+$", "u")).toEqual({ safe: true });
+
 		// Unclosed / malformed syntax
 		expect(validateSafeRegex("(abc", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("[abc", "")).toMatchObject({ safe: false });
