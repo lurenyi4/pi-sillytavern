@@ -1,5 +1,6 @@
 import type { RegexPlacement, RegexScript } from "@pi-sillytavern/core";
 import { type CbsContext, evaluateCbs } from "./cbs.ts";
+import { MAX_REGEX_INPUT_LENGTH, validateSafeRegex } from "./safe-regex.ts";
 
 /**
  * RisuAI customscript entry (from character `extensions.risuai.customScripts` or `.risum` module `regex`).
@@ -222,18 +223,20 @@ function compileRegex(rawPattern: string): RegExp | null {
 	}
 	let compiled: RegExp | null = null;
 	try {
+		let body = rawPattern;
+		let flags = "g";
 		if (rawPattern.startsWith("/")) {
 			const lastSlash = rawPattern.lastIndexOf("/");
 			if (lastSlash > 0) {
-				const body = rawPattern.slice(1, lastSlash);
-				const flags = rawPattern.slice(lastSlash + 1);
-				if (/^[gimsuyd]*$/.test(flags)) {
-					compiled = new RegExp(body, flags);
+				const candidateFlags = rawPattern.slice(lastSlash + 1);
+				if (/^[gimsuyd]*$/.test(candidateFlags)) {
+					body = rawPattern.slice(1, lastSlash);
+					flags = candidateFlags;
 				}
 			}
 		}
-		if (compiled === null) {
-			compiled = new RegExp(rawPattern, "g");
+		if (validateSafeRegex(body, flags).safe) {
+			compiled = new RegExp(body, flags);
 		}
 	} catch {
 		compiled = null;
@@ -411,11 +414,12 @@ export function applyRegexScripts(
 	scripts: readonly RegexScript[],
 	options: ApplyRegexOptions = {},
 ): string {
-	if (scripts.length === 0) return text;
+	if (scripts.length === 0 || text.length > MAX_REGEX_INPUT_LENGTH) return text;
 	const filter = resolveFilterContext(options);
 	let current = text;
 
 	for (const script of scripts) {
+		if (current.length > MAX_REGEX_INPUT_LENGTH) break;
 		if (!shouldRunScript(script, filter, options)) continue;
 
 		let patternSource = script.findRegex;

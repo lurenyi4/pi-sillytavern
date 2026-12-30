@@ -128,17 +128,16 @@ function buildAllowedApiHostnames(boundHost: string): Set<string> {
 	return allowed;
 }
 
-function validateMutatingApiRequest(
+function validateApiRequest(
 	req: IncomingMessage,
 	pathname: string,
 	allowedHostnames: ReadonlySet<string>,
 ): { status: number; message: string } | null {
-	const method = (req.method ?? "GET").toUpperCase();
-	if (!pathname.startsWith("/api/") || !MUTATING_METHODS.has(method)) {
+	if (!pathname.startsWith("/api/")) {
 		return null;
 	}
 
-	// 1. Validate Host header syntax & allowlist (DNS rebinding protection)
+	// 1. Validate Host header syntax & allowlist on ALL /api/* requests (DNS rebinding protection)
 	if (req.headers.host === undefined) {
 		return { status: 403, message: "Missing Host header" };
 	}
@@ -149,6 +148,12 @@ function validateMutatingApiRequest(
 	if (!allowedHostnames.has(parsedHost.hostname)) {
 		return { status: 403, message: `Disallowed Host header "${parsedHost.hostname}"` };
 	}
+
+	const method = (req.method ?? "GET").toUpperCase();
+	if (!MUTATING_METHODS.has(method)) {
+		return null;
+	}
+
 	const normalizedHost = parsedHost.host;
 
 	// 2. Reject cross-site Sec-Fetch-Site requests (CSRF protection)
@@ -226,10 +231,32 @@ async function readRawBody(req: IncomingMessage): Promise<Uint8Array> {
 	return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength);
 }
 
-async function readJsonBody<T = Record<string, unknown>>(req: IncomingMessage): Promise<T> {
+class BadRequestError extends Error {
+	readonly statusCode = 400;
+	constructor(message: string) {
+		super(message);
+		this.name = "BadRequestError";
+	}
+}
+
+async function readJsonBody<T = Record<string, unknown>>(
+	req: IncomingMessage,
+	options: { allowAnyJson?: boolean } = {},
+): Promise<T> {
 	const raw = await readRawBody(req);
 	if (raw.length === 0) return {} as T;
-	return JSON.parse(new TextDecoder("utf-8").decode(raw)) as T;
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(new TextDecoder("utf-8").decode(raw));
+	} catch {
+		throw new BadRequestError("Invalid JSON request body");
+	}
+	if (!options.allowAnyJson) {
+		if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+			throw new BadRequestError("Invalid JSON request body: expected a JSON object");
+		}
+	}
+	return parsed as T;
 }
 
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
@@ -465,11 +492,11 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 	const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
 		await ensureInit();
 		const method = (req.method ?? "GET").toUpperCase();
-		const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+		const parsedUrl = new URL(req.url ?? "/", "http://localhost");
 		const pathname = parsedUrl.pathname;
 
 		const allowedHostnames = buildAllowedApiHostnames(host);
-		const securityViolation = validateMutatingApiRequest(req, pathname, allowedHostnames);
+		const securityViolation = validateApiRequest(req, pathname, allowedHostnames);
 		if (securityViolation) {
 			sendError(res, securityViolation.status, securityViolation.message);
 			return;
@@ -510,7 +537,9 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					await validateProviderBaseUrl(body.baseURL);
 				}
 				const updated = await store.saveSettings(body);
-				if (body.clearApiKey || body.apiKey !== undefined || body.baseURL !== undefined) {
+				if (body.apiKeys !== undefined) {
+					orchestrator.invalidateProviderCache();
+				} else if (body.clearApiKey || body.apiKey !== undefined || body.baseURL !== undefined) {
 					if (body.provider && body.provider !== updated.provider) {
 						orchestrator.invalidateProviderCache(body.provider);
 					}
@@ -972,7 +1001,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			}
 
 			if (sub === "rpc" && method === "POST") {
-				const body = await readJsonBody<unknown>(req);
+				const body = await readJsonBody<unknown>(req, { allowAnyJson: true });
 				const rpcResponse = await orchestrator.executeRpc(chatId, body);
 				sendJson(res, 200, rpcResponse);
 				return;
@@ -1014,7 +1043,16 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 
 			if (sub === "settle" && method === "POST") {
 				const body = await readJsonBody<SettleTurnOptions>(req);
-				const settlement = await orchestrator.settleTurn(chatId, body);
+				const abortController = new AbortController();
+				res.on("close", () => {
+					if (!res.writableEnded) {
+						abortController.abort();
+					}
+				});
+				const settlement = await orchestrator.settleTurn(chatId, {
+					...body,
+					signal: abortController.signal,
+				});
 				const updated = await store.getChat(chatId);
 				sendJson(res, 200, {
 					settlement,
@@ -1061,6 +1099,12 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			}
 
 			const streamGeneration = async (genOptions: GenerateOptions): Promise<void> => {
+				const targetError = await orchestrator.validateGenerationTarget(chatId, genOptions);
+				if (targetError) {
+					sendError(res, targetError.status, targetError.message);
+					return;
+				}
+
 				const abortController = new AbortController();
 
 				res.on("close", () => {
@@ -1181,13 +1225,15 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			if (!res.headersSent) {
 				const message = error instanceof Error ? error.message : String(error);
 				const status =
-					error instanceof ProviderUrlValidationError
+					error instanceof BadRequestError
 						? error.statusCode
-						: message.includes("not found")
-							? 404
-							: message.includes("Invalid")
-								? 400
-								: 500;
+						: error instanceof ProviderUrlValidationError
+							? error.statusCode
+							: message.includes("not found")
+								? 404
+								: message.includes("Invalid")
+									? 400
+									: 500;
 				sendError(res, status, message);
 			} else if (!res.writableEnded) {
 				res.end();

@@ -11,6 +11,8 @@
  * - Enforces strict execution budgets: AST step count, wall-clock timeout, and call stack depth.
  */
 
+import { assertSafeRegex, createSafeRegExp } from "@pi-sillytavern/risu-compat";
+
 export const FORBIDDEN_PROPERTY_NAMES: ReadonlySet<string> = new Set([
 	"constructor",
 	"__proto__",
@@ -86,6 +88,16 @@ function sanitizeSandboxError<T extends Error>(err: T): T {
 		// Ignore non-writable stack properties
 	}
 	return err;
+}
+
+function createSandboxRegExp(pattern: unknown, flags?: unknown): RegExp {
+	const source = pattern instanceof RegExp ? pattern.source : String(pattern ?? "");
+	const resolvedFlags = flags !== undefined ? String(flags) : pattern instanceof RegExp ? pattern.flags : undefined;
+	try {
+		return createSafeRegExp(source, resolvedFlags);
+	} catch (err) {
+		throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
+	}
 }
 
 // ==================== LEXER ====================
@@ -1595,7 +1607,7 @@ const SAFE_NUMBER_BUILTIN = deepFreezeBuiltin(
 
 const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepFreezeBuiltin({
 	Date: (...args) => (args.length === 0 ? new Date() : new Date(...(args as [string | number | Date]))),
-	RegExp: (...args) => new RegExp(String(args[0] ?? ""), args[1] !== undefined ? String(args[1]) : undefined),
+	RegExp: (...args) => createSandboxRegExp(args[0], args[1]),
 	Map: (...args) => new Map(args[0] as Iterable<readonly [unknown, unknown]> | undefined),
 	Set: (...args) => new Set(args[0] as Iterable<unknown> | undefined),
 	Array: (...args) => createSafeArray(...args),
@@ -1636,8 +1648,7 @@ function createSafeBuiltins(): Record<string, unknown> {
 				Date.UTC(year, monthIndex, ...(rest as [number?, number?, number?, number?, number?])),
 		},
 	);
-	builtins.RegExp = (pattern: unknown, flags?: unknown) =>
-		new RegExp(String(pattern ?? ""), flags !== undefined ? String(flags) : undefined);
+	builtins.RegExp = (pattern: unknown, flags?: unknown) => createSandboxRegExp(pattern, flags);
 	builtins.Map = (...args: unknown[]) => SAFE_CONSTRUCTORS.Map(...args);
 	builtins.Set = (...args: unknown[]) => SAFE_CONSTRUCTORS.Set(...args);
 	builtins.Error = (...args: unknown[]) => SAFE_CONSTRUCTORS.Error(...args);
@@ -2154,7 +2165,7 @@ class Evaluator {
 			case "Literal":
 				return expr.value;
 			case "RegexLiteral":
-				return new RegExp(expr.pattern, expr.flags);
+				return createSandboxRegExp(expr.pattern, expr.flags);
 			case "Identifier":
 				return scope.get(expr.name);
 			case "ThisExpression":
@@ -2539,6 +2550,19 @@ class Evaluator {
 				if (Number.isFinite(targetLen) && targetLen > MAX_SANDBOX_STRING_LENGTH) {
 					throw new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`);
 				}
+			} else if (
+				(calleeFn === String.prototype.match ||
+					calleeFn === String.prototype.matchAll ||
+					calleeFn === String.prototype.search) &&
+				evalArgs.length > 0 &&
+				evalArgs[0] !== undefined &&
+				!(evalArgs[0] instanceof RegExp)
+			) {
+				try {
+					assertSafeRegex(String(evalArgs[0]));
+				} catch (err) {
+					throw sanitizeSandboxError(err instanceof Error ? err : new Error(String(err)));
+				}
 			}
 		}
 		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && evalArgs.length > 0) {
@@ -2738,7 +2762,7 @@ class Evaluator {
 			case "Literal":
 				return expr.value;
 			case "RegexLiteral":
-				return new RegExp(expr.pattern, expr.flags);
+				return createSandboxRegExp(expr.pattern, expr.flags);
 			case "Identifier":
 				return scope.get(expr.name);
 			case "ThisExpression":

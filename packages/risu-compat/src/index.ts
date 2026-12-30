@@ -1,6 +1,17 @@
 export { crc32, crc32Parts } from "./binary/crc32.ts";
 export { decodeMsgpack, encodeMsgpack } from "./binary/msgpack.ts";
-export { findZipStartOffset, hasZipEocd, isZipBuffer, readZip, writeZip, type ZipEntryInput } from "./binary/zip.ts";
+export {
+	DEFAULT_MAX_ZIP_ENTRIES,
+	DEFAULT_MAX_ZIP_ENTRY_BYTES,
+	DEFAULT_MAX_ZIP_TOTAL_BYTES,
+	findZipStartOffset,
+	hasZipEocd,
+	isZipBuffer,
+	type ReadZipOptions,
+	readZip,
+	writeZip,
+	type ZipEntryInput,
+} from "./binary/zip.ts";
 export {
 	type CharacterCardSourceFormat,
 	isPngBuffer,
@@ -61,6 +72,16 @@ export {
 	type RisuModule,
 } from "./risum-parser.ts";
 export { decodeRPack, encodeRPack, RPACK_DECODE_MAP, RPACK_ENCODE_MAP } from "./rpack.ts";
+export {
+	assertSafeRegex,
+	createSafeRegExp,
+	MAX_REGEX_GROUP_DEPTH,
+	MAX_REGEX_INPUT_LENGTH,
+	MAX_REGEX_PATTERN_LENGTH,
+	MAX_REGEX_QUANTIFIER_BOUND,
+	type SafeRegexValidationResult,
+	validateSafeRegex,
+} from "./safe-regex.ts";
 export {
 	normalizeTriggerScripts,
 	TriggerEngine,

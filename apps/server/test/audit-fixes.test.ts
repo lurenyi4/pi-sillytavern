@@ -156,6 +156,65 @@ describe("Audit P0/P1/P2 server, SSRF, orchestrator, and store fixes", () => {
 		expect(allowedCustomRes.status).toBe(201);
 	});
 
+	it("enforces Host header allowlist on GET and HEAD /api/* routes (DNS rebinding guard, CWE-350)", async () => {
+		// Disallowed Host on GET /api/settings -> 403
+		const rebindSettings = await rawHttpRequest(port, {
+			method: "GET",
+			path: "/api/settings",
+			hostHeader: `rebind.example:${port}`,
+		});
+		expect(rebindSettings.status).toBe(403);
+		expect(rebindSettings.body).toContain("Disallowed Host header");
+
+		// Disallowed Host on GET /api/chats -> 403
+		const rebindChats = await rawHttpRequest(port, {
+			method: "GET",
+			path: "/api/chats",
+			hostHeader: `rebind.example:${port}`,
+		});
+		expect(rebindChats.status).toBe(403);
+
+		// Disallowed Host on HEAD /api/health -> 403
+		const rebindHead = await rawHttpRequest(port, {
+			method: "HEAD",
+			path: "/api/health",
+			hostHeader: `rebind.example:${port}`,
+		});
+		expect(rebindHead.status).toBe(403);
+
+		// Malformed Host header on GET /api/settings -> 400
+		const badHost = await rawHttpRequest(port, {
+			method: "GET",
+			path: "/api/settings",
+			hostHeader: "bad host/path",
+		});
+		expect(badHost.status).toBe(400);
+
+		// Allowed localhost and 127.0.0.1 -> 200
+		const okLocalhost = await rawHttpRequest(port, {
+			method: "GET",
+			path: "/api/settings",
+			hostHeader: `localhost:${port}`,
+		});
+		expect(okLocalhost.status).toBe(200);
+
+		const okLoopback = await rawHttpRequest(port, {
+			method: "GET",
+			path: "/api/settings",
+			hostHeader: `127.0.0.1:${port}`,
+		});
+		expect(okLoopback.status).toBe(200);
+
+		// Allowed custom host via PI_ST_ALLOWED_HOSTS -> 200
+		process.env.PI_ST_ALLOWED_HOSTS = "my-tailscale.local";
+		const okCustom = await rawHttpRequest(port, {
+			method: "GET",
+			path: "/api/settings",
+			hostHeader: `my-tailscale.local:${port}`,
+		});
+		expect(okCustom.status).toBe(200);
+	});
+
 	it("handles non-ASCII asset filenames via RFC 5987, rejects multipart/form-data on /api/import, and serves 204 /favicon.ico", async () => {
 		// 1. /favicon.ico -> 204
 		const favRes = await fetch(`${baseUrl}/favicon.ico`);

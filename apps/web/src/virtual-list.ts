@@ -31,6 +31,7 @@ export class VirtualMessageList<T extends VirtualItem> {
 
 	private items: T[] = [];
 	private readonly heightCache = new Map<string, number>();
+	private sessionKey: string | null = null;
 	private topSpacer: HTMLDivElement | null = null;
 	private itemsHost: HTMLDivElement | null = null;
 	private bottomSpacer: HTMLDivElement | null = null;
@@ -39,6 +40,10 @@ export class VirtualMessageList<T extends VirtualItem> {
 	private rafId: number | null = null;
 	private active = false;
 	private lastAtBottom = true;
+	private lastWidth = 0;
+	private resizeObserver: ResizeObserver | null = null;
+	private highlightedId: string | null = null;
+	private highlightTimer: number | null = null;
 
 	constructor(options: VirtualListOptions<T>) {
 		this.container = options.container;
@@ -51,6 +56,20 @@ export class VirtualMessageList<T extends VirtualItem> {
 		this.onScrollStateChange = options.onScrollStateChange;
 
 		this.container.addEventListener("scroll", this.handleScroll, { passive: true });
+		this.lastWidth = this.container.clientWidth;
+		if (typeof ResizeObserver !== "undefined") {
+			this.resizeObserver = new ResizeObserver(() => {
+				const nextWidth = this.container.clientWidth;
+				if (nextWidth > 0 && nextWidth !== this.lastWidth) {
+					this.lastWidth = nextWidth;
+					this.heightCache.clear();
+					if (this.active && this.items.length >= this.threshold) {
+						this.renderVisibleWindow(true);
+					}
+				}
+			});
+			this.resizeObserver.observe(this.container);
+		}
 	}
 
 	private readonly handleScroll = (): void => {
@@ -72,15 +91,40 @@ export class VirtualMessageList<T extends VirtualItem> {
 		return remaining <= thresholdPx;
 	}
 
+	invalidateHeight(id?: string): void {
+		if (id) {
+			this.heightCache.delete(id);
+		} else {
+			this.heightCache.clear();
+		}
+	}
+
+	getMountedElement(id: string): HTMLElement | null {
+		return this.container.querySelector<HTMLElement>(`.message[data-message-id="${CSS.escape(id)}"]`);
+	}
+
+	remeasureItem(id: string): void {
+		const el = this.getMountedElement(id);
+		if (el) {
+			this.measureElement(id, el);
+		}
+	}
+
 	clear(): void {
 		this.items = [];
 		this.heightCache.clear();
+		this.sessionKey = null;
 		this.active = false;
 		this.renderedStart = -1;
 		this.renderedEnd = -1;
 		this.topSpacer = null;
 		this.itemsHost = null;
 		this.bottomSpacer = null;
+		this.highlightedId = null;
+		if (this.highlightTimer !== null) {
+			window.clearTimeout(this.highlightTimer);
+			this.highlightTimer = null;
+		}
 		if (this.rafId !== null) {
 			window.cancelAnimationFrame(this.rafId);
 			this.rafId = null;
@@ -95,8 +139,26 @@ export class VirtualMessageList<T extends VirtualItem> {
 		return this.items.length;
 	}
 
-	setItems(items: T[], options: { preserveScroll?: boolean; scrollToBottom?: boolean } = {}): void {
+	setItems(
+		items: T[],
+		options: { preserveScroll?: boolean; scrollToBottom?: boolean; sessionKey?: string; resetHeights?: boolean } = {},
+	): void {
 		const prevScrollTop = this.container.scrollTop;
+		if (options.resetHeights || (options.sessionKey !== undefined && options.sessionKey !== this.sessionKey)) {
+			this.heightCache.clear();
+		}
+		if (options.sessionKey !== undefined) {
+			this.sessionKey = options.sessionKey;
+		}
+		if (this.heightCache.size > 0) {
+			const liveIds = new Set(items.map((item) => item.id));
+			for (const cachedId of this.heightCache.keys()) {
+				if (!liveIds.has(cachedId)) {
+					this.heightCache.delete(cachedId);
+				}
+			}
+		}
+
 		this.items = items;
 		this.active = true;
 		this.renderedStart = -1;
@@ -111,6 +173,9 @@ export class VirtualMessageList<T extends VirtualItem> {
 			const mounted: Array<{ el: HTMLElement; item: T; index: number }> = [];
 			for (let i = 0; i < items.length; i++) {
 				const node = this.renderItem(items[i], i);
+				if (this.highlightedId && items[i].id === this.highlightedId) {
+					node.classList.add("message-highlight");
+				}
 				frag.appendChild(node);
 				mounted.push({ el: node, item: items[i], index: i });
 			}
@@ -176,17 +241,32 @@ export class VirtualMessageList<T extends VirtualItem> {
 		const idx = this.items.findIndex((item) => item.id === messageId);
 		if (idx < 0) return null;
 
+		if (this.highlightTimer !== null) {
+			window.clearTimeout(this.highlightTimer);
+			this.highlightTimer = null;
+		}
+		if (this.highlightedId && this.highlightedId !== messageId) {
+			this.getMountedElement(this.highlightedId)?.classList.remove("message-highlight");
+		}
+		this.highlightedId = messageId;
+
 		if (this.items.length >= this.threshold) {
 			const offset = this.getOffsetForIndex(idx);
 			this.container.scrollTop = Math.max(0, offset - 40);
 			this.renderVisibleWindow(true);
 		}
-		const target = this.container.querySelector<HTMLElement>(`.message[data-message-id="${CSS.escape(messageId)}"]`);
+		const target = this.getMountedElement(messageId);
 		if (target) {
 			target.scrollIntoView({ block: "center", behavior: "smooth" });
 			target.classList.add("message-highlight");
-			window.setTimeout(() => target.classList.remove("message-highlight"), 2000);
 		}
+		this.highlightTimer = window.setTimeout(() => {
+			if (this.highlightedId === messageId) {
+				this.highlightedId = null;
+			}
+			this.highlightTimer = null;
+			this.getMountedElement(messageId)?.classList.remove("message-highlight");
+		}, 2000);
 		return target;
 	}
 
@@ -272,6 +352,9 @@ export class VirtualMessageList<T extends VirtualItem> {
 		for (let i = windowStart; i < windowEnd; i++) {
 			const item = this.items[i];
 			const node = this.renderItem(item, i);
+			if (this.highlightedId && item.id === this.highlightedId) {
+				node.classList.add("message-highlight");
+			}
 			frag.appendChild(node);
 			mounted.push({ el: node, item, index: i });
 		}

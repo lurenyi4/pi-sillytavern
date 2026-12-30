@@ -472,6 +472,11 @@ function findActiveCharacter(): CharacterSummary | undefined {
 let pendingConfirmResolve: ((confirmed: boolean) => void) | null = null;
 
 function confirmAction(options: { title: string; description: string; confirmLabel?: string }): Promise<boolean> {
+	if (pendingConfirmResolve) {
+		const prev = pendingConfirmResolve;
+		pendingConfirmResolve = null;
+		prev(false);
+	}
 	const modal = el<HTMLDivElement>("confirm-modal");
 	const titleEl = el<HTMLHeadingElement>("confirm-title");
 	const descEl = el<HTMLParagraphElement>("confirm-description");
@@ -849,6 +854,7 @@ function createToggleSwitch(
 }
 
 async function persistPresetSelection(presetId: string): Promise<void> {
+	const originChatId = state.activeChat?.id ?? null;
 	state.activePresetId = presetId;
 	renderSidebar();
 	try {
@@ -856,14 +862,16 @@ async function persistPresetSelection(presetId: string): Promise<void> {
 			method: "PUT",
 			body: JSON.stringify({ activePresetId: presetId }),
 		});
-		if (state.activeChat) {
-			const updated = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(state.activeChat.id)}`, {
+		if (originChatId) {
+			const updated = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(originChatId)}`, {
 				method: "PATCH",
 				body: JSON.stringify({ presetId }),
 			});
-			state.activeChat = updated;
 			const summary = state.chats.find((c) => c.id === updated.id);
 			if (summary) summary.presetId = presetId;
+			if (state.activeChat?.id === originChatId) {
+				state.activeChat = updated;
+			}
 		}
 		const presetName = presetId ? (state.presets.find((p) => p.id === presetId)?.name ?? presetId) : "Default Preset";
 		showToast(`Active preset: ${presetName}`, "info");
@@ -945,6 +953,7 @@ function renderSidebar(): void {
 				});
 				if (!confirmed) return;
 				if (state.streamingChatId === chat.id && state.abortController) {
+					state.navigationSeq++;
 					state.abortController.abort();
 				}
 				try {
@@ -1039,6 +1048,16 @@ function renderSidebar(): void {
 					confirmLabel: "Delete Character",
 				});
 				if (!confirmed) return;
+				if (state.abortController && state.streamingChatId) {
+					const streamingSummary = state.chats.find((c) => c.id === state.streamingChatId);
+					if (
+						streamingSummary?.characterId === char.id ||
+						(state.activeChat?.id === state.streamingChatId && state.activeChat.characterId === char.id)
+					) {
+						state.navigationSeq++;
+						state.abortController.abort();
+					}
+				}
 				try {
 					const res = await apiJson<{ deleted: boolean; deletedChatIds?: string[] }>(
 						`/api/characters/${encodeURIComponent(char.id)}`,
@@ -1520,7 +1539,18 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		cancelBtn.textContent = "Cancel";
 		cancelBtn.addEventListener("click", () => {
 			state.steeringMessageId = null;
+			virtualList?.invalidateHeight(msg.id);
 			renderChat({ preserveScroll: true });
+		});
+
+		steerInput.addEventListener("keydown", (ev) => {
+			if (ev.key === "Escape") {
+				ev.preventDefault();
+				ev.stopPropagation();
+				state.steeringMessageId = null;
+				virtualList?.invalidateHeight(msg.id);
+				renderChat({ preserveScroll: true });
+			}
 		});
 
 		steerPanel.addEventListener("submit", (ev) => {
@@ -1528,6 +1558,8 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 			const instruction = steerInput.value.trim();
 			if (!instruction) return;
 			state.steeringMessageId = null;
+			virtualList?.invalidateHeight(msg.id);
+			renderChat({ preserveScroll: true });
 			void steeredRetryMessage(msg.id, instruction);
 		});
 
@@ -1561,6 +1593,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const saveEdit = async () => {
 			const next = textarea.value;
 			state.editingMessageId = null;
+			virtualList?.invalidateHeight(msg.id);
 			if (next !== msg.content) {
 				await mutateMessage({ action: "edit", messageId: msg.id, content: next });
 			} else {
@@ -1570,6 +1603,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 
 		const cancelEdit = () => {
 			state.editingMessageId = null;
+			virtualList?.invalidateHeight(msg.id);
 			renderChat({ preserveScroll: true });
 		};
 
@@ -1777,6 +1811,7 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 	virtualList?.setItems(state.activeChat.messages, {
 		preserveScroll: options.preserveScroll,
 		scrollToBottom: !options.preserveScroll,
+		sessionKey: state.activeChat.id,
 	});
 }
 
@@ -1984,7 +2019,10 @@ async function refreshChatsList(): Promise<void> {
 	}
 }
 
-async function openChat(chatId: string, options: { highlightMessageId?: string } = {}): Promise<void> {
+async function openChat(
+	chatId: string,
+	options: { highlightMessageId?: string; preserveScroll?: boolean } = {},
+): Promise<void> {
 	// Product Excellence: switching chats during an active stream cleanly aborts the old stream
 	if (state.abortController && state.streamingChatId && state.streamingChatId !== chatId) {
 		state.abortController.abort();
@@ -1997,7 +2035,9 @@ async function openChat(chatId: string, options: { highlightMessageId?: string }
 		state.activeCharacterId = detail.characterId;
 		state.editingMessageId = null;
 		state.steeringMessageId = null;
-		state.autoScrollPaused = false;
+		if (!options.preserveScroll) {
+			state.autoScrollPaused = false;
+		}
 		if (detail.presetId !== undefined) {
 			state.activePresetId = state.presets.some((p) => p.id === detail.presetId) ? detail.presetId : "";
 		}
@@ -2007,7 +2047,7 @@ async function openChat(chatId: string, options: { highlightMessageId?: string }
 			summary.title = detail.title;
 		}
 		renderSidebar();
-		renderChat();
+		renderChat({ preserveScroll: options.preserveScroll });
 		if (options.highlightMessageId) {
 			virtualList?.scrollToMessage(options.highlightMessageId);
 		}
@@ -2021,6 +2061,10 @@ async function openChat(chatId: string, options: { highlightMessageId?: string }
 }
 
 async function refreshAll(): Promise<void> {
+	const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+	const focusId = activeEl?.id || null;
+	const focusTestId = activeEl?.getAttribute("data-testid") || null;
+
 	try {
 		const [chars, presets, lorebooks, modules, chats, settings] = await Promise.all([
 			apiJson<{ characters: CharacterSummary[] }>("/api/characters"),
@@ -2057,6 +2101,17 @@ async function refreshAll(): Promise<void> {
 			}
 		} else {
 			renderChat();
+		}
+
+		if (!modalManager.hasOpenModal && (!document.activeElement || document.activeElement === document.body)) {
+			const restoreTarget = focusId
+				? document.getElementById(focusId)
+				: focusTestId
+					? document.querySelector<HTMLElement>(`[data-testid="${CSS.escape(focusTestId)}"]`)
+					: null;
+			if (restoreTarget?.isConnected && restoreTarget.offsetParent !== null) {
+				restoreTarget.focus();
+			}
 		}
 	} catch (error) {
 		showErrorBanner({ message: `Failed to load workspace: ${(error as Error).message}` });
@@ -2145,6 +2200,9 @@ async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
 			},
 		);
 		if (state.activeChat?.id !== chatId) return;
+		if (typeof payload.messageId === "string") {
+			virtualList?.invalidateHeight(payload.messageId);
+		}
 		state.activeChat = updated;
 		syncActiveChatSummary();
 		renderChat({ preserveScroll: true });
@@ -2195,29 +2253,17 @@ async function streamGeneration(
 	chatId: string,
 	endpoint: string,
 	payload: Record<string, unknown>,
-	targetCard: HTMLDivElement,
+	targetMessageId: string,
 	options: {
 		onAccepted?: () => void;
 		draftToRestore?: string;
 		retryAction?: () => Promise<void>;
 		initialContent?: string;
+		followBottom?: boolean;
 	} = {},
 ): Promise<boolean> {
 	const container = el<HTMLDivElement>("messages-container");
-	let reasoningDetails = targetCard.querySelector(".reasoning-block") as HTMLDetailsElement | null;
-	if (!reasoningDetails) {
-		reasoningDetails = document.createElement("details");
-		reasoningDetails.className = "reasoning-block hidden";
-		reasoningDetails.innerHTML = '<summary>Thought Process</summary><div class="reasoning-content"></div>';
-		const bodyEl = targetCard.querySelector(".message-body");
-		if (bodyEl) {
-			targetCard.insertBefore(reasoningDetails, bodyEl);
-		} else {
-			targetCard.appendChild(reasoningDetails);
-		}
-	}
-	const reasoningBody = reasoningDetails.querySelector(".reasoning-content") as HTMLDivElement;
-	const textBody = targetCard.querySelector(".message-body") as HTMLDivElement;
+	const followBottom = options.followBottom ?? true;
 
 	const abortController = new AbortController();
 	const streamNavSeq = state.navigationSeq;
@@ -2233,15 +2279,56 @@ async function streamGeneration(
 	let hadError = false;
 	let errorMessage = "";
 	let wasAbortedByNav = false;
-	if (!options.initialContent) {
-		textBody.innerHTML = "";
-	}
-	reasoningBody.textContent = "";
-	reasoningDetails.classList.add("hidden");
+
+	const syncLiveMessage = (text: string, reasoning: string): void => {
+		if (state.activeChat?.id !== chatId) return;
+		const msg = state.activeChat.messages.find((m) => m.id === targetMessageId);
+		if (msg) {
+			msg.content = text;
+			msg.displayContent = text;
+			msg.reasoning = reasoning || undefined;
+		}
+		const liveCard = virtualList?.getMountedElement(targetMessageId);
+		if (!liveCard) return;
+
+		let reasoningDetails = liveCard.querySelector<HTMLDetailsElement>(".reasoning-block");
+		if (reasoning) {
+			if (!reasoningDetails) {
+				reasoningDetails = document.createElement("details");
+				reasoningDetails.className = "reasoning-block";
+				reasoningDetails.innerHTML = '<summary>Thought Process</summary><div class="reasoning-content"></div>';
+				const bodyEl = liveCard.querySelector(".message-body");
+				if (bodyEl) {
+					liveCard.insertBefore(reasoningDetails, bodyEl);
+				} else {
+					liveCard.appendChild(reasoningDetails);
+				}
+			}
+			reasoningDetails.classList.remove("hidden");
+			const reasoningBody = reasoningDetails.querySelector<HTMLDivElement>(".reasoning-content");
+			if (reasoningBody) {
+				reasoningBody.textContent = reasoning;
+			}
+		} else if (reasoningDetails) {
+			reasoningDetails.classList.add("hidden");
+			const reasoningBody = reasoningDetails.querySelector<HTMLDivElement>(".reasoning-content");
+			if (reasoningBody) {
+				reasoningBody.textContent = "";
+			}
+		}
+
+		const textBody = liveCard.querySelector<HTMLDivElement>(".message-body");
+		if (textBody) {
+			textBody.innerHTML = text ? renderRichMarkdown(text) : "";
+		}
+		virtualList?.remeasureItem(targetMessageId);
+	};
+
+	syncLiveMessage(streamedText, "");
 	broadcastIframeEvent("generation_started", [chatId]);
 
 	const maybeScrollToBottom = () => {
-		if (!state.autoScrollPaused && state.activeChat?.id === chatId) {
+		if (followBottom && !state.autoScrollPaused && state.activeChat?.id === chatId) {
 			container.scrollTop = container.scrollHeight;
 		}
 	};
@@ -2298,13 +2385,12 @@ async function streamGeneration(
 					}
 				} else if (eventType === "thinking") {
 					streamedReasoning += String(parsed.text ?? "");
-					reasoningDetails.classList.remove("hidden");
-					reasoningBody.textContent = streamedReasoning;
+					syncLiveMessage(streamedText, streamedReasoning);
 					maybeScrollToBottom();
 				} else if (eventType === "token") {
 					const delta = String(parsed.text ?? "");
 					streamedText += delta;
-					textBody.innerHTML = renderRichMarkdown(streamedText);
+					syncLiveMessage(streamedText, streamedReasoning);
 					maybeScrollToBottom();
 					broadcastIframeEvent("js_stream_token_received_incrementally", [delta, streamedText]);
 				} else if (eventType === "usage") {
@@ -2349,7 +2435,7 @@ async function streamGeneration(
 		const stillOnOriginChat =
 			!wasAbortedByNav && state.navigationSeq === streamNavSeq && state.activeChat?.id === chatId;
 		if (stillOnOriginChat) {
-			await openChat(chatId);
+			await openChat(chatId, { preserveScroll: !followBottom || state.autoScrollPaused });
 		}
 		await refreshChatsList();
 		if (!hadError && !wasAbortedByNav) {
@@ -2373,30 +2459,11 @@ async function streamGeneration(
 	return !hadError;
 }
 
-function findOrCreateStreamTargetCard(messageId: string): HTMLDivElement {
-	const container = el<HTMLDivElement>("messages-container");
-	let targetCard = container.querySelector(
-		`.message[data-message-id="${CSS.escape(messageId)}"]`,
-	) as HTMLDivElement | null;
-	if (!targetCard) {
-		targetCard = document.createElement("div");
-		targetCard.className = "message role-assistant";
-		targetCard.setAttribute("data-testid", "message-item");
-		targetCard.innerHTML = `
-			<div class="message-header"><span class="message-author">Assistant</span></div>
-			<details class="reasoning-block hidden"><summary>Thought Process</summary><div class="reasoning-content"></div></details>
-			<div class="message-body"></div>
-		`;
-		container.appendChild(targetCard);
-	}
-	return targetCard;
-}
-
 async function regenerateLastAssistant(messageId: string): Promise<void> {
 	if (!state.activeChat || state.abortController) return;
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
-	const targetCard = findOrCreateStreamTargetCard(messageId);
+	const isLastMessage = state.activeChat.messages[state.activeChat.messages.length - 1]?.id === messageId;
 	await streamGeneration(
 		chatId,
 		`/api/chats/${encodeURIComponent(chatId)}/generate`,
@@ -2405,8 +2472,9 @@ async function regenerateLastAssistant(messageId: string): Promise<void> {
 			swipeMessageId: messageId,
 			presetId: state.activePresetId || undefined,
 		},
-		targetCard,
+		messageId,
 		{
+			followBottom: isLastMessage,
 			retryAction: () => regenerateLastAssistant(messageId),
 		},
 	);
@@ -2416,7 +2484,7 @@ async function steeredRetryMessage(messageId: string, steeringInstruction: strin
 	if (!state.activeChat || state.abortController) return;
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
-	const targetCard = findOrCreateStreamTargetCard(messageId);
+	const isLastMessage = state.activeChat.messages[state.activeChat.messages.length - 1]?.id === messageId;
 	await streamGeneration(
 		chatId,
 		`/api/chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}/retry`,
@@ -2424,8 +2492,9 @@ async function steeredRetryMessage(messageId: string, steeringInstruction: strin
 			steeringInstruction,
 			presetId: state.activePresetId || undefined,
 		},
-		targetCard,
+		messageId,
 		{
+			followBottom: isLastMessage,
 			retryAction: () => steeredRetryMessage(messageId, steeringInstruction),
 		},
 	);
@@ -2436,7 +2505,7 @@ async function continueLastAssistant(messageId: string): Promise<void> {
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
 	const existing = state.activeChat.messages.find((m) => m.id === messageId);
-	const targetCard = findOrCreateStreamTargetCard(messageId);
+	const isLastMessage = state.activeChat.messages[state.activeChat.messages.length - 1]?.id === messageId;
 	const initialContent = existing ? `${existing.content}\n\n` : "";
 	await streamGeneration(
 		chatId,
@@ -2446,9 +2515,10 @@ async function continueLastAssistant(messageId: string): Promise<void> {
 			continueMessageId: messageId,
 			presetId: state.activePresetId || undefined,
 		},
-		targetCard,
+		messageId,
 		{
 			initialContent,
+			followBottom: isLastMessage,
 			retryAction: () => continueLastAssistant(messageId),
 		},
 	);
@@ -2469,19 +2539,22 @@ async function sendPrompt(inputText: string): Promise<void> {
 
 	// Slash command path
 	if (trimmed.startsWith("/")) {
+		const originChatId = state.activeChat.id;
 		try {
 			const updated = await apiJson<ChatDetail & { slashResult?: string }>(
-				`/api/chats/${encodeURIComponent(state.activeChat.id)}/messages`,
+				`/api/chats/${encodeURIComponent(originChatId)}/messages`,
 				{
 					method: "POST",
 					body: JSON.stringify({ action: "slash", command: trimmed }),
 				},
 			);
+			if (state.activeChat?.id !== originChatId) return;
 			composerInput.value = "";
 			state.activeChat = updated;
 			syncActiveChatSummary();
 			renderChat();
 		} catch (error) {
+			if (state.activeChat?.id !== originChatId) return;
 			showErrorBanner({
 				message: `Slash command failed: ${(error as Error).message}`,
 				retryAction: () => sendPrompt(trimmed),
@@ -2491,32 +2564,38 @@ async function sendPrompt(inputText: string): Promise<void> {
 	}
 
 	const chatId = state.activeChat.id;
-	const container = el<HTMLDivElement>("messages-container");
 	state.autoScrollPaused = false;
 	el("jump-to-bottom-btn").classList.add("hidden");
 
+	const now = Date.now();
 	const optimisticUser: RenderedMessage = {
-		id: `pending-user-${Date.now()}`,
+		id: `pending-user-${now}`,
 		role: "user",
 		name: state.settings.userName || "You",
 		content: trimmed,
+		displayContent: trimmed,
 		swipes: [],
 		swipeId: 0,
 	};
-	const appendTarget = container.querySelector<HTMLDivElement>(".virtual-items-host") ?? container;
-	appendTarget.appendChild(buildMessageElement(optimisticUser));
-
-	const assistantCard = document.createElement("div");
-	assistantCard.className = "message role-assistant";
-	assistantCard.setAttribute("data-testid", "message-item");
 	const activeChar = findActiveCharacter();
-	assistantCard.innerHTML = `
-		<div class="message-header"><div class="message-author-wrap"><span class="message-author">${escapeHtml(activeChar?.name ?? "Assistant")}</span></div></div>
-		<details class="reasoning-block hidden"><summary>Thought Process</summary><div class="reasoning-content"></div></details>
-		<div class="message-body"></div>
-	`;
-	appendTarget.appendChild(assistantCard);
-	container.scrollTop = container.scrollHeight;
+	const pendingAssistant: RenderedMessage = {
+		id: `pending-assistant-${now}`,
+		role: "assistant",
+		name: activeChar?.name ?? "Assistant",
+		content: "",
+		displayContent: "",
+		swipes: [{ id: `pending-swipe-${now}`, content: "" }],
+		swipeId: 0,
+	};
+
+	state.activeChat.messages.push(optimisticUser, pendingAssistant);
+	if (!virtualList) {
+		initVirtualList();
+	}
+	virtualList?.setItems(state.activeChat.messages, {
+		scrollToBottom: true,
+		sessionKey: chatId,
+	});
 	broadcastIframeEvent("message_sent", [trimmed]);
 
 	await streamGeneration(
@@ -2526,8 +2605,9 @@ async function sendPrompt(inputText: string): Promise<void> {
 			userInput: trimmed,
 			presetId: state.activePresetId || undefined,
 		},
-		assistantCard,
+		pendingAssistant.id,
 		{
+			followBottom: true,
 			onAccepted: () => {
 				if (composerInput.value.trim() === trimmed) {
 					composerInput.value = "";
@@ -2760,6 +2840,7 @@ async function queryOriginalTurns(): Promise<void> {
 		const res = await apiJson<{ totalTurns: number; turns: OriginalTurnItem[] }>(
 			`/api/chats/${encodeURIComponent(chatId)}/turns${params.toString() ? `?${params.toString()}` : ""}`,
 		);
+		if (state.activeChat?.id !== chatId) return;
 		summaryEl.textContent = `Showing ${res.turns.length} of ${res.totalTurns} verbatim turns.`;
 		list.innerHTML = "";
 		if (res.turns.length === 0) {
@@ -2798,6 +2879,7 @@ async function inspectSingleOriginalTurn(chatId: string, index: number): Promise
 		const res = await apiJson<{ turn: OriginalTurnItem; totalTurns: number }>(
 			`/api/chats/${encodeURIComponent(chatId)}/turns/${index}`,
 		);
+		if (state.activeChat?.id !== chatId) return;
 		const t = res.turn;
 		detail.innerHTML = `
 			<div class="turn-detail-meta">Turn #${t.turnNumber} (index ${t.index}) · ${escapeHtml(t.role)}${t.name ? ` · ${escapeHtml(t.name)}` : ""} · Swipe ${t.swipeId + 1}/${t.swipeCount}</div>
@@ -2896,7 +2978,8 @@ function renderLorebookEditorEntries(): void {
 		orderInput.setAttribute("aria-label", `Entry ${idx + 1} order`);
 		orderInput.setAttribute("data-testid", `lore-entry-order-${idx}`);
 		orderInput.addEventListener("input", () => {
-			entry.insertionOrder = Number.parseInt(orderInput.value, 10) || 100;
+			const parsed = Number.parseInt(orderInput.value, 10);
+			entry.insertionOrder = Number.isFinite(parsed) ? parsed : 100;
 		});
 
 		const removeBtn = document.createElement("button");
@@ -3121,21 +3204,36 @@ function setupEvents(): void {
 		el("rename-chat-form").classList.add("hidden");
 		el("rename-chat-btn").classList.remove("hidden");
 	});
+	el<HTMLInputElement>("rename-chat-input").addEventListener("keydown", (ev) => {
+		if (ev.key === "Escape") {
+			ev.preventDefault();
+			ev.stopPropagation();
+			el("rename-chat-form").classList.add("hidden");
+			el("rename-chat-btn").classList.remove("hidden");
+		}
+	});
 	el<HTMLFormElement>("rename-chat-form").addEventListener("submit", async (ev) => {
 		ev.preventDefault();
 		if (!state.activeChat) return;
+		const originChatId = state.activeChat.id;
 		const nextTitle = el<HTMLInputElement>("rename-chat-input").value.trim();
 		if (!nextTitle) return;
 		try {
-			const updated = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(state.activeChat.id)}`, {
+			const updated = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(originChatId)}`, {
 				method: "PATCH",
 				body: JSON.stringify({ title: nextTitle }),
 			});
-			state.activeChat.title = updated.title;
-			el("active-chat-title").textContent = updated.title || nextTitle;
-			syncActiveChatSummary();
-			el("rename-chat-form").classList.add("hidden");
-			el("rename-chat-btn").classList.remove("hidden");
+			const summary = state.chats.find((c) => c.id === originChatId);
+			if (summary) summary.title = updated.title || nextTitle;
+			if (state.activeChat?.id === originChatId) {
+				state.activeChat.title = updated.title;
+				el("active-chat-title").textContent = updated.title || nextTitle;
+				syncActiveChatSummary();
+				el("rename-chat-form").classList.add("hidden");
+				el("rename-chat-btn").classList.remove("hidden");
+			} else {
+				renderSidebar();
+			}
 			showToast("Chat renamed", "success");
 		} catch (error) {
 			showToast(`Rename failed: ${(error as Error).message}`, "error");
@@ -3155,15 +3253,26 @@ function setupEvents(): void {
 		el("session-guide-panel").classList.add("hidden");
 		el("session-guide-toggle").setAttribute("aria-expanded", "false");
 	});
+	el<HTMLTextAreaElement>("session-guide-input").addEventListener("keydown", (ev) => {
+		if (ev.key === "Escape") {
+			ev.preventDefault();
+			ev.stopPropagation();
+			el("session-guide-panel").classList.add("hidden");
+			el("session-guide-toggle").setAttribute("aria-expanded", "false");
+		}
+	});
 	el("session-guide-save").addEventListener("click", async () => {
 		if (!state.activeChat) return;
+		const originChatId = state.activeChat.id;
 		const guide = el<HTMLTextAreaElement>("session-guide-input").value;
 		try {
-			await apiJson(`/api/chats/${encodeURIComponent(state.activeChat.id)}/guide`, {
+			await apiJson(`/api/chats/${encodeURIComponent(originChatId)}/guide`, {
 				method: "PUT",
 				body: JSON.stringify({ guide }),
 			});
-			state.activeChat.guide = guide;
+			if (state.activeChat?.id === originChatId) {
+				state.activeChat.guide = guide;
+			}
 			showToast("Session Guide saved", "success");
 		} catch (error) {
 			showToast(`Failed to save guide: ${(error as Error).message}`, "error");
@@ -3173,19 +3282,23 @@ function setupEvents(): void {
 	el("original-turns-btn").addEventListener("click", () => void openOriginalTurnsModal());
 	el("settle-turn-btn").addEventListener("click", async () => {
 		if (!state.activeChat) return;
+		const originChatId = state.activeChat.id;
 		const btn = el<HTMLButtonElement>("settle-turn-btn");
 		btn.disabled = true;
 		btn.textContent = "Settling...";
 		try {
 			const res = await apiJson<{ suggestedOptions?: string[] }>(
-				`/api/chats/${encodeURIComponent(state.activeChat.id)}/settle`,
+				`/api/chats/${encodeURIComponent(originChatId)}/settle`,
 				{ method: "POST", body: JSON.stringify({}) },
 			);
+			if (state.activeChat?.id !== originChatId) return;
 			state.activeChat.suggestedOptions = res.suggestedOptions ?? [];
 			renderSuggestedOptions(state.activeChat.suggestedOptions);
 			showToast("Turn settled & options updated", "success");
 		} catch (error) {
-			showToast(`Settlement failed: ${(error as Error).message}`, "error");
+			if (state.activeChat?.id === originChatId) {
+				showToast(`Settlement failed: ${(error as Error).message}`, "error");
+			}
 		} finally {
 			btn.disabled = false;
 			btn.textContent = "Settle Turn";

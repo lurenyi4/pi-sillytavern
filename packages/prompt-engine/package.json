@@ -16,7 +16,7 @@
 	"sideEffects": false,
 	"files": ["dist"],
 	"scripts": {
-		"clean": "rm -rf dist",
+		"clean": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\"",
 		"build": "tsc -p tsconfig.build.json"
 	},
 	"dependencies": {

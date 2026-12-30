@@ -15,6 +15,23 @@ export interface ZipEntryInput {
 	compress?: boolean;
 }
 
+export interface ReadZipOptions {
+	/** Maximum number of entries allowed in a ZIP archive (default: 2000). */
+	maxEntries?: number;
+	/** Maximum decompressed byte length for a single entry (default: 32 MiB). */
+	maxEntryBytes?: number;
+	/** Maximum cumulative decompressed byte length across all entries (default: 128 MiB). */
+	maxTotalBytes?: number;
+}
+
+export const DEFAULT_MAX_ZIP_ENTRIES = 2_000;
+export const DEFAULT_MAX_ZIP_ENTRY_BYTES = 32 * 1024 * 1024;
+export const DEFAULT_MAX_ZIP_TOTAL_BYTES = 128 * 1024 * 1024;
+
+function isDecompressionLimitError(err: unknown): boolean {
+	return err instanceof RangeError || (err as NodeJS.ErrnoException)?.code === "ERR_BUFFER_TOO_LARGE";
+}
+
 /**
  * Checks whether a buffer starts with a ZIP local header or empty archive signature.
  */
@@ -112,14 +129,21 @@ export function hasZipEocd(data: Uint8Array): boolean {
  * Reads all non-directory file entries from a ZIP archive (supports Stored method 0 and Deflate method 8),
  * including offset-adjusted and raw-concatenated polyglot (e.g. JPEG + ZIP `.charx`) archives.
  */
-export function readZip(data: Uint8Array): Map<string, Uint8Array> {
+export function readZip(data: Uint8Array, options: ReadZipOptions = {}): Map<string, Uint8Array> {
 	if (data.length < 22) {
 		throw new Error("Invalid ZIP archive: buffer too small");
 	}
+	const maxEntries = options.maxEntries ?? DEFAULT_MAX_ZIP_ENTRIES;
+	const maxEntryBytes = options.maxEntryBytes ?? DEFAULT_MAX_ZIP_ENTRY_BYTES;
+	const maxTotalBytes = options.maxTotalBytes ?? DEFAULT_MAX_ZIP_TOTAL_BYTES;
+
 	const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
 	const eocdOffset = findEocdOffset(data, view);
 
 	const totalEntries = view.getUint16(eocdOffset + 10, true);
+	if (totalEntries > maxEntries) {
+		throw new Error(`Invalid ZIP archive: entry count ${totalEntries} exceeds maximum allowed (${maxEntries})`);
+	}
 	const centralDirSize = view.getUint32(eocdOffset + 12, true);
 	const centralDirOffset = view.getUint32(eocdOffset + 16, true);
 
@@ -141,6 +165,7 @@ export function readZip(data: Uint8Array): Map<string, Uint8Array> {
 
 	const entries = new Map<string, Uint8Array>();
 	let offset = effectiveCentralDirOffset;
+	let totalDecompressedBytes = 0;
 
 	for (let i = 0; i < totalEntries; i++) {
 		if (offset + 46 > data.length || view.getUint32(offset, true) !== CENTRAL_DIR_HEADER_SIG) {
@@ -182,13 +207,49 @@ export function readZip(data: Uint8Array): Map<string, Uint8Array> {
 		}
 
 		const rawSlice = data.subarray(dataStart, dataEnd);
+		const remainingBytes = maxTotalBytes - totalDecompressedBytes;
+		const entryLimit = Math.min(maxEntryBytes, remainingBytes);
 		let fileBytes: Uint8Array;
 		if (compressionMethod === 0) {
+			if (rawSlice.length > maxEntryBytes) {
+				throw new Error(
+					`Invalid ZIP archive: entry "${name}" size (${rawSlice.length} bytes) exceeds maximum allowed (${maxEntryBytes} bytes)`,
+				);
+			}
+			if (rawSlice.length > remainingBytes) {
+				throw new Error(
+					`Invalid ZIP archive: cumulative decompressed size exceeds maximum allowed (${maxTotalBytes} bytes)`,
+				);
+			}
 			fileBytes = new Uint8Array(rawSlice);
 		} else if (compressionMethod === 8) {
-			fileBytes = new Uint8Array(inflateRawSync(rawSlice));
+			if (entryLimit <= 0 && rawSlice.length > 0) {
+				throw new Error(
+					`Invalid ZIP archive: cumulative decompressed size exceeds maximum allowed (${maxTotalBytes} bytes)`,
+				);
+			}
+			try {
+				fileBytes =
+					rawSlice.length === 0
+						? new Uint8Array(0)
+						: new Uint8Array(inflateRawSync(rawSlice, { maxOutputLength: Math.max(1, entryLimit) }));
+			} catch (err) {
+				if (isDecompressionLimitError(err)) {
+					throw new Error(
+						`Invalid ZIP archive: decompressed entry "${name}" exceeds maximum allowed size (${entryLimit} bytes)`,
+					);
+				}
+				throw err;
+			}
 		} else {
 			throw new Error(`Unsupported ZIP compression method ${compressionMethod} for "${name}"`);
+		}
+
+		totalDecompressedBytes += fileBytes.length;
+		if (totalDecompressedBytes > maxTotalBytes) {
+			throw new Error(
+				`Invalid ZIP archive: cumulative decompressed size exceeds maximum allowed (${maxTotalBytes} bytes)`,
+			);
 		}
 
 		entries.set(name, fileBytes);

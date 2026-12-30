@@ -1074,11 +1074,15 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const lookupOriginalTurns = (query?: { from?: number; to?: number; q?: string }) => {
 		if (messages.length === 0) return [];
-		const start = query?.from !== undefined && Number.isInteger(query.from) ? Math.max(0, query.from) : 0;
+		const start =
+			query?.from !== undefined && Number.isInteger(query.from)
+				? Math.max(0, query.from < 0 ? messages.length + query.from : query.from)
+				: 0;
 		const end =
 			query?.to !== undefined && Number.isInteger(query.to)
-				? Math.min(messages.length - 1, query.to)
+				? Math.min(messages.length - 1, query.to < 0 ? messages.length + query.to : query.to)
 				: messages.length - 1;
+		if (start > end) return [];
 		const needle = query?.q?.trim().toLowerCase() ?? "";
 		const out = [];
 		for (let i = start; i <= end; i++) {

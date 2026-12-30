@@ -371,4 +371,60 @@ describe("ST-Prompt-Template EJS Engine", () => {
 		);
 		expect(instRes.output).toBe("true|true|true|true|true|true|true|false");
 	});
+
+	it("supports negative from/to indices in lookupOriginalTurns and returns empty array when start > end (P2.1)", async () => {
+		const messages = [
+			{ id: "m0", role: "assistant" as const, content: "Zero", createdAt: 1, swipes: [], swipeId: 0 },
+			{ id: "m1", role: "user" as const, content: "One", createdAt: 2, swipes: [], swipeId: 0 },
+			{ id: "m2", role: "assistant" as const, content: "Two", createdAt: 3, swipes: [], swipeId: 0 },
+			{ id: "m3", role: "user" as const, content: "Three", createdAt: 4, swipes: [], swipeId: 0 },
+		];
+
+		const res = await evaluateEjs(
+			[
+				"<%= lookupOriginalTurns({ from: -2 }).map((t) => t.content).join(',') %>",
+				"|",
+				"<%= lookupOriginalTurns({ from: -3, to: -2 }).map((t) => t.content).join(',') %>",
+				"|",
+				"<%= lookupOriginalTurns({ from: -1, to: -3 }).length %>",
+			].join(""),
+			{ messages },
+		);
+
+		expect(res.output).toBe("Two,Three|One,Two|0");
+	});
+
+	it("rejects catastrophic-backtracking ReDoS regexes in EJS SafeInterpreter immediately (<50ms)", async () => {
+		const evilInput = `${"a".repeat(24)}!`;
+
+		// 1. Regex literal
+		const t0 = performance.now();
+		await expect(evaluateEjs(`<%= /(a+)+$/.test('${evilInput}') %>`)).rejects.toThrow(/unsafe regular expression/i);
+		expect(performance.now() - t0).toBeLessThan(50);
+
+		// 2. new RegExp(...)
+		const t1 = performance.now();
+		await expect(evaluateEjs(`<%= new RegExp('(a+)+$').test('${evilInput}') %>`)).rejects.toThrow(
+			/unsafe regular expression/i,
+		);
+		expect(performance.now() - t1).toBeLessThan(50);
+
+		// 3. RegExp(...) builtin call
+		const t2 = performance.now();
+		await expect(evaluateEjs(`<%= RegExp('(a+)+$').test('${evilInput}') %>`)).rejects.toThrow(
+			/unsafe regular expression/i,
+		);
+		expect(performance.now() - t2).toBeLessThan(50);
+
+		// 4. String.prototype.match with unsafe string pattern
+		const t3 = performance.now();
+		await expect(evaluateEjs(`<%= '${evilInput}'.match('(a+)+$') %>`)).rejects.toThrow(/unsafe regular expression/i);
+		expect(performance.now() - t3).toBeLessThan(50);
+
+		// 5. Legitimate EJS regexes still work normally
+		const ok = await evaluateEjs(
+			`<%= /^(?:foo|bar)+$/.test('foobarfoo') %>|<%= new RegExp('\\\\d+').exec('hp=42')[0] %>`,
+		);
+		expect(ok.output).toBe("true|42");
+	});
 });

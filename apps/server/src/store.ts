@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
-import { dirname, join, normalize, resolve } from "node:path";
+import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import {
 	type CharacterCard,
 	type ChatSession,
@@ -787,7 +787,8 @@ export class FileDataStore {
 		const ownerRoot = resolve(this.assetsDir, ownerId);
 		const normalizedAsset = normalize(assetPath).replace(/^(\.\.(\/|\\|$))+/, "");
 		const fullPath = resolve(ownerRoot, normalizedAsset);
-		if (!fullPath.startsWith(`${ownerRoot}/`) && fullPath !== ownerRoot) {
+		const rel = relative(ownerRoot, fullPath);
+		if (rel.startsWith("..") || isAbsolute(rel)) {
 			throw new Error(`Invalid asset path: "${assetPath}"`);
 		}
 		return fullPath;
@@ -837,8 +838,10 @@ export class FileDataStore {
 
 	async deleteAssets(ownerId: string): Promise<void> {
 		assertSafeId(ownerId);
-		const ownerRoot = resolve(this.assetsDir, ownerId);
-		if (!ownerRoot.startsWith(`${resolve(this.assetsDir)}/`)) {
+		const assetsRoot = resolve(this.assetsDir);
+		const ownerRoot = resolve(assetsRoot, ownerId);
+		const rel = relative(assetsRoot, ownerRoot);
+		if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
 			throw new Error(`Invalid asset owner id: "${ownerId}"`);
 		}
 		await rm(ownerRoot, { recursive: true, force: true });

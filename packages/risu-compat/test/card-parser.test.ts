@@ -5,6 +5,7 @@ import {
 	hasZipEocd,
 	isPngBuffer,
 	parseCharacterCard,
+	readZip,
 	writeCharacterCardPng,
 	writeZip,
 } from "@pi-sillytavern/risu-compat";
@@ -405,5 +406,62 @@ describe("Character Card parser & PNG writer", () => {
 		const risuai = bundle.card.extensions.risuai as Record<string, unknown>;
 		expect(risuai.defaultVariables).toBe("hp=100\nmp=50");
 		expect(risuai.backgroundHTML).toBe("<div class='bg'></div>");
+	});
+
+	it("rejects synthetic ZIP decompression bombs and excessive entry counts without OOM", () => {
+		// 1. Single entry exceeding 32 MiB default cap (40 MiB of zeros compresses to ~40 KiB)
+		const bombPayload = new Uint8Array(40 * 1024 * 1024);
+		const bombZip = writeZip([{ name: "card.json", data: bombPayload, compress: true }]);
+		expect(() => readZip(bombZip)).toThrow(/Invalid ZIP archive.*exceeds maximum allowed/i);
+		expect(() => parseCharacterCard(bombZip, "bomb.charx")).toThrow(/Invalid ZIP archive.*exceeds maximum allowed/i);
+
+		// 2. Cumulative total decompressed size cap via custom option
+		const mediumZip = writeZip([
+			{ name: "a.bin", data: new Uint8Array(1024), compress: true },
+			{ name: "b.bin", data: new Uint8Array(1024), compress: true },
+		]);
+		expect(() => readZip(mediumZip, { maxEntryBytes: 2048, maxTotalBytes: 1500 })).toThrow(
+			/Invalid ZIP archive.*exceeds maximum allowed/i,
+		);
+
+		// 3. Excessive ZIP entry count (> 2000 default cap)
+		const manyEntries = Array.from({ length: 2005 }, (_, i) => ({
+			name: `e${i}.txt`,
+			data: new Uint8Array(0),
+			compress: false,
+		}));
+		const manyZip = writeZip(manyEntries);
+		expect(() => readZip(manyZip)).toThrow(/Invalid ZIP archive: entry count 2005 exceeds maximum allowed/i);
+	});
+
+	it("rejects PNG iTXt and zTXt decompression bombs cleanly without OOM", () => {
+		// 20 MiB of zeros compresses to ~20 KiB, exceeding 16 MiB per-chunk cap
+		const compressedBomb = new Uint8Array(deflateSync(new Uint8Array(20 * 1024 * 1024)));
+
+		// iTXt bomb
+		const kw = Buffer.from("chara", "latin1");
+		const itxtData = new Uint8Array(kw.length + 5 + compressedBomb.length);
+		itxtData.set(kw, 0);
+		itxtData[kw.length] = 0;
+		itxtData[kw.length + 1] = 1; // compressed
+		itxtData[kw.length + 2] = 0; // zlib
+		itxtData[kw.length + 3] = 0; // empty language tag
+		itxtData[kw.length + 4] = 0; // empty translated keyword
+		itxtData.set(compressedBomb, kw.length + 5);
+		const itxtBombPng = createSyntheticPng([makeChunk("iTXt", itxtData)]);
+		expect(() => parseCharacterCard(itxtBombPng, "itxt-bomb.png")).toThrow(
+			/Invalid PNG iTXt chunk.*exceeds maximum allowed/i,
+		);
+
+		// zTXt bomb
+		const ztxtData = new Uint8Array(kw.length + 2 + compressedBomb.length);
+		ztxtData.set(kw, 0);
+		ztxtData[kw.length] = 0;
+		ztxtData[kw.length + 1] = 0; // zlib compression method
+		ztxtData.set(compressedBomb, kw.length + 2);
+		const ztxtBombPng = createSyntheticPng([makeChunk("zTXt", ztxtData)]);
+		expect(() => parseCharacterCard(ztxtBombPng, "ztxt-bomb.png")).toThrow(
+			/Invalid PNG zTXt chunk.*exceeds maximum allowed/i,
+		);
 	});
 });
