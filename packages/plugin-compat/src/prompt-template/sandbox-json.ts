@@ -15,26 +15,38 @@ export interface BoundedJsonOptions {
 const MAX_JSON_DEPTH = 512;
 const DEFAULT_MAX_JSON_NODES = 100_000;
 
-function normalizeGap(space: unknown): string {
+function assertJsonStringLength(str: string, options: BoundedJsonOptions): string {
+	if (str.length > options.maxLength) {
+		throw options.sanitizeError(
+			new RangeError(`JSON.stringify exceeds maximum sandbox limit (${options.maxLength} chars)`),
+		);
+	}
+	return str;
+}
+
+function normalizeGap(space: unknown, options: BoundedJsonOptions): string {
 	if (typeof space === "number" || space instanceof Number) {
-		const n = Math.min(10, Math.floor(Number(space)));
+		const rawNum = typeof space === "number" ? space : Number.prototype.valueOf.call(space);
+		const n = Math.min(10, Math.floor(rawNum));
 		return n > 0 ? " ".repeat(n) : "";
 	}
 	if (typeof space === "string" || space instanceof String) {
-		return String(space).slice(0, 10);
+		const rawStr = typeof space === "string" ? space : String.prototype.valueOf.call(space);
+		return assertJsonStringLength(rawStr, options).slice(0, 10);
 	}
 	return "";
 }
 
-function normalizePropertyList(replacer: unknown): string[] | null {
+function normalizePropertyList(replacer: unknown, options: BoundedJsonOptions): string[] | null {
 	if (!Array.isArray(replacer)) return null;
 	const seen = new Set<string>();
 	const out: string[] = [];
 	for (const item of replacer) {
 		let key: string | null = null;
-		if (typeof item === "string") key = item;
+		if (typeof item === "string") key = assertJsonStringLength(item, options);
 		else if (typeof item === "number") key = String(item);
-		else if (item instanceof String || item instanceof Number) key = String(item);
+		else if (item instanceof String) key = assertJsonStringLength(String.prototype.valueOf.call(item), options);
+		else if (item instanceof Number) key = String(Number.prototype.valueOf.call(item));
 		if (key !== null && !seen.has(key)) {
 			seen.add(key);
 			out.push(key);
@@ -55,8 +67,8 @@ export function boundedJsonStringify(
 ): string | undefined {
 	const replacerFn =
 		typeof replacer === "function" ? (replacer as (this: unknown, key: string, val: unknown) => unknown) : null;
-	const propertyList = replacerFn ? null : normalizePropertyList(replacer);
-	const gap = normalizeGap(space);
+	const propertyList = replacerFn ? null : normalizePropertyList(replacer, options);
+	const gap = normalizeGap(space, options);
 
 	const chunks: string[] = [];
 	let totalLen = 0;
@@ -104,9 +116,9 @@ export function boundedJsonStringify(
 		if (replacerFn) {
 			val = replacerFn.call(holder, key, val);
 		}
-		if (val instanceof Number) return Number(val);
-		if (val instanceof String) return String(val);
-		if (val instanceof Boolean) return val.valueOf();
+		if (val instanceof Number) return Number.prototype.valueOf.call(val);
+		if (val instanceof String) return assertJsonStringLength(String.prototype.valueOf.call(val), options);
+		if (val instanceof Boolean) return Boolean.prototype.valueOf.call(val);
 		return val;
 	};
 

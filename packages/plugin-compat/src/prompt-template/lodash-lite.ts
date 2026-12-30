@@ -1,6 +1,8 @@
 import { createSafeRegExp } from "@pi-sillytavern/core";
 import {
 	assertSafeArrayLength,
+	boundedObjectKeys,
+	boundedObjectValues,
 	MAX_SANDBOX_ARRAY_LENGTH,
 	safeToNumber,
 	safeToString,
@@ -241,8 +243,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 			}
 			return copy as unknown as T;
 		}
-		const keys = Object.keys(value as Record<string, unknown>);
-		assertSafeArrayLength(keys.length, "_.cloneDeep");
+		const keys = boundedObjectKeys(value, "_.cloneDeep");
 		consumeCloneBudget(budget, keys.length, "_.cloneDeep");
 		const result: Record<string, unknown> = {};
 		for (const key of keys) {
@@ -284,8 +285,7 @@ function mergeInternal<T extends Record<string, unknown>>(
 			consumeCloneBudget(budget, 1, "_.merge");
 			active.add(source);
 			try {
-				const keys = Object.keys(source);
-				assertSafeArrayLength(keys.length, "_.merge");
+				const keys = boundedObjectKeys(source, "_.merge");
 				consumeCloneBudget(budget, keys.length, "_.merge");
 				for (const key of keys) {
 					if (FORBIDDEN_PATH_SEGMENTS.has(key)) continue;
@@ -318,7 +318,7 @@ export function isEmpty(value: unknown): boolean {
 	if (value === null || value === undefined) return true;
 	if (typeof value === "string" || Array.isArray(value)) return value.length === 0;
 	if (value instanceof Map || value instanceof Set) return value.size === 0;
-	if (typeof value === "object") return Object.keys(value).length === 0;
+	if (typeof value === "object") return boundedObjectKeys(value, "_.isEmpty").length === 0;
 	return true;
 }
 
@@ -335,7 +335,7 @@ export function clamp(number: number, lower: number, upper?: number): number {
 
 export function sample<T>(collection: readonly T[] | Record<string, T> | null | undefined): T | undefined {
 	if (!collection) return undefined;
-	const items = Array.isArray(collection) ? collection : Object.values(collection);
+	const items = Array.isArray(collection) ? collection : (boundedObjectValues(collection, "_.sample") as T[]);
 	if (items.length === 0) return undefined;
 	const idx = Math.floor(Math.random() * items.length);
 	return items[idx];

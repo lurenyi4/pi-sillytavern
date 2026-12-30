@@ -7,6 +7,7 @@ import {
 	assertSafeArrayLength,
 	assertSafeStringLength,
 	boundedIterableToArray,
+	boundedObjectEntries,
 	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
 	safeToString,
@@ -117,8 +118,7 @@ export function createSafeURLSearchParams(init?: unknown): URLSearchParams {
 
 		const params = new URLSearchParams();
 		let total = 0;
-		const entries = Object.entries(init as Record<string, unknown>);
-		assertSafeArrayLength(entries.length, "URLSearchParams");
+		const entries = boundedObjectEntries(init, "URLSearchParams");
 		for (const [k, rawVal] of entries) {
 			const v = safeToString(rawVal, "URLSearchParams value");
 			total = appendBoundedParam(params, k, v, total, "URLSearchParams");

@@ -8,6 +8,7 @@
 import {
 	assertSafeArrayLength,
 	assertSafeStringLength,
+	boundedObjectEntries,
 	getArrayLikeLength,
 	STRING_COERCION_OPTIONS,
 	safeCoerceArrayOperand,
@@ -15,7 +16,7 @@ import {
 	safeToString,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
-import { boundedErrorToStringWithBudget, boundedRegExpToStringWithBudget } from "./sandbox-string-replace.ts";
+import { boundedErrorToStringWithBudget, boundedRegExpToStringWithBudget } from "./sandbox-coercion.ts";
 import {
 	createSafeURLSearchParams,
 	guardURLSearchParamsPrototypeCall,
@@ -134,8 +135,7 @@ export function sanitizeLocaleArgs(args: unknown[], context: string): unknown[] 
 	if (args.length > 1) {
 		const rawOptions = args[1];
 		if (rawOptions !== null && typeof rawOptions === "object") {
-			const entries = Object.entries(rawOptions as Record<string, unknown>);
-			assertSafeArrayLength(entries.length, context);
+			const entries = boundedObjectEntries(rawOptions, context);
 			const safeOpts: Record<string, unknown> = {};
 			for (const [k, v] of entries) {
 				safeOpts[k] = safeCoerceArrayOperand(v, context);

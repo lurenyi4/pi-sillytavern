@@ -20,12 +20,15 @@ import {
 	assertSafeStringLength,
 	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
 	boundedIterableToArray,
+	boundedObjectEntries,
+	boundedObjectKeys,
 	createSafeURLSearchParams,
 	guardArrayPrototypeCall,
 	guardBuiltinPrototypeCall,
 	guardStringPrototypeCall,
 	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
+	registerGuardedFunctionWrapper,
 	STRING_PROTOTYPE_FUNCTIONS,
 	safeAddOperator,
 	safeCoerceArrayOperand,
@@ -34,6 +37,7 @@ import {
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
+	unwrapGuardedFunction,
 } from "./sandbox-bounds.ts";
 
 export { MAX_SANDBOX_ARRAY_LENGTH, MAX_SANDBOX_STRING_LENGTH };
@@ -1477,20 +1481,32 @@ function deepFreezeBuiltin<T>(value: T, seen = new WeakSet<object>()): T {
 
 const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 	keys: (obj: unknown) =>
-		obj && typeof obj === "object" ? Object.keys(obj as object).filter((k) => !FORBIDDEN_PROPERTY_NAMES.has(k)) : [],
+		obj && typeof obj === "object"
+			? boundedObjectKeys(obj, "Object.keys").filter((k) => !FORBIDDEN_PROPERTY_NAMES.has(k))
+			: [],
 	values: (obj: unknown) =>
 		obj && typeof obj === "object"
-			? Object.entries(obj as object)
+			? boundedObjectEntries(obj, "Object.values")
 					.filter(([k]) => !FORBIDDEN_PROPERTY_NAMES.has(k))
 					.map(([, v]) => v)
 			: [],
 	entries: (obj: unknown) =>
 		obj && typeof obj === "object"
-			? Object.entries(obj as object).filter(([k]) => !FORBIDDEN_PROPERTY_NAMES.has(k))
+			? boundedObjectEntries(obj, "Object.entries").filter(([k]) => !FORBIDDEN_PROPERTY_NAMES.has(k))
 			: [],
 	fromEntries: (entries: Iterable<[PropertyKey, unknown]>) => {
+		if (entries === null || entries === undefined) {
+			throw sanitizeSandboxError(new TypeError("Object.fromEntries requires an iterable"));
+		}
 		const out: Record<string, unknown> = {};
-		for (const [k, v] of entries) {
+		let count = 0;
+		for (const entry of entries) {
+			count++;
+			assertSafeArrayLength(count, "Object.fromEntries");
+			if (entry === null || (typeof entry !== "object" && typeof entry !== "function")) {
+				throw sanitizeSandboxError(new TypeError(`Iterator value ${String(entry)} is not an entry object`));
+			}
+			const [k, v] = entry;
 			const key = safeToString(k, "Object.fromEntries key");
 			if (!FORBIDDEN_PROPERTY_NAMES.has(key)) out[key] = v;
 		}
@@ -1502,7 +1518,7 @@ const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 		const targetIsArray = Array.isArray(target);
 		for (const src of sources) {
 			if (!src || typeof src !== "object") continue;
-			for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+			for (const [k, v] of boundedObjectEntries(src, "Object.assign")) {
 				if (FORBIDDEN_PROPERTY_NAMES.has(k)) continue;
 				if (targetIsArray) {
 					if (k === "length") {
@@ -1606,12 +1622,22 @@ const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 	}),
 );
 
+function materializePromiseIterable<T>(
+	items: Iterable<T | PromiseLike<T>>,
+	context: string,
+): Array<T | PromiseLike<T>> {
+	const out: unknown[] = [];
+	appendSpreadIntoArray(out, items, context);
+	return out as Array<T | PromiseLike<T>>;
+}
+
 const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
 	resolve: <T>(v?: T) => Promise.resolve(v),
 	reject: (e?: unknown) => Promise.reject(e),
-	all: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.all(items),
-	allSettled: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.allSettled(items),
-	race: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.race(items),
+	all: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.all(materializePromiseIterable(items, "Promise.all")),
+	allSettled: <T>(items: Iterable<T | PromiseLike<T>>) =>
+		Promise.allSettled(materializePromiseIterable(items, "Promise.allSettled")),
+	race: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.race(materializePromiseIterable(items, "Promise.race")),
 });
 
 const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
@@ -1831,6 +1857,7 @@ class Evaluator {
 			wrapped = function (this: unknown, ...args: unknown[]): unknown {
 				return evaluator.invokeGuardedCall(rawFn, this, args);
 			};
+			registerGuardedFunctionWrapper(wrapped, rawFn);
 			this.guardedFunctionWrappers.set(rawFn, wrapped);
 		}
 		return wrapped;
@@ -1942,7 +1969,7 @@ class Evaluator {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
 						if (typeof value === "object") {
-							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(value, "Object rest destructuring")) {
 								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) {
 									rest[k] = v;
 								}
@@ -1999,7 +2026,7 @@ class Evaluator {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
 						if (typeof value === "object") {
-							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(value, "Object rest destructuring")) {
 								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) {
 									rest[k] = v;
 								}
@@ -2195,7 +2222,7 @@ class Evaluator {
 			case "ForInStatement": {
 				const obj = await this.evalExpr(stmt.right, scope, thisVal);
 				if (obj && typeof obj === "object") {
-					for (const key of Object.keys(obj as object)) {
+					for (const key of boundedObjectKeys(obj, "for..in")) {
 						if (FORBIDDEN_PROPERTY_NAMES.has(key)) continue;
 						this.tick();
 						const iterScope = new Scope(scope);
@@ -2336,7 +2363,7 @@ class Evaluator {
 					if (prop.type === "SpreadElement") {
 						const src = await this.evalExpr(prop.argument, scope, thisVal);
 						if (src && typeof src === "object") {
-							for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(src, "Object spread")) {
 								if (!FORBIDDEN_PROPERTY_NAMES.has(k)) out[k] = v;
 							}
 						}
@@ -2604,7 +2631,7 @@ class Evaluator {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
 						if (typeof value === "object") {
-							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(value, "Object rest destructuring")) {
 								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) rest[k] = v;
 							}
 						}
@@ -2659,7 +2686,7 @@ class Evaluator {
 					if (prop.type === "RestElement") {
 						const rest: Record<string, unknown> = {};
 						if (typeof value === "object") {
-							for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(value, "Object rest destructuring")) {
 								if (!usedKeys.has(k) && !FORBIDDEN_PROPERTY_NAMES.has(k)) rest[k] = v;
 							}
 						}
@@ -2679,14 +2706,15 @@ class Evaluator {
 	}
 
 	private invokeGuardedCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): unknown {
+		const rawCallee = unwrapGuardedFunction(calleeFn);
 		// Intercept Function.prototype.call / apply / bind so detached/generic references
 		// to guarded String.prototype or Object.assign methods cannot bypass validation.
-		if (calleeFn === Function.prototype.call && typeof callThis === "function") {
+		if (rawCallee === Function.prototype.call && typeof callThis === "function") {
 			const targetThis = evalArgs[0];
 			const targetArgs = evalArgs.slice(1);
 			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
 		}
-		if (calleeFn === Function.prototype.apply && typeof callThis === "function") {
+		if (rawCallee === Function.prototype.apply && typeof callThis === "function") {
 			const targetThis = evalArgs[0];
 			const rawArgArray = evalArgs[1];
 			const targetArgs =
@@ -2695,7 +2723,7 @@ class Evaluator {
 					: boundedIterableToArray(rawArgArray, "Function.apply arguments");
 			return this.invokeGuardedCall(callThis, targetThis, targetArgs);
 		}
-		if (calleeFn === Function.prototype.bind && typeof callThis === "function") {
+		if (rawCallee === Function.prototype.bind && typeof callThis === "function") {
 			const targetFn = callThis as (...a: unknown[]) => unknown;
 			const boundThis = evalArgs[0];
 			const boundArgs = evalArgs.slice(1);
@@ -2704,29 +2732,29 @@ class Evaluator {
 
 		const effectiveArgs = [...evalArgs];
 
-		const strGuard = guardStringPrototypeCall(calleeFn, callThis, effectiveArgs, assertSafeRegex);
+		const strGuard = guardStringPrototypeCall(rawCallee, callThis, effectiveArgs, assertSafeRegex);
 		if (strGuard.handled) {
 			return strGuard.result;
 		}
 
-		const arrGuard = guardArrayPrototypeCall(calleeFn, callThis, effectiveArgs);
+		const arrGuard = guardArrayPrototypeCall(rawCallee, callThis, effectiveArgs);
 		if (arrGuard.handled) {
 			return arrGuard.result;
 		}
 
-		const builtinGuard = guardBuiltinPrototypeCall(calleeFn, callThis, effectiveArgs);
+		const builtinGuard = guardBuiltinPrototypeCall(rawCallee, callThis, effectiveArgs);
 		if (builtinGuard.handled) {
 			return builtinGuard.result;
 		}
 
-		if (calleeFn === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
+		if (rawCallee === SAFE_OBJECT_BUILTIN.assign && effectiveArgs.length > 0) {
 			const target = effectiveArgs[0];
 			if (target && typeof target === "object" && this.readOnlyObjects.has(target)) {
 				throw sanitizeSandboxError(new TypeError("Cannot assign to read-only object"));
 			}
 		}
 
-		return (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs);
+		return (rawCallee as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs);
 	}
 
 	private evalBlockSync(stmts: Stmt[], scope: Scope, thisVal: unknown): Signal | undefined {
@@ -2823,7 +2851,7 @@ class Evaluator {
 			case "ForInStatement": {
 				const obj = this.evalExprSync(stmt.right, scope, thisVal);
 				if (obj && typeof obj === "object") {
-					for (const key of Object.keys(obj as object)) {
+					for (const key of boundedObjectKeys(obj, "for..in")) {
 						if (FORBIDDEN_PROPERTY_NAMES.has(key)) continue;
 						this.tick();
 						const iterScope = new Scope(scope);
@@ -2956,7 +2984,7 @@ class Evaluator {
 					if (prop.type === "SpreadElement") {
 						const src = this.evalExprSync(prop.argument, scope, thisVal);
 						if (src && typeof src === "object") {
-							for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
+							for (const [k, v] of boundedObjectEntries(src, "Object spread")) {
 								if (!FORBIDDEN_PROPERTY_NAMES.has(k)) out[k] = v;
 							}
 						}

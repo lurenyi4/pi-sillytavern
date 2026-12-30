@@ -23,7 +23,8 @@ import {
 	sanitizeLocaleArgs,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
-import { boundedArrayJoinWithBudget, boundedStringReplace } from "./sandbox-string-replace.ts";
+import { boundedArrayJoinWithBudget } from "./sandbox-coercion.ts";
+import { boundedStringReplace } from "./sandbox-string-replace.ts";
 
 export const ARRAY_TO_SPLICED: ((...args: unknown[]) => unknown) | undefined = (
 	Array.prototype as { toSpliced?: (...args: unknown[]) => unknown }
@@ -51,18 +52,54 @@ export const ARRAY_PROTOTYPE_FUNCTIONS: ReadonlySet<(...args: unknown[]) => unkn
 		.filter((val): val is (...args: unknown[]) => unknown => typeof val === "function"),
 );
 
-function boundedFlatInto(source: unknown[], depth: number, out: unknown[]): void {
-	for (let i = 0; i < source.length; i++) {
-		if (!(i in source)) continue;
-		const item = source[i];
-		if (depth > 0 && Array.isArray(item)) {
-			boundedFlatInto(item, depth - 1, out);
-		} else {
-			if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
-				assertSafeArrayLength(out.length + 1, "Array.flat");
+const MAX_FLAT_RECURSION_DEPTH = 512;
+
+function consumeFlatNode(budget: { nodes: number }): void {
+	budget.nodes++;
+	if (budget.nodes > MAX_SANDBOX_ARRAY_LENGTH) {
+		throw sanitizeSandboxError(
+			new RangeError(`Array.flat exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH} nodes)`),
+		);
+	}
+}
+
+function boundedFlatInto(
+	source: unknown[],
+	depth: number,
+	out: unknown[],
+	budget: { nodes: number },
+	active: Set<unknown[]>,
+	recursionDepth: number,
+): void {
+	assertSafeArrayLength(source.length, "Array.flat");
+	if (recursionDepth > 0 || source.length === 0) {
+		consumeFlatNode(budget);
+	}
+	if (active.has(source) && depth > 0) {
+		throw sanitizeSandboxError(new RangeError("Array.flat circular reference exceeds sandbox limit"));
+	}
+	if (recursionDepth > MAX_FLAT_RECURSION_DEPTH) {
+		throw sanitizeSandboxError(
+			new RangeError(`Array.flat nesting depth exceeds sandbox limit (${MAX_FLAT_RECURSION_DEPTH})`),
+		);
+	}
+	active.add(source);
+	try {
+		for (let i = 0; i < source.length; i++) {
+			consumeFlatNode(budget);
+			if (!(i in source)) continue;
+			const item = source[i];
+			if (depth > 0 && Array.isArray(item)) {
+				boundedFlatInto(item, depth - 1, out, budget, active, recursionDepth + 1);
+			} else {
+				if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
+					assertSafeArrayLength(out.length + 1, "Array.flat");
+				}
+				out.push(item);
 			}
-			out.push(item);
 		}
+	} finally {
+		active.delete(source);
 	}
 }
 
@@ -332,7 +369,7 @@ export function guardArrayPrototypeCall(
 		const depth = Number.isNaN(rawDepth) ? 0 : Math.max(rawDepth, 0);
 		const src = Array.isArray(callThis) ? callThis : boundedIterableToArray(callThis, "Array.flat");
 		const out: unknown[] = [];
-		boundedFlatInto(src, depth, out);
+		boundedFlatInto(src, depth, out, { nodes: 0 }, new Set(), 0);
 		return { handled: true, result: out };
 	}
 

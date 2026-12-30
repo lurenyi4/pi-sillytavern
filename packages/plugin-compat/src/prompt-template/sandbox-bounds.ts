@@ -6,8 +6,8 @@
  * and native String/Array prototype methods so untrusted templates cannot OOM.
  */
 
+import { registerGuardedFunctionWrapper, safeToStringWithBudget, unwrapGuardedFunction } from "./sandbox-coercion.ts";
 import { boundedJsonStringify } from "./sandbox-json.ts";
-import { safeToStringWithBudget } from "./sandbox-string-replace.ts";
 
 export {
 	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
@@ -25,6 +25,7 @@ export {
 	guardStringPrototypeCall,
 	STRING_PROTOTYPE_FUNCTIONS,
 } from "./sandbox-prototype-guards.ts";
+export { registerGuardedFunctionWrapper, unwrapGuardedFunction };
 
 export const MAX_SANDBOX_ARRAY_LENGTH = 10_000;
 export const MAX_SANDBOX_STRING_LENGTH = 1_000_000;
@@ -67,15 +68,18 @@ export function safeToString(value: unknown, context = "String"): string {
 export function safeCoerceArrayOperand(value: unknown, context = "Value coercion"): unknown {
 	if (value === null || typeof value !== "object") return value;
 	const obj = value as Record<PropertyKey, unknown>;
+	const rawToString = unwrapGuardedFunction(obj.toString);
 	if (
 		Array.isArray(value) ||
 		value instanceof Error ||
 		value instanceof URLSearchParams ||
-		obj.toString === Array.prototype.toString ||
-		obj.toString === Error.prototype.toString ||
-		obj.toString === RegExp.prototype.toString
+		rawToString === Array.prototype.toString ||
+		rawToString === Array.prototype.toLocaleString ||
+		rawToString === Error.prototype.toString ||
+		rawToString === RegExp.prototype.toString
 	) {
-		if (typeof obj.valueOf === "function" && obj.valueOf !== Object.prototype.valueOf) {
+		const rawValueOf = unwrapGuardedFunction(obj.valueOf);
+		if (typeof obj.valueOf === "function" && rawValueOf !== Object.prototype.valueOf) {
 			const prim = (obj.valueOf as () => unknown).call(value);
 			if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
 				return prim;
@@ -84,6 +88,38 @@ export function safeCoerceArrayOperand(value: unknown, context = "Value coercion
 		return safeToString(value, context);
 	}
 	return value;
+}
+
+function assertSafeKeyEnumerationTarget(obj: unknown, context: string): void {
+	if (typeof obj === "string") {
+		assertSafeArrayLength(obj.length, context);
+	} else if (obj instanceof String) {
+		assertSafeArrayLength(String.prototype.valueOf.call(obj).length, context);
+	}
+}
+
+export function boundedObjectKeys(obj: unknown, context = "Object.keys"): string[] {
+	if (obj === null || obj === undefined) return [];
+	assertSafeKeyEnumerationTarget(obj, context);
+	const keys = Object.keys(obj as object);
+	assertSafeArrayLength(keys.length, context);
+	return keys;
+}
+
+export function boundedObjectValues(obj: unknown, context = "Object.values"): unknown[] {
+	if (obj === null || obj === undefined) return [];
+	assertSafeKeyEnumerationTarget(obj, context);
+	const values = Object.values(obj as object);
+	assertSafeArrayLength(values.length, context);
+	return values;
+}
+
+export function boundedObjectEntries(obj: unknown, context = "Object.entries"): Array<[string, unknown]> {
+	if (obj === null || obj === undefined) return [];
+	assertSafeKeyEnumerationTarget(obj, context);
+	const entries = Object.entries(obj as object);
+	assertSafeArrayLength(entries.length, context);
+	return entries;
 }
 
 export function safeToNumber(value: unknown, context = "Number conversion"): number {
@@ -158,10 +194,11 @@ export function appendSpreadIntoArray(target: unknown[], iterable: unknown, cont
 		}
 		return;
 	}
-	if (typeof iterable === "string") {
+	if (typeof iterable === "string" || iterable instanceof String) {
+		const strLen = typeof iterable === "string" ? iterable.length : String.prototype.valueOf.call(iterable).length;
 		// Fast check before iterating code points (UTF-16 length >= code point count / 2)
-		if (target.length + Math.ceil(iterable.length / 2) > MAX_SANDBOX_ARRAY_LENGTH) {
-			assertSafeArrayLength(target.length + iterable.length, context);
+		if (target.length + Math.ceil(strLen / 2) > MAX_SANDBOX_ARRAY_LENGTH) {
+			assertSafeArrayLength(target.length + strLen, context);
 		}
 	}
 	const iteratorMethod = (iterable as Record<PropertyKey, unknown>)[Symbol.iterator];
