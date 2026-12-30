@@ -1518,14 +1518,18 @@ function createSafeArray(...args: unknown[]): unknown[] {
 const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 	Object.assign((...args: unknown[]) => createSafeArray(...args), {
 		isArray: (val: unknown): val is unknown[] => Array.isArray(val),
-		from: (items: Iterable<unknown> | ArrayLike<unknown>, mapFn?: (v: unknown, k: number) => unknown) => {
+		from: (
+			items: Iterable<unknown> | ArrayLike<unknown>,
+			mapFn?: (v: unknown, k: number) => unknown,
+			thisArg?: unknown,
+		) => {
 			if (items && typeof items === "object" && "length" in items) {
 				const rawLen = Number((items as ArrayLike<unknown>).length);
 				if (Number.isFinite(rawLen) && rawLen > MAX_SANDBOX_ARRAY_LENGTH) {
 					throw new RangeError(`Array.from length ${rawLen} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
 				}
 			}
-			const arr = mapFn ? Array.from(items, mapFn) : Array.from(items);
+			const arr = mapFn ? Array.from(items, mapFn, thisArg) : Array.from(items);
 			if (arr.length > MAX_SANDBOX_ARRAY_LENGTH) {
 				throw new RangeError(`Array.from length ${arr.length} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
 			}
@@ -1690,13 +1694,48 @@ function createSafeBuiltins(): Record<string, unknown> {
 	return deepFreezeBuiltin(builtins);
 }
 
+type GuardedFn = (...args: unknown[]) => unknown;
+
+const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
+	String.prototype.repeat,
+	String.prototype.padStart,
+	String.prototype.padEnd,
+	String.prototype.match,
+	String.prototype.matchAll,
+	String.prototype.search,
+	String.prototype.replace,
+	String.prototype.replaceAll,
+	String.prototype.split,
+	Function.prototype.call,
+	Function.prototype.apply,
+	Function.prototype.bind,
+	SAFE_OBJECT_BUILTIN.assign,
+] as GuardedFn[]);
+
 class Evaluator {
 	private readonly budget: ExecutionBudget;
 	private readonly readOnlyObjects: WeakSet<object>;
+	private readonly guardedFunctionWrappers = new WeakMap<GuardedFn, GuardedFn>();
 
 	constructor(options: SafeInterpreterOptions) {
 		this.budget = options.budget ?? createExecutionBudget(options);
 		this.readOnlyObjects = options.readOnlyObjects ?? new WeakSet();
+	}
+
+	private wrapGuardedFunction(value: unknown): unknown {
+		if (typeof value !== "function" || !GUARDED_NATIVE_FUNCTIONS.has(value as GuardedFn)) {
+			return value;
+		}
+		const rawFn = value as GuardedFn;
+		let wrapped = this.guardedFunctionWrappers.get(rawFn);
+		if (!wrapped) {
+			const evaluator = this;
+			wrapped = function (this: unknown, ...args: unknown[]): unknown {
+				return evaluator.invokeGuardedCall(rawFn, this, args);
+			};
+			this.guardedFunctionWrappers.set(rawFn, wrapped);
+		}
+		return wrapped;
 	}
 
 	private tick(): void {
@@ -1732,11 +1771,11 @@ class Evaluator {
 		if (typeof obj === "function") {
 			// Only allow safe static properties on safe built-in functions (e.g. Date.now, Number.isFinite)
 			if (Object.hasOwn(obj, key)) {
-				return (obj as unknown as Record<PropertyKey, unknown>)[key];
+				return this.wrapGuardedFunction((obj as unknown as Record<PropertyKey, unknown>)[key]);
 			}
 			return undefined;
 		}
-		return (obj as Record<PropertyKey, unknown>)[key];
+		return this.wrapGuardedFunction((obj as Record<PropertyKey, unknown>)[key]);
 	}
 
 	private safeSetProperty(obj: unknown, prop: unknown, value: unknown): unknown {

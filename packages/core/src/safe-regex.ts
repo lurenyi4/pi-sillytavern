@@ -612,6 +612,37 @@ function containsVariableQuantifier(node: RegexNode): boolean {
 	}
 }
 
+function hasOverlappingOptional(node: RegexNode, followSet: CharSet): boolean {
+	switch (node.kind) {
+		case "atom":
+		case "anchor":
+			return false;
+		case "group":
+			return node.lookaround ? false : hasOverlappingOptional(node.body, followSet);
+		case "alt":
+			return node.branches.some((branch) => hasOverlappingOptional(branch, followSet));
+		case "seq": {
+			let currentFollow = followSet;
+			for (let i = node.items.length - 1; i >= 0; i--) {
+				const item = node.items[i];
+				if (hasOverlappingOptional(item, currentFollow)) return true;
+				const itemFirst = firstCharSet(item);
+				currentFollow = canMatchEmpty(item) ? unionCharSets(itemFirst, currentFollow) : itemFirst;
+			}
+			return false;
+		}
+		case "quant": {
+			if (node.min === 0 && node.max === 1) {
+				if (charSetsOverlap(firstCharSet(node.body), followSet)) {
+					return true;
+				}
+			}
+			const bodyFollow = node.max > 1 ? unionCharSets(firstCharSet(node.body), followSet) : followSet;
+			return hasOverlappingOptional(node.body, bodyFollow);
+		}
+	}
+}
+
 function containsBackref(node: RegexNode): boolean {
 	switch (node.kind) {
 		case "anchor":
@@ -637,7 +668,7 @@ function getTrailingUnboundedCharSet(node: RegexNode): CharSet | null {
 		case "group":
 			return node.lookaround ? null : getTrailingUnboundedCharSet(node.body);
 		case "quant":
-			if (!Number.isFinite(node.max)) {
+			if (node.max > node.min && node.max > 1) {
 				return firstCharSet(node.body);
 			}
 			return getTrailingUnboundedCharSet(node.body);
@@ -674,7 +705,7 @@ function getLeadingUnboundedCharSet(node: RegexNode): CharSet | null {
 		case "group":
 			return node.lookaround ? null : getLeadingUnboundedCharSet(node.body);
 		case "quant":
-			if (!Number.isFinite(node.max)) {
+			if (node.max > node.min && node.max > 1) {
 				return firstCharSet(node.body);
 			}
 			return getLeadingUnboundedCharSet(node.body);
@@ -781,6 +812,9 @@ function analyzeNode(node: RegexNode, insideRepeatingQuantifier: boolean): strin
 				}
 				if (containsVariableQuantifier(node.body)) {
 					return "Nested quantifiers can cause catastrophic backtracking";
+				}
+				if (hasOverlappingOptional(node.body, firstCharSet(node.body))) {
+					return "Optional quantifier overlapping with adjacent expression inside repeating quantifier can cause catastrophic backtracking";
 				}
 			}
 

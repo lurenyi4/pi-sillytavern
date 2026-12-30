@@ -857,6 +857,7 @@ export class ChatOrchestrator {
 					variables: context.variables,
 					regexScripts: context.regexScripts ?? [],
 					userName: this.userName,
+					generate: this.createTavernGenerateCallback(session, context.character, context.preset, context.lorebooks),
 				};
 				let host: InMemoryTavernHost;
 				let helper: TavernHelper;
@@ -878,6 +879,9 @@ export class ChatOrchestrator {
 				}
 				const snapshot = captureRuntimeSnapshot(session, host, context.character, context.lorebooks);
 				await helper.triggerSlash(command);
+				if (this.chatStates.get(session.id)?.tavernRuntime?.host !== host) {
+					return;
+				}
 				chatState.dynamicInjections = host.getPromptInjections();
 
 				// Sync updated variables back into the active trigger context
@@ -1017,6 +1021,7 @@ export class ChatOrchestrator {
 	} {
 		const plugin = new PromptTemplatePlugin({
 			userName: this.userName,
+			eventBus: this.eventBus,
 			getCharacter: () => context.character,
 			getPreset: () => context.preset,
 			getLorebooks: () => context.lorebooks,
@@ -1440,10 +1445,62 @@ export class ChatOrchestrator {
 			}
 		}
 
-		const generateCallback = async (
-			config: GenerateConfig | GenerateRawConfig,
-			mode: "normal" | "raw",
-		): Promise<string> => {
+		const generateCallback = this.createTavernGenerateCallback(session, ctx.character, ctx.preset, runtimeLorebooks);
+
+		const chatState = this.getChatState(chatId);
+		const syncOptions = {
+			session,
+			character: ctx.character,
+			characters: allChars,
+			preset: ctx.preset,
+			presets: allPresets,
+			lorebooks: runtimeLorebooks,
+			variables: ctx.variables,
+			regexScripts: ctx.regexScripts,
+			userName: this.userName,
+			generate: generateCallback,
+		};
+
+		let host: InMemoryTavernHost;
+		let helper: TavernHelper;
+		let rpcHost: IframeRpcHost;
+		if (chatState.tavernRuntime) {
+			host = chatState.tavernRuntime.host;
+			helper = chatState.tavernRuntime.helper;
+			rpcHost = chatState.tavernRuntime.rpcHost;
+			host.syncContext(syncOptions);
+		} else {
+			host = new InMemoryTavernHost({
+				...syncOptions,
+				eventBus: this.eventBus,
+			});
+			helper = new TavernHelper(host);
+			rpcHost = new IframeRpcHost(helper);
+			chatState.tavernRuntime = { host, helper, rpcHost };
+		}
+
+		if (chatState.dynamicInjections.length > 0) {
+			host.upsertPromptInjections(chatState.dynamicInjections);
+		}
+
+		return {
+			session,
+			character: ctx.character,
+			preset: ctx.preset,
+			lorebooks: runtimeLorebooks,
+			host,
+			helper,
+			rpcHost,
+		};
+	}
+
+	private createTavernGenerateCallback(
+		session: ChatSession,
+		character: CharacterCard,
+		preset: Preset | undefined,
+		lorebooks: Lorebook[],
+	): (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw") => Promise<string> {
+		return async (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw"): Promise<string> => {
 			const settings = await this.store.getSettings();
 			if (settings.provider === "deepseek" && settings.baseURL?.trim()) {
 				await validateProviderBaseUrl(settings.baseURL);
@@ -1561,7 +1618,7 @@ export class ChatOrchestrator {
 					warnings: [],
 				};
 			} else {
-				const maxContextTokens = resolvePresetMaxContextTokens(ctx.preset);
+				const maxContextTokens = resolvePresetMaxContextTokens(preset);
 				const compiler = new PromptCompiler();
 				let historyForGen = session.messages;
 				const normalCfg = config as GenerateConfig;
@@ -1569,9 +1626,9 @@ export class ChatOrchestrator {
 					historyForGen = normalCfg.max_chat_history === 0 ? [] : session.messages.slice(-normalCfg.max_chat_history);
 				}
 				compiled = compiler.compile({
-					character: ctx.character,
-					preset: ctx.preset,
-					lorebooks: runtimeLorebooks,
+					character,
+					preset,
+					lorebooks,
 					history: historyForGen,
 					userInput: config.user_input,
 					dynamicInjections: extraInjections.length > 0 ? extraInjections : undefined,
@@ -1581,63 +1638,17 @@ export class ChatOrchestrator {
 			const completion = await provider.complete({
 				compiledPrompt: compiled,
 				model,
-				temperature: ctx.preset?.temperature,
-				topP: ctx.preset?.topP,
-				topK: ctx.preset?.topK,
-				maxTokens: ctx.preset?.maxTokens,
-				stopSequences: ctx.preset?.stopSequences,
+				temperature: preset?.temperature,
+				topP: preset?.topP,
+				topK: preset?.topK,
+				maxTokens: preset?.maxTokens,
+				stopSequences: preset?.stopSequences,
 				cache: {
 					enabled: mode === "raw" ? false : settings.provider === "gemini" ? settings.geminiExplicitCache : true,
 					sessionId: session.id,
 				},
 			});
 			return completion.content;
-		};
-
-		const chatState = this.getChatState(chatId);
-		const syncOptions = {
-			session,
-			character: ctx.character,
-			characters: allChars,
-			preset: ctx.preset,
-			presets: allPresets,
-			lorebooks: runtimeLorebooks,
-			variables: ctx.variables,
-			regexScripts: ctx.regexScripts,
-			userName: this.userName,
-			generate: generateCallback,
-		};
-
-		let host: InMemoryTavernHost;
-		let helper: TavernHelper;
-		let rpcHost: IframeRpcHost;
-		if (chatState.tavernRuntime) {
-			host = chatState.tavernRuntime.host;
-			helper = chatState.tavernRuntime.helper;
-			rpcHost = chatState.tavernRuntime.rpcHost;
-			host.syncContext(syncOptions);
-		} else {
-			host = new InMemoryTavernHost({
-				...syncOptions,
-				eventBus: this.eventBus,
-			});
-			helper = new TavernHelper(host);
-			rpcHost = new IframeRpcHost(helper);
-			chatState.tavernRuntime = { host, helper, rpcHost };
-		}
-
-		if (chatState.dynamicInjections.length > 0) {
-			host.upsertPromptInjections(chatState.dynamicInjections);
-		}
-
-		return {
-			session,
-			character: ctx.character,
-			preset: ctx.preset,
-			lorebooks: runtimeLorebooks,
-			host,
-			helper,
-			rpcHost,
 		};
 	}
 
@@ -1708,6 +1719,14 @@ export class ChatOrchestrator {
 			const snapshot = captureRuntimeSnapshot(runtimeSession, host, character, lorebooks);
 			slashResult = await helper.triggerSlash(body.command);
 
+			if (this.chatStates.get(chatId)?.tavernRuntime?.host !== host) {
+				const disposedView = await this.getChatView(chatId);
+				if (!disposedView) {
+					throw new Error(`Chat "${chatId}" not found`);
+				}
+				return { chat: disposedView, slashResult };
+			}
+
 			const chatState = this.getChatState(chatId);
 			chatState.dynamicInjections = host.getPromptInjections();
 			await persistRuntimeMutations(this.store, chatId, runtimeSession, host, character, preset?.id, snapshot);
@@ -1744,11 +1763,15 @@ export class ChatOrchestrator {
 		const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks);
 
 		let captured: IframeRpcResponse | null = null;
-		const response = await rpcHost.handleMessage(rpcPayload, {
-			postMessage(msg: unknown) {
-				captured = msg as IframeRpcResponse;
+		const response = await rpcHost.handleMessage(
+			rpcPayload,
+			{
+				postMessage(msg: unknown) {
+					captured = msg as IframeRpcResponse;
+				},
 			},
-		});
+			{ allowSubscriptions: false },
+		);
 
 		const finalResponse = response ?? captured;
 		if (!finalResponse) {
@@ -1758,6 +1781,11 @@ export class ChatOrchestrator {
 				id: "unknown",
 				error: { message: "Invalid RPC request payload", code: "INVALID_REQUEST" },
 			};
+		}
+
+		// Guard against disposeChat() racing during an in-flight RPC call
+		if (this.chatStates.get(chatId)?.tavernRuntime?.host !== host) {
+			return finalResponse;
 		}
 
 		// Persist ALL mutations triggered by the iframe RPC (messages, lorebooks, variables, regexes, prompt injections)
@@ -2430,6 +2458,7 @@ export class ChatOrchestrator {
 			// 4. Compile 3-Tier Prompt via PromptTemplatePlugin
 			const templatePlugin = new PromptTemplatePlugin({
 				userName: activeUserName,
+				eventBus: this.eventBus,
 				getCharacter: () => cbsCharacter,
 				getPreset: () => ctx.preset,
 				getLorebooks: () => ctx.lorebooks,
@@ -2452,6 +2481,8 @@ export class ChatOrchestrator {
 				history: historyForCompile,
 				userInput: effectiveUserInput,
 				variables: ctx.variables,
+				chatId: session.id,
+				runType: isRegenerate ? "regenerate" : isContinue ? "continue" : "generate",
 				sessionGuide: session.guide?.trim() || undefined,
 				steeringInstruction,
 				dynamicInjections: persistedDynamicInjections.length > 0 ? persistedDynamicInjections : undefined,

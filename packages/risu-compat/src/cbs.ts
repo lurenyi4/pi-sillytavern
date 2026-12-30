@@ -601,12 +601,7 @@ interface LoopSlotFrame {
 	itemVar?: string;
 }
 
-const WHEN_NON_COMBINER_PRECEDERS = new Set([
-	"var",
-	"tvar",
-	"tempvar",
-	"not",
-	"keep",
+const WHEN_COMPARISON_OPS = new Set([
 	"is",
 	"=",
 	"==",
@@ -622,28 +617,60 @@ const WHEN_NON_COMBINER_PRECEDERS = new Set([
 	"tisnot",
 ]);
 
-function splitWhenBooleanGroups(parts: string[], op: "and" | "or"): string[][] {
-	const groups: string[][] = [];
-	let current: string[] = [];
-	for (let i = 0; i < parts.length; i++) {
-		const tokenLower = parts[i].toLowerCase();
-		const prevLower = i > 0 ? parts[i - 1].toLowerCase() : "";
-		if (
-			tokenLower === op &&
-			current.length > 0 &&
-			i < parts.length - 1 &&
-			!WHEN_NON_COMBINER_PRECEDERS.has(prevLower)
-		) {
-			groups.push(current);
-			current = [];
-		} else {
-			current.push(parts[i]);
+function parseWhenExpression(parts: string[]): { clauses: string[][]; operators: Array<"and" | "or"> } {
+	const clauses: string[][] = [];
+	const operators: Array<"and" | "or"> = [];
+	let i = 0;
+
+	while (i < parts.length) {
+		const start = i;
+
+		// Consume leading unary modifiers (`not`, `keep`), unless immediately followed by a binary comparison operator
+		while (i < parts.length) {
+			const lower = parts[i].toLowerCase();
+			if (
+				(lower === "not" || lower === "keep") &&
+				i + 1 < parts.length &&
+				!(i + 2 < parts.length && WHEN_COMPARISON_OPS.has(parts[i + 1].toLowerCase()))
+			) {
+				i++;
+			} else {
+				break;
+			}
+		}
+
+		// Consume one atomic clause body
+		if (i < parts.length) {
+			const headLower = parts[i].toLowerCase();
+			if ((headLower === "var" || headLower === "tvar" || headLower === "tempvar") && i + 1 < parts.length) {
+				if (i + 3 < parts.length && WHEN_COMPARISON_OPS.has(parts[i + 2].toLowerCase())) {
+					i += 4;
+				} else {
+					i += 2;
+				}
+			} else if (i + 2 < parts.length && WHEN_COMPARISON_OPS.has(parts[i + 1].toLowerCase())) {
+				i += 3;
+			} else {
+				i += 1;
+			}
+		}
+
+		clauses.push(parts.slice(start, i));
+
+		// Only treat `and`/`or` as boolean combiners at clause boundaries
+		if (i < parts.length) {
+			const nextLower = parts[i].toLowerCase();
+			if ((nextLower === "and" || nextLower === "or") && i + 1 < parts.length) {
+				operators.push(nextLower);
+				i++;
+			} else {
+				clauses[clauses.length - 1] = parts.slice(start);
+				break;
+			}
 		}
 	}
-	if (current.length > 0) {
-		groups.push(current);
-	}
-	return groups;
+
+	return { clauses, operators };
 }
 
 class CbsEvaluator {
@@ -723,23 +750,27 @@ class CbsEvaluator {
 	private evalWhenOperators(parts: string[]): boolean {
 		if (parts.length === 0) return false;
 
-		// Split on top-level `or` (lowest precedence) with short-circuit evaluation
-		const orGroups = splitWhenBooleanGroups(parts, "or");
-		if (orGroups.length > 1) {
-			return orGroups.some((group) => this.evalWhenOperators(group));
+		const { clauses, operators } = parseWhenExpression(parts);
+		if (clauses.length === 0) return false;
+
+		// Group clauses into OR-separated AND-groups (`and` binds tighter than `or`) with short-circuit evaluation
+		const orGroups: string[][][] = [[clauses[0]]];
+		for (let i = 0; i < operators.length; i++) {
+			if (operators[i] === "or") {
+				orGroups.push([clauses[i + 1]]);
+			} else {
+				orGroups[orGroups.length - 1].push(clauses[i + 1]);
+			}
 		}
 
-		// Split on top-level `and` (higher precedence than `or`) with short-circuit evaluation
-		const andGroups = splitWhenBooleanGroups(parts, "and");
-		if (andGroups.length > 1) {
-			return andGroups.every((group) => this.evalWhenOperators(group));
-		}
-
-		return this.evalWhenClause(parts);
+		return orGroups.some((andGroup) => andGroup.every((clause) => this.evalWhenClause(clause)));
 	}
 
 	private evalWhenClause(parts: string[]): boolean {
 		if (parts.length === 0) return false;
+		if (parts.length >= 3 && WHEN_COMPARISON_OPS.has(parts[1].toLowerCase())) {
+			return this.evalWhenComparison(parts[0], parts[1], parts[2]);
+		}
 		const head = parts[0].toLowerCase();
 		if (head === "keep") {
 			return this.evalWhenClause(parts.slice(1));

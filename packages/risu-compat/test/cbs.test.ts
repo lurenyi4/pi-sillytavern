@@ -189,5 +189,18 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 			ctx,
 		);
 		expect(whitespace.text).toBe("[trimmed]|[  kept  ]|[\n  kept-else  \n]|[  kept-not  ]");
+
+		// 4. Clause-aware parser handles comparison values matching keywords (`not`, `and`, `or`, `var`) before boolean combiners
+		const keywordValues = evaluateCbs(
+			[
+				"{{#when::{{getvar::a}}::is::not::and::{{getvar::b}}::is::yes}}WRONG{{:else}}FALSE_OK{{/when}}",
+				"{{#when::var::a::is::not::and::var::b::is::yes}}WRONG{{:else}}VAR_FALSE_OK{{/when}}",
+				"{{#when::a::vis::not::and::b::vis::yes}}WRONG{{:else}}VIS_FALSE_OK{{/when}}",
+				"{{#when::{{getvar::a}}::is::not::and::{{getvar::b}}::is::no}}TRUE_OK{{:else}}WRONG{{/when}}",
+				"{{#when::not::is::not::and::no::is::yes}}WRONG{{:else}}LIT_FALSE_OK{{/when}}",
+			].join("|"),
+			{ variables: { a: "not", b: "no" } },
+		);
+		expect(keywordValues.text).toBe("FALSE_OK|VAR_FALSE_OK|VIS_FALSE_OK|TRUE_OK|LIT_FALSE_OK");
 	});
 });

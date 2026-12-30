@@ -303,12 +303,12 @@ export class TavernHelper {
 			w.terminated = true;
 		}
 		this.workers.clear();
-		for (const list of this.globalWaiters.values()) {
-			for (const waiter of list) {
-				if (waiter.timer) clearTimeout(waiter.timer);
-			}
-		}
+		const pendingWaiters = Array.from(this.globalWaiters.values()).flat();
 		this.globalWaiters.clear();
+		for (const waiter of pendingWaiters) {
+			if (waiter.timer) clearTimeout(waiter.timer);
+			waiter.reject(new Error("TavernHelper disposed"));
+		}
 	}
 
 	// ==================== CHAT MESSAGES ====================
@@ -1113,9 +1113,9 @@ export class TavernHelper {
 				}
 				await listener(payload);
 			};
-			coreUnsubscribe = once
-				? this.host.eventBus.once(coreEvent, wrapper as never)
-				: this.host.eventBus.on(coreEvent, wrapper as never);
+			// Always use .on() so cross-chat events for other sessions do not consume this chat's once listener;
+			// the wrapper unsubscribes via eventRemoveListener() after verifying sessionId.
+			coreUnsubscribe = this.host.eventBus.on(coreEvent, wrapper as never);
 		}
 
 		list.push({ listener, once, coreUnsubscribe });

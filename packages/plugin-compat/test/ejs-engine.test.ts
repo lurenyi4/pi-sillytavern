@@ -483,6 +483,20 @@ describe("ST-Prompt-Template EJS Engine", () => {
 		expect(matchKeys(evilInput, ["/(a+)+$/", "/(a|aa){22}!/", "/(.*){5}!/"])).toBe(false);
 		expect(performance.now() - t3).toBeLessThan(50);
 		expect(matchKeys("Hello Aria", ["/^hello\\s+\\w+$/i"])).toBe(true);
+
+		// Bypass 5: native higher-order callbacks (.map, Array.from, Set.prototype.forEach) cannot bypass capability-wrapped methods
+		const t4 = performance.now();
+		await expect(evaluateEjs(`<%= ["(a+)+$"].map("".match, "a".repeat(35) + "!") %>`)).rejects.toThrow(
+			/unsafe regular expression/i,
+		);
+		await expect(evaluateEjs(`<%= [100000000].map("a".repeat, "a") %>`)).rejects.toThrow(/exceeds sandbox limit/i);
+		await expect(evaluateEjs(`<%= Array.from(["(a+)+$"], "".match, "a".repeat(35) + "!") %>`)).rejects.toThrow(
+			/unsafe regular expression/i,
+		);
+		await expect(evaluateEjs(`<% new Set(["(a+)+$"]).forEach("".match, "a".repeat(35) + "!"); %>`)).rejects.toThrow(
+			/unsafe regular expression/i,
+		);
+		expect(performance.now() - t4).toBeLessThan(50);
 	});
 
 	it("exposes all 7 ST-Prompt-Template globals (isDryRun, runType, isVisual, lastMessage, chat, allVariables, EjsTemplate) and getPreset", async () => {

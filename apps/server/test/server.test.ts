@@ -1990,4 +1990,70 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		expect(typeof genRpc.result).toBe("string");
 		expect(genRpc.result!.length).toBeGreaterThan(0);
 	});
+
+	it("prevents __subscribeEvent leaks in executeRpc, guards disposeChat during in-flight RPC, and wires PromptTemplatePlugin eventBus/chatId/runType", async () => {
+		const createRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "RPC Lifecycle & Hooks Test" }),
+		});
+		expect(createRes.status).toBe(201);
+		const chat = (await createRes.json()) as { id: string };
+
+		// 1. executeRpc with __subscribeEvent must no-op and NOT leak targets or EventBus listeners
+		const listenersBefore = server.orchestrator.eventBus.listenerCount("MESSAGE_RECEIVED");
+		const subRes1 = await server.orchestrator.executeRpc(chat.id, {
+			__piStRpc: true,
+			id: "rpc-sub-1",
+			method: "__subscribeEvent",
+			args: ["message_received"],
+		});
+		expect(subRes1.error).toBeUndefined();
+		expect(subRes1.result).toBe(true);
+		expect(server.orchestrator.eventBus.listenerCount("MESSAGE_RECEIVED")).toBe(listenersBefore);
+
+		const chatStatesMap = (
+			server.orchestrator as unknown as {
+				chatStates: Map<string, { tavernRuntime?: { rpcHost: unknown } }>;
+			}
+		).chatStates;
+		const rpcHostInternal = chatStatesMap.get(chat.id)?.tavernRuntime?.rpcHost as {
+			targets: Map<string, unknown>;
+			targetSubscriptions: Map<string, Map<string, () => void>>;
+		};
+		expect(rpcHostInternal.targets.size).toBe(0);
+		expect(rpcHostInternal.targetSubscriptions.size).toBe(0);
+
+		// 2. disposeChat() during an in-flight waitGlobalInitialized RPC settles cleanly and does NOT resurrect chatStates
+		const inFlightPromise = server.orchestrator.executeRpc(chat.id, {
+			__piStRpc: true,
+			id: "rpc-wait-1",
+			method: "waitGlobalInitialized",
+			args: ["SlowGlobal", 30_000],
+		});
+		// Yield a microtask so executeRpc enters waitGlobalInitialized before disposing
+		await new Promise((r) => setTimeout(r, 15));
+		server.orchestrator.disposeChat(chat.id);
+		const inFlightResult = await inFlightPromise;
+		expect(inFlightResult.error?.message).toMatch(/TavernHelper disposed/i);
+		expect(chatStatesMap.has(chat.id)).toBe(false);
+
+		// 3. orchestrator passes eventBus, chatId, and runType into PromptTemplatePlugin during streamGenerate
+		const seenPrepareContexts: Array<{ sessionId?: string; runType: string }> = [];
+		const offPrepare = server.orchestrator.eventBus.on("PROMPT_TEMPLATE_PREPARE_CONTEXT", (payload) => {
+			seenPrepareContexts.push({ sessionId: payload.sessionId, runType: payload.runType });
+		});
+		try {
+			const genRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify({ userInput: "Check template context" }),
+			});
+			expect(genRes.status).toBe(200);
+			await genRes.text();
+			expect(seenPrepareContexts).toContainEqual({ sessionId: chat.id, runType: "generate" });
+		} finally {
+			offPrepare();
+		}
+	});
 });

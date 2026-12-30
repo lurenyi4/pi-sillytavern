@@ -466,15 +466,31 @@ export class PromptTemplatePlugin {
 			if (hooks.length > 0) {
 				const sandbox = createPreparedEjsSandbox(evalCtx);
 				for (const hook of hooks) {
+					const beforePayload = {
+						sessionId: payload.sessionId,
+						label: hook.label,
+						stage: "generate" as const,
+						content: hook.content,
+					};
+					await this.runBeforeEvalHooks(beforePayload);
+					const effectiveDecorators = beforePayload.content === hook.content ? hook.decorators : undefined;
 					const res = await evaluateEntryOrBlock(
 						hook.label,
-						hook.content,
+						beforePayload.content,
 						2,
 						sandbox,
 						payload.variables,
-						hook.decorators,
+						effectiveDecorators,
 					);
 					if (!res.active || !res.evaluated) continue;
+					const afterPayload = {
+						sessionId: payload.sessionId,
+						label: hook.label,
+						stage: "generate" as const,
+						content: res.evaluated.content,
+					};
+					await this.runAfterEvalHooks(afterPayload);
+					res.evaluated.content = afterPayload.content;
 					if (res.evaluated.content.trim()) {
 						payload.dynamicInjections.push({
 							role: hook.role,
@@ -597,7 +613,15 @@ export class PromptTemplatePlugin {
 				content: hook.content,
 			};
 			await this.runBeforeEvalHooks(beforePayload);
-			const res = await evaluateEntryOrBlock(hook.label, beforePayload.content, 2, sandbox, variables, hook.decorators);
+			const effectiveDecorators = beforePayload.content === hook.content ? hook.decorators : undefined;
+			const res = await evaluateEntryOrBlock(
+				hook.label,
+				beforePayload.content,
+				2,
+				sandbox,
+				variables,
+				effectiveDecorators,
+			);
 			if (!res.active || !res.evaluated) continue;
 			const afterPayload = {
 				sessionId: input.chatId,
@@ -735,8 +759,31 @@ export class PromptTemplatePlugin {
 
 		// 5. Run [GENERATE:<index>], [GENERATE:AFTER], [GENERATE:REGEX] hooks
 		for (const hook of afterHooks) {
-			const res = await evaluateEntryOrBlock(hook.label, hook.content, 2, sandbox, variables, hook.decorators);
+			const beforePayload = {
+				sessionId: input.chatId,
+				label: hook.label,
+				stage: "generate" as const,
+				content: hook.content,
+			};
+			await this.runBeforeEvalHooks(beforePayload);
+			const effectiveDecorators = beforePayload.content === hook.content ? hook.decorators : undefined;
+			const res = await evaluateEntryOrBlock(
+				hook.label,
+				beforePayload.content,
+				2,
+				sandbox,
+				variables,
+				effectiveDecorators,
+			);
 			if (!res.active || !res.evaluated) continue;
+			const afterPayload = {
+				sessionId: input.chatId,
+				label: hook.label,
+				stage: "generate" as const,
+				content: res.evaluated.content,
+			};
+			await this.runAfterEvalHooks(afterPayload);
+			res.evaluated.content = afterPayload.content;
 			pluginWarnings.push(...res.evaluated.warnings);
 			allDirectives.push(...res.evaluated.directives);
 			if (res.evaluated.content.trim()) {

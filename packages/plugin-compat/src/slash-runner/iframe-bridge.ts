@@ -195,7 +195,7 @@ export class IframeRpcHost {
 	async handleMessage(
 		data: unknown,
 		sourceTarget: PostMessageTarget,
-		options?: { targetId?: string; origin?: string },
+		options?: { targetId?: string; origin?: string; allowSubscriptions?: boolean },
 	): Promise<IframeRpcResponse | null> {
 		if (!isRpcRequest(data)) {
 			return null;
@@ -228,6 +228,9 @@ export class IframeRpcHost {
 
 		try {
 			if (data.method === "__subscribeEvent") {
+				if (options?.allowSubscriptions === false) {
+					return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
+				}
 				const eventName = String(args[0] ?? "");
 				const targetId = options?.targetId ?? this.findOrAssignTargetId(sourceTarget);
 				this.subscribeTargetToEvent(targetId, sourceTarget, eventName);
@@ -235,9 +238,14 @@ export class IframeRpcHost {
 			}
 
 			if (data.method === "__unsubscribeEvent") {
+				if (options?.allowSubscriptions === false) {
+					return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
+				}
 				const eventName = String(args[0] ?? "");
-				const targetId = options?.targetId ?? this.findOrAssignTargetId(sourceTarget);
-				this.unsubscribeTargetFromEvent(targetId, eventName);
+				const targetId = options?.targetId ?? this.findTargetId(sourceTarget);
+				if (targetId) {
+					this.unsubscribeTargetFromEvent(targetId, eventName);
+				}
 				return sendResponse({ __piStRpc: true, kind: "response", id: data.id, result: true });
 			}
 
@@ -279,10 +287,16 @@ export class IframeRpcHost {
 		}
 	}
 
-	private findOrAssignTargetId(target: PostMessageTarget): string {
+	private findTargetId(target: PostMessageTarget): string | undefined {
 		for (const [id, existing] of this.targets.entries()) {
 			if (existing === target) return id;
 		}
+		return undefined;
+	}
+
+	private findOrAssignTargetId(target: PostMessageTarget): string {
+		const existingId = this.findTargetId(target);
+		if (existingId) return existingId;
 		const generated = `iframe-${this.targets.size + 1}`;
 		this.targets.set(generated, target);
 		return generated;

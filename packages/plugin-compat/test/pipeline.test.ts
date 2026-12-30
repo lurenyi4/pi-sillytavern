@@ -617,4 +617,75 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 		helperA.dispose();
 		helperB.dispose();
 	});
+
+	it("applies beforeEval content mutations across beforeHooks, afterHooks, and register() BEFORE_PROMPT_BUILD", async () => {
+		const lorebook: Lorebook = {
+			id: "lb-mutate",
+			name: "MutateBook",
+			entries: [
+				{
+					uid: "gb-1",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[GENERATE:BEFORE]",
+					content: "OriginalBefore",
+					constant: false,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+				{
+					uid: "ga-1",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[GENERATE:AFTER]",
+					content: "OriginalAfter",
+					constant: false,
+					selective: false,
+					insertionOrder: 2,
+					enabled: true,
+				},
+			],
+		};
+
+		const eventBus = new EventBus();
+		const plugin = new PromptTemplatePlugin({
+			eventBus,
+			getCharacter: () => createTestCharacter(lorebook),
+		});
+		plugin.beforeEval((p) => {
+			if (p.label === "[GENERATE:BEFORE]") {
+				p.content = "MutatedBefore=<%= 2 + 2 %>";
+			}
+			if (p.label === "[GENERATE:AFTER]") {
+				p.content = "MutatedAfter=<%= 3 + 3 %>";
+			}
+		});
+		plugin.afterEval((p) => {
+			p.content = `${p.content}|afterHook`;
+		});
+
+		const compiled = await plugin.compileWithTemplates({
+			character: createTestCharacter(lorebook),
+			history: [],
+			userInput: "Hello",
+			chatId: "chat-mutate-1",
+		});
+
+		expect(compiled.tier2.blocks.some((b) => b.content === "MutatedBefore=4|afterHook")).toBe(true);
+		expect(compiled.tier2.blocks.some((b) => b.content === "MutatedAfter=6|afterHook")).toBe(true);
+
+		// Also verify register()'s BEFORE_PROMPT_BUILD path applies beforeEval/afterEval mutations
+		const unregister = plugin.register(eventBus);
+		const dynamicInjections: Array<{ role?: "system" | "user" | "assistant"; content: string; source?: string }> = [];
+		await eventBus.emit("BEFORE_PROMPT_BUILD", {
+			sessionId: "chat-mutate-1",
+			variables: createScopedVariables(),
+			dynamicInjections,
+		});
+		unregister();
+
+		expect(dynamicInjections.some((d) => d.content === "MutatedBefore=4|afterHook")).toBe(true);
+		expect(dynamicInjections.some((d) => d.content === "MutatedAfter=6|afterHook")).toBe(true);
+	});
 });

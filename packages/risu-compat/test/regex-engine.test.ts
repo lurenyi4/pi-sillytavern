@@ -4,6 +4,7 @@ import {
 	normalizeRegexScripts,
 	normalizeRisuScript,
 	normalizeSillyTavernRegexScript,
+	validateSafeRegex,
 } from "@pi-sillytavern/risu-compat";
 import { describe, expect, it } from "vitest";
 
@@ -253,5 +254,17 @@ describe("Regex / Edit Script Engine", () => {
 		expect(applyRegexScripts("[HP=10]", [validScripts[3]], { stage: "editoutput" })).toBe("(HP=10)");
 		expect(applyRegexScripts("foobar", [validScripts[4]], { stage: "editoutput" })).toBe("MATCH");
 		expect(applyRegexScripts("Line1\n\nLine2", [validScripts[5]], { stage: "editoutput" })).toBe("Line1 | Line2");
+	});
+
+	it("rejects overlapping optional quantifiers inside repeating quantifiers and high-bound adjacent variable quantifiers", () => {
+		expect(validateSafeRegex("(a?a)+$").safe).toBe(false);
+		expect(validateSafeRegex("(\\w?\\w)+$").safe).toBe(false);
+		expect(validateSafeRegex("(aa?)+$").safe).toBe(false);
+		expect(validateSafeRegex("a{0,10000}a{0,10000}a{0,10000}$").safe).toBe(false);
+
+		// Valid card scripts remain safe
+		expect(validateSafeRegex("^([^:]+):(.*)$").safe).toBe(true);
+		expect(validateSafeRegex("<thinking>([\\s\\S]*?)<\\/thinking>").safe).toBe(true);
+		expect(validateSafeRegex("(\\r?\\n)+").safe).toBe(true);
 	});
 });
