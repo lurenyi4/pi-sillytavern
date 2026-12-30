@@ -33,6 +33,7 @@ import {
 	STRING_PROTOTYPE_FUNCTIONS,
 	safeAddOperator,
 	safeCoerceArrayOperand,
+	safeJsonParse,
 	safeJsonStringify,
 	safeLooseEquals,
 	safeToNumber,
@@ -305,11 +306,22 @@ function readEscape(src: string, idx: number): { char: string; nextIdx: number }
 	}
 }
 
+const MAX_INTERPRETER_TOKENS = 200_000;
+
 function tokenize(src: string): Token[] {
 	const tokens: Token[] = [];
 	const braceStack: Array<"normal" | "template"> = [];
 	let i = 0;
+	let iter = 0;
 	const len = src.length;
+
+	const assertTokenBudget = (): void => {
+		if (tokens.length >= MAX_INTERPRETER_TOKENS) {
+			throw sanitizeSandboxError(
+				new RangeError(`Script exceeds maximum sandbox limit (${MAX_INTERPRETER_TOKENS} tokens)`),
+			);
+		}
+	};
 
 	const canStartRegex = (): boolean => {
 		const prev = tokens[tokens.length - 1];
@@ -322,7 +334,11 @@ function tokenize(src: string): Token[] {
 	const readTemplatePart = (isHead: boolean) => {
 		const start = i;
 		let out = "";
+		let scanSteps = 0;
 		while (i < len) {
+			if ((++scanSteps & 255) === 0) {
+				tickActiveExecution();
+			}
 			const ch = src[i];
 			if (ch === "\\") {
 				const esc = readEscape(src, i + 1);
@@ -348,6 +364,10 @@ function tokenize(src: string): Token[] {
 	};
 
 	while (i < len) {
+		if ((++iter & 63) === 0) {
+			tickActiveExecution();
+		}
+		assertTokenBudget();
 		const ch = src[i];
 
 		// Whitespace
@@ -359,14 +379,22 @@ function tokenize(src: string): Token[] {
 		// Line comment
 		if (ch === "/" && src[i + 1] === "/") {
 			i += 2;
-			while (i < len && src[i] !== "\n") i++;
+			let scanSteps = 0;
+			while (i < len && src[i] !== "\n") {
+				if ((++scanSteps & 255) === 0) tickActiveExecution();
+				i++;
+			}
 			continue;
 		}
 
 		// Block comment
 		if (ch === "/" && src[i + 1] === "*") {
 			i += 2;
-			while (i < len && !(src[i] === "*" && src[i + 1] === "/")) i++;
+			let scanSteps = 0;
+			while (i < len && !(src[i] === "*" && src[i + 1] === "/")) {
+				if ((++scanSteps & 255) === 0) tickActiveExecution();
+				i++;
+			}
 			i += 2;
 			continue;
 		}
@@ -403,7 +431,9 @@ function tokenize(src: string): Token[] {
 			const quote = ch;
 			const start = i++;
 			let out = "";
+			let scanSteps = 0;
 			while (i < len && src[i] !== quote) {
+				if ((++scanSteps & 255) === 0) tickActiveExecution();
 				if (src[i] === "\\") {
 					const esc = readEscape(src, i + 1);
 					out += esc.char;
@@ -425,7 +455,9 @@ function tokenize(src: string): Token[] {
 			const start = i++;
 			let pattern = "";
 			let inClass = false;
+			let scanSteps = 0;
 			while (i < len) {
+				if ((++scanSteps & 255) === 0) tickActiveExecution();
 				const rc = src[i];
 				if (rc === "\\") {
 					pattern += rc + (src[i + 1] ?? "");
@@ -576,10 +608,15 @@ type Expr =
 // ==================== PARSER ====================
 
 const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??="]);
+const MAX_PARSER_DEPTH = 256;
 
 class Parser {
 	private readonly tokens: Token[];
 	private idx = 0;
+	private depth = 0;
+	private parseSteps = 0;
+	private matchingParens: Map<number, number> | null = null;
+	private readonly failedArrowStarts = new Set<number>();
 
 	constructor(tokens: Token[]) {
 		this.tokens = tokens;
@@ -590,7 +627,59 @@ class Parser {
 	}
 
 	private next(): Token {
+		if ((++this.parseSteps & 63) === 0) {
+			tickActiveExecution();
+		}
 		return this.tokens[this.idx++];
+	}
+
+	private withDepth<T>(fn: () => T): T {
+		if (++this.depth > MAX_PARSER_DEPTH) {
+			this.depth--;
+			throw sanitizeSandboxError(
+				new RangeError(`Script nesting depth exceeds maximum sandbox limit (${MAX_PARSER_DEPTH})`),
+			);
+		}
+		try {
+			return fn();
+		} finally {
+			this.depth--;
+		}
+	}
+
+	private buildMatchingParens(): Map<number, number> {
+		const map = new Map<number, number>();
+		const stack: Array<{ open: "(" | "[" | "{"; idx: number }> = [];
+		for (let i = 0; i < this.tokens.length; i++) {
+			if ((i & 255) === 0) {
+				tickActiveExecution();
+			}
+			const tok = this.tokens[i];
+			if (tok.kind !== "punc") continue;
+			if (tok.value === "(" || tok.value === "[" || tok.value === "{") {
+				stack.push({ open: tok.value, idx: i });
+			} else if (tok.value === ")" || tok.value === "]" || tok.value === "}") {
+				const expected = tok.value === ")" ? "(" : tok.value === "]" ? "[" : "{";
+				const top = stack[stack.length - 1];
+				if (top && top.open === expected) {
+					stack.pop();
+					if (expected === "(") {
+						map.set(top.idx, i);
+					}
+				}
+			}
+		}
+		return map;
+	}
+
+	private hasArrowAfterParamList(openParenIdx: number): boolean {
+		if (this.matchingParens === null) {
+			this.matchingParens = this.buildMatchingParens();
+		}
+		const closeIdx = this.matchingParens.get(openParenIdx);
+		if (closeIdx === undefined) return false;
+		const after = this.tokens[closeIdx + 1];
+		return after !== undefined && after.kind === "punc" && after.value === "=>";
 	}
 
 	private isPunc(val: string, offset = 0): boolean {
@@ -641,6 +730,10 @@ class Parser {
 	}
 
 	private parseStatement(): Stmt {
+		return this.withDepth(() => this.parseStatementInner());
+	}
+
+	private parseStatementInner(): Stmt {
 		const t = this.peek();
 		if (t.kind === "punc" && t.value === ";") {
 			this.next();
@@ -699,6 +792,10 @@ class Parser {
 	}
 
 	private parsePattern(): Pattern {
+		return this.withDepth(() => this.parsePatternInner());
+	}
+
+	private parsePatternInner(): Pattern {
 		if (this.isPunc("[")) {
 			this.next();
 			const elements: Array<Pattern | { type: "RestElement"; argument: Pattern } | null> = [];
@@ -847,7 +944,10 @@ class Parser {
 						? { type: "ForOfStatement", kind: null, left, right, body }
 						: { type: "ForInStatement", kind: null, left, right, body };
 				}
-			} catch {
+			} catch (err) {
+				if (!(err instanceof SyntaxError)) {
+					throw err;
+				}
 				// Fall through and parse as C-style for
 			}
 			this.idx = saveIdx;
@@ -977,6 +1077,9 @@ class Parser {
 
 	private tryParseArrowFunction(): Expr | null {
 		const save = this.idx;
+		if (this.failedArrowStarts.has(save)) {
+			return null;
+		}
 		try {
 			let isAsync = false;
 			if (this.isKw("async")) {
@@ -987,8 +1090,14 @@ class Parser {
 			if (this.peek().kind === "id" && this.isPunc("=>", 1)) {
 				params = [{ type: "Identifier", name: this.next().value }];
 			} else if (this.isPunc("(")) {
+				if (!this.hasArrowAfterParamList(this.idx)) {
+					this.failedArrowStarts.add(save);
+					this.idx = save;
+					return null;
+				}
 				params = this.parseParamList();
 				if (!this.isPunc("=>")) {
+					this.failedArrowStarts.add(save);
 					this.idx = save;
 					return null;
 				}
@@ -999,24 +1108,30 @@ class Parser {
 			this.expectPunc("=>");
 			const body = this.isPunc("{") ? this.parseBlockStatement().body : this.parseAssignmentExpression();
 			return { type: "ArrowFunctionExpression", params, body, async: isAsync };
-		} catch {
+		} catch (err) {
+			if (!(err instanceof SyntaxError)) {
+				throw err;
+			}
+			this.failedArrowStarts.add(save);
 			this.idx = save;
 			return null;
 		}
 	}
 
 	private parseAssignmentExpression(): Expr {
-		const arrow = this.tryParseArrowFunction();
-		if (arrow) return arrow;
+		return this.withDepth(() => {
+			const arrow = this.tryParseArrowFunction();
+			if (arrow) return arrow;
 
-		const left = this.parseConditionalExpression();
-		const t = this.peek();
-		if (t.kind === "punc" && ASSIGN_OPS.has(t.value)) {
-			this.next();
-			const right = this.parseAssignmentExpression();
-			return { type: "AssignmentExpression", operator: t.value, left, right };
-		}
-		return left;
+			const left = this.parseConditionalExpression();
+			const t = this.peek();
+			if (t.kind === "punc" && ASSIGN_OPS.has(t.value)) {
+				this.next();
+				const right = this.parseAssignmentExpression();
+				return { type: "AssignmentExpression", operator: t.value, left, right };
+			}
+			return left;
+		});
 	}
 
 	private parseConditionalExpression(): Expr {
@@ -1263,6 +1378,10 @@ class Parser {
 	}
 
 	private parsePrimary(): Expr {
+		return this.withDepth(() => this.parsePrimaryInner());
+	}
+
+	private parsePrimaryInner(): Expr {
 		const t = this.peek();
 
 		if (t.kind === "num") {
@@ -1662,7 +1781,7 @@ const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
 });
 
 const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
-	parse: (text: unknown) => JSON.parse(safeToString(text, "JSON.parse")) as unknown,
+	parse: (text: unknown, reviver?: unknown) => safeJsonParse(text, reviver, "JSON.parse"),
 	stringify: (val: unknown, replacer?: unknown, space?: string | number) => safeJsonStringify(val, replacer, space),
 });
 
@@ -3369,7 +3488,10 @@ export async function evaluateSafeProgram<T = unknown>(
 ): Promise<T> {
 	const budget = options.budget ?? createExecutionBudget(options);
 	const remainingMs = Math.max(1, budget.deadlineMs - Date.now());
-	const ast = parseProgramCached(code);
+	const ast = withExecutionTick(
+		() => tickExecutionBudget(budget, true),
+		() => parseProgramCached(code),
+	);
 	const rootScope =
 		"scope" in env && env.scope instanceof Scope
 			? new Scope(env.scope, options.callOverlay)
@@ -3394,7 +3516,10 @@ export async function evaluateSafeExpression<T = unknown>(
 ): Promise<T> {
 	const budget = options.budget ?? createExecutionBudget(options);
 	const remainingMs = Math.max(1, budget.deadlineMs - Date.now());
-	const ast = parseExpressionCached(expression);
+	const ast = withExecutionTick(
+		() => tickExecutionBudget(budget, true),
+		() => parseExpressionCached(expression),
+	);
 	const rootScope =
 		"scope" in env && env.scope instanceof Scope
 			? new Scope(env.scope, options.callOverlay)

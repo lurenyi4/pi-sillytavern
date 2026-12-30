@@ -224,3 +224,115 @@ export function boundedJsonStringify(
 	serializePrepared(preparedRoot, "", 0);
 	return chunks.join("");
 }
+
+export interface BoundedJsonParseOptions {
+	maxStringLength: number;
+	maxArrayLength: number;
+	maxNodes?: number;
+	maxDepth?: number;
+	context?: string;
+	sanitizeError: <T extends Error>(err: T) => T;
+}
+
+export function boundedJsonParse(text: string, reviver: unknown, options: BoundedJsonParseOptions): unknown {
+	const context = options.context ?? "JSON.parse";
+	if (text.length > options.maxStringLength) {
+		throw options.sanitizeError(
+			new RangeError(`${context} exceeds maximum sandbox limit (${options.maxStringLength} chars)`),
+		);
+	}
+
+	const maxNodes = options.maxNodes ?? DEFAULT_MAX_JSON_NODES;
+	const maxDepth = options.maxDepth ?? MAX_JSON_DEPTH;
+	let visitedNodes = 0;
+
+	const consumeNode = (): void => {
+		visitedNodes++;
+		if ((visitedNodes & 15) === 0) {
+			tickActiveExecution();
+		}
+		if (visitedNodes > maxNodes) {
+			throw options.sanitizeError(new RangeError(`${context} exceeds maximum sandbox limit (${maxNodes} nodes)`));
+		}
+	};
+
+	const assertArrayLen = (len: number): void => {
+		if (len > options.maxArrayLength) {
+			throw options.sanitizeError(
+				new RangeError(`${context} exceeds maximum sandbox limit (${options.maxArrayLength})`),
+			);
+		}
+	};
+
+	const assertStrLen = (len: number): void => {
+		if (len > options.maxStringLength) {
+			throw options.sanitizeError(
+				new RangeError(`${context} exceeds maximum sandbox limit (${options.maxStringLength} chars)`),
+			);
+		}
+	};
+
+	const seen = new Set<object>();
+	const validateValue = (val: unknown, depth: number): void => {
+		consumeNode();
+		if (typeof val === "string") {
+			assertStrLen(val.length);
+			return;
+		}
+		if (val === null || typeof val !== "object") {
+			return;
+		}
+		if (depth > maxDepth) {
+			throw options.sanitizeError(new RangeError(`${context} nesting depth exceeds sandbox limit (${maxDepth})`));
+		}
+		if (seen.has(val)) {
+			return;
+		}
+		seen.add(val);
+
+		if (Array.isArray(val)) {
+			assertArrayLen(val.length);
+			for (let i = 0; i < val.length; i++) {
+				validateValue(val[i], depth + 1);
+			}
+			return;
+		}
+
+		const record = val as Record<string, unknown>;
+		const keys = Object.keys(record);
+		assertArrayLen(keys.length);
+		for (let i = 0; i < keys.length; i++) {
+			validateValue(record[keys[i]], depth + 1);
+		}
+	};
+
+	const reviverFn =
+		typeof reviver === "function" ? (reviver as (this: unknown, key: string, value: unknown) => unknown) : null;
+
+	let parsed: unknown;
+	if (reviverFn) {
+		parsed = JSON.parse(text, function (this: unknown, key: string, value: unknown): unknown {
+			consumeNode();
+			if (Array.isArray(this)) {
+				assertArrayLen(this.length);
+			}
+			if (Array.isArray(value)) {
+				assertArrayLen(value.length);
+			} else if (typeof value === "string") {
+				assertStrLen(value.length);
+			}
+			const result = reviverFn.call(this, key, value);
+			if (Array.isArray(result)) {
+				assertArrayLen(result.length);
+			} else if (typeof result === "string") {
+				assertStrLen(result.length);
+			}
+			return result;
+		});
+	} else {
+		parsed = JSON.parse(text);
+	}
+
+	validateValue(parsed, 0);
+	return parsed;
+}

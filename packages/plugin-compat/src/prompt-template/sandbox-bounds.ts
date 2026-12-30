@@ -18,7 +18,7 @@ import {
 	withCoercionBudget,
 	withExecutionTick,
 } from "./sandbox-coercion.ts";
-import { boundedJsonStringify } from "./sandbox-json.ts";
+import { boundedJsonParse, boundedJsonStringify } from "./sandbox-json.ts";
 
 export {
 	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
@@ -184,6 +184,17 @@ export function safeJsonStringify(val: unknown, replacer?: unknown, space?: stri
 			}
 			return toJson.call(receiver, key);
 		},
+	});
+}
+
+export function safeJsonParse(text: unknown, reviver?: unknown, context = "JSON.parse"): unknown {
+	const str = safeToString(text, context);
+	assertSafeStringLength(str.length, context);
+	return boundedJsonParse(str, reviver, {
+		maxStringLength: MAX_SANDBOX_STRING_LENGTH,
+		maxArrayLength: MAX_SANDBOX_ARRAY_LENGTH,
+		context,
+		sanitizeError: sanitizeSandboxError,
 	});
 }
 

@@ -42,6 +42,7 @@ import {
 	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
 	STRING_PROTOTYPE_FUNCTIONS,
+	safeJsonParse,
 	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
@@ -311,20 +312,56 @@ export function jsonPatch<T>(target: T, operations: readonly JsonPatchOperation[
 }
 
 /**
+ * Strips an optional Markdown code fence (``` or ```json) in strictly linear time.
+ */
+function stripJsonCodeFence(trimmed: string): string {
+	if (!trimmed.startsWith("```") || !trimmed.endsWith("```") || trimmed.length < 7) {
+		return trimmed;
+	}
+	const firstNewline = trimmed.indexOf("\n");
+	if (firstNewline === -1) {
+		return trimmed;
+	}
+	const headerEnd = firstNewline > 3 && trimmed[firstNewline - 1] === "\r" ? firstNewline - 1 : firstNewline;
+	const header = trimmed.slice(3, headerEnd);
+	let hIdx = 0;
+	if (header.length >= 4 && header.slice(0, 4).toLowerCase() === "json") {
+		hIdx = 4;
+	}
+	for (let i = hIdx; i < header.length; i++) {
+		if (header[i] !== " " && header[i] !== "\t") {
+			return trimmed;
+		}
+	}
+	const closeFenceStart = trimmed.length - 3;
+	if (closeFenceStart <= firstNewline || trimmed[closeFenceStart - 1] !== "\n") {
+		return trimmed;
+	}
+	let bodyEnd = closeFenceStart - 1;
+	if (bodyEnd > firstNewline + 1 && trimmed[bodyEnd - 1] === "\r") {
+		bodyEnd--;
+	}
+	return trimmed.slice(firstNewline + 1, bodyEnd).trim();
+}
+
+/**
  * Safe JSON parser (strips optional fenced ```json blocks and returns `fallback` on invalid JSON).
  */
 export function parseJSON<T = unknown>(input: unknown, fallback?: T): T | undefined {
 	if (typeof input !== "string") {
 		return input === undefined ? fallback : (input as T);
 	}
+	assertSafeStringLength(input.length, "parseJSON");
 	const trimmed = input.trim();
 	if (!trimmed) return fallback;
-	const fenced = /^```(?:json)?\s*\r?\n([\s\S]*?)\r?\n```\s*$/i.exec(trimmed);
-	const body = fenced ? fenced[1].trim() : trimmed;
+	const body = stripJsonCodeFence(trimmed);
 	try {
-		return JSON.parse(body) as T;
-	} catch {
-		return fallback;
+		return safeJsonParse(body, undefined, "parseJSON") as T;
+	} catch (err) {
+		if (err instanceof SyntaxError) {
+			return fallback;
+		}
+		throw err;
 	}
 }
 
@@ -505,6 +542,7 @@ export function containsEjsTags(template: string): boolean {
  */
 function findClosingTag(source: string, start: number): number {
 	let i = start;
+	let scanSteps = 0;
 	let inSingle = false;
 	let inDouble = false;
 	let inTemplate = false;
@@ -512,6 +550,9 @@ function findClosingTag(source: string, start: number): number {
 	let inBlockComment = false;
 
 	while (i < source.length) {
+		if ((++scanSteps & 255) === 0) {
+			tickActiveExecution();
+		}
 		const ch = source[i];
 		const next = source[i + 1];
 
@@ -592,12 +633,23 @@ function findClosingTag(source: string, start: number): number {
 	return -1;
 }
 
+const MAX_EJS_TOKENS = 50_000;
+
 function tokenizeEjsSegment(segment: string): { tokens: EjsToken[]; hasTags: boolean } {
 	const tokens: EjsToken[] = [];
 	let hasTags = false;
 	let cursor = 0;
+	let iter = 0;
 
 	while (cursor < segment.length) {
+		if ((++iter & 63) === 0) {
+			tickActiveExecution();
+		}
+		if (tokens.length >= MAX_EJS_TOKENS) {
+			throw sanitizeSandboxError(
+				new RangeError(`EJS template exceeds maximum sandbox limit (${MAX_EJS_TOKENS} tokens)`),
+			);
+		}
 		const openIdx = segment.indexOf("<%", cursor);
 		if (openIdx === -1) {
 			tokens.push({ kind: "text", value: segment.slice(cursor) });
@@ -670,6 +722,9 @@ function tokenizeEjsSegment(segment: string): { tokens: EjsToken[]; hasTags: boo
 
 	// Apply whitespace trimming modifiers on adjacent text tokens
 	for (let i = 0; i < tokens.length; i++) {
+		if ((i & 63) === 0) {
+			tickActiveExecution();
+		}
 		const tok = tokens[i];
 		if (tok.kind === "text") {
 			tok.value = tok.value.replace(/%%>/g, "%>");
@@ -711,7 +766,11 @@ function compileEjsCached(template: string): CompiledEjsTemplate {
 	let hasEscapeBlocks = false;
 
 	const emitTokens = (tokens: EjsToken[]) => {
-		for (const tok of tokens) {
+		for (let i = 0; i < tokens.length; i++) {
+			if ((i & 63) === 0) {
+				tickActiveExecution();
+			}
+			const tok = tokens[i];
 			switch (tok.kind) {
 				case "text":
 					if (tok.value.length > 0) {
@@ -1559,7 +1618,11 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			};
 		}
 
-		const { code, hasEjsTags, hasEscapeBlocks } = compileEjsCached(template);
+		const budget = inheritedBudget ?? createExecutionBudget({ timeoutMs });
+		const { code, hasEjsTags, hasEscapeBlocks } = withExecutionTick(
+			() => tickExecutionBudget(budget, true),
+			() => compileEjsCached(template),
+		);
 
 		if (!hasEjsTags && !hasEscapeBlocks) {
 			return {
@@ -1572,7 +1635,6 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			};
 		}
 
-		const budget = inheritedBudget ?? createExecutionBudget({ timeoutMs });
 		const frame: ActiveEvalFrame = {
 			accessedScopes: new Set<VariableScope>(),
 			mutatedScopes: new Set<VariableScope>(),
@@ -1666,7 +1728,11 @@ export async function evaluateEjs(template: string, context: EjsEvalContext = {}
 		};
 	}
 
-	const { hasEjsTags, hasEscapeBlocks } = compileEjsCached(template);
+	const compileBudget = createExecutionBudget({ timeoutMs: context.timeoutMs ?? 2000 });
+	const { hasEjsTags, hasEscapeBlocks } = withExecutionTick(
+		() => tickExecutionBudget(compileBudget, true),
+		() => compileEjsCached(template),
+	);
 	if (!hasEjsTags && !hasEscapeBlocks) {
 		return {
 			output: template.replace(/<%%/g, "<%").replace(/%%>/g, "%>"),
