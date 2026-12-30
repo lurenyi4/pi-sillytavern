@@ -10,9 +10,9 @@
 
 import {
 	assertSafeArrayLength,
+	assertSafeRegExpArg,
 	assertSafeStringLength,
 	boundedIterableToArray,
-	getArrayLikeLength,
 	isConcatSpreadable,
 	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
@@ -20,9 +20,9 @@ import {
 	safeCoerceArrayOperand,
 	safeToNumber,
 	safeToString,
+	sanitizeArrayLikeLength,
 	sanitizeLocaleArgs,
 	sanitizeSandboxError,
-	unwrapGuardedFunction,
 } from "./sandbox-bounds.ts";
 import { boundedArrayJoinWithBudget, withCoercionBudget } from "./sandbox-coercion.ts";
 import { boundedStringReplace } from "./sandbox-string-replace.ts";
@@ -112,20 +112,6 @@ function coerceNumericArgPositions(args: unknown[], positions: readonly number[]
 		}
 	}
 	return coerced;
-}
-
-function assertSafeRegExpArg(rx: RegExp, context: string): void {
-	if (Object.hasOwn(rx, "exec")) {
-		const rawExec = unwrapGuardedFunction((rx as unknown as Record<PropertyKey, unknown>).exec);
-		if (rawExec !== RegExp.prototype.exec) {
-			throw sanitizeSandboxError(new TypeError(`${context} does not allow overridden RegExp.exec in sandbox`));
-		}
-	}
-	if (typeof rx.lastIndex !== "number") {
-		const rawLastIndex = safeToNumber(rx.lastIndex, context);
-		rx.lastIndex =
-			Number.isNaN(rawLastIndex) || rawLastIndex <= 0 ? 0 : Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
-	}
 }
 
 export function guardStringPrototypeCall(
@@ -289,18 +275,7 @@ export function guardArrayPrototypeCall(
 		throw sanitizeSandboxError(new TypeError("Array.prototype method called on null or undefined"));
 	}
 
-	const len = getArrayLikeLength(callThis);
-	assertSafeArrayLength(len, "Array receiver");
-	// Prevent valueOf() TOCTOU on array-like object.length before delegating to native methods
-	if (!Array.isArray(callThis) && typeof callThis === "object") {
-		const rawLenProp = (callThis as Record<PropertyKey, unknown>).length;
-		if (rawLenProp !== null && typeof rawLenProp === "object") {
-			if (Object.isFrozen(callThis)) {
-				throw sanitizeSandboxError(new TypeError("Cannot use non-numeric length object on frozen array-like receiver"));
-			}
-			(callThis as Record<PropertyKey, unknown>).length = len;
-		}
-	}
+	const len = sanitizeArrayLikeLength(callThis, "Array receiver");
 
 	if (
 		calleeFn === Array.prototype.join ||
@@ -336,11 +311,18 @@ export function guardArrayPrototypeCall(
 	}
 
 	if (calleeFn === Array.prototype.concat) {
-		let totalLen = isConcatSpreadable(callThis) ? len : 1;
+		for (let i = 0; i < effectiveArgs.length; i++) {
+			const arg = effectiveArgs[i];
+			if (isConcatSpreadable(arg)) {
+				sanitizeArrayLikeLength(arg, "Array.concat");
+			}
+		}
+		const postReceiverLen = sanitizeArrayLikeLength(callThis, "Array.concat");
+		let totalLen = isConcatSpreadable(callThis) ? postReceiverLen : 1;
 		assertSafeArrayLength(totalLen, "Array.concat");
 		for (let i = 0; i < effectiveArgs.length; i++) {
 			const arg = effectiveArgs[i];
-			totalLen += isConcatSpreadable(arg) ? getArrayLikeLength(arg) : 1;
+			totalLen += isConcatSpreadable(arg) ? sanitizeArrayLikeLength(arg, "Array.concat") : 1;
 			assertSafeArrayLength(totalLen, "Array.concat");
 		}
 		return { handled: true, result: Array.prototype.concat.apply(callThis as unknown[], effectiveArgs) };
@@ -348,6 +330,7 @@ export function guardArrayPrototypeCall(
 
 	if (calleeFn === Array.prototype.fill) {
 		const coerced = coerceNumericArgPositions(effectiveArgs, [1, 2], "Array.fill");
+		sanitizeArrayLikeLength(callThis, "Array.fill");
 		return { handled: true, result: Array.prototype.fill.apply(callThis as unknown[], coerced as [unknown]) };
 	}
 
@@ -369,21 +352,22 @@ export function guardArrayPrototypeCall(
 			};
 		}
 		const rawStart = safeToNumber(effectiveArgs[0], ctx);
+		const rawDeleteCount = effectiveArgs.length >= 2 ? safeToNumber(effectiveArgs[1], ctx) : undefined;
+		const postLen = sanitizeArrayLikeLength(callThis, ctx);
 		const start = Number.isNaN(rawStart)
 			? 0
 			: rawStart < 0
-				? Math.max(len + Math.trunc(rawStart), 0)
-				: Math.min(Math.trunc(rawStart), len);
+				? Math.max(postLen + Math.trunc(rawStart), 0)
+				: Math.min(Math.trunc(rawStart), postLen);
 		if (effectiveArgs.length === 1) {
 			return {
 				handled: true,
 				result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, [start]),
 			};
 		}
-		const rawDeleteCount = safeToNumber(effectiveArgs[1], ctx);
-		const deleteCount = Math.min(Math.max(Math.trunc(rawDeleteCount || 0), 0), len - start);
+		const deleteCount = Math.min(Math.max(Math.trunc(rawDeleteCount || 0), 0), postLen - start);
 		const insertCount = Math.max(0, effectiveArgs.length - 2);
-		assertSafeArrayLength(len - deleteCount + insertCount, ctx);
+		assertSafeArrayLength(postLen - deleteCount + insertCount, ctx);
 		const coercedArgs = [start, deleteCount, ...effectiveArgs.slice(2)];
 		return {
 			handled: true,
@@ -456,11 +440,13 @@ export function guardArrayPrototypeCall(
 
 	if (calleeFn === Array.prototype.slice) {
 		const coerced = coerceNumericArgPositions(effectiveArgs, [0, 1], "Array.slice");
+		sanitizeArrayLikeLength(callThis, "Array.slice");
 		return { handled: true, result: Array.prototype.slice.apply(callThis as unknown[], coerced as [number?, number?]) };
 	}
 
 	if (calleeFn === Array.prototype.copyWithin) {
 		const coerced = coerceNumericArgPositions(effectiveArgs, [0, 1, 2], "Array.copyWithin");
+		sanitizeArrayLikeLength(callThis, "Array.copyWithin");
 		return {
 			handled: true,
 			result: Array.prototype.copyWithin.apply(callThis as unknown[], coerced as [number, number, number?]),
@@ -470,6 +456,7 @@ export function guardArrayPrototypeCall(
 	if (calleeFn === Array.prototype.at || (ARRAY_WITH && calleeFn === ARRAY_WITH)) {
 		const ctx = calleeFn === Array.prototype.at ? "Array.at" : "Array.with";
 		const coerced = coerceNumericArgPositions(effectiveArgs, [0], ctx);
+		sanitizeArrayLikeLength(callThis, ctx);
 		return { handled: true, result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, coerced) };
 	}
 
@@ -485,6 +472,7 @@ export function guardArrayPrototypeCall(
 					? "Array.lastIndexOf"
 					: "Array.includes";
 		const coerced = coerceNumericArgPositions(effectiveArgs, [1], ctx);
+		sanitizeArrayLikeLength(callThis, ctx);
 		return { handled: true, result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, coerced) };
 	}
 

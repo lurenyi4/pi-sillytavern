@@ -198,6 +198,9 @@ export function guardBuiltinPrototypeCall(
 				Number.isNaN(rawLastIndex) || rawLastIndex <= 0
 					? 0
 					: Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
+			if (typeof callThis.lastIndex !== "number") {
+				throw sanitizeSandboxError(new TypeError(`${ctx} requires numeric RegExp.lastIndex in sandbox`));
+			}
 		}
 		return {
 			handled: true,

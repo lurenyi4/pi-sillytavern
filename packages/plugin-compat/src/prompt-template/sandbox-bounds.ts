@@ -276,6 +276,50 @@ export function getArrayLikeLength(target: unknown): number {
 	return Math.floor(rawLen);
 }
 
+export function sanitizeArrayLikeLength(callThis: unknown, context = "Array receiver"): number {
+	const isArrayLikeObj = !Array.isArray(callThis) && typeof callThis === "object" && callThis !== null;
+	const rawLenBefore = isArrayLikeObj ? (callThis as Record<PropertyKey, unknown>).length : undefined;
+	const len = getArrayLikeLength(callThis);
+	assertSafeArrayLength(len, context);
+	// Prevent valueOf() TOCTOU on array-like object.length before delegating to native methods
+	if (isArrayLikeObj) {
+		const rec = callThis as Record<PropertyKey, unknown>;
+		const rawLenAfter = rec.length;
+		const wasObjectOrFn =
+			rawLenBefore !== null && (typeof rawLenBefore === "object" || typeof rawLenBefore === "function");
+		const isObjectOrFn = rawLenAfter !== null && (typeof rawLenAfter === "object" || typeof rawLenAfter === "function");
+		if (wasObjectOrFn || isObjectOrFn || rawLenAfter !== rawLenBefore) {
+			if (Object.isFrozen(callThis)) {
+				throw sanitizeSandboxError(new TypeError("Cannot use non-numeric length object on frozen array-like receiver"));
+			}
+			rec.length = len;
+			if (rec.length !== len) {
+				throw sanitizeSandboxError(new TypeError(`${context} requires writable numeric length in sandbox`));
+			}
+		}
+	}
+	return len;
+}
+
+export function assertSafeRegExpArg(rx: RegExp, context: string): void {
+	if (typeof rx.lastIndex !== "number") {
+		const rawLastIndex = safeToNumber(rx.lastIndex, context);
+		rx.lastIndex =
+			Number.isNaN(rawLastIndex) || rawLastIndex <= 0 ? 0 : Math.min(Math.trunc(rawLastIndex), Number.MAX_SAFE_INTEGER);
+		if (typeof rx.lastIndex !== "number") {
+			throw sanitizeSandboxError(new TypeError(`${context} requires numeric RegExp.lastIndex in sandbox`));
+		}
+	}
+	const ownExecDesc = Object.getOwnPropertyDescriptor(rx, "exec");
+	if (ownExecDesc && (ownExecDesc.get !== undefined || ownExecDesc.set !== undefined)) {
+		throw sanitizeSandboxError(new TypeError(`${context} does not allow overridden RegExp.exec in sandbox`));
+	}
+	const rawExec = unwrapGuardedFunction((rx as unknown as Record<PropertyKey, unknown>).exec);
+	if (rawExec !== RegExp.prototype.exec) {
+		throw sanitizeSandboxError(new TypeError(`${context} does not allow overridden RegExp.exec in sandbox`));
+	}
+}
+
 export function isConcatSpreadable(val: unknown): boolean {
 	if (val === null || typeof val !== "object") return false;
 	const spreadable = (val as Record<PropertyKey, unknown>)[Symbol.isConcatSpreadable];
