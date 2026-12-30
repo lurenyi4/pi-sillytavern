@@ -13,6 +13,7 @@
 
 import { assertSafeRegex, createSafeRegExp } from "@pi-sillytavern/risu-compat";
 import {
+	ARRAY_TO_SPLICED,
 	appendSpreadIntoArray,
 	appendTemplatePart,
 	assertSafeArrayLength,
@@ -23,6 +24,8 @@ import {
 	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
 	safeAddOperator,
+	safeJsonStringify,
+	safeToString,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
 
@@ -1488,10 +1491,29 @@ const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 	assign: (target: Record<string, unknown>, ...sources: unknown[]) => {
 		if (!target || typeof target !== "object") throw new TypeError("Cannot convert undefined or null to object");
 		if (Object.isFrozen(target)) throw new TypeError("Cannot assign to read-only object");
+		const targetIsArray = Array.isArray(target);
 		for (const src of sources) {
 			if (!src || typeof src !== "object") continue;
 			for (const [k, v] of Object.entries(src as Record<string, unknown>)) {
-				if (!FORBIDDEN_PROPERTY_NAMES.has(k)) target[k] = v;
+				if (FORBIDDEN_PROPERTY_NAMES.has(k)) continue;
+				if (targetIsArray) {
+					if (k === "length") {
+						const nextLen = Number(v);
+						if (!Number.isInteger(nextLen) || nextLen < 0 || nextLen > MAX_SANDBOX_ARRAY_LENGTH) {
+							throw sanitizeSandboxError(
+								new RangeError(`Array length exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
+							);
+						}
+					} else if (/^\d+$/.test(k)) {
+						const idx = Number(k);
+						if (idx < 0 || idx >= MAX_SANDBOX_ARRAY_LENGTH) {
+							throw sanitizeSandboxError(
+								new RangeError(`Array index exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
+							);
+						}
+					}
+				}
+				target[k] = v;
 			}
 		}
 		return target;
@@ -1583,13 +1605,7 @@ const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
 
 const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
 	parse: (text: string) => JSON.parse(text) as unknown,
-	stringify: (val: unknown, replacer?: unknown, space?: string | number) => {
-		const res = JSON.stringify(val, replacer as never, space);
-		if (typeof res === "string") {
-			assertSafeStringLength(res.length, "JSON.stringify");
-		}
-		return res;
-	},
+	stringify: (val: unknown, replacer?: unknown, space?: string | number) => safeJsonStringify(val, replacer, space),
 });
 
 const SAFE_MATH_BUILTIN = deepFreezeBuiltin({
@@ -1650,9 +1666,12 @@ const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepF
 	Set: (...args) => new Set(args[0] as Iterable<unknown> | undefined),
 	Array: (...args) => createSafeArray(...args),
 	Object: (...args) => (args.length === 0 ? {} : Object(args[0])),
-	Error: (...args) => sanitizeSandboxError(new Error(args[0] !== undefined ? String(args[0]) : undefined)),
-	TypeError: (...args) => sanitizeSandboxError(new TypeError(args[0] !== undefined ? String(args[0]) : undefined)),
-	RangeError: (...args) => sanitizeSandboxError(new RangeError(args[0] !== undefined ? String(args[0]) : undefined)),
+	Error: (...args) =>
+		sanitizeSandboxError(new Error(args[0] !== undefined ? safeToString(args[0], "Error") : undefined)),
+	TypeError: (...args) =>
+		sanitizeSandboxError(new TypeError(args[0] !== undefined ? safeToString(args[0], "TypeError") : undefined)),
+	RangeError: (...args) =>
+		sanitizeSandboxError(new RangeError(args[0] !== undefined ? safeToString(args[0], "RangeError") : undefined)),
 	URLSearchParams: (...args) => new URLSearchParams(args[0] as string | Record<string, string> | undefined),
 	Promise: (...args) => {
 		const executor = args[0];
@@ -1675,7 +1694,7 @@ function createSafeBuiltins(): Record<string, unknown> {
 	builtins.JSON = SAFE_JSON_BUILTIN;
 	builtins.Promise = SAFE_PROMISE_BUILTIN;
 	builtins.Number = SAFE_NUMBER_BUILTIN;
-	builtins.String = (v: unknown) => String(v);
+	builtins.String = (...args: unknown[]) => (args.length === 0 ? "" : safeToString(args[0], "String"));
 	builtins.Boolean = (v: unknown) => Boolean(v);
 	builtins.Date = Object.assign(
 		(...args: unknown[]) => (args.length === 0 ? Date() : new Date(args[0] as string | number).toString()),
@@ -1742,11 +1761,14 @@ const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
 	String.prototype.replaceAll,
 	String.prototype.split,
 	Array.prototype.join,
+	Array.prototype.toString,
+	Array.prototype.toLocaleString,
 	Array.prototype.concat,
 	Array.prototype.fill,
 	Array.prototype.push,
 	Array.prototype.unshift,
 	Array.prototype.splice,
+	...(ARRAY_TO_SPLICED ? [ARRAY_TO_SPLICED] : []),
 	Array.prototype.flat,
 	Array.prototype.flatMap,
 	Function.prototype.call,

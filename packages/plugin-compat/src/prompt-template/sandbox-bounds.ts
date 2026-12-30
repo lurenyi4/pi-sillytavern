@@ -6,8 +6,15 @@
  * and native String/Array prototype methods so untrusted templates cannot OOM.
  */
 
+import { boundedJsonStringify } from "./sandbox-json.ts";
+import { boundedArrayJoinWithBudget, boundedStringReplace, safeToStringWithBudget } from "./sandbox-string-replace.ts";
+
 export const MAX_SANDBOX_ARRAY_LENGTH = 10_000;
 export const MAX_SANDBOX_STRING_LENGTH = 1_000_000;
+
+export const ARRAY_TO_SPLICED: ((...args: unknown[]) => unknown) | undefined = (
+	Array.prototype as { toSpliced?: (...args: unknown[]) => unknown }
+).toSpliced;
 
 export function sanitizeSandboxError<T extends Error>(err: T): T {
 	try {
@@ -34,16 +41,33 @@ export function assertSafeArrayLength(length: number, context = "Array"): void {
 	}
 }
 
+const STRING_COERCION_OPTIONS = {
+	maxStringLength: MAX_SANDBOX_STRING_LENGTH,
+	maxArrayLength: MAX_SANDBOX_ARRAY_LENGTH,
+	sanitizeError: sanitizeSandboxError,
+};
+
+export function safeToString(value: unknown, context = "String"): string {
+	return safeToStringWithBudget(value, context, { total: 0 }, new Set(), STRING_COERCION_OPTIONS);
+}
+
+export function safeJsonStringify(val: unknown, replacer?: unknown, space?: string | number): string | undefined {
+	return boundedJsonStringify(val, replacer, space, {
+		maxLength: MAX_SANDBOX_STRING_LENGTH,
+		sanitizeError: sanitizeSandboxError,
+	});
+}
+
 /**
  * Safe `+` / `+=` operator enforcing `MAX_SANDBOX_STRING_LENGTH` on string concatenation
  * while preserving JavaScript numeric addition semantics.
  */
 export function safeAddOperator(l: unknown, r: unknown): unknown {
-	// Convert objects to primitives via JS `+` when neither is a large string;
-	// if either operand is already a string, pre-check combined length before concatenating.
-	if (typeof l === "string" || typeof r === "string") {
-		const ls = typeof l === "string" ? l : String(l);
-		const rs = typeof r === "string" ? r : String(r);
+	// Convert objects to primitives via JS `+` when neither is a string or array;
+	// if either operand is already a string or array, coerce with bounded safeToString first.
+	if (typeof l === "string" || typeof r === "string" || Array.isArray(l) || Array.isArray(r)) {
+		const ls = typeof l === "string" ? l : safeToString(l, "String concatenation");
+		const rs = typeof r === "string" ? r : safeToString(r, "String concatenation");
 		assertSafeStringLength(ls.length + rs.length, "String concatenation");
 		return ls + rs;
 	}
@@ -55,7 +79,7 @@ export function safeAddOperator(l: unknown, r: unknown): unknown {
 }
 
 export function appendTemplatePart(acc: string, exprValue: unknown, nextQuasi: string): string {
-	const piece = String(exprValue);
+	const piece = safeToString(exprValue, "Template literal");
 	assertSafeStringLength(acc.length + piece.length + nextQuasi.length, "Template literal");
 	return acc + piece + nextQuasi;
 }
@@ -171,7 +195,7 @@ export function guardStringPrototypeCall(
 		throw sanitizeSandboxError(new TypeError("String.prototype method called on null or undefined"));
 	}
 	// Coerce receiver once to primitive string (closes detached/generic TOCTOU bypasses)
-	const strThis = typeof callThis === "string" ? callThis : String(callThis);
+	const strThis = typeof callThis === "string" ? callThis : safeToString(callThis, "String receiver");
 	assertSafeStringLength(strThis.length, "String receiver");
 
 	if (calleeFn === String.prototype.repeat) {
@@ -189,12 +213,12 @@ export function guardStringPrototypeCall(
 
 	if (calleeFn === String.prototype.padStart || calleeFn === String.prototype.padEnd) {
 		const targetLen = Number(effectiveArgs[0]);
-		if (Number.isFinite(targetLen) && targetLen > MAX_SANDBOX_STRING_LENGTH) {
+		if (targetLen === Number.POSITIVE_INFINITY || targetLen > MAX_SANDBOX_STRING_LENGTH) {
 			throw sanitizeSandboxError(
 				new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
 			);
 		}
-		const padStr = effectiveArgs[1] === undefined ? undefined : String(effectiveArgs[1]);
+		const padStr = effectiveArgs[1] === undefined ? undefined : safeToString(effectiveArgs[1], "String.pad");
 		const result =
 			calleeFn === String.prototype.padStart ? strThis.padStart(targetLen, padStr) : strThis.padEnd(targetLen, padStr);
 		assertSafeStringLength(result.length, "String.pad");
@@ -205,7 +229,7 @@ export function guardStringPrototypeCall(
 		let totalLen = strThis.length;
 		const parts: string[] = new Array(effectiveArgs.length);
 		for (let i = 0; i < effectiveArgs.length; i++) {
-			const s = String(effectiveArgs[i]);
+			const s = safeToString(effectiveArgs[i], "String.concat");
 			totalLen += s.length;
 			assertSafeStringLength(totalLen, "String.concat");
 			parts[i] = s;
@@ -219,7 +243,7 @@ export function guardStringPrototypeCall(
 		calleeFn === String.prototype.search
 	) {
 		if (effectiveArgs.length > 0 && effectiveArgs[0] !== undefined && !(effectiveArgs[0] instanceof RegExp)) {
-			const coercedPattern = String(effectiveArgs[0]);
+			const coercedPattern = safeToString(effectiveArgs[0], "String.match pattern");
 			try {
 				assertSafeRegexFn(coercedPattern);
 			} catch (err) {
@@ -235,48 +259,17 @@ export function guardStringPrototypeCall(
 	}
 
 	if (calleeFn === String.prototype.replace || calleeFn === String.prototype.replaceAll) {
-		if (
-			effectiveArgs.length > 0 &&
-			effectiveArgs[0] !== undefined &&
-			!(effectiveArgs[0] instanceof RegExp) &&
-			typeof effectiveArgs[0] !== "string"
-		) {
-			effectiveArgs[0] = String(effectiveArgs[0]);
-		}
-		const search = effectiveArgs[0];
-		const replacer = effectiveArgs[1];
-		if (typeof replacer !== "function" && replacer !== undefined) {
-			const replStr = String(replacer);
-			assertSafeStringLength(replStr.length, "String.replace replacement");
-			effectiveArgs[1] = replStr;
-			if (calleeFn === String.prototype.replaceAll && typeof search === "string") {
-				// Pre-check worst-case expansion before calling native replaceAll
-				const maxOccurrences = search.length === 0 ? strThis.length + 1 : Math.floor(strThis.length / search.length);
-				if (maxOccurrences * replStr.length > MAX_SANDBOX_STRING_LENGTH) {
-					// Count exact occurrences without allocating
-					let count = 0;
-					if (search.length === 0) {
-						count = strThis.length + 1;
-					} else {
-						let pos = 0;
-						while (true) {
-							const found = strThis.indexOf(search, pos);
-							if (found === -1) break;
-							count++;
-							pos = found + search.length;
-							if (strThis.length + count * (replStr.length - search.length) > MAX_SANDBOX_STRING_LENGTH) {
-								assertSafeStringLength(MAX_SANDBOX_STRING_LENGTH + 1, "String.replaceAll");
-							}
-						}
-					}
-					assertSafeStringLength(strThis.length + count * (replStr.length - search.length), "String.replaceAll");
-				}
-			}
-		}
-		const result = (calleeFn as (...a: unknown[]) => unknown).apply(strThis, effectiveArgs);
-		if (typeof result === "string") {
-			assertSafeStringLength(result.length, "String.replace");
-		}
+		const result = boundedStringReplace(
+			strThis,
+			effectiveArgs[0],
+			effectiveArgs[1],
+			calleeFn === String.prototype.replaceAll,
+			{
+				maxLength: MAX_SANDBOX_STRING_LENGTH,
+				sanitizeError: sanitizeSandboxError,
+				coerceToString: safeToString,
+			},
+		);
 		return { handled: true, result };
 	}
 
@@ -287,7 +280,7 @@ export function guardStringPrototypeCall(
 		!(effectiveArgs[0] instanceof RegExp) &&
 		typeof effectiveArgs[0] !== "string"
 	) {
-		effectiveArgs[0] = String(effectiveArgs[0]);
+		effectiveArgs[0] = safeToString(effectiveArgs[0], "String.split separator");
 	}
 	const splitResult = (calleeFn as (...a: unknown[]) => unknown[]).apply(strThis, effectiveArgs);
 	assertSafeArrayLength(splitResult.length, "String.split");
@@ -301,11 +294,14 @@ export function guardArrayPrototypeCall(
 ): { handled: boolean; result?: unknown } {
 	if (
 		calleeFn !== Array.prototype.join &&
+		calleeFn !== Array.prototype.toString &&
+		calleeFn !== Array.prototype.toLocaleString &&
 		calleeFn !== Array.prototype.concat &&
 		calleeFn !== Array.prototype.fill &&
 		calleeFn !== Array.prototype.push &&
 		calleeFn !== Array.prototype.unshift &&
 		calleeFn !== Array.prototype.splice &&
+		!(ARRAY_TO_SPLICED && calleeFn === ARRAY_TO_SPLICED) &&
 		calleeFn !== Array.prototype.flat &&
 		calleeFn !== Array.prototype.flatMap
 	) {
@@ -320,21 +316,52 @@ export function guardArrayPrototypeCall(
 	assertSafeArrayLength(len, "Array receiver");
 
 	if (calleeFn === Array.prototype.join) {
-		const sep = effectiveArgs[0] === undefined ? "," : String(effectiveArgs[0]);
-		if (len > 1 && (len - 1) * sep.length > MAX_SANDBOX_STRING_LENGTH) {
-			assertSafeStringLength((len - 1) * sep.length, "Array.join");
-		}
-		let totalLen = len > 1 ? (len - 1) * sep.length : 0;
-		const arrObj = callThis as Record<number, unknown>;
-		const coerced: string[] = new Array(len);
-		for (let i = 0; i < len; i++) {
-			const el = arrObj[i];
-			const s = el === null || el === undefined ? "" : String(el);
-			totalLen += s.length;
-			assertSafeStringLength(totalLen, "Array.join");
-			coerced[i] = s;
-		}
-		return { handled: true, result: coerced.join(sep) };
+		const sep = effectiveArgs[0] === undefined ? "," : safeToString(effectiveArgs[0], "Array.join");
+		return {
+			handled: true,
+			result: boundedArrayJoinWithBudget(
+				callThis,
+				sep,
+				"Array.join",
+				{ total: 0 },
+				new Set(),
+				false,
+				[],
+				STRING_COERCION_OPTIONS,
+			),
+		};
+	}
+
+	if (calleeFn === Array.prototype.toString) {
+		return {
+			handled: true,
+			result: boundedArrayJoinWithBudget(
+				callThis,
+				",",
+				"Array.toString",
+				{ total: 0 },
+				new Set(),
+				false,
+				[],
+				STRING_COERCION_OPTIONS,
+			),
+		};
+	}
+
+	if (calleeFn === Array.prototype.toLocaleString) {
+		return {
+			handled: true,
+			result: boundedArrayJoinWithBudget(
+				callThis,
+				",",
+				"Array.toLocaleString",
+				{ total: 0 },
+				new Set(),
+				true,
+				effectiveArgs,
+				STRING_COERCION_OPTIONS,
+			),
+		};
 	}
 
 	if (calleeFn === Array.prototype.concat) {
@@ -361,7 +388,8 @@ export function guardArrayPrototypeCall(
 		return { handled: true, result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs) };
 	}
 
-	if (calleeFn === Array.prototype.splice) {
+	if (calleeFn === Array.prototype.splice || (ARRAY_TO_SPLICED && calleeFn === ARRAY_TO_SPLICED)) {
+		const isToSpliced = ARRAY_TO_SPLICED !== undefined && calleeFn === ARRAY_TO_SPLICED;
 		const rawStart = Number(effectiveArgs[0] ?? 0);
 		const start = Number.isNaN(rawStart)
 			? 0
@@ -369,14 +397,16 @@ export function guardArrayPrototypeCall(
 				? Math.max(len + Math.trunc(rawStart), 0)
 				: Math.min(Math.trunc(rawStart), len);
 		const deleteCount =
-			effectiveArgs.length < 2
-				? len - start
-				: Math.min(Math.max(Math.trunc(Number(effectiveArgs[1]) || 0), 0), len - start);
+			effectiveArgs.length === 0
+				? 0
+				: effectiveArgs.length < 2
+					? len - start
+					: Math.min(Math.max(Math.trunc(Number(effectiveArgs[1]) || 0), 0), len - start);
 		const insertCount = Math.max(0, effectiveArgs.length - 2);
-		assertSafeArrayLength(len - deleteCount + insertCount, "Array.splice");
+		assertSafeArrayLength(len - deleteCount + insertCount, isToSpliced ? "Array.toSpliced" : "Array.splice");
 		return {
 			handled: true,
-			result: (Array.prototype.splice as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs),
+			result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs),
 		};
 	}
 

@@ -541,6 +541,13 @@ class RegexSafetyParser {
  * catastrophic/polynomial backtracking hazards (CWE-1333).
  */
 export function validateSafeRegex(pattern: string, flags = ""): SafeRegexValidationResult {
+	if (flags.includes("v")) {
+		return {
+			safe: false,
+			reason: "ES2024 unicodeSets ('v') flag is not permitted in untrusted regular expressions",
+		};
+	}
+
 	if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
 		return {
 			safe: false,

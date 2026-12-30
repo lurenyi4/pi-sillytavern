@@ -52,6 +52,19 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("a+b*a+", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("(.+?)\\n(.+?)", "s")).toMatchObject({ safe: false });
 
+		// Grouped and alternation-wrapped separated polynomial ReDoS chains
+		expect(validateSafeRegex("(.*a)(.*a)(.*a)(.*a)b", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(?:.*a)(?:.*b)", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex(".*(?:a.*b)", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(.*a|x)(.*b)", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex(".*(x|a.*b)", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(.*a)?(.*b)", "")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("a+(?:b*)a+", "")).toMatchObject({ safe: false });
+
+		// ES2024 unicodeSets ('v') flag disallowed
+		expect(validateSafeRegex("[\\q{ab|cd}]", "v")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("[a-z]", "v")).toMatchObject({ safe: false });
+
 		// Unclosed / malformed syntax
 		expect(validateSafeRegex("(abc", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("[abc", "")).toMatchObject({ safe: false });

@@ -179,6 +179,75 @@ describe("SafeInterpreter sandbox memory DoS bounds", () => {
 		).rejects.toThrow(/sandbox limit/i);
 	});
 
+	it("blocks Array.toString/toLocaleString/String(arr), replace/replaceAll RegExp & $' blowup, DAG JSON.stringify, pad Infinity, Array.toSpliced, and Object.assign(arr)", async () => {
+		// Array.prototype.toString / toLocaleString / String(arr) / arr + "" / `${arr}` bypasses
+		await expect(evaluateSafeProgram(`return new Array(5000).fill("x".repeat(300)).toString();`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(
+			evaluateSafeProgram(`return new Array(5000).fill("x".repeat(300)).toLocaleString();`, {}),
+		).rejects.toThrow(/sandbox limit/i);
+		await expect(evaluateSafeProgram(`return String(new Array(5000).fill("x".repeat(300)));`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(evaluateSafeProgram(`return "" + new Array(5000).fill("x".repeat(300));`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(evaluateSafeProgram(`return new Array(5000).fill("x".repeat(300)) + 1;`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(
+			evaluateSafeProgram(`const a = new Array(5000).fill("x".repeat(300)); return \`\${a}\`;`, {}),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// Pre-check OOM in String.prototype.replace / replaceAll (RegExp and $' / $& / $` expansions)
+		await expect(
+			evaluateSafeProgram(`return "a".repeat(5000).replace(/a/g, "b".repeat(500_000));`, {}),
+		).rejects.toThrow(/sandbox limit/i);
+		await expect(evaluateSafeProgram(`return "a".repeat(100_000).replaceAll("a", "$'");`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(evaluateSafeProgram(`return "a".repeat(100_000).replace(/a/g, "$\`");`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(evaluateSafeProgram(`return "a".repeat(5000).replace(/(a)/g, "$1".repeat(500));`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+
+		// DAG / exponential nested-array JSON.stringify must throw immediately without OOM
+		await expect(
+			evaluateSafeProgram(
+				`let x = ["a"];
+				for (let i = 0; i < 30; i++) { x = [x, x]; }
+				return JSON.stringify(x);`,
+				{},
+			),
+		).rejects.toThrow(/sandbox limit/i);
+
+		// padStart / padEnd with Infinity
+		await expect(evaluateSafeProgram(`return "x".padStart(Infinity, "0");`, {})).rejects.toThrow(/sandbox limit/i);
+		await expect(evaluateSafeProgram(`return "x".padEnd(Infinity, "0");`, {})).rejects.toThrow(/sandbox limit/i);
+
+		// Array.prototype.toSpliced exceeding MAX_SANDBOX_ARRAY_LENGTH
+		if (typeof (Array.prototype as { toSpliced?: unknown }).toSpliced === "function") {
+			await expect(
+				evaluateSafeProgram(
+					`const a = new Array(6000).fill(1);
+					return a.toSpliced(0, 0, ...a).length;`,
+					{},
+				),
+			).rejects.toThrow(/sandbox limit/i);
+		}
+
+		// Object.assign(arr, { length: ... }) and huge numeric index
+		await expect(evaluateSafeProgram(`return Object.assign([], { length: 1_000_000 }).length;`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(evaluateSafeProgram(`return Object.assign([], { "50000": "x" }).length;`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+	});
+
 	it("preserves normal bounded string and array operations", async () => {
 		const res = await evaluateSafeProgram(
 			`const base = ["a", "b", "c"];
@@ -187,13 +256,18 @@ describe("SafeInterpreter sandbox memory DoS bounds", () => {
 			const joined = combined.join("-");
 			const padded = joined.padStart(15, "*");
 			const msg = \`[\${padded}]\` + "!";
-			return { len: combined.length, msg, flat: [[1, 2], [3]].flat() };`,
+			const replaced = "foo123bar".replace(/(?<word>foo)(\\d+)/, "$<word>-$2-$$-$&");
+			const json = JSON.stringify({ a: 1, b: [true, null, undefined, "hi"] }, null, 2);
+			return { len: combined.length, msg, flat: [[1, 2], [3]].flat(), str: String([1, 2]), replaced, json };`,
 			{},
 		);
 		expect(res).toEqual({
 			len: 6,
 			msg: "[****a-b-c-d-e-f]!",
 			flat: [1, 2, 3],
+			str: "1,2",
+			replaced: "foo-123-$-foo123bar",
+			json: JSON.stringify({ a: 1, b: [true, null, undefined, "hi"] }, null, 2),
 		});
 	});
 });

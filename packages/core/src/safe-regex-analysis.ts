@@ -174,98 +174,13 @@ function hasOverlappingOptional(node: RegexNode, followSet: CharSet): boolean {
 	}
 }
 
-function getTrailingVariableCharSet(node: RegexNode): CharSet | null {
-	switch (node.kind) {
-		case "atom":
-		case "anchor":
-			return null;
-		case "group":
-			return node.lookaround ? null : getTrailingVariableCharSet(node.body);
-		case "quant":
-			if (node.max > node.min && node.max > 1) {
-				return allBodyCharSet(node.body);
-			}
-			return getTrailingVariableCharSet(node.body);
-		case "seq": {
-			let acc: CharSet | null = null;
-			for (let i = node.items.length - 1; i >= 0; i--) {
-				const item = node.items[i];
-				const trailing = getTrailingVariableCharSet(item);
-				if (trailing) {
-					acc = acc ? unionCharSets(acc, trailing) : trailing;
-				}
-				if (!canMatchEmpty(item)) break;
-			}
-			return acc;
-		}
-		case "alt": {
-			let acc: CharSet | null = null;
-			for (const branch of node.branches) {
-				const trailing = getTrailingVariableCharSet(branch);
-				if (trailing) {
-					acc = acc ? unionCharSets(acc, trailing) : trailing;
-				}
-			}
-			return acc;
-		}
-	}
+function charSetsEqual(a: CharSet, b: CharSet): boolean {
+	return a.w0 === b.w0 && a.w1 === b.w1 && a.w2 === b.w2 && a.w3 === b.w3 && a.nonAscii === b.nonAscii;
 }
 
-function getLeadingVariableCharSet(node: RegexNode): CharSet | null {
-	switch (node.kind) {
-		case "atom":
-		case "anchor":
-			return null;
-		case "group":
-			return node.lookaround ? null : getLeadingVariableCharSet(node.body);
-		case "quant":
-			if (node.max > node.min && node.max > 1) {
-				return firstCharSet(node.body);
-			}
-			return getLeadingVariableCharSet(node.body);
-		case "seq": {
-			let acc: CharSet | null = null;
-			for (const item of node.items) {
-				const leading = getLeadingVariableCharSet(item);
-				if (leading) {
-					acc = acc ? unionCharSets(acc, leading) : leading;
-				}
-				if (!canMatchEmpty(item)) break;
-			}
-			return acc;
-		}
-		case "alt": {
-			let acc: CharSet | null = null;
-			for (const branch of node.branches) {
-				const leading = getLeadingVariableCharSet(branch);
-				if (leading) {
-					acc = acc ? unionCharSets(acc, leading) : leading;
-				}
-			}
-			return acc;
-		}
-	}
-}
-
-/**
- * Returns true if a preceding variable quantifier over `quantSet` can consume
- * characters matching `node` (allowing polynomial backtracking across `node`).
- */
-function canConsumeThrough(quantSet: CharSet, node: RegexNode): boolean {
-	switch (node.kind) {
-		case "anchor":
-			return true;
-		case "atom":
-			return charSetsOverlap(quantSet, node.charSet);
-		case "group":
-			return node.lookaround ? true : canConsumeThrough(quantSet, node.body);
-		case "quant":
-			if (node.min === 0) return true;
-			return canConsumeThrough(quantSet, node.body);
-		case "seq":
-			return node.items.every((item) => canConsumeThrough(quantSet, item));
-		case "alt":
-			return node.branches.some((branch) => canConsumeThrough(quantSet, branch));
+function addUniqueCharSet(list: CharSet[], set: CharSet): void {
+	if (!list.some((existing) => charSetsEqual(existing, set))) {
+		list.push(set);
 	}
 }
 
@@ -273,27 +188,46 @@ interface AnalysisState {
 	ambiguousChoices: number;
 }
 
+interface AnalysisResult {
+	error: string | null;
+	outgoingActive: CharSet[];
+}
+
 function analyzeNode(
 	node: RegexNode,
 	insideRepeatingQuantifier: boolean,
 	followSet: CharSet,
+	incomingActive: CharSet[],
 	state: AnalysisState,
-): string | null {
+): AnalysisResult {
 	switch (node.kind) {
 		case "anchor":
-			return null;
+			return { error: null, outgoingActive: incomingActive };
 
-		case "atom":
+		case "atom": {
 			if (node.isBackref) {
-				return "Backreferences are not permitted in untrusted regular expressions";
+				return {
+					error: "Backreferences are not permitted in untrusted regular expressions",
+					outgoingActive: [],
+				};
 			}
-			return null;
+			const surviving: CharSet[] = [];
+			for (const prevSet of incomingActive) {
+				if (charSetsOverlap(prevSet, node.charSet)) {
+					addUniqueCharSet(surviving, prevSet);
+				}
+			}
+			return { error: null, outgoingActive: surviving };
+		}
 
 		case "group":
 			if (node.lookaround) {
-				return "Lookaround assertions are not permitted in untrusted regular expressions";
+				return {
+					error: "Lookaround assertions are not permitted in untrusted regular expressions",
+					outgoingActive: [],
+				};
 			}
-			return analyzeNode(node.body, insideRepeatingQuantifier, followSet, state);
+			return analyzeNode(node.body, insideRepeatingQuantifier, followSet, incomingActive, state);
 
 		case "alt": {
 			const branchFirsts: CharSet[] = [];
@@ -302,7 +236,10 @@ function analyzeNode(
 				const nullable = canMatchEmpty(branch);
 				if (nullable) {
 					if (insideRepeatingQuantifier) {
-						return "Nullable alternation inside repeating quantifier can cause catastrophic backtracking";
+						return {
+							error: "Nullable alternation inside repeating quantifier can cause catastrophic backtracking",
+							outgoingActive: [],
+						};
 					}
 					overlappingOrNullableCount++;
 				}
@@ -311,7 +248,10 @@ function analyzeNode(
 				for (const prev of branchFirsts) {
 					if (charSetsOverlap(prev, fs)) {
 						if (insideRepeatingQuantifier) {
-							return "Overlapping alternation inside repeating quantifier can cause catastrophic backtracking";
+							return {
+								error: "Overlapping alternation inside repeating quantifier can cause catastrophic backtracking",
+								outgoingActive: [],
+							};
 						}
 						overlapsPrev = true;
 						break;
@@ -325,14 +265,21 @@ function analyzeNode(
 			if (overlappingOrNullableCount > 0) {
 				state.ambiguousChoices += Math.max(1, Math.ceil(Math.log2(overlappingOrNullableCount + 1)));
 				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
-					return `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`;
+					return {
+						error: `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`,
+						outgoingActive: [],
+					};
 				}
 			}
+			const mergedOutgoing: CharSet[] = [];
 			for (const branch of node.branches) {
-				const err = analyzeNode(branch, insideRepeatingQuantifier, followSet, state);
-				if (err) return err;
+				const res = analyzeNode(branch, insideRepeatingQuantifier, followSet, incomingActive, state);
+				if (res.error) return res;
+				for (const cs of res.outgoingActive) {
+					addUniqueCharSet(mergedOutgoing, cs);
+				}
 			}
-			return null;
+			return { error: null, outgoingActive: mergedOutgoing };
 		}
 
 		case "seq": {
@@ -345,35 +292,13 @@ function analyzeNode(
 				currentFollow = canMatchEmpty(item) ? unionCharSets(itemFirst, currentFollow) : itemFirst;
 			}
 
-			// Track preceding variable/unbounded quantifiers that can consume through intervening items.
-			let activeQuantifiers: CharSet[] = [];
+			let active = incomingActive;
 			for (let i = 0; i < node.items.length; i++) {
-				const item = node.items[i];
-				const err = analyzeNode(item, insideRepeatingQuantifier, itemFollows[i], state);
-				if (err) return err;
-
-				const leading = getLeadingVariableCharSet(item);
-				if (leading) {
-					for (const prevSet of activeQuantifiers) {
-						if (charSetsOverlap(prevSet, leading)) {
-							return "Overlapping variable/unbounded quantifiers can cause polynomial backtracking";
-						}
-					}
-				}
-
-				const surviving: CharSet[] = [];
-				for (const prevSet of activeQuantifiers) {
-					if (canConsumeThrough(prevSet, item)) {
-						surviving.push(prevSet);
-					}
-				}
-				const trailing = getTrailingVariableCharSet(item);
-				if (trailing) {
-					surviving.push(trailing);
-				}
-				activeQuantifiers = surviving;
+				const res = analyzeNode(node.items[i], insideRepeatingQuantifier, itemFollows[i], active, state);
+				if (res.error) return res;
+				active = res.outgoingActive;
 			}
-			return null;
+			return { error: null, outgoingActive: active };
 		}
 
 		case "quant": {
@@ -381,23 +306,46 @@ function analyzeNode(
 				node.min > MAX_REGEX_QUANTIFIER_BOUND ||
 				(Number.isFinite(node.max) && node.max > MAX_REGEX_QUANTIFIER_BOUND)
 			) {
-				return `Regex quantifier bound exceeds maximum (${MAX_REGEX_QUANTIFIER_BOUND})`;
+				return {
+					error: `Regex quantifier bound exceeds maximum (${MAX_REGEX_QUANTIFIER_BOUND})`,
+					outgoingActive: [],
+				};
 			}
 
 			const isRepeating = node.max > 1;
+			const isVariableRepeating = node.max > node.min && node.max > 1;
 
 			if (isRepeating) {
 				if (node.body.kind === "anchor" || (node.body.kind === "group" && node.body.lookaround)) {
-					return "Quantified assertion or lookaround is not permitted";
+					return { error: "Quantified assertion or lookaround is not permitted", outgoingActive: [] };
 				}
 				if (canMatchEmpty(node.body)) {
-					return "Repeating quantifier over empty-matching expression can cause catastrophic backtracking";
+					return {
+						error: "Repeating quantifier over empty-matching expression can cause catastrophic backtracking",
+						outgoingActive: [],
+					};
 				}
 				if (containsVariableQuantifier(node.body)) {
-					return "Nested quantifiers can cause catastrophic backtracking";
+					return { error: "Nested quantifiers can cause catastrophic backtracking", outgoingActive: [] };
 				}
 				if (hasOverlappingOptional(node.body, firstCharSet(node.body))) {
-					return "Optional quantifier overlapping with adjacent expression inside repeating quantifier can cause catastrophic backtracking";
+					return {
+						error:
+							"Optional quantifier overlapping with adjacent expression inside repeating quantifier can cause catastrophic backtracking",
+						outgoingActive: [],
+					};
+				}
+			}
+
+			if (isVariableRepeating) {
+				const leading = firstCharSet(node.body);
+				for (const prevSet of incomingActive) {
+					if (charSetsOverlap(prevSet, leading)) {
+						return {
+							error: "Overlapping variable/unbounded quantifiers can cause polynomial backtracking",
+							outgoingActive: [],
+						};
+					}
 				}
 			}
 
@@ -405,16 +353,37 @@ function analyzeNode(
 				const choiceBits = Number.isFinite(node.max) ? Math.max(1, Math.ceil(Math.log2(node.max - node.min + 1))) : 1;
 				state.ambiguousChoices += choiceBits;
 				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
-					return `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`;
+					return {
+						error: `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`,
+						outgoingActive: [],
+					};
 				}
 			}
 
 			const bodyFollow = node.max > 1 ? unionCharSets(firstCharSet(node.body), followSet) : followSet;
-			return analyzeNode(node.body, insideRepeatingQuantifier || isRepeating, bodyFollow, state);
+			const bodyIncoming = node.max === 0 ? [] : incomingActive;
+			const bodyRes = analyzeNode(node.body, insideRepeatingQuantifier || isRepeating, bodyFollow, bodyIncoming, state);
+			if (bodyRes.error) return bodyRes;
+
+			const outgoing: CharSet[] = [];
+			if (node.min === 0) {
+				for (const cs of incomingActive) {
+					addUniqueCharSet(outgoing, cs);
+				}
+			}
+			if (node.max > 0) {
+				for (const cs of bodyRes.outgoingActive) {
+					addUniqueCharSet(outgoing, cs);
+				}
+			}
+			if (isVariableRepeating) {
+				addUniqueCharSet(outgoing, allBodyCharSet(node.body));
+			}
+			return { error: null, outgoingActive: outgoing };
 		}
 	}
 }
 
 export function analyzeRegexAst(ast: RegexNode): string | null {
-	return analyzeNode(ast, false, emptyCharSet(), { ambiguousChoices: 0 });
+	return analyzeNode(ast, false, emptyCharSet(), [], { ambiguousChoices: 0 }).error;
 }
