@@ -30,16 +30,28 @@ function fullCharSet(): CharSet {
 	return { w0: ALL_BITS, w1: ALL_BITS, w2: ALL_BITS, w3: ALL_BITS, nonAscii: true };
 }
 
-function addCodePoint(set: CharSet, code: number, ignoreCase: boolean): void {
+function addCodePoint(set: CharSet, code: number, ignoreCase: boolean, unicode: boolean): void {
 	if (code < 0) return;
 	if (code < 128) {
 		setAsciiBit(set, code);
 		if (ignoreCase) {
 			if (code >= 65 && code <= 90) setAsciiBit(set, code + 32);
 			else if (code >= 97 && code <= 122) setAsciiBit(set, code - 32);
+			if (unicode && (code === 83 || code === 115 || code === 75 || code === 107)) {
+				set.nonAscii = true;
+			}
 		}
 	} else {
 		set.nonAscii = true;
+		if (ignoreCase && unicode) {
+			if (code === 0x017f) {
+				setAsciiBit(set, 83); // 'S'
+				setAsciiBit(set, 115); // 's'
+			} else if (code === 0x212a) {
+				setAsciiBit(set, 75); // 'K'
+				setAsciiBit(set, 107); // 'k'
+			}
+		}
 	}
 }
 
@@ -50,14 +62,24 @@ function setAsciiBit(set: CharSet, code: number): void {
 	else if (code < 128) set.w3 |= 1 << (code - 96);
 }
 
-function addRange(set: CharSet, start: number, end: number, ignoreCase: boolean): void {
+function addRange(set: CharSet, start: number, end: number, ignoreCase: boolean, unicode: boolean): void {
 	if (start > end) return;
 	const asciiEnd = Math.min(end, 127);
 	for (let c = Math.max(0, start); c <= asciiEnd; c++) {
-		addCodePoint(set, c, ignoreCase);
+		addCodePoint(set, c, ignoreCase, unicode);
 	}
 	if (end >= 128) {
 		set.nonAscii = true;
+		if (ignoreCase && unicode) {
+			if (start <= 0x017f && end >= 0x017f) {
+				setAsciiBit(set, 83);
+				setAsciiBit(set, 115);
+			}
+			if (start <= 0x212a && end >= 0x212a) {
+				setAsciiBit(set, 75);
+				setAsciiBit(set, 107);
+			}
+		}
 	}
 }
 
@@ -73,15 +95,15 @@ function negateCharSet(set: CharSet): CharSet {
 
 function buildDigitSet(): CharSet {
 	const s = emptyCharSet();
-	addRange(s, 48, 57, false);
+	addRange(s, 48, 57, false, false);
 	return s;
 }
 
 function buildWordSet(): CharSet {
 	const s = emptyCharSet();
-	addRange(s, 48, 57, false);
-	addRange(s, 65, 90, false);
-	addRange(s, 97, 122, false);
+	addRange(s, 48, 57, false, false);
+	addRange(s, 65, 90, false, false);
+	addRange(s, 97, 122, false, false);
 	setAsciiBit(s, 95); // '_'
 	return s;
 }
@@ -98,6 +120,7 @@ function buildSpaceSet(): CharSet {
 const DIGIT_SET = buildDigitSet();
 const NON_DIGIT_SET = negateCharSet(DIGIT_SET);
 const WORD_SET = buildWordSet();
+const UNICODE_ICASE_WORD_SET: CharSet = { ...WORD_SET, nonAscii: true };
 const NON_WORD_SET = negateCharSet(WORD_SET);
 const SPACE_SET = buildSpaceSet();
 const NON_SPACE_SET = negateCharSet(SPACE_SET);
@@ -112,6 +135,7 @@ function buildDotSet(dotAll: boolean): CharSet {
 
 class RegexSafetyParser {
 	private readonly src: string;
+	private readonly unicode: boolean;
 	private ignoreCase: boolean;
 	private dotAll: boolean;
 	private pos = 0;
@@ -120,8 +144,13 @@ class RegexSafetyParser {
 
 	constructor(pattern: string, flags: string) {
 		this.src = pattern;
+		this.unicode = flags.includes("u");
 		this.ignoreCase = flags.includes("i");
 		this.dotAll = flags.includes("s");
+	}
+
+	private getWordSet(): CharSet {
+		return this.ignoreCase && this.unicode ? UNICODE_ICASE_WORD_SET : WORD_SET;
 	}
 
 	parse(): RegexNode {
@@ -236,7 +265,7 @@ class RegexSafetyParser {
 
 		this.pos++;
 		const s = emptyCharSet();
-		addCodePoint(s, ch.charCodeAt(0), this.ignoreCase);
+		addCodePoint(s, ch.charCodeAt(0), this.ignoreCase, this.unicode);
 		return { kind: "atom", charSet: s };
 	}
 
@@ -255,7 +284,7 @@ class RegexSafetyParser {
 			case "D":
 				return { kind: "atom", charSet: NON_DIGIT_SET };
 			case "w":
-				return { kind: "atom", charSet: WORD_SET };
+				return { kind: "atom", charSet: this.getWordSet() };
 			case "W":
 				return { kind: "atom", charSet: NON_WORD_SET };
 			case "s":
@@ -345,7 +374,7 @@ class RegexSafetyParser {
 
 	private singleCharAtom(code: number): RegexNode {
 		const s = emptyCharSet();
-		addCodePoint(s, code, this.ignoreCase);
+		addCodePoint(s, code, this.ignoreCase, this.unicode);
 		return { kind: "atom", charSet: s };
 	}
 
@@ -369,7 +398,7 @@ class RegexSafetyParser {
 				this.pos++; // consume '-'
 				const endItem = this.readCharClassItem();
 				if (endItem.code !== null) {
-					addRange(set, prevCode, endItem.code, this.ignoreCase);
+					addRange(set, prevCode, endItem.code, this.ignoreCase, this.unicode);
 				} else if (endItem.set) {
 					set = unionCharSets(set, endItem.set);
 				}
@@ -378,7 +407,7 @@ class RegexSafetyParser {
 			}
 			const item = this.readCharClassItem();
 			if (item.code !== null) {
-				addCodePoint(set, item.code, this.ignoreCase);
+				addCodePoint(set, item.code, this.ignoreCase, this.unicode);
 				prevCode = item.code;
 			} else if (item.set) {
 				set = unionCharSets(set, item.set);
@@ -411,7 +440,7 @@ class RegexSafetyParser {
 			case "D":
 				return { code: null, set: NON_DIGIT_SET };
 			case "w":
-				return { code: null, set: WORD_SET };
+				return { code: null, set: this.getWordSet() };
 			case "W":
 				return { code: null, set: NON_WORD_SET };
 			case "s":

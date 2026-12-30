@@ -248,6 +248,142 @@ describe("SafeInterpreter sandbox memory DoS bounds", () => {
 		);
 	});
 
+	it("blocks DAG array ToString coercions, URI expansion, detached Array.prototype methods, and valueOf() TOCTOU bypasses", async () => {
+		const dagPrefix = `let x = ["a".repeat(1000)]; for (let i = 0; i < 14; i++) { x = [x, x]; }`;
+
+		// Property-key, RegExp, URI, JSON.parse, Number/parseInt/parseFloat, unary/relational DAG coercions
+		const dagSnippets = [
+			`${dagPrefix} const o = {}; return o[x];`,
+			`${dagPrefix} const o = {}; o[x] = 1; return o;`,
+			`${dagPrefix} const o = {}; return delete o[x];`,
+			`${dagPrefix} return ({ [x]: 1 });`,
+			`${dagPrefix} return Object.fromEntries([[x, 1]]);`,
+			`${dagPrefix} return Object.hasOwn({}, x);`,
+			`${dagPrefix} return x in {};`,
+			`${dagPrefix} return new RegExp(x);`,
+			`${dagPrefix} return encodeURIComponent(x);`,
+			`${dagPrefix} return decodeURIComponent(x);`,
+			`${dagPrefix} return encodeURI(x);`,
+			`${dagPrefix} return decodeURI(x);`,
+			`${dagPrefix} return JSON.parse(x);`,
+			`${dagPrefix} return Number(x);`,
+			`${dagPrefix} return parseInt(x);`,
+			`${dagPrefix} return parseFloat(x);`,
+			`${dagPrefix} return +x;`,
+			`${dagPrefix} return -x;`,
+			`${dagPrefix} return ~x;`,
+			`${dagPrefix} return x == "a";`,
+			`${dagPrefix} return x < "a";`,
+		];
+		for (const code of dagSnippets) {
+			await expect(evaluateSafeProgram(code, {})).rejects.toThrow(/sandbox limit/i);
+		}
+
+		// URI post-encoding length amplification
+		await expect(evaluateSafeProgram(`return encodeURIComponent(" ".repeat(500_000));`, {})).rejects.toThrow(
+			/sandbox limit/i,
+		);
+		await expect(evaluateSafeProgram(`return encodeURI(" ".repeat(500_000));`, {})).rejects.toThrow(/sandbox limit/i);
+
+		// Detached Array.prototype methods on oversized array-like objects
+		const detachedMethods = [
+			"slice",
+			"map",
+			"filter",
+			"toReversed",
+			"toSorted",
+			"with",
+			"copyWithin",
+			"reverse",
+			"sort",
+			"forEach",
+			"reduce",
+			"reduceRight",
+			"every",
+			"some",
+			"find",
+			"findIndex",
+			"findLast",
+			"findLastIndex",
+			"includes",
+			"indexOf",
+			"lastIndexOf",
+		];
+		for (const method of detachedMethods) {
+			if (typeof (Array.prototype as unknown as Record<string, unknown>)[method] !== "function") continue;
+			const callExpr =
+				method === "map" ||
+				method === "filter" ||
+				method === "forEach" ||
+				method === "every" ||
+				method === "some" ||
+				method === "find" ||
+				method === "findIndex" ||
+				method === "findLast" ||
+				method === "findLastIndex"
+					? `o.${method}(() => true)`
+					: method === "reduce" || method === "reduceRight"
+						? `o.${method}((acc) => acc, 0)`
+						: method === "with"
+							? `o.with(0, 1)`
+							: method === "copyWithin"
+								? `o.copyWithin(0, 1)`
+								: `o.${method}()`;
+			await expect(
+				evaluateSafeProgram(`const o = { length: 1_000_000, ${method}: [].${method} }; return ${callExpr};`, {}),
+			).rejects.toThrow(/sandbox limit/i);
+		}
+
+		// valueOf() TOCTOU bypasses on splice, toSpliced, Object.assign(arr, { length }), arr.length = ..., and detached slice
+		const spliceResult = await evaluateSafeProgram(
+			`const a = new Array(6000).fill(1);
+			let calls = 0;
+			const tricky = { valueOf() { return calls++ === 0 ? 6000 : 0; } };
+			a.splice(0, tricky, ...a);
+			return a.length;`,
+			{},
+		);
+		expect(spliceResult).toBe(6000);
+
+		if (typeof (Array.prototype as { toSpliced?: unknown }).toSpliced === "function") {
+			const toSplicedResult = await evaluateSafeProgram(
+				`const a = new Array(6000).fill(1);
+				let calls = 0;
+				const tricky = { valueOf() { return calls++ === 0 ? 6000 : 0; } };
+				return a.toSpliced(0, tricky, ...a).length;`,
+				{},
+			);
+			expect(toSplicedResult).toBe(6000);
+		}
+
+		const assignResult = await evaluateSafeProgram(
+			`let calls = 0;
+			const tricky = { valueOf() { return calls++ === 0 ? 5 : 1_000_000; } };
+			return Object.assign([], { length: tricky }).length;`,
+			{},
+		);
+		expect(assignResult).toBe(5);
+
+		const setLenResult = await evaluateSafeProgram(
+			`const a = [];
+			let calls = 0;
+			const tricky = { valueOf() { return calls++ === 0 ? 5 : 1_000_000; } };
+			a.length = tricky;
+			return a.length;`,
+			{},
+		);
+		expect(setLenResult).toBe(5);
+
+		const detachedToctou = await evaluateSafeProgram(
+			`let calls = 0;
+			const tricky = { valueOf() { return calls++ === 0 ? 3 : 1_000_000; } };
+			const o = { length: tricky, slice: [].slice };
+			return o.slice().length;`,
+			{},
+		);
+		expect(detachedToctou).toBe(3);
+	});
+
 	it("preserves normal bounded string and array operations", async () => {
 		const res = await evaluateSafeProgram(
 			`const base = ["a", "b", "c"];

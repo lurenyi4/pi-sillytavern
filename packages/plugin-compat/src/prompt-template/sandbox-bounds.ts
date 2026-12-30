@@ -16,6 +16,13 @@ export const ARRAY_TO_SPLICED: ((...args: unknown[]) => unknown) | undefined = (
 	Array.prototype as { toSpliced?: (...args: unknown[]) => unknown }
 ).toSpliced;
 
+export const ARRAY_PROTOTYPE_FUNCTIONS: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
+	Object.getOwnPropertyNames(Array.prototype)
+		.filter((name) => name !== "constructor")
+		.map((name) => (Array.prototype as unknown as Record<string, unknown>)[name])
+		.filter((val): val is (...args: unknown[]) => unknown => typeof val === "function"),
+);
+
 export function sanitizeSandboxError<T extends Error>(err: T): T {
 	try {
 		err.stack = `${err.name}: ${err.message}\n    at <sandbox>`;
@@ -49,6 +56,40 @@ const STRING_COERCION_OPTIONS = {
 
 export function safeToString(value: unknown, context = "String"): string {
 	return safeToStringWithBudget(value, context, { total: 0 }, new Set(), STRING_COERCION_OPTIONS);
+}
+
+export function safeCoerceArrayOperand(value: unknown, context = "Value coercion"): unknown {
+	if (value === null || typeof value !== "object") return value;
+	const obj = value as Record<PropertyKey, unknown>;
+	if (Array.isArray(value) || obj.toString === Array.prototype.toString) {
+		if (typeof obj.valueOf === "function" && obj.valueOf !== Object.prototype.valueOf) {
+			const prim = (obj.valueOf as () => unknown).call(value);
+			if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
+				return prim;
+			}
+		}
+		return safeToString(value, context);
+	}
+	return value;
+}
+
+export function safeToNumber(value: unknown, context = "Number conversion"): number {
+	return Number(safeCoerceArrayOperand(value, context));
+}
+
+export function safeLooseEquals(l: unknown, r: unknown): boolean {
+	const lIsObj = l !== null && (typeof l === "object" || typeof l === "function");
+	const rIsObj = r !== null && (typeof r === "object" || typeof r === "function");
+	if (lIsObj && !rIsObj && r !== null && r !== undefined) {
+		// biome-ignore lint/suspicious/noDoubleEquals: intentional JS == semantics in interpreter
+		return safeCoerceArrayOperand(l, "Equality comparison") == r;
+	}
+	if (rIsObj && !lIsObj && l !== null && l !== undefined) {
+		// biome-ignore lint/suspicious/noDoubleEquals: intentional JS == semantics in interpreter
+		return l == safeCoerceArrayOperand(r, "Equality comparison");
+	}
+	// biome-ignore lint/suspicious/noDoubleEquals: intentional JS == semantics in interpreter
+	return l == r;
 }
 
 export function safeJsonStringify(val: unknown, replacer?: unknown, space?: string | number): string | undefined {
@@ -130,7 +171,7 @@ export function boundedIterableToArray(value: unknown, context = "Iterable conve
 		appendSpreadIntoArray(out, value, context);
 		return out;
 	}
-	const rawLen = Number(obj.length);
+	const rawLen = safeToNumber(obj.length, context);
 	const safeLen = Number.isNaN(rawLen) || rawLen <= 0 ? 0 : Math.floor(rawLen);
 	assertSafeArrayLength(safeLen, context);
 	const out: unknown[] = new Array(safeLen);
@@ -143,7 +184,7 @@ export function boundedIterableToArray(value: unknown, context = "Iterable conve
 function getArrayLikeLength(target: unknown): number {
 	if (Array.isArray(target)) return target.length;
 	if (target === null || target === undefined) return 0;
-	const rawLen = Number((target as Record<PropertyKey, unknown>).length);
+	const rawLen = safeToNumber((target as Record<PropertyKey, unknown>).length, "Array length");
 	if (Number.isNaN(rawLen) || rawLen <= 0) return 0;
 	return Math.floor(rawLen);
 }
@@ -199,7 +240,7 @@ export function guardStringPrototypeCall(
 	assertSafeStringLength(strThis.length, "String receiver");
 
 	if (calleeFn === String.prototype.repeat) {
-		const count = Number(effectiveArgs[0]);
+		const count = safeToNumber(effectiveArgs[0], "String.repeat");
 		if (
 			count === Number.POSITIVE_INFINITY ||
 			(Number.isFinite(count) && count > 0 && strThis.length * count > MAX_SANDBOX_STRING_LENGTH)
@@ -212,7 +253,7 @@ export function guardStringPrototypeCall(
 	}
 
 	if (calleeFn === String.prototype.padStart || calleeFn === String.prototype.padEnd) {
-		const targetLen = Number(effectiveArgs[0]);
+		const targetLen = safeToNumber(effectiveArgs[0], "String.pad");
 		if (targetLen === Number.POSITIVE_INFINITY || targetLen > MAX_SANDBOX_STRING_LENGTH) {
 			throw sanitizeSandboxError(
 				new RangeError(`String pad length exceeds sandbox limit (${MAX_SANDBOX_STRING_LENGTH} chars)`),
@@ -292,19 +333,7 @@ export function guardArrayPrototypeCall(
 	callThis: unknown,
 	effectiveArgs: unknown[],
 ): { handled: boolean; result?: unknown } {
-	if (
-		calleeFn !== Array.prototype.join &&
-		calleeFn !== Array.prototype.toString &&
-		calleeFn !== Array.prototype.toLocaleString &&
-		calleeFn !== Array.prototype.concat &&
-		calleeFn !== Array.prototype.fill &&
-		calleeFn !== Array.prototype.push &&
-		calleeFn !== Array.prototype.unshift &&
-		calleeFn !== Array.prototype.splice &&
-		!(ARRAY_TO_SPLICED && calleeFn === ARRAY_TO_SPLICED) &&
-		calleeFn !== Array.prototype.flat &&
-		calleeFn !== Array.prototype.flatMap
-	) {
+	if (!ARRAY_PROTOTYPE_FUNCTIONS.has(calleeFn as (...args: unknown[]) => unknown)) {
 		return { handled: false };
 	}
 
@@ -314,51 +343,42 @@ export function guardArrayPrototypeCall(
 
 	const len = getArrayLikeLength(callThis);
 	assertSafeArrayLength(len, "Array receiver");
+	// Prevent valueOf() TOCTOU on array-like object.length before delegating to native methods
+	if (!Array.isArray(callThis) && typeof callThis === "object") {
+		const rawLenProp = (callThis as Record<PropertyKey, unknown>).length;
+		if (rawLenProp !== null && typeof rawLenProp === "object") {
+			if (Object.isFrozen(callThis)) {
+				throw sanitizeSandboxError(new TypeError("Cannot use non-numeric length object on frozen array-like receiver"));
+			}
+			(callThis as Record<PropertyKey, unknown>).length = len;
+		}
+	}
 
-	if (calleeFn === Array.prototype.join) {
-		const sep = effectiveArgs[0] === undefined ? "," : safeToString(effectiveArgs[0], "Array.join");
+	if (
+		calleeFn === Array.prototype.join ||
+		calleeFn === Array.prototype.toString ||
+		calleeFn === Array.prototype.toLocaleString
+	) {
+		const isLocale = calleeFn === Array.prototype.toLocaleString;
+		const sep =
+			calleeFn === Array.prototype.join && effectiveArgs[0] !== undefined
+				? safeToString(effectiveArgs[0], "Array.join")
+				: ",";
+		const ctx = isLocale
+			? "Array.toLocaleString"
+			: calleeFn === Array.prototype.toString
+				? "Array.toString"
+				: "Array.join";
 		return {
 			handled: true,
 			result: boundedArrayJoinWithBudget(
 				callThis,
 				sep,
-				"Array.join",
+				ctx,
 				{ total: 0 },
 				new Set(),
-				false,
-				[],
-				STRING_COERCION_OPTIONS,
-			),
-		};
-	}
-
-	if (calleeFn === Array.prototype.toString) {
-		return {
-			handled: true,
-			result: boundedArrayJoinWithBudget(
-				callThis,
-				",",
-				"Array.toString",
-				{ total: 0 },
-				new Set(),
-				false,
-				[],
-				STRING_COERCION_OPTIONS,
-			),
-		};
-	}
-
-	if (calleeFn === Array.prototype.toLocaleString) {
-		return {
-			handled: true,
-			result: boundedArrayJoinWithBudget(
-				callThis,
-				",",
-				"Array.toLocaleString",
-				{ total: 0 },
-				new Set(),
-				true,
-				effectiveArgs,
+				isLocale,
+				isLocale ? effectiveArgs : [],
 				STRING_COERCION_OPTIONS,
 			),
 		};
@@ -390,28 +410,38 @@ export function guardArrayPrototypeCall(
 
 	if (calleeFn === Array.prototype.splice || (ARRAY_TO_SPLICED && calleeFn === ARRAY_TO_SPLICED)) {
 		const isToSpliced = ARRAY_TO_SPLICED !== undefined && calleeFn === ARRAY_TO_SPLICED;
-		const rawStart = Number(effectiveArgs[0] ?? 0);
+		const ctx = isToSpliced ? "Array.toSpliced" : "Array.splice";
+		if (effectiveArgs.length === 0) {
+			return {
+				handled: true,
+				result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, []),
+			};
+		}
+		const rawStart = safeToNumber(effectiveArgs[0], ctx);
 		const start = Number.isNaN(rawStart)
 			? 0
 			: rawStart < 0
 				? Math.max(len + Math.trunc(rawStart), 0)
 				: Math.min(Math.trunc(rawStart), len);
-		const deleteCount =
-			effectiveArgs.length === 0
-				? 0
-				: effectiveArgs.length < 2
-					? len - start
-					: Math.min(Math.max(Math.trunc(Number(effectiveArgs[1]) || 0), 0), len - start);
+		if (effectiveArgs.length === 1) {
+			return {
+				handled: true,
+				result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, [start]),
+			};
+		}
+		const rawDeleteCount = safeToNumber(effectiveArgs[1], ctx);
+		const deleteCount = Math.min(Math.max(Math.trunc(rawDeleteCount || 0), 0), len - start);
 		const insertCount = Math.max(0, effectiveArgs.length - 2);
-		assertSafeArrayLength(len - deleteCount + insertCount, isToSpliced ? "Array.toSpliced" : "Array.splice");
+		assertSafeArrayLength(len - deleteCount + insertCount, ctx);
+		const coercedArgs = [start, deleteCount, ...effectiveArgs.slice(2)];
 		return {
 			handled: true,
-			result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs),
+			result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, coercedArgs),
 		};
 	}
 
 	if (calleeFn === Array.prototype.flat) {
-		const rawDepth = effectiveArgs[0] === undefined ? 1 : Number(effectiveArgs[0]);
+		const rawDepth = effectiveArgs[0] === undefined ? 1 : safeToNumber(effectiveArgs[0], "Array.flat");
 		const depth = Number.isNaN(rawDepth) ? 0 : Math.max(rawDepth, 0);
 		const src = Array.isArray(callThis) ? callThis : boundedIterableToArray(callThis, "Array.flat");
 		const out: unknown[] = [];
@@ -419,26 +449,35 @@ export function guardArrayPrototypeCall(
 		return { handled: true, result: out };
 	}
 
-	// Array.prototype.flatMap
-	const callback = effectiveArgs[0];
-	if (typeof callback !== "function") {
-		throw sanitizeSandboxError(new TypeError("Array.flatMap callback is not a function"));
-	}
-	const thisArg = effectiveArgs[1];
-	const src = Array.isArray(callThis) ? callThis : boundedIterableToArray(callThis, "Array.flatMap");
-	const out: unknown[] = [];
-	for (let i = 0; i < src.length; i++) {
-		if (!(i in src)) continue;
-		const mapped = (callback as (v: unknown, idx: number, arr: unknown[]) => unknown).call(thisArg, src[i], i, src);
-		if (Array.isArray(mapped)) {
-			assertSafeArrayLength(out.length + mapped.length, "Array.flatMap");
-			for (let j = 0; j < mapped.length; j++) {
-				out.push(mapped[j]);
-			}
-		} else {
-			assertSafeArrayLength(out.length + 1, "Array.flatMap");
-			out.push(mapped);
+	if (calleeFn === Array.prototype.flatMap) {
+		const callback = effectiveArgs[0];
+		if (typeof callback !== "function") {
+			throw sanitizeSandboxError(new TypeError("Array.flatMap callback is not a function"));
 		}
+		const thisArg = effectiveArgs[1];
+		const src = Array.isArray(callThis) ? callThis : boundedIterableToArray(callThis, "Array.flatMap");
+		const out: unknown[] = [];
+		for (let i = 0; i < src.length; i++) {
+			if (!(i in src)) continue;
+			const mapped = (callback as (v: unknown, idx: number, arr: unknown[]) => unknown).call(thisArg, src[i], i, src);
+			if (Array.isArray(mapped)) {
+				assertSafeArrayLength(out.length + mapped.length, "Array.flatMap");
+				for (let j = 0; j < mapped.length; j++) {
+					out.push(mapped[j]);
+				}
+			} else {
+				assertSafeArrayLength(out.length + 1, "Array.flatMap");
+				out.push(mapped);
+			}
+		}
+		return { handled: true, result: out };
 	}
-	return { handled: true, result: out };
+
+	// All remaining Array.prototype methods (slice, map, filter, toReversed, toSorted, with, copyWithin,
+	// reverse, sort, forEach, reduce, reduceRight, every, some, find*, includes, indexOf, lastIndexOf, etc.)
+	// have already had their receiver length validated <= MAX_SANDBOX_ARRAY_LENGTH above.
+	return {
+		handled: true,
+		result: (calleeFn as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs),
+	};
 }

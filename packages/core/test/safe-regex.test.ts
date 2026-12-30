@@ -65,6 +65,17 @@ describe("validateSafeRegex Pass 3 hardening", () => {
 		expect(validateSafeRegex("[\\q{ab|cd}]", "v")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("[a-z]", "v")).toMatchObject({ safe: false });
 
+		// Unicode /iu case-folding overlaps (U+017F -> s/S/\w, U+212A -> k/K/\w)
+		expect(validateSafeRegex("(\\u017f|s)+$", "iu")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(\\u212a|k)+$", "iu")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(\\u017f|\\w)+$", "iu")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("(\\u212a|\\w)+$", "iu")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("((?i:\\u017f|s))+$", "u")).toMatchObject({ safe: false });
+		expect(validateSafeRegex("([\\u0170-\\u0180]|s)+$", "iu")).toMatchObject({ safe: false });
+		// Non-case-folded variants remain allowed
+		expect(validateSafeRegex("(\\u017f|s)+$", "u")).toEqual({ safe: true });
+		expect(validateSafeRegex("(\\u017f|s)+$", "i")).toEqual({ safe: true });
+
 		// Unclosed / malformed syntax
 		expect(validateSafeRegex("(abc", "")).toMatchObject({ safe: false });
 		expect(validateSafeRegex("[abc", "")).toMatchObject({ safe: false });

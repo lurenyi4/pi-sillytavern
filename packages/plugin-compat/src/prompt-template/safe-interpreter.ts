@@ -13,7 +13,7 @@
 
 import { assertSafeRegex, createSafeRegExp } from "@pi-sillytavern/risu-compat";
 import {
-	ARRAY_TO_SPLICED,
+	ARRAY_PROTOTYPE_FUNCTIONS,
 	appendSpreadIntoArray,
 	appendTemplatePart,
 	assertSafeArrayLength,
@@ -24,7 +24,10 @@ import {
 	MAX_SANDBOX_ARRAY_LENGTH,
 	MAX_SANDBOX_STRING_LENGTH,
 	safeAddOperator,
+	safeCoerceArrayOperand,
 	safeJsonStringify,
+	safeLooseEquals,
+	safeToNumber,
 	safeToString,
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
@@ -97,8 +100,9 @@ export interface SafeInterpreterOptions {
 }
 
 function createSandboxRegExp(pattern: unknown, flags?: unknown): RegExp {
-	const source = pattern instanceof RegExp ? pattern.source : String(pattern ?? "");
-	const resolvedFlags = flags !== undefined ? String(flags) : pattern instanceof RegExp ? pattern.flags : undefined;
+	const source = pattern instanceof RegExp ? pattern.source : safeToString(pattern ?? "", "RegExp pattern");
+	const resolvedFlags =
+		flags !== undefined ? safeToString(flags, "RegExp flags") : pattern instanceof RegExp ? pattern.flags : undefined;
 	try {
 		return createSafeRegExp(source, resolvedFlags);
 	} catch (err) {
@@ -1483,7 +1487,7 @@ const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 	fromEntries: (entries: Iterable<[PropertyKey, unknown]>) => {
 		const out: Record<string, unknown> = {};
 		for (const [k, v] of entries) {
-			const key = String(k);
+			const key = safeToString(k, "Object.fromEntries key");
 			if (!FORBIDDEN_PROPERTY_NAMES.has(key)) out[key] = v;
 		}
 		return out;
@@ -1498,12 +1502,14 @@ const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 				if (FORBIDDEN_PROPERTY_NAMES.has(k)) continue;
 				if (targetIsArray) {
 					if (k === "length") {
-						const nextLen = Number(v);
+						const nextLen = safeToNumber(v, "Array length");
 						if (!Number.isInteger(nextLen) || nextLen < 0 || nextLen > MAX_SANDBOX_ARRAY_LENGTH) {
 							throw sanitizeSandboxError(
 								new RangeError(`Array length exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
 							);
 						}
+						target[k] = nextLen;
+						continue;
 					} else if (/^\d+$/.test(k)) {
 						const idx = Number(k);
 						if (idx < 0 || idx >= MAX_SANDBOX_ARRAY_LENGTH) {
@@ -1519,8 +1525,9 @@ const SAFE_OBJECT_BUILTIN = deepFreezeBuiltin({
 		return target;
 	},
 	hasOwn: (obj: unknown, prop: PropertyKey) => {
-		if (typeof prop === "string" && FORBIDDEN_PROPERTY_NAMES.has(prop)) return false;
-		return obj !== null && obj !== undefined && Object.hasOwn(obj as object, prop);
+		const key = typeof prop === "symbol" ? prop : safeToString(prop, "Object.hasOwn key");
+		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
+		return obj !== null && obj !== undefined && Object.hasOwn(obj as object, key);
 	},
 	is: (a: unknown, b: unknown) => Object.is(a, b),
 	freeze: <T>(obj: T) => Object.freeze(obj),
@@ -1574,7 +1581,7 @@ const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 				}
 				return out;
 			}
-			const rawLen = Number(obj.length);
+			const rawLen = safeToNumber(obj.length, "Array.from");
 			const safeLen = Number.isNaN(rawLen) || rawLen <= 0 ? 0 : Math.floor(rawLen);
 			if (!Number.isFinite(safeLen) || safeLen > MAX_SANDBOX_ARRAY_LENGTH) {
 				throw new RangeError(`Array.from length ${rawLen} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
@@ -1604,7 +1611,7 @@ const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
 });
 
 const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
-	parse: (text: string) => JSON.parse(text) as unknown,
+	parse: (text: unknown) => JSON.parse(safeToString(text, "JSON.parse")) as unknown,
 	stringify: (val: unknown, replacer?: unknown, space?: string | number) => safeJsonStringify(val, replacer, space),
 });
 
@@ -1643,13 +1650,17 @@ const SAFE_MATH_BUILTIN = deepFreezeBuiltin({
 });
 
 const SAFE_NUMBER_BUILTIN = deepFreezeBuiltin(
-	Object.assign((v: unknown) => Number(v), {
+	Object.assign((v: unknown) => safeToNumber(v, "Number"), {
 		isFinite: (v: unknown) => Number.isFinite(v),
 		isInteger: (v: unknown) => Number.isInteger(v),
 		isNaN: (v: unknown) => Number.isNaN(v),
 		isSafeInteger: (v: unknown) => Number.isSafeInteger(v),
-		parseFloat: (s: string) => Number.parseFloat(s),
-		parseInt: (s: string, radix?: number) => Number.parseInt(s, radix),
+		parseFloat: (s: unknown) => Number.parseFloat(safeToString(s, "Number.parseFloat")),
+		parseInt: (s: unknown, radix?: unknown) =>
+			Number.parseInt(
+				safeToString(s, "Number.parseInt"),
+				radix === undefined ? undefined : safeToNumber(radix, "Number.parseInt radix"),
+			),
 		MAX_SAFE_INTEGER: Number.MAX_SAFE_INTEGER,
 		MIN_SAFE_INTEGER: Number.MIN_SAFE_INTEGER,
 		EPSILON: Number.EPSILON,
@@ -1700,7 +1711,7 @@ function createSafeBuiltins(): Record<string, unknown> {
 		(...args: unknown[]) => (args.length === 0 ? Date() : new Date(args[0] as string | number).toString()),
 		{
 			now: () => Date.now(),
-			parse: (s: string) => Date.parse(s),
+			parse: (s: unknown) => Date.parse(safeToString(s, "Date.parse")),
 			UTC: (year: number, monthIndex: number, ...rest: number[]) =>
 				Date.UTC(year, monthIndex, ...(rest as [number?, number?, number?, number?, number?])),
 		},
@@ -1726,17 +1737,29 @@ function createSafeBuiltins(): Record<string, unknown> {
 	SAFE_INSTANCEOF_CHECKERS.set(builtins.TypeError as object, (v) => v instanceof TypeError);
 	SAFE_INSTANCEOF_CHECKERS.set(builtins.RangeError as object, (v) => v instanceof RangeError);
 	SAFE_INSTANCEOF_CHECKERS.set(builtins.URLSearchParams as object, (v) => v instanceof URLSearchParams);
-	builtins.parseInt = (s: string, radix?: number) => Number.parseInt(s, radix);
-	builtins.parseFloat = (s: string) => Number.parseFloat(s);
+	builtins.parseInt = (s: unknown, radix?: unknown) =>
+		Number.parseInt(
+			safeToString(s, "parseInt"),
+			radix === undefined ? undefined : safeToNumber(radix, "parseInt radix"),
+		);
+	builtins.parseFloat = (s: unknown) => Number.parseFloat(safeToString(s, "parseFloat"));
 	builtins.isNaN = (v: unknown) => Number.isNaN(v);
 	builtins.isFinite = (v: unknown) => Number.isFinite(v);
 	builtins.NaN = Number.NaN;
 	builtins.Infinity = Number.POSITIVE_INFINITY;
 	builtins.undefined = undefined;
-	builtins.encodeURIComponent = (s: string | number | boolean) => encodeURIComponent(s);
-	builtins.decodeURIComponent = (s: string) => decodeURIComponent(s);
-	builtins.encodeURI = (s: string) => encodeURI(s);
-	builtins.decodeURI = (s: string) => decodeURI(s);
+	builtins.encodeURIComponent = (s: unknown) => {
+		const encoded = encodeURIComponent(safeToString(s, "encodeURIComponent"));
+		assertSafeStringLength(encoded.length, "encodeURIComponent");
+		return encoded;
+	};
+	builtins.decodeURIComponent = (s: unknown) => decodeURIComponent(safeToString(s, "decodeURIComponent"));
+	builtins.encodeURI = (s: unknown) => {
+		const encoded = encodeURI(safeToString(s, "encodeURI"));
+		assertSafeStringLength(encoded.length, "encodeURI");
+		return encoded;
+	};
+	builtins.decodeURI = (s: unknown) => decodeURI(safeToString(s, "decodeURI"));
 	builtins.console = {
 		log: () => {},
 		info: () => {},
@@ -1760,17 +1783,7 @@ const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
 	String.prototype.replace,
 	String.prototype.replaceAll,
 	String.prototype.split,
-	Array.prototype.join,
-	Array.prototype.toString,
-	Array.prototype.toLocaleString,
-	Array.prototype.concat,
-	Array.prototype.fill,
-	Array.prototype.push,
-	Array.prototype.unshift,
-	Array.prototype.splice,
-	...(ARRAY_TO_SPLICED ? [ARRAY_TO_SPLICED] : []),
-	Array.prototype.flat,
-	Array.prototype.flatMap,
+	...ARRAY_PROTOTYPE_FUNCTIONS,
 	Function.prototype.call,
 	Function.prototype.apply,
 	Function.prototype.bind,
@@ -1813,26 +1826,18 @@ class Evaluator {
 		}
 	}
 
-	private assertSafeProperty(prop: unknown): string | number | symbol {
-		const key = typeof prop === "number" || typeof prop === "symbol" ? prop : String(prop);
-		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) {
-			return "__blocked__";
-		}
-		return key;
-	}
-
-	private isForbiddenProperty(prop: unknown): boolean {
-		return typeof prop !== "symbol" && FORBIDDEN_PROPERTY_NAMES.has(String(prop));
+	private toSafePropertyKey(prop: unknown): string | number | symbol {
+		return typeof prop === "number" || typeof prop === "symbol" ? prop : safeToString(prop, "Property key");
 	}
 
 	private safeGetProperty(obj: unknown, prop: unknown): unknown {
-		if (this.isForbiddenProperty(prop)) {
+		const key = this.toSafePropertyKey(prop);
+		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) {
 			return undefined;
 		}
 		if (obj === null || obj === undefined) {
-			throw new TypeError(`Cannot read properties of ${String(obj)} (reading '${String(prop)}')`);
+			throw new TypeError(`Cannot read properties of ${String(obj)} (reading '${String(key)}')`);
 		}
-		const key = this.assertSafeProperty(prop);
 		if (typeof obj === "function") {
 			// Only allow safe static properties on safe built-in functions (e.g. Date.now, Number.isFinite)
 			if (Object.hasOwn(obj, key)) {
@@ -1844,30 +1849,36 @@ class Evaluator {
 	}
 
 	private safeSetProperty(obj: unknown, prop: unknown, value: unknown): unknown {
-		if (this.isForbiddenProperty(prop)) {
-			throw new Error(`Forbidden property access: "${String(prop)}"`);
+		const key = this.toSafePropertyKey(prop);
+		if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) {
+			throw new Error(`Forbidden property access: "${key}"`);
 		}
 		if (obj === null || obj === undefined || (typeof obj !== "object" && typeof obj !== "function")) {
-			throw new TypeError(`Cannot set properties of ${String(obj)} (setting '${String(prop)}')`);
+			throw new TypeError(`Cannot set properties of ${String(obj)} (setting '${String(key)}')`);
 		}
 		if (typeof obj === "function") {
-			throw new TypeError(`Cannot set property '${String(prop)}' on function in template sandbox`);
+			throw new TypeError(`Cannot set property '${String(key)}' on function in template sandbox`);
 		}
 		if (this.readOnlyObjects.has(obj) || Object.isFrozen(obj)) {
 			// Ignore mutations on read-only/frozen objects silently (matching non-strict JS / SillyTavern proxy)
 			return value;
 		}
-		const key = this.assertSafeProperty(prop);
 		if (Array.isArray(obj)) {
 			if (key === "length") {
-				const nextLen = Number(value);
+				const nextLen = safeToNumber(value, "Array length");
 				if (!Number.isInteger(nextLen) || nextLen < 0 || nextLen > MAX_SANDBOX_ARRAY_LENGTH) {
-					throw new RangeError(`Array length exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+					throw sanitizeSandboxError(
+						new RangeError(`Array length exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
+					);
 				}
+				obj.length = nextLen;
+				return value;
 			} else if (typeof key === "number" || (typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key))) {
 				const idx = Number(key);
 				if (idx < 0 || idx >= MAX_SANDBOX_ARRAY_LENGTH) {
-					throw new RangeError(`Array index exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+					throw sanitizeSandboxError(
+						new RangeError(`Array index exceeds maximum sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`),
+					);
 				}
 			}
 		}
@@ -2313,7 +2324,7 @@ class Evaluator {
 						const keyVal = prop.computed
 							? await this.evalExpr(prop.key, scope, thisVal)
 							: (prop.key as { type: "Literal"; value: unknown }).value;
-						const keyStr = String(keyVal);
+						const keyStr = safeToString(keyVal, "Object property key");
 						if (FORBIDDEN_PROPERTY_NAMES.has(keyStr)) {
 							throw new Error(`Forbidden object property: "${keyStr}"`);
 						}
@@ -2342,9 +2353,10 @@ class Evaluator {
 						const prop = expr.argument.computed
 							? await this.evalExpr(expr.argument.property, scope, thisVal)
 							: (expr.argument.property as { type: "Literal"; value: unknown }).value;
-						if (this.isForbiddenProperty(prop)) return false;
+						const key = this.toSafePropertyKey(prop);
+						if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
 						if (obj && typeof obj === "object" && !this.readOnlyObjects.has(obj) && !Object.isFrozen(obj)) {
-							return delete (obj as Record<PropertyKey, unknown>)[String(prop)];
+							return delete (obj as Record<PropertyKey, unknown>)[key];
 						}
 						return false;
 					}
@@ -2355,11 +2367,11 @@ class Evaluator {
 					case "!":
 						return !arg;
 					case "-":
-						return -(arg as number);
+						return -safeToNumber(arg, "Unary minus");
 					case "+":
-						return +(arg as number);
+						return safeToNumber(arg, "Unary plus");
 					case "~":
-						return ~(arg as number);
+						return ~safeToNumber(arg, "Bitwise NOT");
 					case "void":
 						return undefined;
 					default:
@@ -2369,7 +2381,7 @@ class Evaluator {
 			case "UpdateExpression": {
 				const delta = expr.operator === "++" ? 1 : -1;
 				if (expr.argument.type === "Identifier") {
-					const cur = Number(scope.get(expr.argument.name));
+					const cur = safeToNumber(scope.get(expr.argument.name), "Update expression");
 					const next = cur + delta;
 					scope.set(expr.argument.name, next);
 					return expr.prefix ? next : cur;
@@ -2379,7 +2391,7 @@ class Evaluator {
 					const prop = expr.argument.computed
 						? await this.evalExpr(expr.argument.property, scope, thisVal)
 						: (expr.argument.property as { type: "Literal"; value: unknown }).value;
-					const cur = Number(this.safeGetProperty(obj, prop));
+					const cur = safeToNumber(this.safeGetProperty(obj, prop), "Update expression");
 					const next = cur + delta;
 					this.safeSetProperty(obj, prop, next);
 					return expr.prefix ? next : cur;
@@ -2411,15 +2423,15 @@ class Evaluator {
 						case "+=":
 							return safeAddOperator(cur, next);
 						case "-=":
-							return (cur as number) - (next as number);
+							return safeToNumber(cur, "Assignment") - safeToNumber(next, "Assignment");
 						case "*=":
-							return (cur as number) * (next as number);
+							return safeToNumber(cur, "Assignment") * safeToNumber(next, "Assignment");
 						case "/=":
-							return (cur as number) / (next as number);
+							return safeToNumber(cur, "Assignment") / safeToNumber(next, "Assignment");
 						case "%=":
-							return (cur as number) % (next as number);
+							return safeToNumber(cur, "Assignment") % safeToNumber(next, "Assignment");
 						case "**=":
-							return (cur as number) ** (next as number);
+							return safeToNumber(cur, "Assignment") ** safeToNumber(next, "Assignment");
 						default:
 							throw new SyntaxError(`Unsupported assignment operator: ${expr.operator}`);
 					}
@@ -2927,7 +2939,7 @@ class Evaluator {
 						const keyVal = prop.computed
 							? this.evalExprSync(prop.key, scope, thisVal)
 							: (prop.key as { type: "Literal"; value: unknown }).value;
-						const keyStr = String(keyVal);
+						const keyStr = safeToString(keyVal, "Object property key");
 						if (FORBIDDEN_PROPERTY_NAMES.has(keyStr)) throw new Error(`Forbidden object property: "${keyStr}"`);
 						out[keyStr] = this.evalExprSync(prop.value, scope, thisVal);
 					}
@@ -2953,9 +2965,10 @@ class Evaluator {
 						const prop = expr.argument.computed
 							? this.evalExprSync(expr.argument.property, scope, thisVal)
 							: (expr.argument.property as { type: "Literal"; value: unknown }).value;
-						if (this.isForbiddenProperty(prop)) return false;
+						const key = this.toSafePropertyKey(prop);
+						if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
 						if (obj && typeof obj === "object" && !this.readOnlyObjects.has(obj) && !Object.isFrozen(obj)) {
-							return delete (obj as Record<PropertyKey, unknown>)[String(prop)];
+							return delete (obj as Record<PropertyKey, unknown>)[key];
 						}
 						return false;
 					}
@@ -2963,16 +2976,16 @@ class Evaluator {
 				}
 				const arg = this.evalExprSync(expr.argument, scope, thisVal);
 				if (expr.operator === "!") return !arg;
-				if (expr.operator === "-") return -(arg as number);
-				if (expr.operator === "+") return +(arg as number);
-				if (expr.operator === "~") return ~(arg as number);
+				if (expr.operator === "-") return -safeToNumber(arg, "Unary minus");
+				if (expr.operator === "+") return safeToNumber(arg, "Unary plus");
+				if (expr.operator === "~") return ~safeToNumber(arg, "Bitwise NOT");
 				if (expr.operator === "void") return undefined;
 				throw new SyntaxError(`Unsupported unary operator: ${expr.operator}`);
 			}
 			case "UpdateExpression": {
 				const delta = expr.operator === "++" ? 1 : -1;
 				if (expr.argument.type === "Identifier") {
-					const cur = Number(scope.get(expr.argument.name));
+					const cur = safeToNumber(scope.get(expr.argument.name), "Update expression");
 					const next = cur + delta;
 					scope.set(expr.argument.name, next);
 					return expr.prefix ? next : cur;
@@ -2982,7 +2995,7 @@ class Evaluator {
 					const prop = expr.argument.computed
 						? this.evalExprSync(expr.argument.property, scope, thisVal)
 						: (expr.argument.property as { type: "Literal"; value: unknown }).value;
-					const cur = Number(this.safeGetProperty(obj, prop));
+					const cur = safeToNumber(this.safeGetProperty(obj, prop), "Update expression");
 					const next = cur + delta;
 					this.safeSetProperty(obj, prop, next);
 					return expr.prefix ? next : cur;
@@ -3009,11 +3022,11 @@ class Evaluator {
 				const combine = (cur: unknown, rVal: unknown) => {
 					if (expr.operator === "=") return rVal;
 					if (expr.operator === "+=") return safeAddOperator(cur, rVal);
-					if (expr.operator === "-=") return (cur as number) - (rVal as number);
-					if (expr.operator === "*=") return (cur as number) * (rVal as number);
-					if (expr.operator === "/=") return (cur as number) / (rVal as number);
-					if (expr.operator === "%=") return (cur as number) % (rVal as number);
-					if (expr.operator === "**=") return (cur as number) ** (rVal as number);
+					if (expr.operator === "-=") return safeToNumber(cur, "Assignment") - safeToNumber(rVal, "Assignment");
+					if (expr.operator === "*=") return safeToNumber(cur, "Assignment") * safeToNumber(rVal, "Assignment");
+					if (expr.operator === "/=") return safeToNumber(cur, "Assignment") / safeToNumber(rVal, "Assignment");
+					if (expr.operator === "%=") return safeToNumber(cur, "Assignment") % safeToNumber(rVal, "Assignment");
+					if (expr.operator === "**=") return safeToNumber(cur, "Assignment") ** safeToNumber(rVal, "Assignment");
 					throw new SyntaxError(`Unsupported assignment operator: ${expr.operator}`);
 				};
 				const isLogicalAssign = expr.operator === "&&=" || expr.operator === "||=" || expr.operator === "??=";
@@ -3122,48 +3135,58 @@ function applyBinaryOp(operator: string, l: unknown, r: unknown): unknown {
 		case "+":
 			return safeAddOperator(l, r);
 		case "-":
-			return (l as number) - (r as number);
+			return safeToNumber(l, "Subtraction") - safeToNumber(r, "Subtraction");
 		case "*":
-			return (l as number) * (r as number);
+			return safeToNumber(l, "Multiplication") * safeToNumber(r, "Multiplication");
 		case "/":
-			return (l as number) / (r as number);
+			return safeToNumber(l, "Division") / safeToNumber(r, "Division");
 		case "%":
-			return (l as number) % (r as number);
+			return safeToNumber(l, "Modulo") % safeToNumber(r, "Modulo");
 		case "**":
-			return (l as number) ** (r as number);
+			return safeToNumber(l, "Exponentiation") ** safeToNumber(r, "Exponentiation");
 		case "==":
-			// biome-ignore lint/suspicious/noDoubleEquals: intentional JS == semantics in interpreter
-			return l == r;
+			return safeLooseEquals(l, r);
 		case "!=":
-			// biome-ignore lint/suspicious/noDoubleEquals: intentional JS != semantics in interpreter
-			return l != r;
+			return !safeLooseEquals(l, r);
 		case "===":
 			return l === r;
 		case "!==":
 			return l !== r;
 		case "<":
-			return (l as any) < (r as any);
+			return (
+				(safeCoerceArrayOperand(l, "Relational comparison") as any) <
+				(safeCoerceArrayOperand(r, "Relational comparison") as any)
+			);
 		case "<=":
-			return (l as any) <= (r as any);
+			return (
+				(safeCoerceArrayOperand(l, "Relational comparison") as any) <=
+				(safeCoerceArrayOperand(r, "Relational comparison") as any)
+			);
 		case ">":
-			return (l as any) > (r as any);
+			return (
+				(safeCoerceArrayOperand(l, "Relational comparison") as any) >
+				(safeCoerceArrayOperand(r, "Relational comparison") as any)
+			);
 		case ">=":
-			return (l as any) >= (r as any);
+			return (
+				(safeCoerceArrayOperand(l, "Relational comparison") as any) >=
+				(safeCoerceArrayOperand(r, "Relational comparison") as any)
+			);
 		case "&":
-			return (l as number) & (r as number);
+			return safeToNumber(l, "Bitwise AND") & safeToNumber(r, "Bitwise AND");
 		case "|":
-			return (l as number) | (r as number);
+			return safeToNumber(l, "Bitwise OR") | safeToNumber(r, "Bitwise OR");
 		case "^":
-			return (l as number) ^ (r as number);
+			return safeToNumber(l, "Bitwise XOR") ^ safeToNumber(r, "Bitwise XOR");
 		case "<<":
-			return (l as number) << (r as number);
+			return safeToNumber(l, "Left shift") << safeToNumber(r, "Left shift");
 		case ">>":
-			return (l as number) >> (r as number);
+			return safeToNumber(l, "Right shift") >> safeToNumber(r, "Right shift");
 		case ">>>":
-			return (l as number) >>> (r as number);
+			return safeToNumber(l, "Unsigned right shift") >>> safeToNumber(r, "Unsigned right shift");
 		case "in": {
-			const key = String(l);
-			if (FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
+			const key = typeof l === "symbol" ? l : safeToString(l, "in operator key");
+			if (typeof key === "string" && FORBIDDEN_PROPERTY_NAMES.has(key)) return false;
 			return r !== null && typeof r === "object" && key in (r as object);
 		}
 		case "instanceof": {
