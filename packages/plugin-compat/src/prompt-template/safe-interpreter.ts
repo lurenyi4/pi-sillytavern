@@ -1523,17 +1523,43 @@ const SAFE_ARRAY_BUILTIN = deepFreezeBuiltin(
 			mapFn?: (v: unknown, k: number) => unknown,
 			thisArg?: unknown,
 		) => {
-			if (items && typeof items === "object" && "length" in items) {
-				const rawLen = Number((items as ArrayLike<unknown>).length);
-				if (Number.isFinite(rawLen) && rawLen > MAX_SANDBOX_ARRAY_LENGTH) {
-					throw new RangeError(`Array.from length ${rawLen} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+			if (items == null) {
+				throw new TypeError("Cannot convert undefined or null to object");
+			}
+			if (mapFn !== undefined && typeof mapFn !== "function") {
+				throw new TypeError("Array.from mapFn must be a function");
+			}
+			const obj = Object(items) as Record<PropertyKey, unknown>;
+			const iteratorMethod = obj[Symbol.iterator];
+			if (iteratorMethod != null) {
+				if (typeof iteratorMethod !== "function") {
+					throw new TypeError("items is not iterable");
 				}
+				const out: unknown[] = [];
+				let k = 0;
+				const iterable: Iterable<unknown> = {
+					[Symbol.iterator]: () => (iteratorMethod as () => Iterator<unknown>).call(items),
+				};
+				for (const item of iterable) {
+					if (out.length >= MAX_SANDBOX_ARRAY_LENGTH) {
+						throw new RangeError(`Array.from length exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+					}
+					out.push(mapFn ? mapFn.call(thisArg, item, k) : item);
+					k++;
+				}
+				return out;
 			}
-			const arr = mapFn ? Array.from(items, mapFn, thisArg) : Array.from(items);
-			if (arr.length > MAX_SANDBOX_ARRAY_LENGTH) {
-				throw new RangeError(`Array.from length ${arr.length} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
+			const rawLen = Number(obj.length);
+			const safeLen = Number.isNaN(rawLen) || rawLen <= 0 ? 0 : Math.floor(rawLen);
+			if (!Number.isFinite(safeLen) || safeLen > MAX_SANDBOX_ARRAY_LENGTH) {
+				throw new RangeError(`Array.from length ${rawLen} exceeds sandbox limit (${MAX_SANDBOX_ARRAY_LENGTH})`);
 			}
-			return arr;
+			const out: unknown[] = new Array(safeLen);
+			for (let i = 0; i < safeLen; i++) {
+				const value = obj[i];
+				out[i] = mapFn ? mapFn.call(thisArg, value, i) : value;
+			}
+			return out;
 		},
 		of: (...items: unknown[]) => {
 			if (items.length > MAX_SANDBOX_ARRAY_LENGTH) {

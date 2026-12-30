@@ -736,11 +736,20 @@ class CbsEvaluator {
 	private evalWhenParts(parts: string[]): { passed: boolean; keepWhitespace: boolean } {
 		let keepWhitespace = false;
 		let remaining = parts;
-		while (remaining.length > 0 && remaining[0].toLowerCase() === "keep") {
+		while (
+			remaining.length > 0 &&
+			remaining[0].toLowerCase() === "keep" &&
+			!(remaining.length >= 3 && WHEN_COMPARISON_OPS.has(remaining[1].toLowerCase()))
+		) {
 			keepWhitespace = true;
 			remaining = remaining.slice(1);
 		}
-		if (remaining.length >= 2 && remaining[0].toLowerCase() === "not" && remaining[1].toLowerCase() === "keep") {
+		if (
+			remaining.length >= 2 &&
+			remaining[0].toLowerCase() === "not" &&
+			remaining[1].toLowerCase() === "keep" &&
+			!(remaining.length >= 4 && WHEN_COMPARISON_OPS.has(remaining[2].toLowerCase()))
+		) {
 			keepWhitespace = true;
 			remaining = [remaining[0], ...remaining.slice(2)];
 		}

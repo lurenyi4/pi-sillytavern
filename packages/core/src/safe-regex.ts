@@ -15,6 +15,7 @@ export const MAX_REGEX_PATTERN_LENGTH = 2_048;
 export const MAX_REGEX_INPUT_LENGTH = 200_000;
 export const MAX_REGEX_GROUP_DEPTH = 32;
 export const MAX_REGEX_QUANTIFIER_BOUND = 10_000;
+export const MAX_REGEX_AMBIGUOUS_CHOICES = 16;
 
 export type SafeRegexValidationResult = { safe: true } | { safe: false; reason: string };
 
@@ -146,8 +147,8 @@ type RegexNode =
 
 class RegexSafetyParser {
 	private readonly src: string;
-	private readonly ignoreCase: boolean;
-	private readonly dotAll: boolean;
+	private ignoreCase: boolean;
+	private dotAll: boolean;
 	private pos = 0;
 	private depth = 0;
 	unsafeReason: string | null = null;
@@ -195,6 +196,8 @@ class RegexSafetyParser {
 				this.unsafeReason ??= `Regex group nesting depth exceeds maximum (${MAX_REGEX_GROUP_DEPTH})`;
 			}
 			let lookaround = false;
+			const prevIgnoreCase = this.ignoreCase;
+			const prevDotAll = this.dotAll;
 			if (this.src[this.pos] === "?") {
 				const next = this.src[this.pos + 1];
 				if (next === ":" || next === "=" || next === "!") {
@@ -215,9 +218,17 @@ class RegexSafetyParser {
 						}
 					}
 				} else {
-					// Modifier group (?ims-ims:...) or similar
+					// Modifier group (?ims-ims:...)
 					const colon = this.src.indexOf(":", this.pos + 1);
 					if (colon !== -1 && colon < this.pos + 12) {
+						const modStr = this.src.slice(this.pos + 1, colon);
+						const dashIdx = modStr.indexOf("-");
+						const enabled = dashIdx === -1 ? modStr : modStr.slice(0, dashIdx);
+						const disabled = dashIdx === -1 ? "" : modStr.slice(dashIdx + 1);
+						if (enabled.includes("i")) this.ignoreCase = true;
+						if (enabled.includes("s")) this.dotAll = true;
+						if (disabled.includes("i")) this.ignoreCase = false;
+						if (disabled.includes("s")) this.dotAll = false;
 						this.pos = colon + 1;
 					} else {
 						this.pos++;
@@ -225,6 +236,8 @@ class RegexSafetyParser {
 				}
 			}
 			const body = this.parseAlternation();
+			this.ignoreCase = prevIgnoreCase;
+			this.dotAll = prevDotAll;
 			if (this.src[this.pos] === ")") {
 				this.pos++;
 			}
@@ -733,42 +746,78 @@ function getLeadingUnboundedCharSet(node: RegexNode): CharSet | null {
 	}
 }
 
-function analyzeNode(node: RegexNode, insideRepeatingQuantifier: boolean): string | null {
+interface AnalysisState {
+	ambiguousChoices: number;
+}
+
+function analyzeNode(
+	node: RegexNode,
+	insideRepeatingQuantifier: boolean,
+	followSet: CharSet,
+	state: AnalysisState,
+): string | null {
 	switch (node.kind) {
 		case "atom":
 		case "anchor":
 			return null;
 
 		case "group":
-			return analyzeNode(node.body, insideRepeatingQuantifier);
+			return analyzeNode(node.body, insideRepeatingQuantifier, node.lookaround ? emptyCharSet() : followSet, state);
 
 		case "alt": {
-			if (insideRepeatingQuantifier) {
-				const branchFirsts: CharSet[] = [];
-				for (const branch of node.branches) {
-					if (canMatchEmpty(branch)) {
+			const branchFirsts: CharSet[] = [];
+			let overlappingOrNullableCount = 0;
+			for (const branch of node.branches) {
+				const nullable = canMatchEmpty(branch);
+				if (nullable) {
+					if (insideRepeatingQuantifier) {
 						return "Nullable alternation inside repeating quantifier can cause catastrophic backtracking";
 					}
-					const fs = firstCharSet(branch);
-					for (const prev of branchFirsts) {
-						if (charSetsOverlap(prev, fs)) {
+					overlappingOrNullableCount++;
+				}
+				const fs = firstCharSet(branch);
+				let overlapsPrev = false;
+				for (const prev of branchFirsts) {
+					if (charSetsOverlap(prev, fs)) {
+						if (insideRepeatingQuantifier) {
 							return "Overlapping alternation inside repeating quantifier can cause catastrophic backtracking";
 						}
+						overlapsPrev = true;
+						break;
 					}
-					branchFirsts.push(fs);
+				}
+				if (!nullable && overlapsPrev) {
+					overlappingOrNullableCount++;
+				}
+				branchFirsts.push(fs);
+			}
+			if (overlappingOrNullableCount > 0) {
+				state.ambiguousChoices += Math.max(1, Math.ceil(Math.log2(overlappingOrNullableCount + 1)));
+				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
+					return `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`;
 				}
 			}
 			for (const branch of node.branches) {
-				const err = analyzeNode(branch, insideRepeatingQuantifier);
+				const err = analyzeNode(branch, insideRepeatingQuantifier, followSet, state);
 				if (err) return err;
 			}
 			return null;
 		}
 
 		case "seq": {
+			const itemFollows: CharSet[] = new Array(node.items.length);
+			let currentFollow = followSet;
+			for (let i = node.items.length - 1; i >= 0; i--) {
+				itemFollows[i] = currentFollow;
+				const item = node.items[i];
+				const itemFirst = firstCharSet(item);
+				currentFollow = canMatchEmpty(item) ? unionCharSets(itemFirst, currentFollow) : itemFirst;
+			}
+
 			let trailingUnbounded: CharSet | null = null;
-			for (const item of node.items) {
-				const err = analyzeNode(item, insideRepeatingQuantifier);
+			for (let i = 0; i < node.items.length; i++) {
+				const item = node.items[i];
+				const err = analyzeNode(item, insideRepeatingQuantifier, itemFollows[i], state);
 				if (err) return err;
 
 				if (trailingUnbounded) {
@@ -818,7 +867,16 @@ function analyzeNode(node: RegexNode, insideRepeatingQuantifier: boolean): strin
 				}
 			}
 
-			return analyzeNode(node.body, insideRepeatingQuantifier || isRepeating);
+			if (node.max > node.min && charSetsOverlap(firstCharSet(node.body), followSet)) {
+				const choiceBits = Number.isFinite(node.max) ? Math.max(1, Math.ceil(Math.log2(node.max - node.min + 1))) : 1;
+				state.ambiguousChoices += choiceBits;
+				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
+					return `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`;
+				}
+			}
+
+			const bodyFollow = node.max > 1 ? unionCharSets(firstCharSet(node.body), followSet) : followSet;
+			return analyzeNode(node.body, insideRepeatingQuantifier || isRepeating, bodyFollow, state);
 		}
 	}
 }
@@ -841,7 +899,7 @@ export function validateSafeRegex(pattern: string, flags = ""): SafeRegexValidat
 		return { safe: false, reason: parser.unsafeReason };
 	}
 
-	const issue = analyzeNode(ast, false);
+	const issue = analyzeNode(ast, false, emptyCharSet(), { ambiguousChoices: 0 });
 	if (issue) {
 		return { safe: false, reason: issue };
 	}

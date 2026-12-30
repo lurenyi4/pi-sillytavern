@@ -202,5 +202,19 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 			{ variables: { a: "not", b: "no" } },
 		);
 		expect(keywordValues.text).toBe("FALSE_OK|VAR_FALSE_OK|VIS_FALSE_OK|TRUE_OK|LIT_FALSE_OK");
+
+		// 5. `keep` as LHS of a binary comparison (including after `not`) is NOT stripped as a whitespace modifier
+		const keepAsLhs = evaluateCbs(
+			[
+				"{{#when::keep::is::other}}BAD{{:else}}KEEP_NEQ_OK{{/when}}",
+				"{{#when::keep::is::keep}}KEEP_EQ_OK{{:else}}BAD{{/when}}",
+				"{{#when::not::keep::is::other}}NOT_KEEP_NEQ_OK{{:else}}BAD{{/when}}",
+				"{{#when::{{getvar::word}}::is::other}}BAD{{:else}}VAR_KEEP_OK{{/when}}",
+				"{{#when::not::{{getvar::word}}::is::other}}NOT_VAR_KEEP_OK{{:else}}BAD{{/when}}",
+				"[{{#when::keep::keep::is::keep}}  kept-lhs  {{/when}}]",
+			].join("|"),
+			{ variables: { word: "keep" } },
+		);
+		expect(keepAsLhs.text).toBe("KEEP_NEQ_OK|KEEP_EQ_OK|NOT_KEEP_NEQ_OK|VAR_KEEP_OK|NOT_VAR_KEEP_OK|[  kept-lhs  ]");
 	});
 });

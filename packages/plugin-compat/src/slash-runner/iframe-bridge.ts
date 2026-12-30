@@ -158,6 +158,7 @@ export class IframeRpcHost {
 	private readonly targetOrigin: string;
 	private readonly targets = new Map<string, PostMessageTarget>();
 	private readonly targetSubscriptions = new Map<string, Map<string, () => void>>();
+	private nextTargetSeq = 0;
 
 	constructor(helper: TavernHelper, options: IframeRpcHostOptions = {}) {
 		this.helper = helper;
@@ -297,7 +298,10 @@ export class IframeRpcHost {
 	private findOrAssignTargetId(target: PostMessageTarget): string {
 		const existingId = this.findTargetId(target);
 		if (existingId) return existingId;
-		const generated = `iframe-${this.targets.size + 1}`;
+		let generated = `iframe-${++this.nextTargetSeq}`;
+		while (this.targets.has(generated)) {
+			generated = `iframe-${++this.nextTargetSeq}`;
+		}
 		this.targets.set(generated, target);
 		return generated;
 	}

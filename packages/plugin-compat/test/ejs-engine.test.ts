@@ -497,6 +497,27 @@ describe("ST-Prompt-Template EJS Engine", () => {
 			/unsafe regular expression/i,
 		);
 		expect(performance.now() - t4).toBeLessThan(50);
+
+		// Bypass 6: SAFE_ARRAY_BUILTIN.from TOCTOU length getter and oversized iterable cannot bypass sandbox array cap
+		const toctouArrayRes = await evaluateEjs(
+			`<% let n = 0; const tricky = { length: { valueOf() { return n++ === 0 ? 1 : 50000000; } } }; const out = Array.from(tricky); %><%= out.length + ":" + n %>`,
+		);
+		expect(toctouArrayRes.output).toBe("1:1");
+
+		await expect(evaluateEjs(`<%= Array.from({ length: 50000000 }).length %>`)).rejects.toThrow(
+			/exceeds sandbox limit/i,
+		);
+
+		const mappedRes = await evaluateEjs(
+			`<%= Array.from({ 0: "a", 1: "b", length: 2 }, (v, i) => "#" + v + i).join(",") %>`,
+		);
+		expect(mappedRes.output).toBe("#a0,#b1");
+
+		const thisArgRes = await evaluateEjs(`<%= Array.from({ 0: "a", 1: "b", length: 2 }, "".concat, "!").join(",") %>`);
+		expect(thisArgRes.output).toBe("!a0,!b1");
+
+		const iterMappedRes = await evaluateEjs(`<%= Array.from(new Set([1, 2, 3]), (v) => v + 10).join(",") %>`);
+		expect(iterMappedRes.output).toBe("11,12,13");
 	});
 
 	it("exposes all 7 ST-Prompt-Template globals (isDryRun, runType, isVisual, lastMessage, chat, allVariables, EjsTemplate) and getPreset", async () => {
