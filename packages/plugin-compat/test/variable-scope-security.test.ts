@@ -75,6 +75,7 @@ describe("P0 variable scope prototype pollution & sandbox escape regression", ()
 				expect(() => helper.insertOrAssignVariables({ polluted: "pwned" }, opt)).toThrow(RangeError);
 				expect(() => helper.replaceVariables({ polluted: "pwned" }, opt)).toThrow(RangeError);
 				expect(() => helper.updateVariablesWith((v) => ({ ...v, polluted: "pwned" }), opt)).toThrow(RangeError);
+				expect(() => helper.setVariable("polluted", "pwned", opt)).toThrow(RangeError);
 				expect(() => helper.deleteVariable("toString", opt)).toThrow(RangeError);
 				expect(() => helper.getLastValidVariable("toString", opt)).toThrow(RangeError);
 			}
@@ -90,6 +91,7 @@ describe("P0 variable scope prototype pollution & sandbox escape regression", ()
 			const cases: Array<{ method: string; args: unknown[] }> = [
 				{ method: "insertOrAssignVariables", args: [{ polluted: "pwned" }, { type: "__proto__" }] },
 				{ method: "insertVariables", args: [{ polluted: "pwned" }, { type: "__proto__" }] },
+				{ method: "setVariable", args: ["polluted", "pwned", { type: "__proto__" }] },
 				{ method: "deleteVariable", args: ["toString", { type: "__proto__" }] },
 				{ method: "insertOrAssignVariables", args: [{ polluted: "pwned" }, { type: "constructor" }] },
 				{ method: "getVariables", args: [{ type: "__proto__" }] },

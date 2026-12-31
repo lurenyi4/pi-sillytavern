@@ -91,6 +91,7 @@ export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
 	"replaceVariables",
 	"insertOrAssignVariables",
 	"insertVariables",
+	"setVariable",
 	"deleteVariable",
 	// Worldbook / Lorebook
 	"getWorldbookNames",
@@ -1027,9 +1028,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				if (mvuData && typeof mvuData === "object") {
 					window._.set(mvuData, path, value);
 				}
-				var patch = {};
-				window._.set(patch, path, value);
-				return callRpc("insertOrAssignVariables", [patch, option && option.type ? option : { type: "chat" }]);
+				return callRpc("setVariable", [path, value, option && option.type ? option : { type: "chat" }]);
 			}
 		};
 		initializeGlobal("Mvu", mvuShim);

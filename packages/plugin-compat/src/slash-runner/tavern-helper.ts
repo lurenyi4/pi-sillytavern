@@ -18,7 +18,16 @@ import {
 } from "@pi-sillytavern/core";
 import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern/risu-compat";
 import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
-import { cloneDeep, isPlainObject, merge, get as pathGet, unset } from "../prompt-template/lodash-lite.ts";
+import {
+	cloneDeep,
+	isPlainObject,
+	merge,
+	type PathInput,
+	parsePath,
+	get as pathGet,
+	set as pathSet,
+	unset,
+} from "../prompt-template/lodash-lite.ts";
 import { expandVariableMacros } from "../prompt-template/variable-macros.ts";
 import {
 	type AudioChannel,
@@ -926,6 +935,29 @@ export class TavernHelper {
 			variables: this.host.getVariables(),
 		});
 		return cloneDeep(next);
+	}
+
+	setVariable(path: PathInput, value: unknown, option: VariableOption = {}): VariableMap {
+		if (typeof path !== "string" && !Array.isArray(path)) {
+			throw new TypeError("Variable path must be a string or path segment array");
+		}
+		const { scope, bag, setBag } = this.resolveVariableBag(option);
+		const segments = parsePath(path);
+		if (segments.length === 0) {
+			return cloneDeep(bag);
+		}
+		const clonedValue = cloneDeep(value);
+		pathSet(bag, segments, clonedValue);
+		setBag(bag);
+		const patch: VariableMap = {};
+		pathSet(patch, segments, cloneDeep(clonedValue));
+		void this.host.eventBus.emit("VARIABLES_UPDATED", {
+			sessionId: this.host.getSession().id,
+			scope,
+			patch,
+			variables: this.host.getVariables(),
+		});
+		return cloneDeep(bag);
 	}
 
 	deleteVariable(path: string, option: VariableOption = {}): { variables: VariableMap; delete_occurred: boolean } {

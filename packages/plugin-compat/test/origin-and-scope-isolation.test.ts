@@ -216,4 +216,143 @@ describe("plugin-compat fail-closed origin guard and variable scope isolation", 
 		rpcHost.dispose();
 		helper.dispose();
 	});
+
+	it("window.Mvu.setMvuVariable preserves array siblings and object siblings on array-indexed paths without leaking non-chat scopes", async () => {
+		const host = new InMemoryTavernHost({
+			userName: "Alice",
+			variables: {
+				global: { secret_global: "G1" },
+				character: { char_trait: "C1" },
+				preset: { preset_flag: "P1" },
+				chat: {
+					stat_data: {
+						inventory: ["sword", "shield", "potion"],
+						party: [
+							{ name: "Alice", hp: 100 },
+							{ name: "Bob", hp: 80 },
+						],
+					},
+				},
+				message: {},
+			},
+			session: {
+				id: "chat-mvu-array-paths",
+				characterId: "char-1",
+				createdAt: 1,
+				updatedAt: 1,
+				messages: [
+					{
+						id: "m0",
+						role: "assistant",
+						content: "Turn 0",
+						swipes: [{ id: "s0", content: "Turn 0", createdAt: 1, variables: { msg_only: "M1" } }],
+						swipeId: 0,
+						variables: { msg_only: "M1" },
+						createdAt: 1,
+					},
+				],
+				variables: {
+					stat_data: {
+						inventory: ["sword", "shield", "potion"],
+						party: [
+							{ name: "Alice", hp: 100 },
+							{ name: "Bob", hp: 80 },
+						],
+					},
+				},
+			},
+		});
+
+		const emittedScopes: string[] = [];
+		host.eventBus.on("VARIABLES_UPDATED", (payload) => {
+			emittedScopes.push(payload.scope);
+		});
+
+		const helper = new TavernHelper(host);
+		const rpcHost = new IframeRpcHost(helper);
+
+		const iframeMessageListeners: Array<(evt: { data: unknown }) => void> = [];
+		const iframeTarget: PostMessageTarget = {
+			postMessage(message: unknown) {
+				for (const listener of iframeMessageListeners) {
+					listener({ data: message });
+				}
+			},
+		};
+		rpcHost.registerTarget("iframe-mvu-arr", iframeTarget);
+
+		const fakeWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (evt: { data: unknown }) => void) {
+				if (type === "message") iframeMessageListeners.push(fn);
+			},
+			parent: {
+				postMessage(msg: unknown) {
+					void rpcHost.handleMessage(structuredClone(msg), iframeTarget, { targetId: "iframe-mvu-arr" });
+				},
+			},
+		};
+
+		const iframeCtx = vm.createContext({
+			window: fakeWindow,
+			Map,
+			Array,
+			Object,
+			Promise,
+			Error,
+			Date,
+			Math,
+			JSON,
+			RegExp,
+			Number,
+			String,
+			Boolean,
+			setTimeout,
+			clearTimeout,
+			console,
+		});
+
+		vm.runInContext(generateIframeClientShim(), iframeCtx);
+
+		// 1. Update array element by index: inventory[1] -> "axe", preserving inventory[0] and inventory[2]
+		await vm.runInContext(
+			`(async () => {
+				const data = await window.Mvu.getMvuData();
+				await window.Mvu.setMvuVariable(data, "stat_data.inventory[1]", "axe");
+				await window.Mvu.setMvuVariable(data, "stat_data.party[0].hp", 50);
+			})()`,
+			iframeCtx,
+		);
+
+		const chatVarsAfter = helper.getVariables({ type: "chat" });
+		expect(chatVarsAfter).toEqual({
+			stat_data: {
+				inventory: ["sword", "axe", "potion"],
+				party: [
+					{ name: "Alice", hp: 50 },
+					{ name: "Bob", hp: 80 },
+				],
+			},
+		});
+		// Non-chat keys from merged getMvuData() MUST NOT leak into chat scope
+		expect(Object.hasOwn(chatVarsAfter, "secret_global")).toBe(false);
+		expect(Object.hasOwn(chatVarsAfter, "char_trait")).toBe(false);
+		expect(Object.hasOwn(chatVarsAfter, "preset_flag")).toBe(false);
+		expect(Object.hasOwn(chatVarsAfter, "msg_only")).toBe(false);
+		// VARIABLES_UPDATED emitted for both mutations
+		expect(emittedScopes).toEqual(["chat", "chat"]);
+
+		// 2. Prototype-pollution paths are rejected by host setVariable RPC
+		await expect(
+			vm.runInContext(
+				`(async () => {
+					await window.TavernHelper.setVariable("__proto__.polluted", "pwned", { type: "chat" });
+				})()`,
+				iframeCtx,
+			),
+		).rejects.toThrow(/Forbidden property path segment/);
+		expect((Object.prototype as Record<string, unknown>).polluted).toBeUndefined();
+
+		rpcHost.dispose();
+		helper.dispose();
+	});
 });

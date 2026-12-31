@@ -588,6 +588,7 @@ const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
 	"replaceVariables",
 	"insertOrAssignVariables",
 	"insertVariables",
+	"setVariable",
 	"deleteVariable",
 	// Worldbook / Lorebook
 	"getWorldbookNames",
