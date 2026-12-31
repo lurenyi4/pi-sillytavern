@@ -48,7 +48,6 @@ import {
 	type DynamicInjection,
 	estimateMessagesTokens,
 	PromptCacheAnalyzer,
-	PromptCompiler,
 	type PromptMessage,
 	sha256Hex,
 } from "@pi-sillytavern/prompt-engine";
@@ -63,6 +62,11 @@ import {
 	type TriggerRunResult,
 	type TriggerRuntimeHost,
 } from "@pi-sillytavern/risu-compat";
+import {
+	type CompatPromptSessionContext,
+	compileCompatPrompt,
+	compileCompatRawPrompt,
+} from "./compat-prompt-pipeline.ts";
 import {
 	createAssetResolver,
 	seedRisuDefaultVariables,
@@ -92,6 +96,19 @@ export interface RenderedChatMessage extends ChatMessage {
 export interface RenderedChatView extends Omit<ChatSession, "messages"> {
 	messages: RenderedChatMessage[];
 	backgroundHtml?: string;
+}
+
+function extractMessageVariables(message: ChatMessage | undefined): VariableMap {
+	if (!message) return {};
+	const activeSwipe =
+		message.swipes.length > 0 && message.swipeId >= 0 && message.swipeId < message.swipes.length
+			? message.swipes[message.swipeId]
+			: undefined;
+	const rawMsgVars = activeSwipe?.variables ?? message.variables;
+	if (rawMsgVars && typeof rawMsgVars === "object") {
+		return structuredClone(rawMsgVars);
+	}
+	return {};
 }
 
 function resolvePresetMaxContextTokens(preset?: Preset): number | undefined {
@@ -271,6 +288,7 @@ interface ChatRuntimeState {
 	diagnostics: CacheTurnDiagnostic[];
 	triggerEngine: TriggerEngine;
 	startTriggered: boolean;
+	activeEditRequestDepth: number;
 	tavernRuntime?: {
 		host: InMemoryTavernHost;
 		helper: TavernHelper;
@@ -418,6 +436,7 @@ export class ChatOrchestrator {
 				diagnostics: [],
 				triggerEngine: new TriggerEngine(),
 				startTriggered: false,
+				activeEditRequestDepth: 0,
 			};
 			this.chatStates.set(chatId, state);
 		}
@@ -714,6 +733,7 @@ export class ChatOrchestrator {
 			preset?: Preset;
 			lorebooks: Lorebook[];
 			regexScripts?: RegexScript[];
+			triggerScripts?: TriggerScript[];
 			variables: ScopedVariables;
 			activeUserName: string;
 			activeUserPersona: string;
@@ -945,6 +965,17 @@ export class ChatOrchestrator {
 				const allChars = await this.store.listCharacters();
 				const allPresets = await this.store.listPresets();
 				const chatState = this.getChatState(session.id);
+				let activeHost: InMemoryTavernHost | undefined;
+				const triggerGenContext: CompatPromptSessionContext = {
+					character: context.character,
+					preset: context.preset,
+					lorebooks: context.lorebooks,
+					regexScripts: context.regexScripts ?? [],
+					triggerScripts: context.triggerScripts ?? [],
+					variables: context.variables,
+					activeUserName: context.activeUserName,
+					activeUserPersona: context.activeUserPersona,
+				};
 				const runtimeOptions = {
 					session,
 					character: context.character,
@@ -955,19 +986,24 @@ export class ChatOrchestrator {
 					variables: context.variables,
 					regexScripts: context.regexScripts ?? [],
 					userName: context.activeUserName,
-					generate: this.createTavernGenerateCallback(session, context.character, context.preset, context.lorebooks),
+					generate: this.createTavernGenerateCallback(session, triggerGenContext, {
+						getHost: () => activeHost,
+						inTriggerContext: true,
+					}),
 				};
 				let host: InMemoryTavernHost;
 				let helper: TavernHelper;
 				if (chatState.tavernRuntime) {
 					host = chatState.tavernRuntime.host;
 					helper = chatState.tavernRuntime.helper;
+					activeHost = host;
 					host.syncContext(runtimeOptions);
 				} else {
 					host = new InMemoryTavernHost({
 						...runtimeOptions,
 						eventBus: this.eventBus,
 					});
+					activeHost = host;
 					helper = new TavernHelper(host);
 					const rpcHost = new IframeRpcHost(helper);
 					chatState.tavernRuntime = { host, helper, rpcHost };
@@ -1074,18 +1110,8 @@ export class ChatOrchestrator {
 		const regexScripts = await this.store.listRegexScriptsForCharacter(character.id, disabledModuleIds);
 		const triggerScripts = this.assembleTriggerScripts(character, storedCharTriggers, modules, session.id);
 
-		let activeMessageVars: VariableMap = {};
 		const latestMsg = session.messages[session.messages.length - 1];
-		if (latestMsg) {
-			const activeSwipe =
-				latestMsg.swipes.length > 0 && latestMsg.swipeId >= 0 && latestMsg.swipeId < latestMsg.swipes.length
-					? latestMsg.swipes[latestMsg.swipeId]
-					: undefined;
-			const rawMsgVars = activeSwipe?.variables ?? latestMsg.variables;
-			if (rawMsgVars && typeof rawMsgVars === "object") {
-				activeMessageVars = structuredClone(rawMsgVars);
-			}
-		}
+		const activeMessageVars = extractMessageVariables(latestMsg);
 		const variables = createScopedVariables({
 			global: globalVars,
 			preset: presetVars,
@@ -1196,10 +1222,12 @@ export class ChatOrchestrator {
 		messageIndex: number | undefined,
 		prepared: ReturnType<ChatOrchestrator["prepareDisplayContext"]>,
 	): Promise<RenderedChatMessage> {
+		const messageVariables = extractMessageVariables(message);
 		const renderResult = await prepared.plugin.renderPreparedMessage(prepared.preparedRender, message.content, {
 			messageIndex,
 			swipeId: message.swipeId,
 			swipes: message.swipes.map((s) => s.content),
+			messageVariables,
 		});
 
 		if (prepared.hasRenderHooks) {
@@ -1283,7 +1311,7 @@ export class ChatOrchestrator {
 			const perMessagePrepared = prepared.hasRenderHooks
 				? this.prepareDisplayContext(session, {
 						...ctx,
-						variables: structuredClone(ctx.variables),
+						variables: createScopedVariables(structuredClone(ctx.variables)),
 					})
 				: prepared;
 			renderedMessages[i] = await this.renderMessageWithPreparedContext(session.messages[i], i, perMessagePrepared);
@@ -1583,7 +1611,23 @@ export class ChatOrchestrator {
 			}
 		}
 
-		const generateCallback = this.createTavernGenerateCallback(session, ctx.character, ctx.preset, runtimeLorebooks);
+		let activeHost: InMemoryTavernHost | undefined;
+		const generateCallback = this.createTavernGenerateCallback(
+			session,
+			{
+				character: ctx.character,
+				preset: ctx.preset,
+				lorebooks: runtimeLorebooks,
+				regexScripts: ctx.regexScripts,
+				triggerScripts: ctx.triggerScripts,
+				variables: ctx.variables,
+				activeUserName: ctx.activeUserName,
+				activeUserPersona: ctx.activeUserPersona,
+			},
+			{
+				getHost: () => activeHost,
+			},
+		);
 
 		const chatState = this.getChatState(chatId);
 		const syncOptions = {
@@ -1606,12 +1650,14 @@ export class ChatOrchestrator {
 			host = chatState.tavernRuntime.host;
 			helper = chatState.tavernRuntime.helper;
 			rpcHost = chatState.tavernRuntime.rpcHost;
+			activeHost = host;
 			host.syncContext(syncOptions);
 		} else {
 			host = new InMemoryTavernHost({
 				...syncOptions,
 				eventBus: this.eventBus,
 			});
+			activeHost = host;
 			helper = new TavernHelper(host);
 			rpcHost = new IframeRpcHost(helper);
 			chatState.tavernRuntime = { host, helper, rpcHost };
@@ -1634,9 +1680,11 @@ export class ChatOrchestrator {
 
 	private createTavernGenerateCallback(
 		session: ChatSession,
-		character: CharacterCard,
-		preset: Preset | undefined,
-		lorebooks: Lorebook[],
+		context: CompatPromptSessionContext,
+		options?: {
+			getHost?: () => InMemoryTavernHost | undefined;
+			inTriggerContext?: boolean;
+		},
 	): (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw") => Promise<string> {
 		return async (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw"): Promise<string> => {
 			const settings = await this.store.getSettings();
@@ -1659,128 +1707,84 @@ export class ChatOrchestrator {
 					source: `tavern-helper.generate.inject.${idx}`,
 				}));
 
+			const chatState = this.getChatState(session.id);
+			const liveHost = options?.getHost?.() ?? chatState.tavernRuntime?.host;
+			const liveVariables = liveHost ? liveHost.getVariables() : context.variables;
+			const livePersistedInjections = liveHost ? liveHost.getPromptInjections() : chatState.dynamicInjections;
+			const liveContext: CompatPromptSessionContext = {
+				...context,
+				variables: liveVariables,
+			};
+			const skipEditRequestHooks = Boolean(options?.inTriggerContext || chatState.activeEditRequestDepth > 0);
+			const createReadOnlyTriggerHost = () => this.createTriggerHost(session, liveContext, { readOnly: true });
+
 			let compiled: CompiledPrompt;
 			if (mode === "raw") {
-				const rawCfg = config as GenerateRawConfig;
-				const rawBlocks: PromptMessage[] = [];
-				let includedUserInput = false;
-				if (Array.isArray(rawCfg.ordered_prompts) && rawCfg.ordered_prompts.length > 0) {
-					for (let idx = 0; idx < rawCfg.ordered_prompts.length; idx++) {
-						const item = rawCfg.ordered_prompts[idx];
-						if (typeof item === "string") {
-							if (item === "user_input") {
-								if (rawCfg.user_input?.trim()) {
-									rawBlocks.push({
-										role: "user",
-										content: rawCfg.user_input,
-										tier: 2,
-										source: "tavern-helper.generateRaw.user_input",
-									});
-									includedUserInput = true;
-								}
-							} else if (item === "chat_history") {
-								for (const msg of session.messages) {
-									rawBlocks.push({
-										role: msg.role,
-										content: msg.content,
-										tier: 2,
-										messageId: msg.id,
-										source: "tavern-helper.generateRaw.chat_history",
-									});
-								}
-							} else if (item.trim().length > 0) {
-								rawBlocks.push({
-									role: "user",
-									content: item,
-									tier: 2,
-									source: `tavern-helper.generateRaw.prompt.${idx}`,
-								});
-							}
-						} else if (item && typeof item === "object" && typeof item.content === "string") {
-							rawBlocks.push({
-								role: item.role,
-								content: item.content,
-								tier: 2,
-								source: `tavern-helper.generateRaw.prompt.${idx}`,
-							});
-						}
-					}
-				}
-				for (const inj of extraInjections) {
-					rawBlocks.push({
-						role: inj.role ?? "system",
-						content: inj.content,
-						tier: 2,
-						source: inj.source,
-					});
-				}
-				if (!includedUserInput && rawCfg.user_input?.trim()) {
-					rawBlocks.push({
-						role: "user",
-						content: rawCfg.user_input,
-						tier: 2,
-						source: "tavern-helper.generateRaw.user_input",
-					});
-				}
-				const emptyCanonical = canonicalizeMessages([]);
-				const emptyHash = sha256Hex(emptyCanonical);
-				const fullCanonical = canonicalizeMessages(rawBlocks);
-				const tier2Tokens = estimateMessagesTokens(rawBlocks);
-				compiled = {
-					tier0: {
-						blocks: [],
-						canonicalText: emptyCanonical,
-						prefixHash: emptyHash,
-						estimatedTokens: 0,
+				const rawRes = await compileCompatRawPrompt({
+					session,
+					context: liveContext,
+					rawConfig: config as GenerateRawConfig,
+					extraInjections,
+					triggerEngine: chatState.triggerEngine,
+					createReadOnlyTriggerHost,
+					skipEditRequestHooks,
+					onEnterEditRequest: () => {
+						chatState.activeEditRequestDepth++;
 					},
-					tier1: {
-						messages: [],
-						canonicalText: emptyCanonical,
-						historyHash: emptyHash,
-						combinedPrefixHash: emptyHash,
-						checkpointIndex: 0,
-						compacted: false,
-						estimatedTokens: 0,
+					onExitEditRequest: () => {
+						chatState.activeEditRequestDepth = Math.max(0, chatState.activeEditRequestDepth - 1);
 					},
-					tier2: {
-						blocks: rawBlocks,
-						triggeredLorebookIds: [],
-						estimatedTokens: tier2Tokens,
-					},
-					allMessages: rawBlocks,
-					stablePrefixCanonical: emptyCanonical,
-					stablePrefixHash: emptyHash,
-					fullCanonical,
-					cacheablePrefixTokens: 0,
-					totalEstimatedTokens: tier2Tokens,
-					warnings: [],
-				};
+				});
+				compiled = rawRes.compiled;
 			} else {
-				const maxContextTokens = resolvePresetMaxContextTokens(preset);
-				const compiler = new PromptCompiler();
+				const maxContextTokens = resolvePresetMaxContextTokens(context.preset);
 				let historyForGen = session.messages;
 				const normalCfg = config as GenerateConfig;
 				if (typeof normalCfg.max_chat_history === "number" && normalCfg.max_chat_history >= 0) {
 					historyForGen = normalCfg.max_chat_history === 0 ? [] : session.messages.slice(-normalCfg.max_chat_history);
 				}
-				compiled = compiler.compile({
-					character,
-					preset,
-					lorebooks,
+				const normalRes = await compileCompatPrompt({
+					session,
+					context: liveContext,
 					history: historyForGen,
 					userInput: config.user_input,
-					dynamicInjections: extraInjections.length > 0 ? extraInjections : undefined,
-					...(maxContextTokens ? { options: { maxContextTokens } } : {}),
+					runType: "generate",
+					eventBus: this.eventBus,
+					persistedDynamicInjections: livePersistedInjections,
+					extraDynamicInjections: extraInjections,
+					maxContextTokens,
+					triggerEngine: chatState.triggerEngine,
+					createReadOnlyTriggerHost,
+					skipEditRequestHooks,
+					onEnterEditRequest: () => {
+						chatState.activeEditRequestDepth++;
+					},
+					onExitEditRequest: () => {
+						chatState.activeEditRequestDepth = Math.max(0, chatState.activeEditRequestDepth - 1);
+					},
 				});
+				compiled = normalRes.compiled;
 			}
+
+			// Keep session.variables and context.variables synchronized with any template mutations
+			session.variables = liveVariables.chat;
+			if (liveVariables !== context.variables) {
+				for (const scope of ["global", "preset", "character", "chat", "message"] as const) {
+					for (const key of Object.keys(context.variables[scope])) {
+						if (!(key in liveVariables[scope])) delete context.variables[scope][key];
+					}
+					Object.assign(context.variables[scope], liveVariables[scope]);
+				}
+			}
+
 			const completion = await provider.complete({
 				compiledPrompt: compiled,
 				model,
-				temperature: preset?.temperature,
-				topP: preset?.topP,
-				topK: preset?.topK,
-				maxTokens: preset?.maxTokens,
-				stopSequences: preset?.stopSequences,
+				temperature: context.preset?.temperature,
+				topP: context.preset?.topP,
+				topK: context.preset?.topK,
+				maxTokens: context.preset?.maxTokens,
+				stopSequences: context.preset?.stopSequences,
 				cache: {
 					enabled: mode === "raw" ? false : settings.provider === "gemini" ? settings.geminiExplicitCache : true,
 					sessionId: session.id,
@@ -1903,6 +1907,42 @@ export class ChatOrchestrator {
 			const { session, character, preset, lorebooks, host, helper, rpcHost } = await this.createTavernRuntime(chatId);
 			const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks);
 
+			let rpcContextMessageId: string | undefined;
+			let rpcContextIframeName: string | undefined;
+			if (rpcPayload && typeof rpcPayload === "object" && "context" in rpcPayload) {
+				const rawCtx = (rpcPayload as { context?: unknown }).context;
+				if (rawCtx && typeof rawCtx === "object" && !Array.isArray(rawCtx)) {
+					const ctxObj = rawCtx as { messageId?: unknown; iframeName?: unknown };
+					if (typeof ctxObj.messageId === "string" && ctxObj.messageId.trim()) {
+						rpcContextMessageId = ctxObj.messageId.trim();
+					}
+					if (typeof ctxObj.iframeName === "string" && ctxObj.iframeName.trim()) {
+						rpcContextIframeName = ctxObj.iframeName.trim();
+					}
+				}
+			}
+
+			let resolvedContextMessageIndex: number | undefined;
+			if (rpcContextMessageId) {
+				const resolvedIndex = session.messages.findIndex((m) => m.id === rpcContextMessageId);
+				if (resolvedIndex < 0) {
+					const reqId =
+						rpcPayload && typeof rpcPayload === "object" && "id" in rpcPayload && typeof rpcPayload.id === "string"
+							? rpcPayload.id
+							: "unknown";
+					return {
+						__piStRpc: true,
+						kind: "response",
+						id: reqId,
+						error: {
+							code: "STALE_MESSAGE_CONTEXT",
+							message: `Message "${rpcContextMessageId}" no longer exists`,
+						},
+					};
+				}
+				resolvedContextMessageIndex = resolvedIndex;
+			}
+
 			// Capture server-originated mutation events to propagate cleanly back to the browser frontend
 			const propagatedEvents: Array<{ event: string; args: unknown[] }> = [];
 			const unsubVars = helper.eventOn(tavern_events.VARIABLES_UPDATED, (...args: unknown[]) => {
@@ -1915,6 +1955,12 @@ export class ChatOrchestrator {
 			let captured: IframeRpcResponse | null = null;
 			let response: IframeRpcResponse | null = null;
 			try {
+				if (resolvedContextMessageIndex !== undefined) {
+					helper.setCurrentMessageId(resolvedContextMessageIndex);
+				}
+				if (rpcContextIframeName) {
+					host.iframeName = rpcContextIframeName;
+				}
 				response = await rpcHost.handleMessage(
 					rpcPayload,
 					{
@@ -1942,6 +1988,8 @@ export class ChatOrchestrator {
 					error: { message, code },
 				};
 			} finally {
+				helper.setCurrentMessageId(undefined);
+				host.iframeName = undefined;
 				unsubVars();
 				unsubWorldInfo();
 			}
@@ -2359,7 +2407,7 @@ export class ChatOrchestrator {
 			}
 
 			const ctx = await this.loadContextForSession(session, options.presetId);
-			const { settings, activeUserName, activeUserPersona } = ctx;
+			const { settings, activeUserName } = ctx;
 			const providerName = options.provider ?? settings.provider;
 			const model = resolveEffectiveModel(providerName, options.model, settings);
 			const chatState = this.getChatState(chatId);
@@ -2435,6 +2483,8 @@ export class ChatOrchestrator {
 						return;
 					}
 				}
+				// A regenerated swipe starts with clean message-scoped variables rather than inheriting the previous swipe's variables
+				ctx.variables.message = {};
 			}
 
 			// Validate and resolve AI provider BEFORE mutating chat history or persisting user messages
@@ -2636,49 +2686,6 @@ export class ChatOrchestrator {
 				}
 			}
 
-			// 2. Seed [InitialVariables] and character.extensions.risuai.defaultVariables if needed (staged until turn commit)
-			const allLorebooks = ctx.character.characterBook
-				? [ctx.character.characterBook, ...ctx.lorebooks]
-				: ctx.lorebooks;
-			const seeded = seedInitialVariables(
-				{ lorebooks: allLorebooks, promptBlocks: ctx.preset?.promptBlocks },
-				ctx.variables,
-			);
-			const seededRisuDefaults = seedRisuDefaultVariables(ctx.character, ctx.variables);
-			if (seeded.changed || seededRisuDefaults) {
-				session.variables = { ...ctx.variables.chat };
-			}
-
-			// 3. Evaluate CBS macros on Tier 0 character fields in deterministicMode
-			const cbsWarnings: string[] = [];
-			const evalTier0Field = (label: string, text: string): string => {
-				if (!text?.includes("{{")) return text;
-				const res = evaluateCbs(text, {
-					char: ctx.character.name,
-					user: activeUserName,
-					description: ctx.character.description,
-					personality: ctx.character.personality,
-					scenario: ctx.character.scenario,
-					variables: toCbsVariables(ctx.variables.chat),
-					deterministicMode: true,
-				});
-				if (!res.isCacheSafe && res.usedVolatileMacros.length > 0) {
-					cbsWarnings.push(
-						`Tier 0 CBS warning (${label}): stabilized volatile macro(s): ${res.usedVolatileMacros.join(", ")}`,
-					);
-				}
-				return res.text;
-			};
-
-			const cbsCharacter: CharacterCard = {
-				...ctx.character,
-				systemPrompt: evalTier0Field("systemPrompt", ctx.character.systemPrompt),
-				description: evalTier0Field("description", ctx.character.description),
-				personality: evalTier0Field("personality", ctx.character.personality),
-				scenario: evalTier0Field("scenario", ctx.character.scenario),
-				mesExample: evalTier0Field("mesExample", ctx.character.mesExample),
-			};
-
 			// History up to before the current user turn (or before the regenerated assistant message)
 			let historyForCompile: ChatMessage[];
 			let effectiveUserInput: string | undefined = processedUserInput || undefined;
@@ -2703,25 +2710,9 @@ export class ChatOrchestrator {
 				chatState.checkpointIndex = 0;
 			}
 
-			const persistedDynamicInjections: DynamicInjection[] = [
-				...chatState.dynamicInjections
-					.filter((inj) => inj.content.trim().length > 0)
-					.map((inj) => ({
-						role: inj.role,
-						content: inj.content,
-						source: `tavern-helper.inject.${inj.id}`,
-					})),
-				...triggerDynamicInjections,
-			];
-			if (activeUserPersona) {
-				persistedDynamicInjections.push({
-					role: "system",
-					content: `[User Persona — ${activeUserName}]\n${activeUserPersona}`,
-					source: "user.persona",
-				});
-			}
+			const extraTurnInjections: DynamicInjection[] = [...triggerDynamicInjections];
 			if (isContinue) {
-				persistedDynamicInjections.push({
+				extraTurnInjections.push({
 					role: "system",
 					content:
 						"Continue the previous assistant message seamlessly from where it left off without repeating earlier text.",
@@ -2729,38 +2720,35 @@ export class ChatOrchestrator {
 				});
 			}
 
-			// 4. Compile 3-Tier Prompt via PromptTemplatePlugin
-			const templatePlugin = new PromptTemplatePlugin({
-				userName: activeUserName,
-				eventBus: this.eventBus,
-				getCharacter: () => cbsCharacter,
-				getPreset: () => ctx.preset,
-				getLorebooks: () => ctx.lorebooks,
-			});
-
 			const configuredMaxContextTokens =
 				(typeof options.maxContextTokens === "number" && options.maxContextTokens > 0
 					? Math.floor(options.maxContextTokens)
 					: undefined) ?? resolvePresetMaxContextTokens(ctx.preset);
 			const hudMaxContextTokens = configuredMaxContextTokens ?? 8192;
 			const steeringInstruction = isRegenerate ? options.steeringInstruction?.trim() || undefined : undefined;
-			const compiled = await templatePlugin.compileWithTemplates({
-				character: cbsCharacter,
-				preset: ctx.preset,
-				lorebooks: ctx.lorebooks,
+
+			// 2–4. Seed variables, evaluate Tier 0 CBS, compile 3-tier prompt via PromptTemplatePlugin,
+			// and apply editprocess regex + Lua editRequest hooks to Tier 2 blocks only
+			const compatResult = await compileCompatPrompt({
+				session,
+				context: ctx,
 				history: historyForCompile,
 				userInput: effectiveUserInput,
-				variables: ctx.variables,
-				chatId: session.id,
 				runType: isRegenerate ? "regenerate" : isContinue ? "continue" : "generate",
-				sessionGuide: session.guide?.trim() || undefined,
+				eventBus: this.eventBus,
+				persistedDynamicInjections: chatState.dynamicInjections,
+				extraDynamicInjections: extraTurnInjections,
 				steeringInstruction,
-				dynamicInjections: persistedDynamicInjections.length > 0 ? persistedDynamicInjections : undefined,
-				postHistoryInstructions:
-					ctx.preset?.postHistoryInstructions || cbsCharacter.postHistoryInstructions || undefined,
-				options: {
-					previousCheckpointIndex: chatState.checkpointIndex,
-					...(configuredMaxContextTokens ? { maxContextTokens: configuredMaxContextTokens } : {}),
+				previousCheckpointIndex: chatState.checkpointIndex,
+				maxContextTokens: configuredMaxContextTokens,
+				triggerEngine: chatState.triggerEngine,
+				createReadOnlyTriggerHost: () => this.createTriggerHost(session, ctx, { readOnly: true }),
+				skipEditRequestHooks: chatState.activeEditRequestDepth > 0,
+				onEnterEditRequest: () => {
+					chatState.activeEditRequestDepth++;
+				},
+				onExitEditRequest: () => {
+					chatState.activeEditRequestDepth = Math.max(0, chatState.activeEditRequestDepth - 1);
 				},
 			});
 
@@ -2770,38 +2758,10 @@ export class ChatOrchestrator {
 				return;
 			}
 
+			const { compiled, cbsCharacter, cbsWarnings } = compatResult;
+			triggerWarnings.push(...compatResult.triggerWarnings);
 			chatState.checkpointIndex = compiled.tier1.checkpointIndex;
 			session.variables = { ...ctx.variables.chat };
-
-			// Apply editprocess regex scripts and Lua editRequest hooks to Tier 2 blocks only (preserving Tier 0/1 immutability)
-			if (ctx.regexScripts.length > 0) {
-				for (const block of compiled.tier2.blocks) {
-					block.content = applyRegexScripts(block.content, ctx.regexScripts, {
-						stage: "editprocess",
-						isPrompt: true,
-						cbsContext: {
-							char: cbsCharacter.name,
-							user: activeUserName,
-							variables: toCbsVariables(ctx.variables.chat),
-						},
-					});
-				}
-			}
-
-			if (ctx.triggerScripts.length > 0) {
-				const reqHost = this.createTriggerHost(session, ctx, { readOnly: true });
-				for (const block of compiled.tier2.blocks) {
-					const editReqRes = await chatState.triggerEngine.runEditHooks(
-						"editRequest",
-						block.content,
-						ctx.triggerScripts,
-						reqHost,
-					);
-					block.content = editReqRes.text;
-					triggerWarnings.push(...editReqRes.warnings);
-				}
-			}
-
 			compiled.warnings.push(...cbsWarnings, ...triggerWarnings);
 
 			// 5. Run PromptCacheAnalyzer against previous turn
@@ -3012,7 +2972,7 @@ export class ChatOrchestrator {
 				const nextSwipeId = updatedSwipes.length - 1;
 				targetMsg.content = outputContent;
 				targetMsg.reasoning = rawReasoning || undefined;
-				targetMsg.variables = swipeVariables ? structuredClone(swipeVariables) : targetMsg.variables;
+				targetMsg.variables = swipeVariables ? structuredClone(swipeVariables) : {};
 				targetMsg.swipes = updatedSwipes;
 				targetMsg.swipeId = nextSwipeId;
 				targetMsg.updatedAt = now;
@@ -3023,7 +2983,7 @@ export class ChatOrchestrator {
 					{
 						content: outputContent,
 						...(rawReasoning ? { reasoning: rawReasoning } : { reasoning: undefined }),
-						...(swipeVariables ? { variables: structuredClone(swipeVariables) } : {}),
+						variables: swipeVariables ? structuredClone(swipeVariables) : {},
 						swipes: updatedSwipes,
 						swipeId: nextSwipeId,
 					},

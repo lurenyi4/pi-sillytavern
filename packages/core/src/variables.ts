@@ -12,14 +12,35 @@ export const VARIABLE_SCOPE_ORDER: readonly VariableScope[] = [
 	"message",
 ] as const;
 
+const VARIABLE_SCOPE_SET: ReadonlySet<string> = new Set<string>(VARIABLE_SCOPE_ORDER);
+
+/**
+ * Runtime type guard validating that a value is one of the canonical `VariableScope` keys.
+ */
+export function isVariableScope(value: unknown): value is VariableScope {
+	return typeof value === "string" && VARIABLE_SCOPE_SET.has(value);
+}
+
+/**
+ * Validates and returns a canonical `VariableScope`, throwing a `RangeError` for any
+ * unrecognized or prototype-chain key (such as `"__proto__"`, `"constructor"`, `"prototype"`).
+ */
+export function assertValidVariableScope(value: unknown): VariableScope {
+	if (!isVariableScope(value)) {
+		const rendered = typeof value === "string" ? JSON.stringify(value) : typeof value;
+		throw new RangeError(`Invalid variable scope: ${rendered}. Expected one of: ${VARIABLE_SCOPE_ORDER.join(", ")}`);
+	}
+	return value;
+}
+
 export function createScopedVariables(initial?: Partial<ScopedVariables>): ScopedVariables {
-	return {
-		global: { ...(initial?.global ?? {}) },
-		character: { ...(initial?.character ?? {}) },
-		preset: { ...(initial?.preset ?? {}) },
-		chat: { ...(initial?.chat ?? {}) },
-		message: { ...(initial?.message ?? {}) },
-	};
+	const vars = Object.create(null) as ScopedVariables;
+	vars.global = { ...(initial?.global ?? {}) };
+	vars.character = { ...(initial?.character ?? {}) };
+	vars.preset = { ...(initial?.preset ?? {}) };
+	vars.chat = { ...(initial?.chat ?? {}) };
+	vars.message = { ...(initial?.message ?? {}) };
+	return vars;
 }
 
 /**
@@ -56,11 +77,12 @@ export function flattenScopedVariables(vars: ScopedVariables): VariableMap {
  * Returns a new ScopedVariables object with the given scope patched immutably.
  */
 export function patchScopedVariables(vars: ScopedVariables, scope: VariableScope, patch: VariableMap): ScopedVariables {
-	return {
+	const validScope = assertValidVariableScope(scope);
+	return createScopedVariables({
 		...vars,
-		[scope]: {
-			...vars[scope],
+		[validScope]: {
+			...vars[validScope],
 			...patch,
 		},
-	};
+	});
 }

@@ -1,4 +1,9 @@
-import type { ScopedVariables, VariableMap, VariableScope } from "@pi-sillytavern/core";
+import {
+	assertValidVariableScope,
+	type ScopedVariables,
+	type VariableMap,
+	type VariableScope,
+} from "@pi-sillytavern/core";
 import { stringify as stringifyYaml } from "yaml";
 import { isPlainObject, get as pathGet } from "./lodash-lite.ts";
 
@@ -111,7 +116,7 @@ export function expandVariableMacros(
 			break;
 		}
 
-		const scope = match[2].toLowerCase() as VariableScope;
+		const scope = assertValidVariableScope(match[2].toLowerCase());
 		const op = match[1].toLowerCase();
 		const quoted = Boolean(match[3]);
 		const path = text.slice(bodyStart, closeIdx).trim();

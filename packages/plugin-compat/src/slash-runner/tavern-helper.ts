@@ -1,4 +1,5 @@
 import {
+	assertValidVariableScope,
 	type CharacterCard,
 	type ChatMessage,
 	type CoreEventName,
@@ -11,6 +12,7 @@ import {
 	type RegexPlacement,
 	type RegexScript,
 	replaceSafeRegExpWithTimeout,
+	type ScopedVariables,
 	type VariableMap,
 	type VariableScope,
 } from "@pi-sillytavern/core";
@@ -422,7 +424,7 @@ export class TavernHelper {
 				role: msg.role,
 				is_hidden: isHidden,
 				message: activeSwipe ? activeSwipe.content : msg.content,
-				data: cloneDeep(msg.variables ?? {}),
+				data: cloneDeep(this.getEffectiveMessageVariables(msg) ?? {}),
 				extra: cloneDeep(msg.metadata ?? {}),
 			};
 
@@ -444,25 +446,52 @@ export class TavernHelper {
 			if (idx < 0 || idx >= session.messages.length) continue;
 			const target = session.messages[idx];
 
+			if (patch.swipes !== undefined) {
+				const now = Date.now();
+				target.swipes = patch.swipes.map((content, sIdx) => {
+					const existing = target.swipes[sIdx];
+					return {
+						...(existing ?? {}),
+						id: existing?.id ?? `${target.id}-swipe-${sIdx}`,
+						content,
+						createdAt: existing?.createdAt ?? now,
+					};
+				});
+			}
+			if (patch.swipe_id !== undefined) {
+				target.swipeId = patch.swipe_id;
+			}
+			target.swipeId = target.swipes.length > 0 ? Math.max(0, Math.min(target.swipeId, target.swipes.length - 1)) : 0;
+			if (patch.swipes !== undefined || patch.swipe_id !== undefined) {
+				const activeSwipe = target.swipes[target.swipeId];
+				if (activeSwipe) {
+					if (patch.message === undefined) {
+						target.content = activeSwipe.content;
+					}
+					target.reasoning = activeSwipe.reasoning;
+					if (patch.data === undefined) {
+						target.variables = activeSwipe.variables !== undefined ? cloneDeep(activeSwipe.variables) : {};
+					}
+				}
+			}
+			if (patch.name !== undefined) target.name = patch.name;
+			if (patch.role !== undefined) target.role = patch.role;
+			if (patch.is_hidden !== undefined) target.isHidden = patch.is_hidden;
+			if (patch.extra !== undefined) target.metadata = cloneDeep(patch.extra);
 			if (patch.message !== undefined) {
 				target.content = patch.message;
 				if (target.swipes.length > 0 && target.swipeId >= 0 && target.swipeId < target.swipes.length) {
 					target.swipes[target.swipeId] = { ...target.swipes[target.swipeId], content: patch.message };
 				}
 			}
-			if (patch.name !== undefined) target.name = patch.name;
-			if (patch.role !== undefined) target.role = patch.role;
-			if (patch.is_hidden !== undefined) target.isHidden = patch.is_hidden;
-			if (patch.data !== undefined) target.variables = cloneDeep(patch.data);
-			if (patch.extra !== undefined) target.metadata = cloneDeep(patch.extra);
-			if (patch.swipe_id !== undefined) target.swipeId = patch.swipe_id;
-			if (patch.swipes !== undefined) {
-				const now = Date.now();
-				target.swipes = patch.swipes.map((content, sIdx) => ({
-					id: target.swipes[sIdx]?.id ?? `${target.id}-swipe-${sIdx}`,
-					content,
-					createdAt: target.swipes[sIdx]?.createdAt ?? now,
-				}));
+			if (patch.data !== undefined) {
+				target.variables = cloneDeep(patch.data);
+				if (target.swipes.length > 0 && target.swipeId >= 0 && target.swipeId < target.swipes.length) {
+					target.swipes[target.swipeId] = {
+						...target.swipes[target.swipeId],
+						variables: cloneDeep(patch.data),
+					};
+				}
 			}
 			target.updatedAt = Date.now();
 			await this.eventEmit(tavern_events.MESSAGE_EDITED, idx);
@@ -492,7 +521,14 @@ export class TavernHelper {
 				role: input.role,
 				name: defaultName,
 				content: input.message,
-				swipes: [{ id: `${id}-swipe-0`, content: input.message, createdAt: now }],
+				swipes: [
+					{
+						id: `${id}-swipe-0`,
+						content: input.message,
+						createdAt: now,
+						...(input.data ? { variables: cloneDeep(input.data) } : {}),
+					},
+				],
 				swipeId: 0,
 				createdAt: now,
 				...(input.data ? { variables: cloneDeep(input.data) } : {}),
@@ -681,26 +717,58 @@ export class TavernHelper {
 
 	// ==================== VARIABLES ====================
 
+	private getEffectiveMessageVariables(msg: ChatMessage | undefined): VariableMap | undefined {
+		if (!msg) return undefined;
+		const activeSwipe =
+			msg.swipes.length > 0 && msg.swipeId >= 0 && msg.swipeId < msg.swipes.length
+				? msg.swipes[msg.swipeId]
+				: undefined;
+		if (activeSwipe?.variables && isPlainObject(activeSwipe.variables)) {
+			return activeSwipe.variables;
+		}
+		if (msg.variables && isPlainObject(msg.variables)) {
+			return msg.variables;
+		}
+		return undefined;
+	}
+
 	private resolveVariableBag(option: VariableOption = {}): {
 		scope: VariableScope;
 		bag: VariableMap;
 		setBag: (next: VariableMap) => void;
 	} {
-		const scope: VariableScope = option.type ?? "chat";
+		const scope = assertValidVariableScope(option?.type ?? "chat");
 		if (scope === "message") {
 			const messages = this.host.getSession().messages;
 			const targetIdx =
-				option.message_id === undefined || option.message_id === "latest"
-					? messages.length - 1
-					: normalizeMessageIndex(option.message_id, messages.length);
+				option.message_id === undefined
+					? this.getCurrentMessageId()
+					: option.message_id === "latest"
+						? messages.length - 1
+						: normalizeMessageIndex(option.message_id, messages.length);
 			if (targetIdx >= 0 && targetIdx < messages.length) {
 				const msg = messages[targetIdx];
-				if (!msg.variables) msg.variables = {};
+				const activeSwipe =
+					msg.swipes.length > 0 && msg.swipeId >= 0 && msg.swipeId < msg.swipes.length
+						? msg.swipes[msg.swipeId]
+						: undefined;
+				let bag: VariableMap;
+				if (activeSwipe?.variables && isPlainObject(activeSwipe.variables)) {
+					bag = activeSwipe.variables;
+				} else {
+					if (!msg.variables || !isPlainObject(msg.variables)) {
+						msg.variables = {};
+					}
+					bag = msg.variables;
+				}
 				return {
 					scope: "message",
-					bag: msg.variables,
+					bag,
 					setBag: (next) => {
 						msg.variables = next;
+						if (activeSwipe) {
+							activeSwipe.variables = cloneDeep(next);
+						}
 					},
 				};
 			}
@@ -744,12 +812,14 @@ export class TavernHelper {
 		const messages = this.host.getSession().messages;
 		if (messages.length > 0) {
 			const endIdx =
-				option?.message_id === undefined || option.message_id === "latest"
-					? messages.length - 1
-					: Math.min(normalizeMessageIndex(option.message_id, messages.length), messages.length - 1);
+				option?.message_id === undefined
+					? Math.min(this.getCurrentMessageId(), messages.length - 1)
+					: option.message_id === "latest"
+						? messages.length - 1
+						: Math.min(normalizeMessageIndex(option.message_id, messages.length), messages.length - 1);
 			for (let i = 0; i <= endIdx; i++) {
-				const msgVars = messages[i]?.variables;
-				if (msgVars && isPlainObject(msgVars)) {
+				const msgVars = this.getEffectiveMessageVariables(messages[i]);
+				if (msgVars) {
 					merge(merged, msgVars);
 				}
 			}
@@ -766,13 +836,15 @@ export class TavernHelper {
 			return cloneDeep(this.host.getVariables().message);
 		}
 		const endIdx =
-			messageId === undefined || messageId === "latest"
-				? messages.length - 1
-				: Math.min(normalizeMessageIndex(messageId, messages.length), messages.length - 1);
+			messageId === undefined
+				? Math.min(this.getCurrentMessageId(), messages.length - 1)
+				: messageId === "latest"
+					? messages.length - 1
+					: Math.min(normalizeMessageIndex(messageId, messages.length), messages.length - 1);
 		const cumulative: VariableMap = {};
 		for (let i = 0; i <= endIdx; i++) {
-			const msgVars = messages[i]?.variables;
-			if (msgVars && isPlainObject(msgVars)) {
+			const msgVars = this.getEffectiveMessageVariables(messages[i]);
+			if (msgVars) {
 				merge(cumulative, msgVars);
 			}
 		}
@@ -783,7 +855,7 @@ export class TavernHelper {
 	 * Inserts only missing keys into the target scope without overwriting existing values.
 	 */
 	insertVariables(vars: VariableMap, option: VariableOption = {}): VariableMap {
-		const { scope, bag } = this.resolveVariableBag(option);
+		const { scope, bag, setBag } = this.resolveVariableBag(option);
 		const insertMissing = (target: VariableMap, source: VariableMap): boolean => {
 			let changed = false;
 			for (const [k, v] of Object.entries(source)) {
@@ -801,6 +873,7 @@ export class TavernHelper {
 		};
 
 		if (insertMissing(bag, vars)) {
+			setBag(bag);
 			void this.host.eventBus.emit("VARIABLES_UPDATED", {
 				sessionId: this.host.getSession().id,
 				scope,
@@ -825,8 +898,9 @@ export class TavernHelper {
 	}
 
 	insertOrAssignVariables(vars: VariableMap, option: VariableOption = {}): VariableMap {
-		const { scope, bag } = this.resolveVariableBag(option);
+		const { scope, bag, setBag } = this.resolveVariableBag(option);
 		merge(bag, vars);
+		setBag(bag);
 		void this.host.eventBus.emit("VARIABLES_UPDATED", {
 			sessionId: this.host.getSession().id,
 			scope,
@@ -855,9 +929,10 @@ export class TavernHelper {
 	}
 
 	deleteVariable(path: string, option: VariableOption = {}): { variables: VariableMap; delete_occurred: boolean } {
-		const { scope, bag } = this.resolveVariableBag(option);
+		const { scope, bag, setBag } = this.resolveVariableBag(option);
 		const deleted = unset(bag, path);
 		if (deleted) {
+			setBag(bag);
 			void this.host.eventBus.emit("VARIABLES_UPDATED", {
 				sessionId: this.host.getSession().id,
 				scope,
@@ -1212,7 +1287,7 @@ export class TavernHelper {
 		let expanded = String(text ?? "").replace(/\{\{\s*lastMessageId\s*\}\}/gi, String(this.getLastMessageId()));
 		// Expand MVU & JS-Slash-Runner scoped variable macros first
 		expanded = expandVariableMacros(expanded, this.host.getVariables(), {
-			messageVariables: this.getCumulativeMessageVariables("latest"),
+			messageVariables: this.getCumulativeMessageVariables(undefined),
 		}).text;
 		// Apply custom macro-likes registered via registerMacroLike
 		for (const ml of this.macroLikes) {
@@ -1247,8 +1322,15 @@ export class TavernHelper {
 
 	/** Evaluates an EJS template against the current TavernRuntimeHost state. */
 	async evalEjsTemplate(template: string, extraGlobals?: Record<string, unknown>): Promise<string> {
+		const hostVars = this.host.getVariables();
+		const scopedVars: ScopedVariables =
+			this.currentMessageIdOverride !== undefined
+				? Object.assign(Object.create(null) as ScopedVariables, hostVars, {
+						message: this.resolveVariableBag({ type: "message" }).bag,
+					})
+				: hostVars;
 		const res = await evaluateEjs(String(template ?? ""), {
-			variables: this.host.getVariables(),
+			variables: scopedVars,
 			character: this.host.getActiveCharacter(),
 			lorebooks: this.host.getLorebooks(),
 			messages: this.host.getSession().messages,
@@ -1266,7 +1348,7 @@ export class TavernHelper {
 	async triggerSlash(command: string): Promise<string> {
 		const segments = splitPipes(command);
 		let pipeValue = "";
-		const localVars: Record<string, string> = {};
+		const localVars: Record<string, string> = Object.create(null);
 
 		const expandMacrosWithPipe = (raw: string): string => {
 			let text = raw.replace(/\{\{\s*pipe\s*\}\}/gi, pipeValue);
@@ -1289,7 +1371,7 @@ export class TavernHelper {
 
 			const cmdName = cmdMatch[1].toLowerCase();
 			const rawArgs = cmdMatch[2] ?? "";
-			const allowedNamedMap: Record<string, ReadonlySet<string>> = {
+			const allowedNamedMap: Record<string, ReadonlySet<string>> = Object.assign(Object.create(null), {
 				echo: new Set(["severity", "title", "timeout"]),
 				pass: new Set(),
 				setvar: new Set(["key", "scope", "index"]),
@@ -1302,7 +1384,9 @@ export class TavernHelper {
 				flushinject: new Set(["id"]),
 				"event-emit": new Set(),
 				ejs: new Set(),
-			};
+				gen: new Set(),
+				genraw: new Set(),
+			});
 			const { named, positional } = parseSlashCommandArgs(rawArgs, allowedNamedMap[cmdName]);
 			const expandedPositional = positional ? expandMacrosWithPipe(positional) : "";
 			const effectiveValue = expandedPositional || pipeValue;
@@ -1314,28 +1398,28 @@ export class TavernHelper {
 					break;
 				}
 				case "setvar": {
+					const scope = assertValidVariableScope(named.scope ?? "chat");
 					const key = named.key ? expandMacrosWithPipe(named.key) : "";
 					if (key) {
-						const scope = (named.scope as VariableScope | undefined) ?? "chat";
 						this.insertOrAssignVariables({ [key]: effectiveValue }, { type: scope });
 						pipeValue = effectiveValue;
 					}
 					break;
 				}
 				case "getvar": {
+					const scope = assertValidVariableScope(named.scope ?? "chat");
 					const key = (named.key ? expandMacrosWithPipe(named.key) : expandedPositional).trim();
-					const scope = (named.scope as VariableScope | undefined) ?? "chat";
 					const vars = this.getVariables({ type: scope });
 					const val = Object.hasOwn(vars, key) ? vars[key] : "";
 					pipeValue = val === undefined || val === null ? "" : String(val);
 					break;
 				}
 				case "addvar": {
+					const scope = assertValidVariableScope(named.scope ?? "chat");
 					const key = named.key ? expandMacrosWithPipe(named.key) : "";
 					if (key) {
-						const scope = (named.scope as VariableScope | undefined) ?? "chat";
 						const vars = this.getVariables({ type: scope });
-						const current = vars[key];
+						const current = Object.hasOwn(vars, key) ? vars[key] : undefined;
 						const currNum = Number(current ?? 0);
 						const deltaNum = Number(effectiveValue);
 						const nextVal =
@@ -1421,16 +1505,15 @@ export class TavernHelper {
 				}
 				case "ejs": {
 					const templateInput = positional ? positional.replace(/\{\{\s*pipe\s*\}\}/gi, pipeValue) : pipeValue;
-					const ejsRes = await evaluateEjs(templateInput, {
-						variables: this.host.getVariables(),
-						character: this.host.getActiveCharacter(),
-						lorebooks: this.host.getLorebooks(),
-						messages: this.host.getSession().messages,
-						chatId: this.host.getSession().id,
-						userName: this.host.userName,
-						globals: { pipe: pipeValue },
-					});
-					pipeValue = ejsRes.output;
+					pipeValue = await this.evalEjsTemplate(templateInput, { pipe: pipeValue });
+					break;
+				}
+				case "gen": {
+					pipeValue = await this.generate({ user_input: effectiveValue || undefined });
+					break;
+				}
+				case "genraw": {
+					pipeValue = await this.generateRaw({ user_input: effectiveValue || undefined });
 					break;
 				}
 				default:
@@ -1643,25 +1726,31 @@ export class TavernHelper {
 
 	getLastValidVariable(path: string, option?: VariableOption): unknown {
 		const keyPath = String(path ?? "").trim();
-		if (!keyPath) return undefined;
-		if (option?.type && option.type !== "message") {
-			const vars = this.getVariables(option);
-			return cloneDeep(pathGet(vars, keyPath));
+		if (option?.type !== undefined) {
+			const scope = assertValidVariableScope(option.type);
+			if (!keyPath) return undefined;
+			if (scope !== "message") {
+				const vars = this.getVariables({ ...option, type: scope });
+				return cloneDeep(pathGet(vars, keyPath));
+			}
 		}
+		if (!keyPath) return undefined;
 		const messages = this.host.getSession().messages;
 		const startIdx =
 			typeof option?.message_id === "number"
 				? Math.min(normalizeMessageIndex(option.message_id, messages.length), messages.length - 1)
-				: messages.length - 1;
+				: option?.message_id === "latest"
+					? messages.length - 1
+					: Math.min(this.getCurrentMessageId(), messages.length - 1);
 		for (let i = startIdx; i >= 0; i--) {
-			const vars = messages[i]?.variables;
+			const vars = this.getEffectiveMessageVariables(messages[i]);
 			if (!vars) continue;
 			const val = pathGet(vars, keyPath);
 			if (val !== undefined) {
 				return cloneDeep(val);
 			}
 		}
-		const all = this.getAllVariables();
+		const all = this.getAllVariables(option?.message_id !== undefined ? { message_id: option.message_id } : undefined);
 		return cloneDeep(pathGet(all, keyPath));
 	}
 

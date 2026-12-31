@@ -787,13 +787,10 @@ async function handleBrowserOwnedIframeRpc(
 		const requestedName = typeof args[0] === "string" && args[0].trim() ? args[0].trim() : undefined;
 		let targetBinding: PluginIframeBinding | undefined = binding;
 		if (requestedName) {
-			targetBinding = Array.from(iframeBindings.values()).find(
-				(b) =>
-					b.iframe.isConnected &&
-					(b.blockId === requestedName ||
-						b.iframe.title === requestedName ||
-						b.iframe.dataset.blockId === requestedName),
-			);
+			const matchesBinding = (b: PluginIframeBinding): boolean =>
+				b.iframe.isConnected &&
+				(b.blockId === requestedName || b.iframe.title === requestedName || b.iframe.dataset.blockId === requestedName);
+			targetBinding = matchesBinding(binding) ? binding : Array.from(iframeBindings.values()).find(matchesBinding);
 		}
 		if (!targetBinding?.iframe.isConnected) {
 			return {
@@ -1898,13 +1895,14 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 
 	if (!isEditing && msg.iframeBlocks && msg.iframeBlocks.length > 0) {
 		for (const block of msg.iframeBlocks) {
+			const scopedBlockId = `${msg.id}::${block.id}`;
 			const iframe = document.createElement("iframe");
 			iframe.className = "iframe-widget";
 			iframe.setAttribute("sandbox", "allow-scripts");
-			iframe.dataset.blockId = block.id;
+			iframe.dataset.blockId = scopedBlockId;
 			iframe.dataset.messageId = msg.id;
 			iframe.srcdoc = block.wrappedHtml;
-			iframe.title = `Widget ${block.id}`;
+			iframe.title = `Widget ${scopedBlockId}`;
 			card.appendChild(iframe);
 		}
 	}
@@ -3404,11 +3402,22 @@ function setupIframeRpcRelay(): void {
 			}
 
 			const boundChatId = binding.chatId;
+			const outboundRpcPayload = {
+				__piStRpc: data.__piStRpc,
+				kind: data.kind,
+				id: data.id,
+				method: data.method,
+				args: data.args,
+				context: {
+					messageId: binding.messageId,
+					iframeName: binding.blockId,
+				},
+			};
 			const response = await apiJson<Record<string, unknown> & { events?: Array<{ event: string; args: unknown[] }> }>(
 				`/api/chats/${encodeURIComponent(boundChatId)}/rpc`,
 				{
 					method: "POST",
-					body: JSON.stringify(data),
+					body: JSON.stringify(outboundRpcPayload),
 				},
 			);
 			if (iframeBindings.get(source) === binding && binding.iframe.isConnected) {

@@ -1,4 +1,5 @@
 import {
+	assertValidVariableScope,
 	type CharacterCard,
 	type ChatMessage,
 	createScopedVariables,
@@ -156,7 +157,7 @@ export function seedInitialVariables(
 	variables: ScopedVariables,
 	options: SeedInitialVariablesOptions = {},
 ): { seededKeys: string[]; changed: boolean } {
-	const scope: VariableScope = options.scope ?? "chat";
+	const scope = assertValidVariableScope(options.scope ?? "chat");
 	const overwrite = options.overwrite ?? false;
 	const targetBag = variables[scope];
 	const seededKeys: string[] = [];
@@ -270,10 +271,13 @@ export interface RenderMessageMeta {
 	swipeId?: number;
 	/** Optional list of swipe variants for the message being rendered. */
 	swipes?: readonly string[];
+	/** Optional per-message variable bag for isolated display rendering. */
+	messageVariables?: VariableMap;
 }
 
 export interface PreparedRenderContext {
 	readonly variables: ScopedVariables;
+	readonly messages?: readonly ChatMessage[];
 	readonly trustMessageTemplates: boolean;
 	readonly renderBeforeHooks: ReadonlyArray<{ label: string; content: string; decorators: ParsedDecorators }>;
 	readonly renderAfterHooks: ReadonlyArray<{ label: string; content: string; decorators: ParsedDecorators }>;
@@ -937,6 +941,7 @@ export class PromptTemplatePlugin {
 
 		return {
 			variables,
+			messages: context.messages,
 			trustMessageTemplates,
 			renderBeforeHooks,
 			renderAfterHooks,
@@ -957,20 +962,119 @@ export class PromptTemplatePlugin {
 			return { content, isIframe: false, warnings: [] };
 		}
 
-		const warnings: string[] = [];
-		let current = content;
-		let isIframe = false;
-		let iframeOptions: string | undefined;
-
-		if (this.beforeRenderHooks.size > 0) {
-			const renderPayload = { content: current, meta, variables: prepared.variables };
-			for (const hook of this.beforeRenderHooks) {
-				await hook(renderPayload);
-			}
-			current = renderPayload.content;
+		let scopedMessageVars: VariableMap | undefined;
+		if (meta.messageVariables !== undefined) {
+			scopedMessageVars = cloneDeep(meta.messageVariables);
+		} else if (
+			meta.messageIndex !== undefined &&
+			prepared.messages &&
+			meta.messageIndex >= 0 &&
+			meta.messageIndex < prepared.messages.length
+		) {
+			const targetMsg = prepared.messages[meta.messageIndex];
+			const activeSwipe =
+				targetMsg.swipes.length > 0 && targetMsg.swipeId >= 0 && targetMsg.swipeId < targetMsg.swipes.length
+					? targetMsg.swipes[targetMsg.swipeId]
+					: undefined;
+			const rawMsgVars = activeSwipe?.variables ?? targetMsg.variables;
+			scopedMessageVars = rawMsgVars && isPlainObject(rawMsgVars) ? cloneDeep(rawMsgVars) : {};
 		}
 
-		if (!prepared.sandbox) {
+		const prevMessageVars = prepared.variables.message;
+		if (scopedMessageVars !== undefined) {
+			prepared.variables.message = scopedMessageVars;
+		}
+
+		try {
+			const warnings: string[] = [];
+			let current = content;
+			let isIframe = false;
+			let iframeOptions: string | undefined;
+
+			if (this.beforeRenderHooks.size > 0) {
+				const renderPayload = { content: current, meta, variables: prepared.variables };
+				for (const hook of this.beforeRenderHooks) {
+					await hook(renderPayload);
+				}
+				current = renderPayload.content;
+			}
+
+			if (!prepared.sandbox) {
+				if (this.afterRenderHooks.size > 0) {
+					const renderPayload = { content: current, meta, variables: prepared.variables };
+					for (const hook of this.afterRenderHooks) {
+						await hook(renderPayload);
+					}
+					current = renderPayload.content;
+				}
+				return { content: current, isIframe: false, warnings };
+			}
+
+			if (prepared.trustMessageTemplates) {
+				const messageDecorators = parseDecorators(current);
+				if (messageDecorators.iframe) {
+					isIframe = true;
+					iframeOptions = messageDecorators.iframeOptions;
+					current = messageDecorators.cleanContent;
+				}
+			}
+
+			const buildGlobals = (): Record<string, unknown> => ({
+				message: current,
+				...(meta.messageIndex !== undefined ? { messageIndex: meta.messageIndex } : {}),
+				...(meta.swipeId !== undefined ? { swipeId: meta.swipeId } : {}),
+				...(meta.swipes !== undefined ? { swipes: [...meta.swipes] } : {}),
+			});
+
+			for (const hook of prepared.renderBeforeHooks) {
+				const res = await evaluateEntryOrBlock(
+					hook.label,
+					hook.content,
+					2,
+					prepared.sandbox,
+					prepared.variables,
+					hook.decorators,
+					buildGlobals(),
+				);
+				if (!res.active || !res.evaluated) continue;
+				if (res.evaluated.decorators.iframe) {
+					isIframe = true;
+					iframeOptions = res.evaluated.decorators.iframeOptions ?? iframeOptions;
+				}
+				if (res.evaluated.content.trim()) {
+					current = `${res.evaluated.content}\n${current}`;
+				}
+			}
+
+			// Never execute EJS or MVU macros embedded in untrusted chat/model message bodies by default.
+			if (prepared.trustMessageTemplates) {
+				if (containsEjsTags(current)) {
+					const res = await prepared.sandbox.evaluateEjs(current, buildGlobals());
+					current = res.output;
+				}
+				current = expandVariableMacros(current, prepared.variables).text;
+			}
+
+			for (const hook of prepared.renderAfterHooks) {
+				const res = await evaluateEntryOrBlock(
+					hook.label,
+					hook.content,
+					2,
+					prepared.sandbox,
+					prepared.variables,
+					hook.decorators,
+					buildGlobals(),
+				);
+				if (!res.active || !res.evaluated) continue;
+				if (res.evaluated.decorators.iframe) {
+					isIframe = true;
+					iframeOptions = res.evaluated.decorators.iframeOptions ?? iframeOptions;
+				}
+				if (res.evaluated.content.trim()) {
+					current = `${current}\n${res.evaluated.content}`;
+				}
+			}
+
 			if (this.afterRenderHooks.size > 0) {
 				const renderPayload = { content: current, meta, variables: prepared.variables };
 				for (const hook of this.afterRenderHooks) {
@@ -978,88 +1082,18 @@ export class PromptTemplatePlugin {
 				}
 				current = renderPayload.content;
 			}
-			return { content: current, isIframe: false, warnings };
-		}
 
-		if (prepared.trustMessageTemplates) {
-			const messageDecorators = parseDecorators(current);
-			if (messageDecorators.iframe) {
-				isIframe = true;
-				iframeOptions = messageDecorators.iframeOptions;
-				current = messageDecorators.cleanContent;
+			return {
+				content: current,
+				isIframe,
+				...(iframeOptions ? { iframeOptions } : {}),
+				warnings,
+			};
+		} finally {
+			if (scopedMessageVars !== undefined) {
+				prepared.variables.message = prevMessageVars;
 			}
 		}
-
-		const buildGlobals = (): Record<string, unknown> => ({
-			message: current,
-			...(meta.messageIndex !== undefined ? { messageIndex: meta.messageIndex } : {}),
-			...(meta.swipeId !== undefined ? { swipeId: meta.swipeId } : {}),
-			...(meta.swipes !== undefined ? { swipes: [...meta.swipes] } : {}),
-		});
-
-		for (const hook of prepared.renderBeforeHooks) {
-			const res = await evaluateEntryOrBlock(
-				hook.label,
-				hook.content,
-				2,
-				prepared.sandbox,
-				prepared.variables,
-				hook.decorators,
-				buildGlobals(),
-			);
-			if (!res.active || !res.evaluated) continue;
-			if (res.evaluated.decorators.iframe) {
-				isIframe = true;
-				iframeOptions = res.evaluated.decorators.iframeOptions ?? iframeOptions;
-			}
-			if (res.evaluated.content.trim()) {
-				current = `${res.evaluated.content}\n${current}`;
-			}
-		}
-
-		// Never execute EJS or MVU macros embedded in untrusted chat/model message bodies by default.
-		if (prepared.trustMessageTemplates) {
-			if (containsEjsTags(current)) {
-				const res = await prepared.sandbox.evaluateEjs(current, buildGlobals());
-				current = res.output;
-			}
-			current = expandVariableMacros(current, prepared.variables).text;
-		}
-
-		for (const hook of prepared.renderAfterHooks) {
-			const res = await evaluateEntryOrBlock(
-				hook.label,
-				hook.content,
-				2,
-				prepared.sandbox,
-				prepared.variables,
-				hook.decorators,
-				buildGlobals(),
-			);
-			if (!res.active || !res.evaluated) continue;
-			if (res.evaluated.decorators.iframe) {
-				isIframe = true;
-				iframeOptions = res.evaluated.decorators.iframeOptions ?? iframeOptions;
-			}
-			if (res.evaluated.content.trim()) {
-				current = `${current}\n${res.evaluated.content}`;
-			}
-		}
-
-		if (this.afterRenderHooks.size > 0) {
-			const renderPayload = { content: current, meta, variables: prepared.variables };
-			for (const hook of this.afterRenderHooks) {
-				await hook(renderPayload);
-			}
-			current = renderPayload.content;
-		}
-
-		return {
-			content: current,
-			isIframe,
-			...(iframeOptions ? { iframeOptions } : {}),
-			warnings,
-		};
 	}
 
 	/**

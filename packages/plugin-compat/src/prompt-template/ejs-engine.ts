@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
+	assertValidVariableScope,
 	type CharacterCard,
 	type ChatMessage,
 	createSafeRegExp,
@@ -1036,8 +1037,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const getvar = (path: string, options?: GetVarOptions): unknown => {
 		const frame = frameStorage.getStore();
-		const explicitScope = options?.scope;
-		if (explicitScope) {
+		const rawScope = options?.scope;
+		if (rawScope !== undefined) {
+			const explicitScope = assertValidVariableScope(rawScope);
 			frame?.accessedScopes.add(explicitScope);
 			const val = pathGet(variables[explicitScope], path);
 			return val === undefined ? options?.defaults : wrapScopedValue(explicitScope, val);
@@ -1056,14 +1058,14 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	};
 
 	const setvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
-		const scope: VariableScope = options?.scope ?? "chat";
+		const scope = assertValidVariableScope(options?.scope ?? "chat");
 		frameStorage.getStore()?.mutatedScopes.add(scope);
 		pathSet(variables[scope], path, value);
 		return value;
 	};
 
 	const incvar = (path: string, amount = 1, options?: SetVarOptions): number => {
-		const scope: VariableScope = options?.scope ?? "chat";
+		const scope = assertValidVariableScope(options?.scope ?? "chat");
 		const frame = frameStorage.getStore();
 		frame?.accessedScopes.add(scope);
 		frame?.mutatedScopes.add(scope);
@@ -1079,13 +1081,13 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	};
 
 	const delvar = (path: string, options?: SetVarOptions): boolean => {
-		const scope: VariableScope = options?.scope ?? "chat";
+		const scope = assertValidVariableScope(options?.scope ?? "chat");
 		frameStorage.getStore()?.mutatedScopes.add(scope);
 		return pathUnset(variables[scope], path);
 	};
 
 	const insvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
-		const scope: VariableScope = options?.scope ?? "chat";
+		const scope = assertValidVariableScope(options?.scope ?? "chat");
 		const frame = frameStorage.getStore();
 		frame?.accessedScopes.add(scope);
 		if (pathHas(variables[scope], path)) {
@@ -1097,7 +1099,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	};
 
 	const patchVariables = (operations: readonly JsonPatchOperation[], options?: SetVarOptions): VariableMap => {
-		const scope: VariableScope = options?.scope ?? "chat";
+		const scope = assertValidVariableScope(options?.scope ?? "chat");
 		const frame = frameStorage.getStore();
 		frame?.accessedScopes.add(scope);
 		frame?.mutatedScopes.add(scope);
@@ -1149,13 +1151,13 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 				return undefined;
 			},
 			set(_target, prop, value) {
-				if (typeof prop === "symbol") return false;
+				if (typeof prop === "symbol" || FORBIDDEN_PATCH_KEYS.has(prop)) return false;
 				frameStorage.getStore()?.mutatedScopes.add("chat");
 				variables.chat[prop] = value;
 				return true;
 			},
 			deleteProperty(_target, prop) {
-				if (typeof prop === "symbol") return false;
+				if (typeof prop === "symbol" || FORBIDDEN_PATCH_KEYS.has(prop)) return false;
 				frameStorage.getStore()?.mutatedScopes.add("chat");
 				return delete variables.chat[prop];
 			},

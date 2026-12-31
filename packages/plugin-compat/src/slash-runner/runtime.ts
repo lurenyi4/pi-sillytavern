@@ -160,6 +160,7 @@ export interface InMemoryTavernHostOptions {
 export class InMemoryTavernHost implements TavernRuntimeHost {
 	readonly eventBus: EventBus;
 	userName: string;
+	iframeName?: string;
 	generate?: HostGenerateCallback;
 	audio?: TavernAudioHost;
 	worker?: TavernWorkerHost;
