@@ -170,4 +170,110 @@ test.describe("Web UI streamGeneration premature SSE EOF & Stop truthfulness", (
 		await expect(frame.locator("#fully-count")).toHaveText("0");
 		await expect(frame.locator("#msg-received-count")).toHaveText("0");
 	});
+
+	test("prevents concurrent sendPrompt race on Welcome screen from creating duplicate chats or generate requests", async ({
+		page,
+		appServer,
+		workspace: _workspace,
+	}) => {
+		const baseUrl = appServer.baseUrl;
+		let createChatCount = 0;
+		let generateCount = 0;
+
+		// Delay POST /api/chats so the async window before streamGeneration is deterministically wide
+		await page.route("**/api/chats", async (route) => {
+			if (route.request().method() === "POST") {
+				createChatCount++;
+				await new Promise((resolve) => setTimeout(resolve, 300));
+			}
+			await route.continue();
+		});
+
+		await page.route("**/api/chats/*/generate", async (route) => {
+			generateCount++;
+			await route.continue();
+		});
+
+		// Confirm we are on the Welcome screen with no active chat
+		await expect(page.locator('[data-testid="welcome-state"]')).toBeVisible();
+
+		const composer = page.locator("#composer-input");
+		await composer.fill("Hello from welcome screen");
+		await composer.focus();
+
+		// Fire two rapid Enter presses while POST /api/chats is still in flight
+		await page.keyboard.press("Enter");
+		await expect(page.locator("#send-btn")).toBeDisabled();
+		await page.keyboard.press("Enter");
+
+		// Wait for the single generation to finish and #send-btn to re-enable
+		await expect(page.locator("#stream-status")).toHaveText("Response complete.");
+		await expect(page.locator("#send-btn")).toBeEnabled();
+
+		expect(createChatCount).toBe(1);
+		expect(generateCount).toBe(1);
+
+		const chatsRes = await page.request.get(`${baseUrl}/api/chats`);
+		expect(chatsRes.status()).toBe(200);
+		const chatsJson = (await chatsRes.json()) as { chats: Array<{ id: string }> };
+		expect(chatsJson.chats).toHaveLength(1);
+	});
+
+	test("prevents concurrent slash command sendPrompt race and handles malformed 200 OK JSON null cleanly", async ({
+		page,
+		appServer,
+		workspace: _workspace,
+	}) => {
+		const baseUrl = appServer.baseUrl;
+		const chatRes = await page.request.post(`${baseUrl}/api/chats`, {
+			data: { title: "Slash Race Guard Test" },
+		});
+		expect(chatRes.status()).toBe(201);
+
+		await page.reload();
+		await page.locator("#chat-list .item-row .item-name-btn", { hasText: "Slash Race Guard Test" }).click();
+
+		let slashCount = 0;
+		await page.route("**/api/chats/*/messages", async (route) => {
+			if (route.request().method() === "POST") {
+				slashCount++;
+				await new Promise((resolve) => setTimeout(resolve, 300));
+			}
+			await route.continue();
+		});
+
+		const composer = page.locator("#composer-input");
+		await composer.fill("/setvar race_guard_key once");
+		await composer.focus();
+
+		// Fire two rapid Enter presses while the slash command request is in flight
+		await page.keyboard.press("Enter");
+		await expect(page.locator("#send-btn")).toBeDisabled();
+		await page.keyboard.press("Enter");
+
+		await expect(composer).toHaveValue("");
+		await expect(page.locator("#send-btn")).toBeEnabled();
+		expect(slashCount).toBe(1);
+
+		// Verify apiJson rejects a malformed 200 OK `null` payload cleanly without unhandled TypeError
+		const pageErrors: string[] = [];
+		page.on("pageerror", (err) => pageErrors.push(err.message));
+
+		await page.unroute("**/api/chats/*/messages");
+		await page.route("**/api/chats/*/messages", async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: "application/json",
+				body: "null",
+			});
+		});
+
+		await composer.fill("/echo malformed-null");
+		await page.locator("#send-btn").click();
+
+		await expect(page.locator("#error-banner")).not.toHaveClass(/hidden/);
+		await expect(page.locator("#error-banner-message")).toContainText(/Unexpected JSON response payload/i);
+		await expect(page.locator("#send-btn")).toBeEnabled();
+		expect(pageErrors).toEqual([]);
+	});
 });

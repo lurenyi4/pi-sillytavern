@@ -258,6 +258,10 @@ const state: {
 	settings: ProviderSettings;
 	abortController: AbortController | null;
 	streamingChatId: string | null;
+	sendingPrompt: boolean;
+	creatingChat: boolean;
+	forkingChat: boolean;
+	importingFiles: boolean;
 	navigationSeq: number;
 	editingMessageId: string | null;
 	steeringMessageId: string | null;
@@ -290,6 +294,10 @@ const state: {
 	},
 	abortController: null,
 	streamingChatId: null,
+	sendingPrompt: false,
+	creatingChat: false,
+	forkingChat: false,
+	importingFiles: false,
 	navigationSeq: 0,
 	editingMessageId: null,
 	steeringMessageId: null,
@@ -346,16 +354,22 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 	}
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 async function extractErrorMessage(res: Response): Promise<string> {
 	const text = await res.text();
 	if (text) {
 		try {
-			const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
-			if (typeof parsed.error === "string" && parsed.error.trim()) {
-				return parsed.error.trim();
-			}
-			if (typeof parsed.message === "string" && parsed.message.trim()) {
-				return parsed.message.trim();
+			const parsed: unknown = JSON.parse(text);
+			if (isRecord(parsed)) {
+				if (typeof parsed.error === "string" && parsed.error.trim()) {
+					return parsed.error.trim();
+				}
+				if (typeof parsed.message === "string" && parsed.message.trim()) {
+					return parsed.message.trim();
+				}
 			}
 		} catch {
 			return text.trim();
@@ -364,7 +378,7 @@ async function extractErrorMessage(res: Response): Promise<string> {
 	return res.statusText ? `HTTP ${res.status} (${res.statusText})` : `HTTP ${res.status}`;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function apiJson<T>(url: string, init?: RequestInit, validate?: (raw: unknown) => T): Promise<T> {
 	const res = await fetch(url, {
 		...init,
 		headers: {
@@ -375,7 +389,19 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 	if (!res.ok) {
 		throw new Error(await extractErrorMessage(res));
 	}
-	return (await res.json()) as T;
+	let raw: unknown;
+	try {
+		raw = await res.json();
+	} catch {
+		throw new Error(`Invalid JSON response from ${url}`);
+	}
+	if (validate) {
+		return validate(raw);
+	}
+	if (raw === null || typeof raw !== "object") {
+		throw new Error(`Unexpected JSON response payload from ${url}: expected an object or array`);
+	}
+	return raw as T;
 }
 
 function showToast(message: string, variant: "info" | "success" | "error" = "info"): void {
@@ -2412,6 +2438,8 @@ async function refreshAll(): Promise<void> {
 }
 
 async function createNewChat(characterIdOverride?: string): Promise<void> {
+	if (state.creatingChat) return;
+	state.creatingChat = true;
 	try {
 		clearErrorBanner();
 		if (state.abortController) {
@@ -2430,11 +2458,14 @@ async function createNewChat(characterIdOverride?: string): Promise<void> {
 		el<HTMLTextAreaElement>("composer-input").focus();
 	} catch (error) {
 		showErrorBanner({ message: `Failed to create chat: ${(error as Error).message}` });
+	} finally {
+		state.creatingChat = false;
 	}
 }
 
 async function forkCurrentChat(upToMessageId?: string): Promise<void> {
-	if (!state.activeChat) return;
+	if (!state.activeChat || state.forkingChat) return;
+	state.forkingChat = true;
 	try {
 		const forked = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(state.activeChat.id)}/fork`, {
 			method: "POST",
@@ -2445,6 +2476,8 @@ async function forkCurrentChat(upToMessageId?: string): Promise<void> {
 		await openChat(forked.id);
 	} catch (error) {
 		showErrorBanner({ message: `Failed to fork chat: ${(error as Error).message}` });
+	} finally {
+		state.forkingChat = false;
 	}
 }
 
@@ -2742,7 +2775,9 @@ async function streamGeneration(
 			state.abortController = null;
 			state.streamingChatId = null;
 			el("stop-btn").classList.add("hidden");
-			el("send-btn").removeAttribute("disabled");
+			if (!state.sendingPrompt) {
+				el("send-btn").removeAttribute("disabled");
+			}
 			setHudStreamingState(false);
 		}
 		const completedSuccessfully = sawDone && !hadError && !wasAborted;
@@ -2788,7 +2823,7 @@ async function streamGeneration(
 }
 
 async function regenerateLastAssistant(messageId: string): Promise<void> {
-	if (!state.activeChat || state.abortController) return;
+	if (!state.activeChat || state.abortController || state.sendingPrompt) return;
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
 	const isLastMessage = state.activeChat.messages[state.activeChat.messages.length - 1]?.id === messageId;
@@ -2809,7 +2844,7 @@ async function regenerateLastAssistant(messageId: string): Promise<void> {
 }
 
 async function steeredRetryMessage(messageId: string, steeringInstruction: string): Promise<void> {
-	if (!state.activeChat || state.abortController) return;
+	if (!state.activeChat || state.abortController || state.sendingPrompt) return;
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
 	const isLastMessage = state.activeChat.messages[state.activeChat.messages.length - 1]?.id === messageId;
@@ -2829,7 +2864,7 @@ async function steeredRetryMessage(messageId: string, steeringInstruction: strin
 }
 
 async function continueLastAssistant(messageId: string): Promise<void> {
-	if (!state.activeChat || state.abortController) return;
+	if (!state.activeChat || state.abortController || state.sendingPrompt) return;
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
 	const existing = state.activeChat.messages.find((m) => m.id === messageId);
@@ -2854,105 +2889,119 @@ async function continueLastAssistant(messageId: string): Promise<void> {
 
 async function sendPrompt(inputText: string): Promise<void> {
 	const trimmed = inputText.trim();
-	if (!trimmed || state.abortController) return;
+	if (!trimmed || state.abortController || state.sendingPrompt || state.creatingChat) return;
 
-	const composerInput = el<HTMLTextAreaElement>("composer-input");
-	slashAutocomplete?.hide();
-	clearErrorBanner();
+	state.sendingPrompt = true;
+	el("send-btn").setAttribute("disabled", "true");
+	try {
+		const composerInput = el<HTMLTextAreaElement>("composer-input");
+		slashAutocomplete?.hide();
+		clearErrorBanner();
 
-	if (!state.activeChat) {
-		await createNewChat();
-	}
-	if (!state.activeChat) return;
-
-	// Slash command path
-	if (trimmed.startsWith("/")) {
-		const originChatId = state.activeChat.id;
-		try {
-			const updated = await apiJson<ChatDetail & { slashResult?: string }>(
-				`/api/chats/${encodeURIComponent(originChatId)}/messages`,
-				{
-					method: "POST",
-					body: JSON.stringify({ action: "slash", command: trimmed }),
-				},
-			);
-			if (state.activeChat?.id !== originChatId) return;
-			composerInput.value = "";
-			state.activeChat = updated;
-			syncActiveChatSummary();
-			renderChat();
-		} catch (error) {
-			if (state.activeChat?.id !== originChatId) return;
-			showErrorBanner({
-				message: `Slash command failed: ${(error as Error).message}`,
-				retryAction: () => sendPrompt(trimmed),
-			});
+		if (!state.activeChat) {
+			await createNewChat();
 		}
-		return;
-	}
+		if (!state.activeChat) return;
 
-	const chatId = state.activeChat.id;
-	state.autoScrollPaused = false;
-	el("jump-to-bottom-btn").classList.add("hidden");
+		// Slash command path
+		if (trimmed.startsWith("/")) {
+			const originChatId = state.activeChat.id;
+			try {
+				const updated = await apiJson<ChatDetail & { slashResult?: string }>(
+					`/api/chats/${encodeURIComponent(originChatId)}/messages`,
+					{
+						method: "POST",
+						body: JSON.stringify({ action: "slash", command: trimmed }),
+					},
+				);
+				if (state.activeChat?.id !== originChatId) return;
+				composerInput.value = "";
+				state.activeChat = updated;
+				syncActiveChatSummary();
+				renderChat();
+			} catch (error) {
+				if (state.activeChat?.id !== originChatId) return;
+				showErrorBanner({
+					message: `Slash command failed: ${(error as Error).message}`,
+					retryAction: () => sendPrompt(trimmed),
+				});
+			}
+			return;
+		}
 
-	const now = Date.now();
-	const optimisticUser: RenderedMessage = {
-		id: `pending-user-${now}`,
-		role: "user",
-		name: state.settings.userName || "You",
-		content: trimmed,
-		displayContent: trimmed,
-		swipes: [],
-		swipeId: 0,
-	};
-	const activeChar = findActiveCharacter();
-	const pendingAssistant: RenderedMessage = {
-		id: `pending-assistant-${now}`,
-		role: "assistant",
-		name: activeChar?.name ?? "Assistant",
-		content: "",
-		displayContent: "",
-		swipes: [{ id: `pending-swipe-${now}`, content: "" }],
-		swipeId: 0,
-	};
+		const chatId = state.activeChat.id;
+		state.autoScrollPaused = false;
+		el("jump-to-bottom-btn").classList.add("hidden");
 
-	state.activeChat.messages.push(optimisticUser, pendingAssistant);
-	if (!virtualList) {
-		initVirtualList();
-	}
-	virtualList?.setItems(state.activeChat.messages, {
-		scrollToBottom: true,
-		sessionKey: chatId,
-	});
-	broadcastIframeEvent("message_sent", [trimmed]);
+		const now = Date.now();
+		const optimisticUser: RenderedMessage = {
+			id: `pending-user-${now}`,
+			role: "user",
+			name: state.settings.userName || "You",
+			content: trimmed,
+			displayContent: trimmed,
+			swipes: [],
+			swipeId: 0,
+		};
+		const activeChar = findActiveCharacter();
+		const pendingAssistant: RenderedMessage = {
+			id: `pending-assistant-${now}`,
+			role: "assistant",
+			name: activeChar?.name ?? "Assistant",
+			content: "",
+			displayContent: "",
+			swipes: [{ id: `pending-swipe-${now}`, content: "" }],
+			swipeId: 0,
+		};
 
-	await streamGeneration(
-		chatId,
-		`/api/chats/${encodeURIComponent(chatId)}/generate`,
-		{
-			userInput: trimmed,
-			presetId: state.activePresetId || undefined,
-		},
-		pendingAssistant.id,
-		{
-			followBottom: true,
-			onAccepted: () => {
-				if (composerInput.value.trim() === trimmed) {
-					composerInput.value = "";
-				}
+		state.activeChat.messages.push(optimisticUser, pendingAssistant);
+		if (!virtualList) {
+			initVirtualList();
+		}
+		virtualList?.setItems(state.activeChat.messages, {
+			scrollToBottom: true,
+			sessionKey: chatId,
+		});
+		broadcastIframeEvent("message_sent", [trimmed]);
+
+		await streamGeneration(
+			chatId,
+			`/api/chats/${encodeURIComponent(chatId)}/generate`,
+			{
+				userInput: trimmed,
+				presetId: state.activePresetId || undefined,
 			},
-			draftToRestore: trimmed,
-			retryAction: () => sendPrompt(trimmed),
-		},
-	);
+			pendingAssistant.id,
+			{
+				followBottom: true,
+				onAccepted: () => {
+					if (composerInput.value.trim() === trimmed) {
+						composerInput.value = "";
+					}
+				},
+				draftToRestore: trimmed,
+				retryAction: () => sendPrompt(trimmed),
+			},
+		);
+	} finally {
+		state.sendingPrompt = false;
+		if (!state.abortController) {
+			el("send-btn").removeAttribute("disabled");
+		}
+	}
 }
 
 // ---- Unified File Importer ----
 
 async function importFiles(files: FileList | File[]): Promise<void> {
+	if (state.importingFiles) return;
+	const fileList = Array.from(files);
+	if (fileList.length === 0) return;
+
+	state.importingFiles = true;
 	const imported: string[] = [];
 	try {
-		for (const file of Array.from(files)) {
+		for (const file of fileList) {
 			const buf = await file.arrayBuffer();
 			const res = await fetch("/api/import", {
 				method: "POST",
@@ -2965,13 +3014,24 @@ async function importFiles(files: FileList | File[]): Promise<void> {
 			if (!res.ok) {
 				throw new Error(await extractErrorMessage(res));
 			}
-			const result = (await res.json()) as { kind: string; name?: string };
-			imported.push(`${result.kind}: ${result.name ?? file.name}`);
+			let raw: unknown;
+			try {
+				raw = await res.json();
+			} catch {
+				throw new Error(`Invalid JSON response from /api/import for "${file.name}"`);
+			}
+			if (!isRecord(raw) || typeof raw.kind !== "string" || !raw.kind.trim()) {
+				throw new Error(`Unexpected import response payload for "${file.name}"`);
+			}
+			const importedName = typeof raw.name === "string" && raw.name.trim() ? raw.name : file.name;
+			imported.push(`${raw.kind}: ${importedName}`);
 		}
 		showToast(`Imported ${imported.join(", ")}`, "success");
 		await refreshAll();
 	} catch (error) {
 		showToast(`Import failed: ${(error as Error).message}`, "error");
+	} finally {
+		state.importingFiles = false;
 	}
 }
 
