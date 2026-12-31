@@ -1232,4 +1232,292 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			expect(performance.now() - disposeStart).toBeLessThan(300);
 		}
 	});
+
+	it("blocks CR R10 P0-1 table-key __tostring TOCTOU bypass and unprotected WASM abort() panic", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 300 });
+		try {
+			// 1. Throwing __tostring on a table key returned to JS must NOT trigger WASM abort()
+			await expect(
+				engine.eval(
+					`
+					local k = setmetatable({}, { __tostring = function() error("boom from __tostring") end })
+					local t = {}
+					t[k] = 1
+					return t
+				`,
+					host,
+				),
+			).rejects.toThrow(/table key must be a string or number/i);
+
+			// 2. Mutating __tostring on a table key returned to JS must never execute
+			await expect(
+				engine.eval(
+					`
+					local t = {}
+					local k = setmetatable({}, {
+						__tostring = function()
+							local d = {}
+							for i = 1, 5000 do d = { d } end
+							t.boom = d
+							return "k"
+						end
+					})
+					t[k] = 1
+					return t
+				`,
+					host,
+				),
+			).rejects.toThrow(/table key must be a string or number/i);
+
+			// 3. Same mutating __tostring passed into host bindings (json.encode, setState) must reject cleanly
+			await expect(
+				engine.eval(
+					`
+					local t = {}
+					local k = setmetatable({}, {
+						__tostring = function()
+							local d = {}
+							for i = 1, 5000 do d = { d } end
+							t.boom = d
+							return "k"
+						end
+					})
+					t[k] = 1
+					return json.encode(t)
+				`,
+					host,
+				),
+			).rejects.toThrow(/table keys must be strings or numbers/i);
+
+			await expect(
+				engine.eval(
+					`
+					local t = {}
+					local k = setmetatable({}, {
+						__tostring = function()
+							local d = {}
+							for i = 1, 5000 do d = { d } end
+							t.boom = d
+							return "k"
+						end
+					})
+					t[k] = 1
+					setState("id", "k", t)
+				`,
+					host,
+				),
+			).rejects.toThrow(/table keys must be strings or numbers/i);
+
+			// 4. Boolean keys are also cleanly rejected without metamethods
+			await expect(engine.eval(`return { [true] = 1 }`, host)).rejects.toThrow(/table key must be a string or number/i);
+			await expect(engine.eval(`return json.encode({ [true] = 1 })`, host)).rejects.toThrow(
+				/table keys must be strings or numbers/i,
+			);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("prevents CR R10 P0-2 LUA_MINSTACK overflow in JS -> Lua pushes up to MAX_HOST_VALUE_DEPTH (31 levels)", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 500 });
+		try {
+			// 1. json.decode at depth 31 must succeed cleanly without WASM OOB or hang
+			const decodedDepth31 = await engine.eval(
+				`
+				local s = string.rep("[", 31) .. "99" .. string.rep("]", 31)
+				local v = json.decode(s)
+				local cur = v
+				for i = 1, 31 do
+					cur = cur[1]
+				end
+				return cur
+			`,
+				host,
+			);
+			expect(decodedDepth31).toBe(99);
+
+			// 2. getState with depth-25 nested array must succeed cleanly
+			let depth25: unknown = "ok25";
+			for (let i = 0; i < 25; i++) {
+				depth25 = [depth25];
+			}
+			host.state.nested25 = depth25;
+			const stateVal = await engine.eval(
+				`
+				local cur = getState("id", "nested25")
+				for i = 1, 25 do
+					cur = cur[1]
+				end
+				return cur
+			`,
+				host,
+			);
+			expect(stateVal).toBe("ok25");
+
+			// 3. runEditHooks and callLifecycle with depth-31 nested array must succeed cleanly
+			let depth31: unknown = "leaf31";
+			for (let i = 0; i < 31; i++) {
+				depth31 = [depth31];
+			}
+			await engine.loadScript(
+				`
+				listenEdit("editDisplay", function(id, data)
+					local cur = data
+					for i = 1, 31 do
+						cur = cur[1]
+					end
+					return cur
+				end)
+				function onOutput(id, payload)
+					local cur = payload
+					for i = 1, 31 do
+						cur = cur[1]
+					end
+					return cur
+				end
+			`,
+				host,
+			);
+			const editRes = await engine.runEditHooks<unknown>("editDisplay", depth31, host);
+			expect(editRes).toBe("leaf31");
+			const lifecycleRes = await engine.callLifecycle("onOutput", host, depth31);
+			expect(lifecycleRes).toBe("leaf31");
+
+			// 4. Sibling: JSON null decodes to Lua nil (never js_null userdata)
+			const nullCheck = await engine.eval(
+				`
+				local n = json.decode("null")
+				local obj = json.decode('{"a":null,"b":7}')
+				return (n == nil) and (obj.a == nil) and (obj.b == 7)
+			`,
+				host,
+			);
+			expect(nullCheck).toBe(true);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("blocks CR R10 P0-3 raw js_error userdata exposure on pcall(hostFn)", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 300 });
+		try {
+			const res = await engine.eval(
+				`
+				local ok, err = pcall(json.decode, "{bad")
+				local errType = type(err)
+				local deep = {}
+				for i = 1, 5000 do deep = { deep } end
+				-- Accessing err[deep] on a plain Lua string never calls JS ErrorTypeExtension __index
+				local idxOk, idxVal = pcall(function() return err[deep] end)
+				return {
+					ok = ok,
+					errType = errType,
+					hasMessage = type(err) == "string" and #err > 0,
+					idxOk = idxOk,
+					idxValType = type(idxVal),
+				}
+			`,
+				host,
+			);
+			expect(res).toEqual({
+				ok: false,
+				errType: "string",
+				hasMessage: true,
+				idxOk: true,
+				idxValType: "nil",
+			});
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("blocks CR R10 P0-4 raw js_promise userdata methods, extra-arg overflow, and coroutine yield leak, keeping sharedLuaFactory healthy", async () => {
+		const host = new InMemoryTriggerHost({
+			onAlertInput: async (msg) => `reply:${msg}`,
+		});
+		const engine = new RisuLuaEngine({ timeoutMs: 300 });
+		try {
+			// 1. alertInput returns a sealed Lua table wrapper (never raw js_promise userdata)
+			//    and p:await(deep2000) ignores extra args cleanly without stack overflow or WASM poisoning
+			const res = await engine.eval(
+				`
+				local p = alertInput("id", "q1")
+				local pType = type(p)
+				local mt = getmetatable(p)
+				local hasNext = p.next ~= nil
+				local hasCatch = p.catch ~= nil
+				local hasFinally = p.finally ~= nil
+				local isProm = __risu_is_promise(p)
+				local deep = {}
+				for i = 1, 2000 do deep = { deep } end
+				local awaited = p:await(deep)
+				local awaitedHelper = await(alertInput("id", "q2"))
+				return {
+					pType = pType,
+					mt = mt,
+					hasNext = hasNext,
+					hasCatch = hasCatch,
+					hasFinally = hasFinally,
+					isProm = isProm,
+					awaited = awaited,
+					awaitedHelper = awaitedHelper,
+				}
+			`,
+				host,
+			);
+			expect(res).toEqual({
+				pType: "table",
+				mt: "locked",
+				hasNext: false,
+				hasCatch: false,
+				hasFinally: false,
+				isProm: true,
+				awaited: "reply:q1",
+				awaitedHelper: "reply:q2",
+			});
+
+			// 2. Sibling: calling p:await() inside a user coroutine must NOT leak raw js_promise userdata
+			const coroRes = await engine.eval(
+				`
+				local co = coroutine.create(function()
+					local p = alertInput("id", "q3")
+					return p:await()
+				end)
+				local ok, yielded = coroutine.resume(co)
+				return {
+					ok = ok,
+					yieldedType = type(yielded),
+					mt = getmetatable(yielded),
+					hasNext = type(yielded) == "table" and yielded.next ~= nil or false,
+					hasCatch = type(yielded) == "table" and yielded.catch ~= nil or false,
+					hasFinally = type(yielded) == "table" and yielded.finally ~= nil or false,
+				}
+			`,
+				host,
+			);
+			expect(coroRes).toEqual({
+				ok: true,
+				yieldedType: "table",
+				mt: "locked",
+				hasNext: false,
+				hasCatch: false,
+				hasFinally: false,
+			});
+		} finally {
+			engine.dispose();
+		}
+
+		// 3. Verify sharedLuaFactory is completely unpoisoned: a fresh RisuLuaEngine executes cleanly
+		const freshHost = new InMemoryTriggerHost();
+		const freshEngine = new RisuLuaEngine({ timeoutMs: 300 });
+		try {
+			const sum = await freshEngine.eval(`return 1 + 1`, freshHost);
+			expect(sum).toBe(2);
+		} finally {
+			freshEngine.dispose();
+		}
+	});
 });

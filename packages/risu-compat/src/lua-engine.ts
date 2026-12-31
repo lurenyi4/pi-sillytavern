@@ -1,12 +1,16 @@
 import {
+	type Decoration,
+	LUA_REGISTRYINDEX,
 	type LuaEngine,
 	LuaEventMasks,
 	LuaFactory,
+	type LuaGlobal,
 	LuaLibraries,
 	LuaReturn,
 	type LuaThread,
 	LuaTimeoutError,
 	LuaType,
+	LuaTypeExtension,
 } from "wasmoon";
 import { type CbsContext, evaluateCbs } from "./cbs.ts";
 
@@ -161,57 +165,327 @@ function sanitizeLuaValue(
 }
 
 /**
- * Validates a Lua stack slot using raw Lua C API calls before passing it to
- * `wasmoon`'s recursive `TableTypeExtension.getValue()`, preventing WASM C-stack
- * overflows on deeply nested tables, cycles, and exponential shared-reference DAGs.
+ * Reads a Lua stack slot into a plain JS value using ONLY raw Lua C API calls
+ * (`lua_next`, `lua_type`, `lua_tolstring`, `lua_tonumberx`, `lua_toboolean`).
+ * Never calls `luaL_tolstring` / `indexToString` / `wasmoon`'s `TableTypeExtension`,
+ * so untrusted table-key `__tostring` metamethods can never run (eliminating both
+ * TOCTOU mutations and unprotected WASM `abort()` panics).
  */
-function validateLuaStackValue(thread: LuaThread, index: number): void {
+function readLuaStackValue(thread: LuaThread, index: number): unknown {
 	const lua = thread.lua;
 	const L = thread.address;
 	const rootIdx = lua.lua_absindex(L, index);
-	if (lua.lua_type(L, rootIdx) !== LuaType.Table) {
-		return;
-	}
-
 	const savedTop = lua.lua_gettop(L);
 	const activePointers = new Set<number>();
 	let visitedNodes = 0;
 
-	const walk = (absIdx: number, depth: number): void => {
+	const walk = (absIdx: number, depth: number): unknown => {
 		visitedNodes += 1;
 		if (visitedNodes > MAX_HOST_VALUE_NODES) {
-			throw new Error(`Lua return value exceeds maximum node budget (${MAX_HOST_VALUE_NODES} nodes)`);
+			throw new Error(`Lua value exceeds maximum node budget (${MAX_HOST_VALUE_NODES} nodes)`);
 		}
-		if (lua.lua_type(L, absIdx) !== LuaType.Table) {
-			return;
+		const valueType = lua.lua_type(L, absIdx);
+		if (valueType === LuaType.None || valueType === LuaType.Nil) {
+			return undefined;
+		}
+		if (valueType === LuaType.Boolean) {
+			return Boolean(lua.lua_toboolean(L, absIdx));
+		}
+		if (valueType === LuaType.Number) {
+			return lua.lua_tonumberx(L, absIdx, null);
+		}
+		if (valueType === LuaType.String) {
+			return lua.lua_tolstring(L, absIdx, null);
+		}
+		if (valueType !== LuaType.Table) {
+			return undefined;
 		}
 		if (depth >= MAX_HOST_VALUE_DEPTH) {
-			throw new Error(`Lua return value exceeds maximum nesting depth (${MAX_HOST_VALUE_DEPTH})`);
+			throw new Error(`Lua value exceeds maximum nesting depth (${MAX_HOST_VALUE_DEPTH})`);
 		}
 		const ptr = lua.lua_topointer(L, absIdx);
 		if (activePointers.has(ptr)) {
-			throw new Error("Lua return value cannot contain circular table reference");
+			throw new Error("Lua value cannot contain circular table reference");
 		}
 		if (!lua.lua_checkstack(L, 4)) {
-			throw new Error("Lua stack exhausted while validating return value");
+			throw new Error("Lua stack exhausted while reading table value");
 		}
+
 		activePointers.add(ptr);
+		const entries: Array<{ key: string; numKey: number | null; value: unknown }> = [];
+		let allPositiveInts = true;
+		let minInt = Number.POSITIVE_INFINITY;
+		let maxInt = 0;
+
 		try {
 			lua.lua_pushnil(L);
 			while (lua.lua_next(L, absIdx) !== 0) {
 				const keyIdx = lua.lua_gettop(L) - 1;
 				const valIdx = keyIdx + 1;
-				walk(keyIdx, depth + 1);
-				walk(valIdx, depth + 1);
+				const keyType = lua.lua_type(L, keyIdx);
+
+				let keyStr: string;
+				let numKey: number | null = null;
+				if (keyType === LuaType.String) {
+					keyStr = lua.lua_tolstring(L, keyIdx, null);
+					allPositiveInts = false;
+				} else if (keyType === LuaType.Number) {
+					const n = lua.lua_tonumberx(L, keyIdx, null);
+					keyStr = String(n);
+					if (Number.isInteger(n) && n >= 1) {
+						numKey = n;
+						if (n < minInt) minInt = n;
+						if (n > maxInt) maxInt = n;
+					} else {
+						allPositiveInts = false;
+					}
+				} else {
+					const keyTypeName = lua.lua_typename(L, keyType);
+					throw new Error(`Lua table key must be a string or number, got ${keyTypeName}`);
+				}
+
+				const val = walk(valIdx, depth + 1);
+				entries.push({ key: keyStr, numKey, value: val });
 				lua.lua_pop(L, 1);
 			}
 		} finally {
 			activePointers.delete(ptr);
 		}
+
+		if (entries.length > 0 && allPositiveInts && minInt === 1 && maxInt === entries.length) {
+			const arr = new Array<unknown>(entries.length);
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i];
+				arr[entry.numKey! - 1] = entry.value;
+			}
+			return arr;
+		}
+
+		const obj: Record<string, unknown> = {};
+		for (let i = 0; i < entries.length; i++) {
+			const entry = entries[i];
+			if (FORBIDDEN_PROTO_KEYS.has(entry.key)) continue;
+			obj[entry.key] = entry.value;
+		}
+		return obj;
 	};
 
 	try {
-		walk(rootIdx, 0);
+		return walk(rootIdx, 0);
+	} finally {
+		lua.lua_settop(L, savedTop);
+	}
+}
+
+interface SafePushState {
+	seenMap: Map<object, number>;
+	depth: number;
+	nodes: number;
+}
+
+/**
+ * Replaces `wasmoon`'s built-in `TableTypeExtension` (priority 0) with a stack-safe,
+ * metamethod-free implementation (priority 0.5):
+ * - `getValue`: delegates to `readLuaStackValue` (raw Lua C API, never calls `luaL_tolstring`).
+ * - `pushValue`: calls `lua_checkstack(L, 8)` at every nesting level so depth up to
+ *   `MAX_HOST_VALUE_DEPTH` can never overflow `LUA_MINSTACK = 20`, uses `lua_rawset`,
+ *   strips prototype-pollution keys, and maps JS `null` to Lua `nil`.
+ */
+class SafeTableTypeExtension extends LuaTypeExtension<unknown> {
+	constructor(thread: LuaGlobal) {
+		super(thread, "safe_js_table");
+	}
+
+	close(): void {}
+
+	isType(_thread: LuaThread, _index: number, type: LuaType): boolean {
+		return type === LuaType.Table;
+	}
+
+	getValue(thread: LuaThread, index: number): unknown {
+		return readLuaStackValue(thread, index);
+	}
+
+	pushValue(thread: LuaThread, decoratedValue: Decoration<unknown>, userdata?: unknown): boolean {
+		const target = decoratedValue.target;
+		if (target === null || typeof target !== "object") {
+			return false;
+		}
+
+		const lua = thread.lua;
+		const L = thread.address;
+		const isRoot = userdata === undefined;
+		const state: SafePushState = isRoot
+			? { seenMap: new Map<object, number>(), depth: 0, nodes: 0 }
+			: (userdata as SafePushState);
+
+		const savedTop = lua.lua_gettop(L);
+		try {
+			state.nodes += 1;
+			if (state.nodes > MAX_HOST_VALUE_NODES) {
+				throw new Error(`JS value exceeds maximum node budget (${MAX_HOST_VALUE_NODES} nodes)`);
+			}
+			// Allow +2 headroom above MAX_HOST_VALUE_DEPTH for internal wrapper arrays (e.g. __risu_call_args)
+			if (state.depth > MAX_HOST_VALUE_DEPTH + 2) {
+				throw new Error(`JS value exceeds maximum nesting depth (${MAX_HOST_VALUE_DEPTH})`);
+			}
+
+			const existingRef = state.seenMap.get(target);
+			if (existingRef !== undefined) {
+				if (!lua.lua_checkstack(L, 2)) {
+					throw new Error("Lua stack exhausted while pushing table reference");
+				}
+				lua.lua_rawgeti(L, LUA_REGISTRYINDEX, BigInt(existingRef));
+				return true;
+			}
+
+			if (!lua.lua_checkstack(L, 8)) {
+				throw new Error("Lua stack exhausted while pushing table");
+			}
+
+			const tableIndex = savedTop + 1;
+			const createTable = (arrayCount: number, keyCount: number): void => {
+				lua.lua_createtable(L, arrayCount, keyCount);
+				const ref = lua.luaL_ref(L, LUA_REGISTRYINDEX);
+				state.seenMap.set(target, ref);
+				lua.lua_rawgeti(L, LUA_REGISTRYINDEX, BigInt(ref));
+			};
+
+			state.depth += 1;
+			try {
+				if (Array.isArray(target)) {
+					createTable(target.length, 0);
+					for (let i = 0; i < target.length; i++) {
+						state.nodes += 1;
+						if (state.nodes > MAX_HOST_VALUE_NODES) {
+							throw new Error(`JS value exceeds maximum node budget (${MAX_HOST_VALUE_NODES} nodes)`);
+						}
+						if (!lua.lua_checkstack(L, 4)) {
+							throw new Error("Lua stack exhausted while pushing array element");
+						}
+						thread.pushValue(i + 1, state);
+						thread.pushValue(target[i], state);
+						lua.lua_rawset(L, tableIndex);
+					}
+				} else {
+					const rec = target as Record<string, unknown>;
+					const keys = Object.keys(rec);
+					createTable(0, keys.length);
+					for (let i = 0; i < keys.length; i++) {
+						const key = keys[i];
+						if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
+						state.nodes += 1;
+						if (state.nodes > MAX_HOST_VALUE_NODES) {
+							throw new Error(`JS value exceeds maximum node budget (${MAX_HOST_VALUE_NODES} nodes)`);
+						}
+						if (!lua.lua_checkstack(L, 4)) {
+							throw new Error("Lua stack exhausted while pushing object property");
+						}
+						thread.pushValue(key, state);
+						thread.pushValue(rec[key], state);
+						lua.lua_rawset(L, tableIndex);
+					}
+				}
+			} finally {
+				state.depth -= 1;
+			}
+			return true;
+		} catch (err) {
+			lua.lua_settop(L, savedTop);
+			throw err;
+		} finally {
+			if (isRoot) {
+				for (const ref of state.seenMap.values()) {
+					lua.luaL_unref(L, LUA_REGISTRYINDEX, ref);
+				}
+			}
+		}
+	}
+}
+
+/**
+ * Maps JS `null` to Lua `nil` at priority 3 (above `PromiseTypeExtension` at priority 1,
+ * which otherwise throws `Cannot read properties of null (reading 'then')`), without
+ * creating `js_null` userdata.
+ */
+class SafeNullTypeExtension extends LuaTypeExtension<unknown> {
+	constructor(thread: LuaGlobal) {
+		super(thread, "safe_js_null");
+	}
+
+	close(): void {}
+
+	isType(): boolean {
+		return false;
+	}
+
+	getValue(): unknown {
+		return undefined;
+	}
+
+	pushValue(thread: LuaThread, decoratedValue: Decoration<unknown>): boolean {
+		if (decoratedValue.target !== null) {
+			return false;
+		}
+		thread.lua.lua_pushnil(thread.address);
+		return true;
+	}
+}
+
+/**
+ * Preempts `wasmoon`'s `ErrorTypeExtension` (priority 1) at priority 2 so JS `Error`
+ * instances thrown by host bindings or rejected Promises are pushed as plain Lua strings
+ * rather than raw `js_error` userdata with unguarded JS `__index`/`__tostring` metamethods.
+ */
+class SafeErrorTypeExtension extends LuaTypeExtension<unknown> {
+	constructor(thread: LuaGlobal) {
+		super(thread, "safe_js_error");
+	}
+
+	close(): void {}
+
+	isType(): boolean {
+		return false;
+	}
+
+	getValue(): unknown {
+		return undefined;
+	}
+
+	pushValue(thread: LuaThread, decoratedValue: Decoration<unknown>): boolean {
+		const target = decoratedValue.target;
+		if (!(target instanceof Error)) {
+			return false;
+		}
+		thread.lua.lua_pushstring(thread.address, target.message || String(target));
+		return true;
+	}
+}
+
+/**
+ * Strips dangerous JS metamethods (`__eq`, `next`, `catch`, `finally`) from `wasmoon`'s
+ * internal `js_promise` registry metatable as defense-in-depth alongside the Lua-side
+ * sealed promise wrapper.
+ */
+function hardenWasmoonMetatables(engine: LuaEngine): void {
+	const lua = engine.global.lua;
+	const L = engine.global.address;
+	const savedTop = lua.lua_gettop(L);
+	try {
+		if (lua.luaL_getmetatable(L, "js_promise") === LuaType.Table) {
+			const mtIdx = lua.lua_gettop(L);
+			// Remove raw JS __eq metamethod
+			lua.lua_pushnil(L);
+			lua.lua_setfield(L, mtIdx, "__eq");
+			// Strip next, catch, finally from __index table, leaving only await
+			if (lua.lua_getfield(L, mtIdx, "__index") === LuaType.Table) {
+				const idxTable = lua.lua_gettop(L);
+				for (const method of ["next", "catch", "finally"]) {
+					lua.lua_pushnil(L);
+					lua.lua_setfield(L, idxTable, method);
+				}
+			}
+		}
 	} finally {
 		lua.lua_settop(L, savedTop);
 	}
@@ -392,12 +666,17 @@ do
 		end
 	end
 
-	-- Validate Lua values before crossing into JS host bindings to prevent exponential DAG blowups
-	-- and wasmoon TableTypeExtension C-stack overflows on deeply nested tables.
+	-- Validate and deep-copy Lua values into fresh metatable-free plain tables with strictly
+	-- string/number keys before crossing into JS host bindings, preventing metamethod TOCTOU,
+	-- exponential DAG blowups, and C-stack overflows.
 	local _raw_next = next
-	local function _validate_host_value(root, fnName, state)
-		if _raw_type(root) ~= "table" then
-			return
+	local function _sanitize_host_value(root, fnName, state)
+		local rootType = _raw_type(root)
+		if rootType == "nil" or rootType == "boolean" or rootType == "number" or rootType == "string" then
+			return root
+		end
+		if rootType ~= "table" then
+			return nil
 		end
 		local active = {}
 		local visited = state and state.visited or 0
@@ -409,8 +688,12 @@ do
 			if visited > MAX_HOST_VALUE_NODES then
 				_raw_error(fnName .. " value exceeds maximum node budget (" .. _raw_tostring(MAX_HOST_VALUE_NODES) .. " nodes)", 3)
 			end
-			if _raw_type(val) ~= "table" then
-				return
+			local vt = _raw_type(val)
+			if vt == "nil" or vt == "boolean" or vt == "number" or vt == "string" then
+				return val
+			end
+			if vt ~= "table" then
+				return nil
 			end
 			if depth >= MAX_HOST_VALUE_DEPTH then
 				_raw_error(fnName .. " value exceeds maximum nesting depth (" .. _raw_tostring(MAX_HOST_VALUE_DEPTH) .. ")", 3)
@@ -419,16 +702,73 @@ do
 				_raw_error(fnName .. " cannot serialize circular structure", 3)
 			end
 			active[val] = true
+			local copy = {}
 			for k, v in _raw_next, val do
-				walk(k, depth + 1)
-				walk(v, depth + 1)
+				local kt = _raw_type(k)
+				if kt ~= "string" and kt ~= "number" then
+					active[val] = nil
+					_raw_error(fnName .. " table keys must be strings or numbers, got " .. kt, 3)
+				end
+				copy[k] = walk(v, depth + 1)
 			end
 			active[val] = nil
+			return copy
 		end
-		walk(root, 0)
+		local out = walk(root, 0)
 		if state then
 			state.visited = visited
 		end
+		return out
+	end
+
+	-- Seal raw wasmoon js_promise userdata inside a private weak-key table so untrusted Lua
+	-- can never access raw JS promise methods (next/catch/finally) or pass unvalidated args to :await().
+	local _raw_is_promise = __risu_is_promise
+	local _promise_wrappers = _raw_setmetatable({}, { __mode = "k" })
+	local _wrap_promise
+	_wrap_promise = function(rawPromise)
+		local wrapper = {}
+		_promise_wrappers[wrapper] = rawPromise
+		local methods = {
+			await = function(self)
+				_check_timeout()
+				local p = _promise_wrappers[self]
+				if p == nil then
+					_raw_error("invalid promise wrapper", 2)
+				end
+				local res = p:await()
+				if _raw_type(res) == "userdata" then
+					if _raw_is_promise and _raw_is_promise(res) then
+						return _wrap_promise(res)
+					end
+					return nil
+				end
+				return res
+			end,
+		}
+		_raw_setmetatable(wrapper, {
+			__index = methods,
+			__newindex = function()
+				_raw_error("cannot modify promise wrapper", 2)
+			end,
+			__metatable = "locked",
+		})
+		return wrapper
+	end
+
+	local function _sanitize_return_values(results, startIdx)
+		local first = startIdx or 1
+		for i = first, results.n do
+			local v = results[i]
+			if _raw_type(v) == "userdata" then
+				if _raw_is_promise and _raw_is_promise(v) then
+					results[i] = _wrap_promise(v)
+				else
+					results[i] = nil
+				end
+			end
+		end
+		return results
 	end
 
 	local function _wrap_host_fn(fn, fnName)
@@ -436,26 +776,23 @@ do
 			_check_timeout()
 			local n = _raw_select("#", ...)
 			local state = { visited = 0 }
+			local sanitizedArgs = {}
 			for i = 1, n do
 				if i % 1024 == 0 then
 					_check_timeout()
 				end
-				_validate_host_value(_raw_select(i, ...), fnName, state)
+				sanitizedArgs[i] = _sanitize_host_value(_raw_select(i, ...), fnName, state)
 			end
-			return fn(...)
+			local results = _raw_table_pack(fn(_raw_table_unpack(sanitizedArgs, 1, n)))
+			_sanitize_return_values(results, 1)
+			return _raw_table_unpack(results, 1, results.n)
 		end
 	end
 
-	-- Guard __risu_is_promise so non-userdata values (e.g. deeply nested tables) never cross Lua -> JS
-	if __risu_is_promise then
-		local _raw_is_promise = __risu_is_promise
-		__risu_is_promise = function(val)
-			_check_timeout()
-			if _raw_type(val) ~= "userdata" then
-				return false
-			end
-			return _raw_is_promise(val)
-		end
+	-- Pure-Lua __risu_is_promise recognizing only sealed promise wrappers (never crosses Lua -> JS)
+	__risu_is_promise = function(val)
+		_check_timeout()
+		return _raw_type(val) == "table" and _promise_wrappers[val] ~= nil
 	end
 
 	-- Wrap every JS-bound host global so ALL arguments are validated before entering wasmoon's marshaling
@@ -591,7 +928,8 @@ do
 		return _raw_table_unpack(results, 1, results.n)
 	end
 
-	-- Sibling sweep: wrap coroutine.resume and coroutine.close which also catch errors as (false, err)
+	-- Sibling sweep: wrap coroutine.resume, coroutine.wrap, and coroutine.close so timeouts cannot be
+	-- swallowed and yielded internal js_promise userdata from :await() cannot leak to untrusted Lua.
 	if coroutine then
 		if coroutine.resume then
 			local _raw_coroutine_resume = coroutine.resume
@@ -602,7 +940,22 @@ do
 					_raw_error(results[2] or "Lua script execution timeout", 0)
 				end
 				_check_timeout()
+				_sanitize_return_values(results, 2)
 				return _raw_table_unpack(results, 1, results.n)
+			end
+		end
+		if coroutine.wrap then
+			local _raw_coroutine_wrap = coroutine.wrap
+			coroutine.wrap = function(fn)
+				_check_timeout()
+				local wrapped = _raw_coroutine_wrap(fn)
+				return function(...)
+					_check_timeout()
+					local results = _raw_table_pack(wrapped(...))
+					_check_timeout()
+					_sanitize_return_values(results, 1)
+					return _raw_table_unpack(results, 1, results.n)
+				end
 			end
 		end
 		if coroutine.close then
@@ -1904,6 +2257,14 @@ export class RisuLuaEngine {
 			enableProxy: false,
 		});
 
+		// Preempt wasmoon's default ErrorTypeExtension (priority 1) and TableTypeExtension (priority 0)
+		// with stack-safe, metamethod-free replacements, map JS null to Lua nil above PromiseTypeExtension,
+		// and strip dangerous js_promise metamethods.
+		engine.global.registerTypeExtension(3, new SafeNullTypeExtension(engine.global));
+		engine.global.registerTypeExtension(2, new SafeErrorTypeExtension(engine.global));
+		engine.global.registerTypeExtension(0.5, new SafeTableTypeExtension(engine.global));
+		hardenWasmoonMetatables(engine);
+
 		let hookPointer: number | null = null;
 		try {
 			if (this.disposed) {
@@ -2178,7 +2539,7 @@ export class RisuLuaEngine {
 				// arbitrary yielded Lua tables (which would recurse in TableTypeExtension.readTableValues).
 				const topType = thread.lua.lua_type(thread.address, -1);
 				let yieldedPromise: Promise<unknown> | null = null;
-				if (topType === LuaType.Userdata) {
+				if (topType === LuaType.Userdata && thread.getMetatableName(-1) === "js_promise") {
 					const lastValue = thread.getValue(-1, topType);
 					if (lastValue === Promise.resolve(lastValue)) {
 						yieldedPromise = lastValue as Promise<unknown>;
@@ -2202,9 +2563,7 @@ export class RisuLuaEngine {
 		if (thread.getTop() <= 0) {
 			return [];
 		}
-		validateLuaStackValue(thread, 1);
-		thread.lua.lua_checkstack(thread.address, 512);
-		return [thread.getValue(1)];
+		return [readLuaStackValue(thread, 1)];
 	}
 
 	private async executeInThreadOn(engine: LuaEngine, code: string): Promise<unknown> {
