@@ -72,6 +72,8 @@ export interface ServerSettings {
 	maxTokens?: number;
 	/** Persisted active preset ID (empty string means Default Preset). */
 	activePresetId?: string;
+	/** Persisted UI language preference. */
+	language?: "en" | "zh-CN";
 }
 
 export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
@@ -346,6 +348,7 @@ export class FileDataStore {
 				? { maxTokens: saved.maxTokens }
 				: {}),
 			activePresetId: typeof saved?.activePresetId === "string" ? saved.activePresetId : "",
+			...(saved?.language === "en" || saved?.language === "zh-CN" ? { language: saved.language } : {}),
 		};
 	}
 
@@ -449,6 +452,13 @@ export class FileDataStore {
 			...(nextTopP !== undefined ? { topP: nextTopP } : {}),
 			...(nextMaxTokens !== undefined ? { maxTokens: Math.floor(nextMaxTokens) } : {}),
 			activePresetId: typeof rest.activePresetId === "string" ? rest.activePresetId : (current.activePresetId ?? ""),
+			...(rest.language === "en" || rest.language === "zh-CN"
+				? { language: rest.language }
+				: rest.language === "" || rest.language === null
+					? {}
+					: current.language === "en" || current.language === "zh-CN"
+						? { language: current.language }
+						: {}),
 		};
 		await atomicWriteJson(this.settingsPath, next);
 		return next;

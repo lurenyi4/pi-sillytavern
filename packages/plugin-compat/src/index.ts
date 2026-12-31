@@ -1,3 +1,12 @@
+// Shared Built-in Extension Metadata & Detection
+export {
+	BUILT_IN_EXTENSION_NAMES,
+	BUILT_IN_EXTENSION_SETTINGS,
+	isBuiltInExtensionInstalled,
+	resolveBuiltInExtensionType,
+	TAVERN_HELPER_VERSION,
+} from "./builtin-extensions.ts";
+
 // Part A: ST-Prompt-Template Engine
 export {
 	applyInjectDirectives,

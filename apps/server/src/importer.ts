@@ -42,15 +42,48 @@ function looksLikeRisuModuleJson(obj: Record<string, unknown>): boolean {
 	return obj.type === "risuModule" || obj.type === "risu";
 }
 
-function looksLikePresetJson(obj: Record<string, unknown>): boolean {
+function looksLikeCharacterCardJson(obj: Record<string, unknown>): boolean {
 	return (
+		obj.spec === "chara_card_v2" ||
+		obj.spec === "chara_card_v3" ||
+		typeof obj.first_mes === "string" ||
+		typeof obj.mes_example === "string" ||
+		(typeof obj.data === "object" &&
+			obj.data !== null &&
+			!Array.isArray(obj.data) &&
+			(typeof (obj.data as Record<string, unknown>).first_mes === "string" ||
+				typeof (obj.data as Record<string, unknown>).description === "string"))
+	);
+}
+
+function looksLikePresetJson(obj: Record<string, unknown>): boolean {
+	if (looksLikeCharacterCardJson(obj) || looksLikeRisuModuleJson(obj)) {
+		return false;
+	}
+	if (
 		Array.isArray(obj.prompts) ||
 		Array.isArray(obj.prompt_order) ||
 		Array.isArray(obj.promptTemplate) ||
 		Array.isArray(obj.promptBlocks) ||
 		typeof obj.openai_max_tokens === "number" ||
-		typeof obj.max_context === "number"
-	);
+		typeof obj.openai_max_context === "number" ||
+		typeof obj.max_context === "number" ||
+		typeof obj.chat_completion_source === "string" ||
+		typeof obj.sysprompt === "string"
+	) {
+		return true;
+	}
+	const hasTemp = typeof obj.temp === "number" || typeof obj.temperature === "number";
+	if (
+		hasTemp &&
+		(typeof obj.top_p === "number" ||
+			typeof obj.top_k === "number" ||
+			typeof obj.system_prompt === "string" ||
+			(typeof obj.instruct === "object" && obj.instruct !== null))
+	) {
+		return true;
+	}
+	return false;
 }
 
 function looksLikeLorebookJson(obj: Record<string, unknown>): boolean {

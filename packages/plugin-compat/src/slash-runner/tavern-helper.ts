@@ -17,6 +17,7 @@ import {
 	type VariableScope,
 } from "@pi-sillytavern/core";
 import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern/risu-compat";
+import { resolveBuiltInExtensionType, TAVERN_HELPER_VERSION } from "../builtin-extensions.ts";
 import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
 import {
 	cloneDeep,
@@ -1799,12 +1800,15 @@ export class TavernHelper {
 
 	// ==================== CROSS-PLUGIN ====================
 
+	getTavernHelperVersion(): string {
+		return TAVERN_HELPER_VERSION;
+	}
+
 	getExtensionType(name: string): ExtensionType | null {
 		if (this.host.getExtensionType) {
 			return this.host.getExtensionType(name);
 		}
-		const builtIn = new Set(["JS-Slash-Runner", "ST-Prompt-Template", "TavernHelper", "pi-sillytavern"]);
-		return builtIn.has(name) ? "system" : null;
+		return resolveBuiltInExtensionType(name);
 	}
 
 	isInstalledExtension(name: string): boolean {

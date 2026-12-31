@@ -7,7 +7,7 @@
 	<link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-	<a href="#chat-pane" id="skip-link" data-testid="skip-link" class="skip-link">Skip to main content</a>
+	<a href="#chat-pane" id="skip-link" data-testid="skip-link" class="skip-link" data-i18n="nav.skipToMain">Skip to main content</a>
 
 	<div id="app" class="app-shell">
 		<!-- Top Header Bar -->
@@ -19,7 +19,9 @@
 					class="icon-btn"
 					type="button"
 					title="Toggle Library (Ctrl+B)"
+					data-i18n-title="topbar.toggleLibraryTitle"
 					aria-label="Toggle Library"
+					data-i18n-aria="topbar.toggleLibraryAria"
 					aria-controls="sidebar"
 					aria-expanded="true"
 				>☰</button>
@@ -27,7 +29,7 @@
 					<span class="brand-mark" aria-hidden="true">π</span>
 					<h1 class="brand-name">pi-sillytavern</h1>
 				</div>
-				<span id="active-chat-title" data-testid="active-chat-title" class="active-chat-title">No active chat</span>
+				<span id="active-chat-title" data-testid="active-chat-title" class="active-chat-title" data-i18n="topbar.noActiveChat">No active chat</span>
 			</div>
 			<div class="topbar-right">
 				<button
@@ -36,15 +38,18 @@
 					class="icon-btn"
 					type="button"
 					title="Search All Chats (Ctrl+K)"
+					data-i18n-title="topbar.searchAllTitle"
 					aria-label="Search all chats"
+					data-i18n-aria="topbar.searchAllAria"
 				>⌕</button>
 				<div class="header-model-wrap">
-					<label for="header-model-switcher" class="sr-only">Quick switch provider and model</label>
+					<label for="header-model-switcher" class="sr-only" data-i18n="topbar.quickSwitchModelAria">Quick switch provider and model</label>
 					<select
 						id="header-model-switcher"
 						data-testid="header-model-switcher"
 						class="header-model-select"
 						title="Quick switch model"
+						data-i18n-title="topbar.quickSwitchModelTitle"
 					></select>
 				</div>
 				<button
@@ -53,20 +58,35 @@
 					class="pill pill-provider-btn"
 					type="button"
 					title="Provider &amp; Cache Settings (Ctrl+,)"
+					data-i18n-title="topbar.settingsTitle"
 					aria-label="Open Provider Settings"
+					data-i18n-aria="topbar.settingsAria"
 				>
 					<span id="hud-provider-pill" class="provider-name">faux</span>
 					<span class="provider-sep" aria-hidden="true">·</span>
 					<span id="topbar-model-name" class="provider-model">faux-demo</span>
 				</button>
-				<span id="hud-hit-badge" data-testid="hud-hit-badge" class="pill pill-cache" title="Live Prompt Cache Hit Rate">Cache: --</span>
+				<span id="hud-hit-badge" data-testid="hud-hit-badge" class="pill pill-cache" title="Live Prompt Cache Hit Rate" data-i18n-title="topbar.cacheTitle">Cache: --</span>
+				<button
+					id="lang-switcher"
+					data-testid="lang-switcher"
+					class="icon-btn lang-switcher-btn"
+					type="button"
+					title="Switch UI language to 简体中文"
+					data-i18n-title="topbar.langSwitchTitle"
+					aria-label="Switch UI language to Simplified Chinese"
+					data-i18n-aria="topbar.langSwitchAria"
+					data-i18n="topbar.langSwitchLabel"
+				>中文</button>
 				<button
 					id="shortcuts-help-btn"
 					data-testid="shortcuts-help-btn"
 					class="icon-btn"
 					type="button"
 					title="Keyboard Shortcuts (?)"
+					data-i18n-title="topbar.shortcutsTitle"
 					aria-label="Keyboard Shortcuts Help"
+					data-i18n-aria="topbar.shortcutsAria"
 				>?</button>
 				<button
 					id="toggle-hud-btn"
@@ -74,7 +94,9 @@
 					class="icon-btn"
 					type="button"
 					title="Toggle Live Cache HUD"
+					data-i18n-title="topbar.toggleHudTitle"
 					aria-label="Toggle Live Cache HUD"
+					data-i18n-aria="topbar.toggleHudAria"
 					aria-controls="cache-hud"
 					aria-expanded="true"
 				>⚡</button>
@@ -87,17 +109,17 @@
 			<div id="drawer-backdrop" data-testid="drawer-backdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
 
 			<!-- Left Library Sidebar -->
-			<aside id="sidebar" data-testid="sidebar" class="sidebar" aria-label="Library">
+			<aside id="sidebar" data-testid="sidebar" class="sidebar" aria-label="Library" data-i18n-aria="sidebar.aria">
 				<div class="sidebar-top">
 					<div class="sidebar-title-row">
-						<h2 class="sidebar-heading">Library</h2>
+						<h2 class="sidebar-heading" data-i18n="sidebar.heading">Library</h2>
 						<div class="sidebar-top-actions">
-							<button id="new-chat-btn" data-testid="new-chat-btn" class="btn btn-xs btn-primary" type="button">+ New Chat</button>
-							<button id="close-sidebar-btn" class="icon-btn icon-btn-sm drawer-close-btn" type="button" aria-label="Close Library">✕</button>
+							<button id="new-chat-btn" data-testid="new-chat-btn" class="btn btn-xs btn-primary" type="button" data-i18n="sidebar.newChat">+ New Chat</button>
+							<button id="close-sidebar-btn" class="icon-btn icon-btn-sm drawer-close-btn" type="button" aria-label="Close Library" data-i18n-aria="sidebar.closeAria">✕</button>
 						</div>
 					</div>
 
-					<nav class="sidebar-tabs" role="tablist" aria-label="Library sections">
+					<nav class="sidebar-tabs" role="tablist" aria-label="Library sections" data-i18n-aria="sidebar.tabsAria">
 						<button
 							id="tab-chats"
 							data-testid="sidebar-tab-chats"
@@ -107,7 +129,7 @@
 							aria-selected="true"
 							aria-controls="panel-chats"
 						>
-							Chats <span id="tab-count-chats" class="tab-count">0</span>
+							<span data-i18n="sidebar.tabChats">Chats</span> <span id="tab-count-chats" class="tab-count">0</span>
 						</button>
 						<button
 							id="tab-characters"
@@ -118,7 +140,7 @@
 							aria-selected="false"
 							aria-controls="panel-characters"
 						>
-							Characters <span id="tab-count-characters" class="tab-count">0</span>
+							<span data-i18n="sidebar.tabCharacters">Characters</span> <span id="tab-count-characters" class="tab-count">0</span>
 						</button>
 						<button
 							id="tab-assets"
@@ -129,18 +151,19 @@
 							aria-selected="false"
 							aria-controls="panel-assets"
 						>
-							Assets <span id="tab-count-assets" class="tab-count">0</span>
+							<span data-i18n="sidebar.tabAssets">Assets</span> <span id="tab-count-assets" class="tab-count">0</span>
 						</button>
 					</nav>
 
 					<div class="sidebar-search-wrap">
-						<label for="sidebar-search" class="sr-only">Filter library items</label>
+						<label for="sidebar-search" class="sr-only" data-i18n="sidebar.searchLabel">Filter library items</label>
 						<input
 							id="sidebar-search"
 							data-testid="sidebar-search"
 							class="text-input search-input"
 							type="search"
 							placeholder="Filter library..."
+							data-i18n-placeholder="sidebar.searchPlaceholder"
 							autocomplete="off"
 						/>
 					</div>
@@ -157,29 +180,55 @@
 						<ul id="character-list" data-testid="character-list" class="item-list"></ul>
 					</section>
 
-					<!-- Assets Panel (Presets, Lorebooks, Modules) -->
+					<!-- Assets Panel (Presets, Built-in Extensions, Lorebooks, Modules) -->
 					<section id="panel-assets" data-testid="asset-list" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-assets">
 						<div class="asset-group">
 							<div class="section-header">
-								<h3>Active Preset</h3>
+								<h3 data-i18n="assets.activePreset">Active Preset</h3>
+								<input
+									id="import-preset-input"
+									data-testid="import-preset-input"
+									type="file"
+									class="sr-only"
+									accept=".json,.risup,.risupreset"
+									aria-label="Import preset file"
+									data-i18n-aria="assets.importPresetAria"
+								/>
+								<button
+									id="import-preset-btn"
+									data-testid="import-preset-btn"
+									class="btn btn-xs btn-secondary"
+									type="button"
+									title="Import SillyTavern / RisuAI preset (.json, .risup, .risupreset)"
+									data-i18n-title="assets.importPresetTitle"
+									data-i18n="assets.importPreset"
+								>+ Import Preset</button>
 							</div>
-							<label for="preset-select" class="sr-only">Select active preset</label>
+							<label for="preset-select" class="sr-only" data-i18n="assets.selectPresetAria">Select active preset</label>
 							<select id="preset-select" data-testid="preset-select" class="select-input">
-								<option value="">Default Preset</option>
+								<option value="" data-i18n="assets.defaultPreset">Default Preset</option>
 							</select>
 							<ul id="preset-list" data-testid="preset-list" class="item-list compact-list"></ul>
 						</div>
 
 						<div class="asset-group">
 							<div class="section-header">
-								<h3>Lorebooks</h3>
+								<h3 data-i18n="assets.builtInExtensions">Built-in Extensions</h3>
+							</div>
+							<p class="extension-hint" data-i18n="assets.builtInExtensionsHint">JS-Slash-Runner &amp; ST-Prompt-Template are pre-installed and enabled by default. Import extra .risum modules, cards, presets, or lorebooks below.</p>
+							<ul id="extensions-list" data-testid="extensions-list" class="item-list compact-list"></ul>
+						</div>
+
+						<div class="asset-group">
+							<div class="section-header">
+								<h3 data-i18n="assets.lorebooks">Lorebooks</h3>
 							</div>
 							<ul id="lorebook-list" data-testid="lorebook-list" class="item-list compact-list"></ul>
 						</div>
 
 						<div class="asset-group">
 							<div class="section-header">
-								<h3>Modules</h3>
+								<h3 data-i18n="assets.modules">Modules</h3>
 							</div>
 							<ul id="module-list" data-testid="module-list" class="item-list compact-list"></ul>
 						</div>
@@ -187,10 +236,10 @@
 				</div>
 
 				<!-- Compact Dropzone Footer -->
-				<section class="dropzone" id="import-dropzone" data-testid="import-dropzone" aria-label="Import cards, presets, lorebooks, or modules">
+				<section class="dropzone" id="import-dropzone" data-testid="import-dropzone" aria-label="Import cards, presets, lorebooks, or modules" data-i18n-aria="dropzone.aria">
 					<div class="dropzone-row">
 						<div class="dropzone-text">
-							<span class="dropzone-title">Drop files to import</span>
+							<span class="dropzone-title" data-i18n="dropzone.title">Drop files to import</span>
 							<span class="dropzone-sub">.png · .charx · .risum · .risup · .json</span>
 						</div>
 						<input
@@ -201,8 +250,9 @@
 							class="sr-only"
 							accept=".png,.charx,.risum,.risup,.risupreset,.json"
 							aria-label="Choose files to import"
+							data-i18n-aria="dropzone.chooseAria"
 						/>
-						<button id="import-browse-btn" data-testid="import-browse-btn" class="btn btn-xs btn-secondary" type="button">Browse</button>
+						<button id="import-browse-btn" data-testid="import-browse-btn" class="btn btn-xs btn-secondary" type="button" data-i18n="dropzone.browse">Browse</button>
 					</div>
 				</section>
 			</aside>
@@ -210,33 +260,33 @@
 			<!-- Center Chat Pane -->
 			<main id="chat-pane" class="chat-pane" tabindex="-1">
 				<!-- Active Chat Toolbar (Wave 2C + Parity actions) -->
-				<div id="chat-toolbar" data-testid="chat-toolbar" class="chat-toolbar hidden" role="toolbar" aria-label="Chat actions">
+				<div id="chat-toolbar" data-testid="chat-toolbar" class="chat-toolbar hidden" role="toolbar" aria-label="Chat actions" data-i18n-aria="toolbar.aria">
 					<div class="chat-toolbar-left">
-						<button id="rename-chat-btn" data-testid="rename-chat-btn" class="btn btn-xs btn-ghost" type="button" title="Rename active chat">Rename</button>
+						<button id="rename-chat-btn" data-testid="rename-chat-btn" class="btn btn-xs btn-ghost" type="button" title="Rename active chat" data-i18n-title="toolbar.renameTitle" data-i18n="toolbar.rename">Rename</button>
 						<form id="rename-chat-form" class="rename-inline-form hidden">
-							<label for="rename-chat-input" class="sr-only">New chat title</label>
-							<input id="rename-chat-input" data-testid="rename-chat-input" class="text-input rename-input" type="text" placeholder="Chat title..." />
-							<button id="rename-chat-save" data-testid="rename-chat-save" class="btn btn-xs btn-primary" type="submit">Save</button>
-							<button id="rename-chat-cancel" data-testid="rename-chat-cancel" class="btn btn-xs btn-ghost" type="button">Cancel</button>
+							<label for="rename-chat-input" class="sr-only" data-i18n="toolbar.renameLabel">New chat title</label>
+							<input id="rename-chat-input" data-testid="rename-chat-input" class="text-input rename-input" type="text" placeholder="Chat title..." data-i18n-placeholder="toolbar.renamePlaceholder" />
+							<button id="rename-chat-save" data-testid="rename-chat-save" class="btn btn-xs btn-primary" type="submit" data-i18n="toolbar.save">Save</button>
+							<button id="rename-chat-cancel" data-testid="rename-chat-cancel" class="btn btn-xs btn-ghost" type="button" data-i18n="toolbar.cancel">Cancel</button>
 						</form>
 					</div>
 					<div class="chat-toolbar-right">
-						<button id="session-guide-toggle" data-testid="session-guide-toggle" class="btn btn-xs btn-secondary" type="button" aria-expanded="false" aria-controls="session-guide-panel">Guide</button>
-						<button id="original-turns-btn" data-testid="original-turns-btn" class="btn btn-xs btn-secondary" type="button">Original Turns</button>
-						<button id="settle-turn-btn" data-testid="settle-turn-btn" class="btn btn-xs btn-secondary" type="button">Settle Turn</button>
-						<button id="fork-chat-btn" data-testid="fork-chat-btn" class="btn btn-xs btn-ghost" type="button">Fork</button>
-						<button id="export-chat-json-btn" data-testid="export-chat-json-btn" class="btn btn-xs btn-ghost" type="button">Export JSON</button>
-						<button id="export-chat-md-btn" data-testid="export-chat-md-btn" class="btn btn-xs btn-ghost" type="button">Export MD</button>
+						<button id="session-guide-toggle" data-testid="session-guide-toggle" class="btn btn-xs btn-secondary" type="button" aria-expanded="false" aria-controls="session-guide-panel" data-i18n="toolbar.guide">Guide</button>
+						<button id="original-turns-btn" data-testid="original-turns-btn" class="btn btn-xs btn-secondary" type="button" data-i18n="toolbar.originalTurns">Original Turns</button>
+						<button id="settle-turn-btn" data-testid="settle-turn-btn" class="btn btn-xs btn-secondary" type="button" data-i18n="toolbar.settleTurn">Settle Turn</button>
+						<button id="fork-chat-btn" data-testid="fork-chat-btn" class="btn btn-xs btn-ghost" type="button" data-i18n="toolbar.fork">Fork</button>
+						<button id="export-chat-json-btn" data-testid="export-chat-json-btn" class="btn btn-xs btn-ghost" type="button" data-i18n="toolbar.exportJson">Export JSON</button>
+						<button id="export-chat-md-btn" data-testid="export-chat-md-btn" class="btn btn-xs btn-ghost" type="button" data-i18n="toolbar.exportMd">Export MD</button>
 					</div>
 				</div>
 
 				<!-- Collapsible Session Guide Drawer (Wave 2C) -->
-				<section id="session-guide-panel" data-testid="session-guide-panel" class="session-guide-panel hidden" aria-label="Session Guide Editor">
+				<section id="session-guide-panel" data-testid="session-guide-panel" class="session-guide-panel hidden" aria-label="Session Guide Editor" data-i18n-aria="guide.aria">
 					<div class="session-guide-header">
-						<label for="session-guide-input" class="session-guide-label">Persistent Session Guide (injected into Tier 2 volatile tail)</label>
+						<label for="session-guide-input" class="session-guide-label" data-i18n="guide.label">Persistent Session Guide (injected into Tier 2 volatile tail)</label>
 						<div class="session-guide-actions">
-							<button id="session-guide-save" data-testid="session-guide-save" class="btn btn-xs btn-primary" type="button">Save Guide</button>
-							<button id="session-guide-close" class="btn btn-xs btn-ghost" type="button" aria-label="Close Session Guide">Close</button>
+							<button id="session-guide-save" data-testid="session-guide-save" class="btn btn-xs btn-primary" type="button" data-i18n="guide.save">Save Guide</button>
+							<button id="session-guide-close" class="btn btn-xs btn-ghost" type="button" aria-label="Close Session Guide" data-i18n-aria="guide.closeAria" data-i18n="guide.close">Close</button>
 						</div>
 					</div>
 					<textarea
@@ -245,6 +295,7 @@
 						class="session-guide-textarea"
 						rows="3"
 						placeholder="Add persistent steering instructions, tone guidelines, or scene notes for this session..."
+						data-i18n-placeholder="guide.placeholder"
 					></textarea>
 				</section>
 
@@ -255,9 +306,9 @@
 						<span id="error-banner-message" class="error-banner-message"></span>
 					</div>
 					<div class="error-banner-actions">
-						<button id="error-retry-btn" data-testid="error-retry-btn" class="btn btn-xs btn-secondary hidden" type="button">Retry</button>
-						<button id="error-settings-btn" data-testid="error-settings-btn" class="btn btn-xs btn-primary hidden" type="button">Open Settings</button>
-						<button id="error-dismiss-btn" data-testid="error-dismiss-btn" class="btn btn-xs btn-ghost" type="button" aria-label="Dismiss error">Dismiss</button>
+						<button id="error-retry-btn" data-testid="error-retry-btn" class="btn btn-xs btn-secondary hidden" type="button" data-i18n="error.retry">Retry</button>
+						<button id="error-settings-btn" data-testid="error-settings-btn" class="btn btn-xs btn-primary hidden" type="button" data-i18n="error.openSettings">Open Settings</button>
+						<button id="error-dismiss-btn" data-testid="error-dismiss-btn" class="btn btn-xs btn-ghost" type="button" aria-label="Dismiss error" data-i18n-aria="error.dismissAria" data-i18n="error.dismiss">Dismiss</button>
 					</div>
 				</div>
 
@@ -269,16 +320,18 @@
 						class="jump-to-bottom-btn hidden"
 						type="button"
 						aria-label="Jump to bottom of conversation"
+						data-i18n-aria="chat.jumpToBottomAria"
+						data-i18n="chat.jumpToBottom"
 					>↓ Jump to bottom</button>
 				</div>
 
 				<div id="stream-status" class="sr-only" role="status" aria-live="polite"></div>
 
 				<!-- Suggested Follow-Up Option Chips (Wave 2C) -->
-				<div id="suggested-options" data-testid="suggested-options" class="suggested-options hidden" aria-label="Suggested follow-up options"></div>
+				<div id="suggested-options" data-testid="suggested-options" class="suggested-options hidden" aria-label="Suggested follow-up options" data-i18n-aria="chat.suggestedOptionsAria"></div>
 
 				<form id="composer-form" class="composer">
-					<label for="composer-input" class="sr-only">Message composer</label>
+					<label for="composer-input" class="sr-only" data-i18n="composer.label">Message composer</label>
 					<div class="composer-input-wrap">
 						<div id="slash-autocomplete" data-testid="slash-autocomplete" class="slash-autocomplete hidden"></div>
 						<textarea
@@ -290,33 +343,34 @@
 							aria-expanded="false"
 							aria-controls="slash-autocomplete"
 							placeholder="Type a message or slash command (/setvar, /echo, /inject)..."
+							data-i18n-placeholder="composer.placeholder"
 						></textarea>
-						<div class="composer-hint">Enter to send · Shift+Enter for newline · / for commands · ? for shortcuts</div>
+						<div class="composer-hint" data-i18n="composer.hint">Enter to send · Shift+Enter for newline · / for commands · ? for shortcuts</div>
 					</div>
 					<div class="composer-actions">
-						<button id="stop-btn" data-testid="stop-btn" class="btn btn-danger hidden" type="button">Stop</button>
-						<button id="send-btn" data-testid="send-btn" class="btn btn-primary" type="submit">Send</button>
+						<button id="stop-btn" data-testid="stop-btn" class="btn btn-danger hidden" type="button" data-i18n="composer.stop">Stop</button>
+						<button id="send-btn" data-testid="send-btn" class="btn btn-primary" type="submit" data-i18n="composer.send">Send</button>
 					</div>
 				</form>
 			</main>
 
 			<!-- Right Live Cache Hit-Rate HUD -->
-			<aside id="cache-hud" data-testid="cache-hud" class="cache-hud" aria-label="Live Cache HUD">
+			<aside id="cache-hud" data-testid="cache-hud" class="cache-hud" aria-label="Live Cache HUD" data-i18n-aria="hud.aria">
 				<div class="hud-header">
 					<div class="hud-header-left">
-						<h2>Live Cache HUD</h2>
+						<h2 data-i18n="hud.title">Live Cache HUD</h2>
 						<span class="hud-status-pill" data-testid="hud-status-pill">
 							<span id="hud-status-dot" class="status-dot status-idle" aria-hidden="true"></span>
-							<span id="hud-status-text" data-testid="hud-status-text" class="hud-status-text">Idle</span>
+							<span id="hud-status-text" data-testid="hud-status-text" class="hud-status-text" data-i18n="hud.idle">Idle</span>
 						</span>
 					</div>
-					<button id="close-hud-btn" class="icon-btn icon-btn-sm drawer-close-btn" type="button" aria-label="Close Cache HUD">✕</button>
+					<button id="close-hud-btn" class="icon-btn icon-btn-sm drawer-close-btn" type="button" aria-label="Close Cache HUD" data-i18n-aria="hud.closeAria">✕</button>
 				</div>
 
 				<div id="hud-live-region" class="sr-only" role="status" aria-live="polite"></div>
 
 				<div class="hud-metric-card">
-					<div class="hud-metric-label">Cache Hit Rate</div>
+					<div class="hud-metric-label" data-i18n="hud.cacheHitRate">Cache Hit Rate</div>
 					<div id="hud-hit-rate" class="hud-metric-value">--%</div>
 					<div id="hud-cached-tokens" class="hud-metric-sub">0 / 0 prompt tokens cached</div>
 					<div id="hud-expected-hit-rate" class="hud-metric-sub hidden"></div>
@@ -324,27 +378,27 @@
 
 				<div class="hud-grid">
 					<div class="hud-kv">
-						<span class="hud-k">Provider</span>
+						<span class="hud-k" data-i18n="hud.provider">Provider</span>
 						<span id="hud-provider" class="hud-v">faux</span>
 					</div>
 					<div class="hud-kv">
-						<span class="hud-k">Model</span>
+						<span class="hud-k" data-i18n="hud.model">Model</span>
 						<span id="hud-model" class="hud-v">faux-demo</span>
 					</div>
 					<div class="hud-kv">
-						<span class="hud-k">Tier 0 Hash</span>
+						<span class="hud-k" data-i18n="hud.tier0Hash">Tier 0 Hash</span>
 						<code id="hud-prefix-hash" class="hud-v mono">--------</code>
 					</div>
 					<div class="hud-kv">
-						<span class="hud-k">Prefix Stable</span>
+						<span class="hud-k" data-i18n="hud.prefixStable">Prefix Stable</span>
 						<span id="hud-prefix-stable" class="hud-v">--</span>
 					</div>
 				</div>
 
 				<div class="hud-section">
 					<div class="hud-section-header">
-						<h3 class="hud-section-title">3-Tier Token Budget</h3>
-						<span id="tier-overflow-badge" data-testid="tier-overflow-badge" class="overflow-badge hidden" role="status">⚠ OVERFLOW</span>
+						<h3 class="hud-section-title" data-i18n="hud.tokenBudget">3-Tier Token Budget</h3>
+						<span id="tier-overflow-badge" data-testid="tier-overflow-badge" class="overflow-badge hidden" role="status" data-i18n="hud.overflowBadge">⚠ OVERFLOW</span>
 					</div>
 					<div
 						class="tier-bar"
@@ -352,6 +406,7 @@
 						data-testid="tier-bar"
 						role="meter"
 						aria-label="Context token usage by cache tier"
+						data-i18n-aria="hud.tierBarAria"
 						aria-valuemin="0"
 						aria-valuemax="8192"
 						aria-valuenow="0"
@@ -364,22 +419,22 @@
 					</div>
 					<div id="tier-budget-summary" data-testid="tier-budget-summary" class="tier-budget-summary">0 / 8,192 tokens (0%)</div>
 					<div class="tier-legend">
-						<span class="legend-item"><i class="dot tier0" aria-hidden="true"></i>T0 Static: <strong id="tier0-tokens">0</strong></span>
-						<span class="legend-item"><i class="dot tier1" aria-hidden="true"></i>T1 History: <strong id="tier1-tokens">0</strong></span>
-						<span class="legend-item"><i class="dot tier2" aria-hidden="true"></i>T2 Volatile: <strong id="tier2-tokens">0</strong></span>
-						<span id="tier-overflow-legend" class="legend-item legend-overflow hidden"><i class="dot tier-overflow" aria-hidden="true"></i>Overflow: <strong id="tier-overflow-tokens">0</strong></span>
+						<span class="legend-item"><i class="dot tier0" aria-hidden="true"></i><span data-i18n="hud.t0Static">T0 Static:</span> <strong id="tier0-tokens">0</strong></span>
+						<span class="legend-item"><i class="dot tier1" aria-hidden="true"></i><span data-i18n="hud.t1History">T1 History:</span> <strong id="tier1-tokens">0</strong></span>
+						<span class="legend-item"><i class="dot tier2" aria-hidden="true"></i><span data-i18n="hud.t2Volatile">T2 Volatile:</span> <strong id="tier2-tokens">0</strong></span>
+						<span id="tier-overflow-legend" class="legend-item legend-overflow hidden"><i class="dot tier-overflow" aria-hidden="true"></i><span data-i18n="hud.overflow">Overflow:</span> <strong id="tier-overflow-tokens">0</strong></span>
 					</div>
 				</div>
 
 				<div class="hud-section">
-					<h3 class="hud-section-title">Prefix Leak Warnings</h3>
+					<h3 class="hud-section-title" data-i18n="hud.leakWarnings">Prefix Leak Warnings</h3>
 					<ul id="hud-warnings" class="warnings-list">
-						<li class="warning-ok">✓ No cache leaks detected</li>
+						<li class="warning-ok" data-i18n="hud.noLeaks">✓ No cache leaks detected</li>
 					</ul>
 				</div>
 
 				<div class="hud-section">
-					<h3 class="hud-section-title">Turn History</h3>
+					<h3 class="hud-section-title" data-i18n="hud.turnHistory">Turn History</h3>
 					<ul id="hud-history" class="history-list"></ul>
 				</div>
 			</aside>
@@ -391,21 +446,29 @@
 		<div class="modal-backdrop" id="settings-backdrop"></div>
 		<div class="modal-panel modal-panel-lg">
 			<div class="modal-header">
-				<h2 id="settings-title">Provider, Persona &amp; Engine Settings</h2>
-				<button id="close-settings-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Settings">✕</button>
+				<h2 id="settings-title" data-i18n="settings.title">Provider, Persona &amp; Engine Settings</h2>
+				<button id="close-settings-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Settings" data-i18n-aria="settings.closeAria">✕</button>
 			</div>
 			<form id="settings-form" class="modal-body">
 				<div class="field">
-					<label for="setting-provider">Active Provider</label>
-					<select id="setting-provider" data-testid="setting-provider" class="select-input">
-						<option value="faux">Faux (Offline Demo &amp; Cache Simulator)</option>
-						<option value="gemini">Google Gemini</option>
-						<option value="deepseek">DeepSeek / OpenAI-Compatible</option>
+					<label for="setting-language" data-i18n="settings.language">Interface Language / 界面语言</label>
+					<select id="setting-language" data-testid="setting-language" class="select-input">
+						<option value="en" data-i18n="settings.langEn">English</option>
+						<option value="zh-CN" data-i18n="settings.langZh">简体中文 (Simplified Chinese)</option>
 					</select>
 				</div>
 
 				<div class="field">
-					<label for="setting-model">Model</label>
+					<label for="setting-provider" data-i18n="settings.provider">Active Provider</label>
+					<select id="setting-provider" data-testid="setting-provider" class="select-input">
+						<option value="faux" data-i18n="settings.providerFaux">Faux (Offline Demo &amp; Cache Simulator)</option>
+						<option value="gemini" data-i18n="settings.providerGemini">Google Gemini</option>
+						<option value="deepseek" data-i18n="settings.providerDeepseek">DeepSeek / OpenAI-Compatible</option>
+					</select>
+				</div>
+
+				<div class="field">
+					<label for="setting-model" data-i18n="settings.model">Model</label>
 					<input
 						id="setting-model"
 						data-testid="setting-model"
@@ -413,13 +476,13 @@
 						type="text"
 						placeholder="e.g. gemini-2.5-flash"
 					/>
-					<div id="model-presets" data-testid="model-presets" class="preset-chips" aria-label="Quick model presets"></div>
+					<div id="model-presets" data-testid="model-presets" class="preset-chips" aria-label="Quick model presets" data-i18n-aria="settings.modelPresetsAria"></div>
 				</div>
 
 				<div id="field-api-key" class="field">
 					<div class="field-label-row">
-						<label for="setting-api-key">API Key</label>
-						<span id="setting-key-status" data-testid="setting-key-status" class="key-status-badge">Not configured</span>
+						<label for="setting-api-key" data-i18n="settings.apiKey">API Key</label>
+						<span id="setting-key-status" data-testid="setting-key-status" class="key-status-badge" data-i18n="settings.keyNotConfigured">Not configured</span>
 					</div>
 					<div class="input-action-row">
 						<input
@@ -429,18 +492,20 @@
 							type="password"
 							autocomplete="off"
 							placeholder="Enter API key (or leave blank to keep current / use env)"
+							data-i18n-placeholder="settings.apiKeyPlaceholder"
 						/>
 						<button
 							id="settings-clear-key-btn"
 							data-testid="settings-clear-key-btn"
 							class="btn btn-sm btn-secondary hidden"
 							type="button"
+							data-i18n="settings.clearSavedKey"
 						>Clear Saved Key</button>
 					</div>
 				</div>
 
 				<div id="field-base-url" class="field">
-					<label for="setting-base-url">Base URL</label>
+					<label for="setting-base-url" data-i18n="settings.baseUrl">Base URL</label>
 					<input
 						id="setting-base-url"
 						data-testid="setting-base-url"
@@ -452,55 +517,55 @@
 
 				<div id="field-gemini-explicit" class="field checkbox-field">
 					<input id="setting-gemini-explicit" data-testid="setting-gemini-explicit" type="checkbox" checked />
-					<label for="setting-gemini-explicit">
+					<label for="setting-gemini-explicit" data-i18n="settings.geminiExplicit">
 						Enable Explicit Context Caching (caches static prompt prefix on Google servers for faster responses)
 					</label>
 				</div>
 
 				<div class="field checkbox-field">
 					<input id="setting-background-settlement" data-testid="setting-background-settlement" type="checkbox" />
-					<label for="setting-background-settlement">
+					<label for="setting-background-settlement" data-i18n="settings.backgroundSettlement">
 						Enable Background MVU Settlement &amp; Suggested Options (runs decoupled post-turn state settlement after each reply)
 					</label>
 				</div>
 
 				<hr class="modal-divider" />
 
-				<div class="settings-section-title">Sampling Parameters</div>
+				<div class="settings-section-title" data-i18n="settings.samplingSection">Sampling Parameters</div>
 				<div class="settings-grid-3">
 					<div class="field">
-						<label for="setting-temperature">Temperature (0–2)</label>
-						<input id="setting-temperature" data-testid="setting-temperature" class="text-input" type="number" step="any" min="0" max="2" placeholder="Default" />
+						<label for="setting-temperature" data-i18n="settings.temperature">Temperature (0–2)</label>
+						<input id="setting-temperature" data-testid="setting-temperature" class="text-input" type="number" step="any" min="0" max="2" placeholder="Default" data-i18n-placeholder="settings.defaultPlaceholder" />
 					</div>
 					<div class="field">
-						<label for="setting-top-p">Top-P (0–1)</label>
-						<input id="setting-top-p" data-testid="setting-top-p" class="text-input" type="number" step="any" min="0" max="1" placeholder="Default" />
+						<label for="setting-top-p" data-i18n="settings.topP">Top-P (0–1)</label>
+						<input id="setting-top-p" data-testid="setting-top-p" class="text-input" type="number" step="any" min="0" max="1" placeholder="Default" data-i18n-placeholder="settings.defaultPlaceholder" />
 					</div>
 					<div class="field">
-						<label for="setting-max-tokens">Max Tokens</label>
-						<input id="setting-max-tokens" data-testid="setting-max-tokens" class="text-input" type="number" step="1" min="1" max="131072" placeholder="Default" />
+						<label for="setting-max-tokens" data-i18n="settings.maxTokens">Max Tokens</label>
+						<input id="setting-max-tokens" data-testid="setting-max-tokens" class="text-input" type="number" step="1" min="1" max="131072" placeholder="Default" data-i18n-placeholder="settings.defaultPlaceholder" />
 					</div>
 				</div>
 
 				<hr class="modal-divider" />
 
-				<div class="settings-section-title">User Persona</div>
+				<div class="settings-section-title" data-i18n="settings.personaSection">User Persona</div>
 				<div class="field">
-					<label for="setting-user-name">User Display Name ({{user}})</label>
-					<input id="setting-user-name" data-testid="setting-user-name" class="text-input" type="text" placeholder="User" />
+					<label for="setting-user-name" data-i18n="settings.userName">User Display Name ({{user}})</label>
+					<input id="setting-user-name" data-testid="setting-user-name" class="text-input" type="text" placeholder="User" data-i18n-placeholder="settings.userNamePlaceholder" />
 				</div>
 				<div class="field">
-					<label for="setting-user-persona">User Persona Description</label>
-					<textarea id="setting-user-persona" data-testid="setting-user-persona" class="text-input" rows="2" placeholder="Optional persona details injected into prompt compilation..."></textarea>
+					<label for="setting-user-persona" data-i18n="settings.userPersona">User Persona Description</label>
+					<textarea id="setting-user-persona" data-testid="setting-user-persona" class="text-input" rows="2" placeholder="Optional persona details injected into prompt compilation..." data-i18n-placeholder="settings.userPersonaPlaceholder"></textarea>
 				</div>
 
 				<div id="settings-test-result" data-testid="settings-test-result" class="test-result hidden" role="status" aria-live="polite"></div>
 
 				<div class="modal-footer modal-footer-split">
-					<button id="settings-test-btn" data-testid="settings-test-btn" class="btn btn-secondary" type="button">Test Connection</button>
+					<button id="settings-test-btn" data-testid="settings-test-btn" class="btn btn-secondary" type="button" data-i18n="settings.testConnection">Test Connection</button>
 					<div class="modal-footer-right">
-						<button id="cancel-settings-btn" class="btn btn-ghost" type="button">Cancel</button>
-						<button id="settings-save-btn" data-testid="settings-save-btn" class="btn btn-primary" type="submit">Save Settings</button>
+						<button id="cancel-settings-btn" class="btn btn-ghost" type="button" data-i18n="settings.cancel">Cancel</button>
+						<button id="settings-save-btn" data-testid="settings-save-btn" class="btn btn-primary" type="submit" data-i18n="settings.save">Save Settings</button>
 					</div>
 				</div>
 			</form>
@@ -512,14 +577,14 @@
 		<div class="modal-backdrop" id="confirm-backdrop"></div>
 		<div class="modal-panel modal-panel-sm">
 			<div class="modal-header">
-				<h2 id="confirm-title">Confirm Action</h2>
-				<button id="confirm-close-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close confirmation dialog">✕</button>
+				<h2 id="confirm-title" data-i18n="confirm.title">Confirm Action</h2>
+				<button id="confirm-close-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close confirmation dialog" data-i18n-aria="confirm.closeAria">✕</button>
 			</div>
 			<div class="modal-body">
 				<p id="confirm-description" class="confirm-description"></p>
 				<div class="modal-footer">
-					<button id="confirm-modal-cancel" data-testid="confirm-modal-cancel" class="btn btn-secondary" type="button">Cancel</button>
-					<button id="confirm-modal-confirm" data-testid="confirm-modal-confirm" class="btn btn-danger" type="button">Delete</button>
+					<button id="confirm-modal-cancel" data-testid="confirm-modal-cancel" class="btn btn-secondary" type="button" data-i18n="confirm.cancel">Cancel</button>
+					<button id="confirm-modal-confirm" data-testid="confirm-modal-confirm" class="btn btn-danger" type="button" data-i18n="confirm.delete">Delete</button>
 				</div>
 			</div>
 		</div>
@@ -530,22 +595,22 @@
 		<div class="modal-backdrop" id="shortcuts-backdrop"></div>
 		<div class="modal-panel">
 			<div class="modal-header">
-				<h2 id="shortcuts-title">Keyboard Shortcuts</h2>
-				<button id="close-shortcuts-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Shortcuts Help">✕</button>
+				<h2 id="shortcuts-title" data-i18n="shortcuts.title">Keyboard Shortcuts</h2>
+				<button id="close-shortcuts-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Shortcuts Help" data-i18n-aria="shortcuts.closeAria">✕</button>
 			</div>
 			<div class="modal-body">
 				<ul class="shortcuts-list">
-					<li><span>New Chat</span><kbd>Alt + N</kbd></li>
-					<li><span>Toggle Library Sidebar</span><kbd>Ctrl/Cmd + B</kbd></li>
-					<li><span>Open Settings</span><kbd>Ctrl/Cmd + ,</kbd></li>
-					<li><span>Global Chat Search</span><kbd>Ctrl/Cmd + K</kbd></li>
-					<li><span>Focus Library Filter</span><kbd>/</kbd></li>
-					<li><span>Regenerate Last Reply</span><kbd>Ctrl/Cmd + Shift + R</kbd></li>
-					<li><span>Keyboard Shortcuts Help</span><kbd>?</kbd></li>
-					<li><span>Close Modal / Stop Stream</span><kbd>Esc</kbd></li>
+					<li><span data-i18n="shortcuts.newChat">New Chat</span><kbd>Alt + N</kbd></li>
+					<li><span data-i18n="shortcuts.toggleSidebar">Toggle Library Sidebar</span><kbd>Ctrl/Cmd + B</kbd></li>
+					<li><span data-i18n="shortcuts.openSettings">Open Settings</span><kbd>Ctrl/Cmd + ,</kbd></li>
+					<li><span data-i18n="shortcuts.globalSearch">Global Chat Search</span><kbd>Ctrl/Cmd + K</kbd></li>
+					<li><span data-i18n="shortcuts.focusFilter">Focus Library Filter</span><kbd>/</kbd></li>
+					<li><span data-i18n="shortcuts.regenLast">Regenerate Last Reply</span><kbd>Ctrl/Cmd + Shift + R</kbd></li>
+					<li><span data-i18n="shortcuts.help">Keyboard Shortcuts Help</span><kbd>?</kbd></li>
+					<li><span data-i18n="shortcuts.closeModal">Close Modal / Stop Stream</span><kbd>Esc</kbd></li>
 				</ul>
 				<div class="modal-footer">
-					<button id="shortcuts-done-btn" class="btn btn-primary" type="button">Done</button>
+					<button id="shortcuts-done-btn" class="btn btn-primary" type="button" data-i18n="shortcuts.done">Done</button>
 				</div>
 			</div>
 		</div>
@@ -556,14 +621,14 @@
 		<div class="modal-backdrop" id="global-search-backdrop"></div>
 		<div class="modal-panel modal-panel-lg">
 			<div class="modal-header">
-				<h2 id="global-search-title">Search All Chats</h2>
-				<button id="close-global-search-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Global Search">✕</button>
+				<h2 id="global-search-title" data-i18n="search.title">Search All Chats</h2>
+				<button id="close-global-search-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Global Search" data-i18n-aria="search.closeAria">✕</button>
 			</div>
 			<div class="modal-body">
 				<div class="input-action-row">
-					<label for="global-search-input" class="sr-only">Search across all chats</label>
-					<input id="global-search-input" data-testid="global-search-input" class="text-input" type="search" placeholder="Search past messages across all chats..." autocomplete="off" />
-					<button id="global-search-submit" data-testid="global-search-submit" class="btn btn-primary btn-sm" type="button">Search</button>
+					<label for="global-search-input" class="sr-only" data-i18n="search.inputLabel">Search across all chats</label>
+					<input id="global-search-input" data-testid="global-search-input" class="text-input" type="search" placeholder="Search past messages across all chats..." data-i18n-placeholder="search.inputPlaceholder" autocomplete="off" />
+					<button id="global-search-submit" data-testid="global-search-submit" class="btn btn-primary btn-sm" type="button" data-i18n="search.submit">Search</button>
 				</div>
 				<div id="global-search-status" class="search-status" role="status" aria-live="polite"></div>
 				<ul id="global-search-results" data-testid="global-search-results" class="search-results-list"></ul>
@@ -576,21 +641,21 @@
 		<div class="modal-backdrop" id="original-turns-backdrop"></div>
 		<div class="modal-panel modal-panel-lg">
 			<div class="modal-header">
-				<h2 id="original-turns-title">Original Turns Verbatim Archive</h2>
-				<button id="close-original-turns-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Original Turns Viewer">✕</button>
+				<h2 id="original-turns-title" data-i18n="turns.title">Original Turns Verbatim Archive</h2>
+				<button id="close-original-turns-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Original Turns Viewer" data-i18n-aria="turns.closeAria">✕</button>
 			</div>
 			<div class="modal-body">
 				<form id="original-turns-filter-form" class="turns-filter-row">
-					<input id="turns-query-input" data-testid="turns-query-input" class="text-input" type="search" placeholder="Filter verbatim turns..." aria-label="Search verbatim turns" />
-					<input id="turns-from-input" data-testid="turns-from-input" class="text-input turns-num-input" type="number" min="0" placeholder="From" aria-label="From turn index" />
-					<input id="turns-to-input" data-testid="turns-to-input" class="text-input turns-num-input" type="number" min="0" placeholder="To" aria-label="To turn index" />
-					<button id="turns-search-btn" data-testid="turns-search-btn" class="btn btn-primary btn-sm" type="submit">Lookup</button>
+					<input id="turns-query-input" data-testid="turns-query-input" class="text-input" type="search" placeholder="Filter verbatim turns..." data-i18n-placeholder="turns.queryPlaceholder" aria-label="Search verbatim turns" data-i18n-aria="turns.queryAria" />
+					<input id="turns-from-input" data-testid="turns-from-input" class="text-input turns-num-input" type="number" min="0" placeholder="From" data-i18n-placeholder="turns.fromPlaceholder" aria-label="From turn index" data-i18n-aria="turns.fromAria" />
+					<input id="turns-to-input" data-testid="turns-to-input" class="text-input turns-num-input" type="number" min="0" placeholder="To" data-i18n-placeholder="turns.toPlaceholder" aria-label="To turn index" data-i18n-aria="turns.toAria" />
+					<button id="turns-search-btn" data-testid="turns-search-btn" class="btn btn-primary btn-sm" type="submit" data-i18n="turns.lookup">Lookup</button>
 				</form>
 				<div id="turns-summary" class="search-status" role="status" aria-live="polite"></div>
 				<div class="turns-split">
 					<ul id="turns-list" data-testid="turns-list" class="turns-list"></ul>
 					<div id="turn-detail" data-testid="turn-detail" class="turn-detail">
-						<div class="item-empty">Select a turn to inspect its verbatim record.</div>
+						<div class="item-empty" data-i18n="turns.selectPrompt">Select a turn to inspect its verbatim record.</div>
 					</div>
 				</div>
 			</div>
@@ -602,42 +667,42 @@
 		<div class="modal-backdrop" id="character-editor-backdrop"></div>
 		<div class="modal-panel modal-panel-lg">
 			<div class="modal-header">
-				<h2 id="character-editor-title">Edit Character &amp; Inspect Assets</h2>
-				<button id="close-character-editor-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Character Editor">✕</button>
+				<h2 id="character-editor-title" data-i18n="charEdit.title">Edit Character &amp; Inspect Assets</h2>
+				<button id="close-character-editor-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Character Editor" data-i18n-aria="charEdit.closeAria">✕</button>
 			</div>
 			<form id="character-editor-form" class="modal-body">
 				<div id="char-editor-identity" class="char-editor-identity"></div>
 				<div class="field">
-					<label for="char-edit-name">Name</label>
+					<label for="char-edit-name" data-i18n="charEdit.name">Name</label>
 					<input id="char-edit-name" data-testid="char-edit-name" class="text-input" type="text" required />
 				</div>
 				<div class="field">
-					<label for="char-edit-description">Description</label>
+					<label for="char-edit-description" data-i18n="charEdit.description">Description</label>
 					<textarea id="char-edit-description" data-testid="char-edit-description" class="text-input" rows="3"></textarea>
 				</div>
 				<div class="field">
-					<label for="char-edit-personality">Personality</label>
+					<label for="char-edit-personality" data-i18n="charEdit.personality">Personality</label>
 					<textarea id="char-edit-personality" data-testid="char-edit-personality" class="text-input" rows="2"></textarea>
 				</div>
 				<div class="field">
-					<label for="char-edit-scenario">Scenario</label>
+					<label for="char-edit-scenario" data-i18n="charEdit.scenario">Scenario</label>
 					<textarea id="char-edit-scenario" data-testid="char-edit-scenario" class="text-input" rows="2"></textarea>
 				</div>
 				<div class="field">
-					<label for="char-edit-system-prompt">System Prompt</label>
+					<label for="char-edit-system-prompt" data-i18n="charEdit.systemPrompt">System Prompt</label>
 					<textarea id="char-edit-system-prompt" data-testid="char-edit-system-prompt" class="text-input" rows="3"></textarea>
 				</div>
 				<div class="field">
-					<label for="char-edit-first-mes">First Message</label>
+					<label for="char-edit-first-mes" data-i18n="charEdit.firstMes">First Message</label>
 					<textarea id="char-edit-first-mes" data-testid="char-edit-first-mes" class="text-input" rows="3"></textarea>
 				</div>
 				<div class="field">
-					<div class="settings-section-title">Card Assets &amp; Metadata</div>
+					<div class="settings-section-title" data-i18n="charEdit.assetsTitle">Card Assets &amp; Metadata</div>
 					<div id="char-editor-assets" data-testid="char-editor-assets" class="char-assets-grid"></div>
 				</div>
 				<div class="modal-footer">
-					<button id="cancel-character-editor-btn" class="btn btn-ghost" type="button">Cancel</button>
-					<button id="save-character-editor-btn" data-testid="save-character-editor-btn" class="btn btn-primary" type="submit">Save Character</button>
+					<button id="cancel-character-editor-btn" class="btn btn-ghost" type="button" data-i18n="settings.cancel">Cancel</button>
+					<button id="save-character-editor-btn" data-testid="save-character-editor-btn" class="btn btn-primary" type="submit" data-i18n="charEdit.save">Save Character</button>
 				</div>
 			</form>
 		</div>
@@ -648,22 +713,22 @@
 		<div class="modal-backdrop" id="lorebook-editor-backdrop"></div>
 		<div class="modal-panel modal-panel-lg">
 			<div class="modal-header">
-				<h2 id="lorebook-editor-title">Edit Lorebook</h2>
-				<button id="close-lorebook-editor-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Lorebook Editor">✕</button>
+				<h2 id="lorebook-editor-title" data-i18n="loreEdit.title">Edit Lorebook</h2>
+				<button id="close-lorebook-editor-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Lorebook Editor" data-i18n-aria="loreEdit.closeAria">✕</button>
 			</div>
 			<form id="lorebook-editor-form" class="modal-body">
 				<div class="field">
-					<label for="lore-edit-name">Lorebook Name</label>
+					<label for="lore-edit-name" data-i18n="loreEdit.name">Lorebook Name</label>
 					<input id="lore-edit-name" data-testid="lore-edit-name" class="text-input" type="text" required />
 				</div>
 				<div class="field-label-row">
-					<span class="settings-section-title">Entries</span>
-					<button id="lore-add-entry-btn" data-testid="lore-add-entry-btn" class="btn btn-xs btn-secondary" type="button">+ Add Entry</button>
+					<span class="settings-section-title" data-i18n="loreEdit.entries">Entries</span>
+					<button id="lore-add-entry-btn" data-testid="lore-add-entry-btn" class="btn btn-xs btn-secondary" type="button" data-i18n="loreEdit.addEntry">+ Add Entry</button>
 				</div>
 				<div id="lore-entries-list" data-testid="lore-entries-list" class="lore-entries-list"></div>
 				<div class="modal-footer">
-					<button id="cancel-lorebook-editor-btn" class="btn btn-ghost" type="button">Cancel</button>
-					<button id="save-lorebook-editor-btn" data-testid="save-lorebook-editor-btn" class="btn btn-primary" type="submit">Save Lorebook</button>
+					<button id="cancel-lorebook-editor-btn" class="btn btn-ghost" type="button" data-i18n="settings.cancel">Cancel</button>
+					<button id="save-lorebook-editor-btn" data-testid="save-lorebook-editor-btn" class="btn btn-primary" type="submit" data-i18n="loreEdit.save">Save Lorebook</button>
 				</div>
 			</form>
 		</div>

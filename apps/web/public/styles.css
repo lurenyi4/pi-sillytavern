@@ -2428,3 +2428,40 @@ body {
 .lore-order-input {
 	width: 84px !important;
 }
+
+/* Language Switcher, Built-in Extensions & Preset Badges */
+.lang-switcher-btn {
+	width: auto;
+	min-width: 34px;
+	padding: 0 8px;
+	font-size: 12px;
+	font-weight: 600;
+	letter-spacing: 0.01em;
+}
+
+.extension-hint {
+	margin: 0;
+	font-size: 11px;
+	line-height: 1.45;
+	color: var(--text-2);
+}
+
+.extension-desc {
+	font-size: 11px;
+	line-height: 1.4;
+	color: var(--text-2);
+	white-space: normal;
+}
+
+.badge-builtin {
+	color: var(--accent);
+	border-color: rgba(122, 179, 255, 0.35);
+	background: rgba(122, 179, 255, 0.12);
+}
+
+.badge-enabled {
+	color: var(--tier0);
+	border-color: rgba(52, 211, 153, 0.45);
+	background: rgba(52, 211, 153, 0.14);
+}
+

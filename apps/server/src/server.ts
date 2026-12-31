@@ -6,6 +6,7 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AIBridgeClient, FauxProvider } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Lorebook, Preset } from "@pi-sillytavern/core";
+import { BUILT_IN_EXTENSIONS, getBuiltInPreset, getBuiltInPresets, isBuiltInPresetId } from "./builtin-presets.ts";
 import { importArtifact } from "./importer.ts";
 import {
 	ChatOrchestrator,
@@ -336,6 +337,7 @@ function serializeSettings(settings: ServerSettings) {
 		...(settings.topP !== undefined ? { topP: settings.topP } : {}),
 		...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
 		activePresetId: settings.activePresetId ?? "",
+		...(settings.language ? { language: settings.language } : {}),
 		hasApiKey: activeCred.keySource !== "none",
 		keySource: activeCred.keySource,
 		savedScopes,
@@ -616,7 +618,14 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					"@pi-sillytavern/risu-compat",
 					"@pi-sillytavern/plugin-compat",
 				],
+				extensions: BUILT_IN_EXTENSIONS,
 			});
+			return;
+		}
+
+		// ---- Built-in Extensions ----
+		if (method === "GET" && pathname === "/api/extensions") {
+			sendJson(res, 200, { extensions: BUILT_IN_EXTENSIONS });
 			return;
 		}
 
@@ -775,7 +784,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		if (pathname === "/api/presets") {
 			if (method === "GET") {
 				const presets = await store.listPresets();
-				sendJson(res, 200, { presets });
+				sendJson(res, 200, { presets, builtInPresets: getBuiltInPresets() });
 				return;
 			}
 			if (method === "POST") {
@@ -790,6 +799,10 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					sendError(res, 400, "Missing id query parameter");
 					return;
 				}
+				if (isBuiltInPresetId(id)) {
+					sendError(res, 403, `Built-in preset "${id}" cannot be deleted`);
+					return;
+				}
 				const deleted = await store.deletePreset(id);
 				sendJson(res, deleted ? 200 : 404, { deleted, id });
 				return;
@@ -798,7 +811,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		if (pathname.startsWith("/api/presets/")) {
 			const id = decodeURIComponent(pathname.slice("/api/presets/".length));
 			if (method === "GET") {
-				const preset = await store.getPreset(id);
+				const preset = (await store.getPreset(id)) ?? getBuiltInPreset(id);
 				if (!preset) {
 					sendError(res, 404, `Preset "${id}" not found`);
 					return;
@@ -807,6 +820,10 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				return;
 			}
 			if (method === "DELETE") {
+				if (isBuiltInPresetId(id)) {
+					sendError(res, 403, `Built-in preset "${id}" cannot be deleted`);
+					return;
+				}
 				const deleted = await store.deletePreset(id);
 				sendJson(res, deleted ? 200 : 404, { deleted, id });
 				return;

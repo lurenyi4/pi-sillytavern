@@ -1,3 +1,4 @@
+import { BUILT_IN_EXTENSION_NAMES, BUILT_IN_EXTENSION_SETTINGS } from "../builtin-extensions.ts";
 import { parseDecorators } from "../prompt-template/decorators.ts";
 import { type TavernHelper, tavern_events } from "./tavern-helper.ts";
 
@@ -143,6 +144,7 @@ export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
 	// Cross-plugin
 	"getExtensionType",
 	"isInstalledExtension",
+	"getTavernHelperVersion",
 	"importRawCharacter",
 	"reloadIframe",
 	"initializeGlobal",
@@ -557,6 +559,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	const targetOrigin = JSON.stringify(options.targetOrigin ?? "*");
 	const rpcMethods = JSON.stringify(DEFAULT_ALLOWED_RPC_METHODS.filter((m) => !m.startsWith("__")));
 	const eventsJson = JSON.stringify(tavern_events);
+	const extensionNamesJson = JSON.stringify(BUILT_IN_EXTENSION_NAMES);
+	const extensionSettingsJson = JSON.stringify(BUILT_IN_EXTENSION_SETTINGS);
 
 	return `(function () {
 	if (window.__piStShimInstalled) return;
@@ -1084,6 +1088,25 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		};
 	}
 
+	// ==================== window.SillyTavern (extension detection shim) ====================
+	if (!window.SillyTavern) {
+		var extensionNamesSnapshot = ${extensionNamesJson};
+		var extensionSettingsSnapshot = ${extensionSettingsJson};
+		window.SillyTavern = {
+			getContext: function () {
+				return {
+					extensionNames: extensionNamesSnapshot.slice(),
+					extensionSettings: {
+						prompt_template: { enabled: !!extensionSettingsSnapshot.prompt_template.enabled },
+						"ST-Prompt-Template": { enabled: !!extensionSettingsSnapshot["ST-Prompt-Template"].enabled },
+						"JS-Slash-Runner": { enabled: !!extensionSettingsSnapshot["JS-Slash-Runner"].enabled },
+						tavern_helper: { enabled: !!extensionSettingsSnapshot.tavern_helper.enabled }
+					}
+				};
+			}
+		};
+	}
+
 	window.TavernHelper = helper;
 	var globalAliases = [
 		"getVariables", "getAllVariables", "getLastValidVariable", "replaceVariables", "insertOrAssignVariables", "insertVariables", "deleteVariable",
@@ -1097,7 +1120,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		"getCharacter", "getPreset", "getPresetNames",
 		"playAudio", "pauseAudio", "stopAudio", "getAudioList", "insertAudioList", "replaceAudioList", "getAudioSettings", "setAudioSettings",
 		"createWorker", "postWorkerMessage", "terminateWorker",
-		"getExtensionType", "isInstalledExtension", "importRawCharacter", "reloadIframe",
+		"getExtensionType", "isInstalledExtension", "getTavernHelperVersion", "importRawCharacter", "reloadIframe",
 		"generate", "generateRaw"
 	];
 	for (var j = 0; j < globalAliases.length; j++) {
