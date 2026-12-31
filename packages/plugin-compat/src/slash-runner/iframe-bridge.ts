@@ -1126,15 +1126,38 @@ function skipWhitespaceAndComments(html: string, start: number): number {
 			pos++;
 		}
 		if (html.startsWith("<!--", pos)) {
-			const end = html.indexOf("-->", pos + 4);
-			if (end === -1) return -1;
-			pos = end + 3;
+			// HTML5 abrupt-closing-of-empty-comment tokens: <!--> and <!--->
+			if (html.startsWith("<!-->", pos)) {
+				pos += 5;
+				continue;
+			}
+			if (html.startsWith("<!--->", pos)) {
+				pos += 6;
+				continue;
+			}
+			const endNormal = html.indexOf("-->", pos + 4);
+			const endBang = html.indexOf("--!>", pos + 4);
+			if (endNormal === -1 && endBang === -1) return -1;
+			if (endBang !== -1 && (endNormal === -1 || endBang < endNormal)) {
+				pos = endBang + 4;
+			} else {
+				pos = endNormal + 3;
+			}
 			continue;
 		}
 		break;
 	}
 	return pos;
 }
+
+type OpenTagAttrState =
+	| "before_attr_name"
+	| "attr_name"
+	| "after_attr_name"
+	| "before_attr_value"
+	| "attr_value_double"
+	| "attr_value_single"
+	| "attr_value_unquoted";
 
 function matchOpenTagEnd(html: string, start: number, tagName: string): number {
 	if (html.charCodeAt(start) !== 0x3c) return -1;
@@ -1143,15 +1166,73 @@ function matchOpenTagEnd(html: string, start: number, tagName: string): number {
 	if (!isTagNameDelimiter(html[nameEnd])) return -1;
 
 	let pos = nameEnd;
-	let quote = 0;
+	let state: OpenTagAttrState = "before_attr_name";
 	while (pos < html.length) {
 		const code = html.charCodeAt(pos);
-		if (quote !== 0) {
-			if (code === quote) quote = 0;
-		} else if (code === 0x22 || code === 0x27) {
-			quote = code;
-		} else if (code === 0x3e) {
-			return pos + 1;
+		switch (state) {
+			case "before_attr_name":
+				if (isAsciiWhitespace(code) || code === 0x2f) {
+					// whitespace or '/'
+				} else if (code === 0x3e) {
+					return pos + 1;
+				} else {
+					state = "attr_name";
+				}
+				break;
+			case "attr_name":
+				if (isAsciiWhitespace(code)) {
+					state = "after_attr_name";
+				} else if (code === 0x2f) {
+					state = "before_attr_name";
+				} else if (code === 0x3d) {
+					state = "before_attr_value";
+				} else if (code === 0x3e) {
+					return pos + 1;
+				}
+				break;
+			case "after_attr_name":
+				if (isAsciiWhitespace(code)) {
+					// stay in after_attr_name
+				} else if (code === 0x2f) {
+					state = "before_attr_name";
+				} else if (code === 0x3d) {
+					state = "before_attr_value";
+				} else if (code === 0x3e) {
+					return pos + 1;
+				} else {
+					state = "attr_name";
+				}
+				break;
+			case "before_attr_value":
+				if (isAsciiWhitespace(code)) {
+					// stay in before_attr_value
+				} else if (code === 0x22) {
+					state = "attr_value_double";
+				} else if (code === 0x27) {
+					state = "attr_value_single";
+				} else if (code === 0x3e) {
+					return pos + 1;
+				} else {
+					state = "attr_value_unquoted";
+				}
+				break;
+			case "attr_value_double":
+				if (code === 0x22) {
+					state = "before_attr_name";
+				}
+				break;
+			case "attr_value_single":
+				if (code === 0x27) {
+					state = "before_attr_name";
+				}
+				break;
+			case "attr_value_unquoted":
+				if (isAsciiWhitespace(code)) {
+					state = "before_attr_name";
+				} else if (code === 0x3e) {
+					return pos + 1;
+				}
+				break;
 		}
 		pos++;
 	}

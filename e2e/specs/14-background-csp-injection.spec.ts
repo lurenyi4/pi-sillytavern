@@ -82,35 +82,83 @@ test.describe("wrapBackgroundHtmlWithCsp DOMParser CSP injection", () => {
 			expect(res.styleContainsCspMeta, `${res.name}: styleContainsCspMeta`).toBe(false);
 		}
 
-		// Verify live Chromium enforcement: connect-src 'none' blocks fetch() even when payload tries <style>/* <head> */</style>
-		const fetchBlocked = await page.evaluate(async (healthUrl) => {
+		// Verify live Chromium enforcement with securitypolicyviolation + mode: "no-cors"
+		// plus a negative control (unwrapped payload without CSP) proving the test is non-vacuous.
+		const probeResults = await page.evaluate(async (healthUrl) => {
 			const mod = (await import("/background-csp.js" as string)) as {
 				wrapBackgroundHtmlWithCsp: (rawHtml: string) => string;
 			};
-			const adversarialHtml = `<style>/* <head> */</style><script>
-				fetch(${JSON.stringify(healthUrl)})
-					.then(() => parent.postMessage({ __cspProbe: "allowed" }, "*"))
-					.catch((err) => parent.postMessage({ __cspProbe: "blocked", err: String(err) }, "*"));
-			</script>`;
 
-			return await new Promise<{ status: string; err?: string }>((resolve, reject) => {
-				const timer = setTimeout(() => reject(new Error("Timed out waiting for CSP probe")), 5000);
-				const onMsg = (ev: MessageEvent): void => {
-					if (ev.data && typeof ev.data === "object" && "__cspProbe" in ev.data) {
-						clearTimeout(timer);
-						window.removeEventListener("message", onMsg);
-						iframe.remove();
-						resolve({ status: String(ev.data.__cspProbe), err: ev.data.err ? String(ev.data.err) : undefined });
-					}
-				};
-				window.addEventListener("message", onMsg);
-				const iframe = document.createElement("iframe");
-				iframe.setAttribute("sandbox", "allow-scripts");
-				iframe.srcdoc = mod.wrapBackgroundHtmlWithCsp(adversarialHtml);
-				document.body.appendChild(iframe);
-			});
+			interface CspViolationRecord {
+				effectiveDirective: string;
+				violatedDirective: string;
+				blockedURI: string;
+			}
+
+			interface ProbeOutcome {
+				status: string;
+				responseType?: string;
+				err?: string;
+				violations: CspViolationRecord[];
+			}
+
+			const runProbe = (probeId: string, wrapWithCsp: boolean): Promise<ProbeOutcome> => {
+				const adversarialHtml = `<style>/* <head> */</style><script>
+					const violations = [];
+					document.addEventListener("securitypolicyviolation", (e) => {
+						violations.push({
+							effectiveDirective: e.effectiveDirective,
+							violatedDirective: e.violatedDirective,
+							blockedURI: e.blockedURI,
+						});
+					});
+					fetch(${JSON.stringify(healthUrl)}, { mode: "no-cors" })
+						.then((res) => {
+							setTimeout(() => {
+								parent.postMessage({ __cspProbe: ${JSON.stringify(probeId)}, status: "allowed", responseType: res.type, violations }, "*");
+							}, 50);
+						})
+						.catch((err) => {
+							setTimeout(() => {
+								parent.postMessage({ __cspProbe: ${JSON.stringify(probeId)}, status: "blocked", err: String(err), violations }, "*");
+							}, 50);
+						});
+				</script>`;
+
+				return new Promise<ProbeOutcome>((resolve, reject) => {
+					const timer = setTimeout(() => reject(new Error(`Timed out waiting for CSP probe: ${probeId}`)), 5000);
+					const onMsg = (ev: MessageEvent): void => {
+						if (ev.data && typeof ev.data === "object" && ev.data.__cspProbe === probeId) {
+							clearTimeout(timer);
+							window.removeEventListener("message", onMsg);
+							iframe.remove();
+							resolve({
+								status: String(ev.data.status),
+								responseType: ev.data.responseType ? String(ev.data.responseType) : undefined,
+								err: ev.data.err ? String(ev.data.err) : undefined,
+								violations: Array.isArray(ev.data.violations) ? ev.data.violations : [],
+							});
+						}
+					};
+					window.addEventListener("message", onMsg);
+					const iframe = document.createElement("iframe");
+					iframe.setAttribute("sandbox", "allow-scripts");
+					iframe.srcdoc = wrapWithCsp ? mod.wrapBackgroundHtmlWithCsp(adversarialHtml) : adversarialHtml;
+					document.body.appendChild(iframe);
+				});
+			};
+
+			const positive = await runProbe("csp-wrapped", true);
+			const negativeControl = await runProbe("unwrapped-no-csp", false);
+			return { positive, negativeControl };
 		}, `${appServer.baseUrl}/api/health`);
 
-		expect(fetchBlocked.status).toBe("blocked");
+		expect(probeResults.positive.status).toBe("blocked");
+		expect(probeResults.positive.violations.length).toBeGreaterThanOrEqual(1);
+		expect(probeResults.positive.violations.some((v) => v.effectiveDirective === "connect-src")).toBe(true);
+
+		expect(probeResults.negativeControl.status).toBe("allowed");
+		expect(probeResults.negativeControl.responseType).toBe("opaque");
+		expect(probeResults.negativeControl.violations).toHaveLength(0);
 	});
 });

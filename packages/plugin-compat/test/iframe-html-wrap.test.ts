@@ -62,4 +62,24 @@ describe("wrapIframeHtml lexical-context safety", () => {
 			/^<html data-x="<head>"><head><script>[\s\S]*<\/script><\/head><!-- <head> --><body>ok<\/body><\/html>$/,
 		);
 	});
+
+	it("handles abrupt-closing HTML5 comments (<!--> and <!--->) without injecting inside <style>", () => {
+		for (const payload of ["<!--><style>/* --><head> */</style>", "<!---><style>/* --><head> */</style>"]) {
+			const wrapped = wrapIframeHtml(payload);
+			expect(wrapped).toMatch(/^<!DOCTYPE html><html><head><meta charset="utf-8"><script>/);
+			expect(wrapped).toContain(`</head><body>${payload}</body></html>`);
+		}
+	});
+
+	it("ignores quotes inside unquoted attribute values on <head> so shim is injected right after <head>", () => {
+		const stylePayload = '<head data-a=1"2><style>/* " > */</style></head>';
+		const wrappedStyle = wrapIframeHtml(stylePayload);
+		expect(wrappedStyle).toMatch(/^<head data-a=1"2>\n<script>[\s\S]*<\/script><style>\/\* " > \*\/<\/style><\/head>$/);
+
+		const scriptPayload = '<head data-a=1"2><script>/* " */</script></head>';
+		const wrappedScript = wrapIframeHtml(scriptPayload);
+		expect(wrappedScript).toMatch(
+			/^<head data-a=1"2>\n<script>[\s\S]*<\/script><script>\/\* " \*\/<\/script><\/head>$/,
+		);
+	});
 });
