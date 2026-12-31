@@ -158,6 +158,8 @@ do
 	local _raw_table_pack = table.pack
 	local _raw_table_unpack = table.unpack
 	local _raw_table_concat = table.concat
+	local _raw_table_insert = table.insert
+	local _raw_table_remove = table.remove
 	local _raw_table_move = table.move
 	local _raw_table_sort = table.sort
 	local _raw_math_tointeger = math.tointeger
@@ -169,7 +171,7 @@ do
 	local MAX_PATTERN_BYTES = 512
 	local MAX_PATTERN_QUANTIFIERS = 8
 	local MAX_CONSECUTIVE_QUANTIFIERS = 3
-	local MAX_PATTERN_WORK_BUDGET = 2000000
+	local MAX_PATTERN_WORK_BUDGET = 12000000
 	local MAX_GSUB_CAPTURE_REFS = 16
 	local MAX_TABLE_OPS_COUNT = 200000
 	local MAX_UNPACK_COUNT = 65536
@@ -189,6 +191,18 @@ do
 			return nil
 		end
 		return _raw_math_tointeger(num)
+	end
+
+	local function _require_int_arg(val, argIdx, fnName)
+		local intVal = _to_int_arg(val)
+		if intVal ~= nil then
+			return intVal
+		end
+		local vt = _raw_type(val)
+		if vt == "number" then
+			_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (number has no integer representation)", 3)
+		end
+		_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (number expected, got " .. vt .. ")", 3)
 	end
 
 	-- Wrap pcall so LuaTimeoutError / expired execution deadlines cannot be swallowed
@@ -315,10 +329,18 @@ do
 					return _raw_table_concat(list, sep, i, j)
 				end
 			end
-			local startIdx = i ~= nil and _to_int_arg(i) or 1
-			local endIdx = j ~= nil and _to_int_arg(j) or #list
-			if not startIdx or not endIdx then
-				return _raw_table_concat(list, sep, i, j)
+			local startIdx = 1
+			if i ~= nil then
+				startIdx = _require_int_arg(i, 3, "concat")
+			end
+			local endIdx
+			if j ~= nil then
+				endIdx = _require_int_arg(j, 4, "concat")
+			else
+				endIdx = _to_int_arg(#list)
+				if endIdx == nil then
+					_raw_error("object length is not an integer", 2)
+				end
 			end
 			if startIdx > endIdx then
 				return ""
@@ -357,6 +379,90 @@ do
 		end
 	end
 
+	-- Wrap table.insert and table.remove to snapshot #list once and bound shift loops against __len C-loop freezes
+	if _raw_table_insert then
+		table.insert = function(list, ...)
+			_check_timeout()
+			if _raw_type(list) ~= "table" then
+				return _raw_table_insert(list, ...)
+			end
+			local nargs = _raw_select("#", ...)
+			if nargs < 1 or nargs > 2 then
+				_raw_error("wrong number of arguments to 'insert'", 2)
+			end
+			local len = _to_int_arg(#list)
+			if len == nil then
+				_raw_error("object length is not an integer", 2)
+			end
+			if len > MAX_TABLE_OPS_COUNT then
+				_raw_error("table.insert length exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
+			end
+			if nargs == 1 then
+				local val = _raw_select(1, ...)
+				list[len + 1] = val
+				return
+			end
+			local pos, val = ...
+			local posInt = _require_int_arg(pos, 2, "insert")
+			local e = len + 1
+			if posInt < 1 or posInt > e then
+				_raw_error("bad argument #2 to 'insert' (position out of bounds)", 2)
+			end
+			local shiftCount = e - posInt
+			if shiftCount > MAX_TABLE_OPS_COUNT then
+				_raw_error("table.insert shift count exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
+			end
+			for idx = e, posInt + 1, -1 do
+				if (e - idx) % 1024 == 0 then
+					_check_timeout()
+				end
+				list[idx] = list[idx - 1]
+			end
+			list[posInt] = val
+		end
+	end
+
+	if _raw_table_remove then
+		table.remove = function(list, pos)
+			_check_timeout()
+			if _raw_type(list) ~= "table" then
+				if pos ~= nil then
+					return _raw_table_remove(list, pos)
+				end
+				return _raw_table_remove(list)
+			end
+			local len = _to_int_arg(#list)
+			if len == nil then
+				_raw_error("object length is not an integer", 2)
+			end
+			local posInt
+			if pos == nil then
+				posInt = len
+			else
+				posInt = _require_int_arg(pos, 2, "remove")
+			end
+			if posInt ~= len and (posInt < 1 or posInt > len + 1) then
+				_raw_error("bad argument #2 to 'remove' (position out of bounds)", 2)
+			end
+			if len <= 0 or posInt > len then
+				return nil
+			end
+			local shiftCount = len - posInt
+			if shiftCount > MAX_TABLE_OPS_COUNT or len > MAX_TABLE_OPS_COUNT then
+				_raw_error("table.remove shift count exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
+			end
+			local removed = list[posInt]
+			for idx = posInt, len - 1 do
+				if (idx - posInt) % 1024 == 0 then
+					_check_timeout()
+				end
+				list[idx] = list[idx + 1]
+			end
+			list[len] = nil
+			return removed
+		end
+	end
+
 	-- Sibling sweep: bound table.move, table.unpack, and table.sort against huge C loops
 	if _raw_table_move then
 		table.move = function(a1, f, e, t, a2)
@@ -376,19 +482,31 @@ do
 	if _raw_table_unpack then
 		table.unpack = function(list, i, j)
 			_check_timeout()
-			if _raw_type(list) == "table" then
-				local startIdx = i ~= nil and _to_int_arg(i) or 1
-				local endIdx = j ~= nil and _to_int_arg(j) or #list
-				if startIdx and endIdx and endIdx >= startIdx and (endIdx - startIdx + 1) > MAX_UNPACK_COUNT then
+			local startIdx = 1
+			if i ~= nil then
+				startIdx = _require_int_arg(i, 2, "unpack")
+			end
+			local endIdx
+			if j ~= nil then
+				endIdx = _require_int_arg(j, 3, "unpack")
+			else
+				endIdx = _to_int_arg(#list)
+				if endIdx == nil then
+					_raw_error("object length is not an integer", 2)
+				end
+			end
+			if endIdx >= startIdx then
+				local exceeds = false
+				if startIdx < 0 and endIdx >= 0 then
+					exceeds = (endIdx - MAX_UNPACK_COUNT) >= startIdx
+				else
+					exceeds = (endIdx - startIdx) >= MAX_UNPACK_COUNT
+				end
+				if exceeds then
 					_raw_error("table.unpack range exceeds maximum allowed limit (" .. _raw_tostring(MAX_UNPACK_COUNT) .. ")", 2)
 				end
 			end
-			if j ~= nil then
-				return _raw_table_unpack(list, i, j)
-			elseif i ~= nil then
-				return _raw_table_unpack(list, i)
-			end
-			return _raw_table_unpack(list)
+			return _raw_table_unpack(list, startIdx, endIdx)
 		end
 	end
 
@@ -429,6 +547,7 @@ do
 
 		local _raw_string_byte = string.byte
 		local _raw_string_char = string.char
+		local _raw_string_sub = string.sub
 		local _raw_string_rep = string.rep
 		local _raw_string_find = string.find
 		local _raw_string_match = string.match
@@ -436,6 +555,7 @@ do
 		local _raw_string_gmatch = string.gmatch
 		local _raw_string_format = string.format
 		local _raw_string_pack = string.pack
+		local _raw_string_unpack = string.unpack
 
 		local function _coerce_string(val, argIdx, fnName)
 			local t = _raw_type(val)
@@ -458,10 +578,16 @@ do
 			end
 
 			local anchored = (allowAnchor ~= false) and (_raw_string_byte(pattern, 1) == 94)
+			local isCanonicalTrim = anchored and (pattern == "^%s*(.-)%s*$")
 			local idx = anchored and 2 or 1
 			local quantifiers = 0
+			local optionalCount = 0
 			local consecutive = 0
 			local maxConsecutive = 0
+			local classCost = 0
+			local backrefs = 0
+			local atomsAfterLastQuantifier = 0
+			local lastQuantifierIsBalanced = false
 
 			while idx <= len do
 				local b = _raw_string_byte(pattern, idx)
@@ -472,15 +598,16 @@ do
 					local isBalanced = false
 					-- Parse one pattern atom
 					if b == 37 then
-						-- '%' escape / class / balanced / frontier
+						-- '%' escape / class / balanced / frontier / backreference
 						local nextB = _raw_string_byte(pattern, idx + 1)
 						if nextB == 98 then
 							-- %bxy balanced match scans O(N) linearly
 							isBalanced = true
 							idx = idx + 4
 						elseif nextB == 102 and _raw_string_byte(pattern, idx + 2) == 91 then
-							-- %f[...] frontier
-							idx = idx + 3
+							-- %f[...] frontier tests both previous and current byte against the bracket class
+							local classStart = idx + 3
+							idx = classStart
 							if _raw_string_byte(pattern, idx) == 94 then idx = idx + 1 end
 							if _raw_string_byte(pattern, idx) == 93 then idx = idx + 1 end
 							while idx <= len do
@@ -494,12 +621,18 @@ do
 									idx = idx + 1
 								end
 							end
+							classCost = classCost + _raw_math_max(1, idx - classStart) * 2
+						elseif nextB and nextB >= 49 and nextB <= 57 then
+							-- %1-%9 capture backreference performs O(subjLen) memcmp per backtracking state
+							backrefs = backrefs + 1
+							idx = idx + 2
 						else
 							idx = idx + 2
 						end
 					elseif b == 91 then
-						-- '[' character class
-						idx = idx + 1
+						-- '[' character class scans linearly per tested character
+						local classStart = idx + 1
+						idx = classStart
 						if _raw_string_byte(pattern, idx) == 94 then idx = idx + 1 end
 						if _raw_string_byte(pattern, idx) == 93 then idx = idx + 1 end
 						while idx <= len do
@@ -513,6 +646,7 @@ do
 								idx = idx + 1
 							end
 						end
+						classCost = classCost + _raw_math_max(1, idx - classStart)
 					else
 						idx = idx + 1
 					end
@@ -523,18 +657,32 @@ do
 						if consecutive > maxConsecutive then
 							maxConsecutive = consecutive
 						end
+						atomsAfterLastQuantifier = 0
+						lastQuantifierIsBalanced = true
 					else
-						-- Check if this atom is followed by a quantifier (*, +, -, ?)
+						-- Separate backtracking-capable quantifiers (*, +, -) from ? (0-or-1, factor of 2)
 						local q = _raw_string_byte(pattern, idx)
-						if q == 42 or q == 43 or q == 45 or q == 63 then
+						if q == 42 or q == 43 or q == 45 then
 							quantifiers = quantifiers + 1
 							consecutive = consecutive + 1
 							if consecutive > maxConsecutive then
 								maxConsecutive = consecutive
 							end
+							atomsAfterLastQuantifier = 0
+							lastQuantifierIsBalanced = false
+							idx = idx + 1
+						elseif q == 63 then
+							optionalCount = optionalCount + 1
+							consecutive = 0
+							if quantifiers > 0 then
+								atomsAfterLastQuantifier = atomsAfterLastQuantifier + 1
+							end
 							idx = idx + 1
 						else
 							consecutive = 0
+							if quantifiers > 0 then
+								atomsAfterLastQuantifier = atomsAfterLastQuantifier + 1
+							end
 						end
 					end
 				end
@@ -543,25 +691,93 @@ do
 			if quantifiers > MAX_PATTERN_QUANTIFIERS then
 				_raw_error(fnName .. " pattern exceeds maximum quantifier count (" .. _raw_tostring(MAX_PATTERN_QUANTIFIERS) .. ")", 3)
 			end
-			if maxConsecutive > MAX_CONSECUTIVE_QUANTIFIERS then
-				_raw_error(fnName .. " pattern has excessive consecutive quantifiers (" .. _raw_tostring(maxConsecutive) .. ")", 3)
+			if optionalCount > 16 then
+				_raw_error(fnName .. " pattern exceeds maximum optional quantifier count (16)", 3)
 			end
-			if (quantifiers >= 3 or maxConsecutive >= 3) and subjLen > 64 then
-				_raw_error(fnName .. " pattern complexity exceeds limit for subject length", 3)
+			if not isCanonicalTrim then
+				if maxConsecutive > MAX_CONSECUTIVE_QUANTIFIERS then
+					_raw_error(fnName .. " pattern has excessive consecutive quantifiers (" .. _raw_tostring(maxConsecutive) .. ")", 3)
+				end
+				if maxConsecutive >= 3 and subjLen > 64 then
+					_raw_error(fnName .. " pattern complexity exceeds limit for subject length", 3)
+				end
+				if maxConsecutive >= 2 and subjLen > 512 then
+					_raw_error(fnName .. " pattern complexity exceeds limit for subject length", 3)
+				end
 			end
-			if (quantifiers >= 2 or maxConsecutive >= 2) and subjLen > 512 then
-				_raw_error(fnName .. " pattern complexity exceeds limit for subject length", 3)
-			end
-			-- Exact combinatorial upper bound C(subjLen + exp, exp) on Lua lstrlib.c backtracking states
-			if quantifiers >= 1 and subjLen > 0 then
-				local exponent = anchored and quantifiers or (quantifiers + 1)
-				local work = 1
+			-- Combinatorial upper bound on Lua lstrlib.c states, scaled by bracket-class/frontier scan cost,
+			-- '?' branching factor (2^optionalCount), and %1-%9 backreference memcmp cost
+			if subjLen > 0 then
+				local exponent
+				if isCanonicalTrim then
+					exponent = 2
+				else
+					local effectiveQuantifiers = quantifiers
+					-- A trailing *, +, or - with no following matchable atoms never backtracks in lstrlib.c
+					if quantifiers >= 1 and atomsAfterLastQuantifier == 0 and not lastQuantifierIsBalanced then
+						effectiveQuantifiers = quantifiers - 1
+					end
+					if effectiveQuantifiers == 0 then
+						exponent = 1 + backrefs
+					else
+						exponent = (anchored and effectiveQuantifiers or (effectiveQuantifiers + 1)) + backrefs
+					end
+				end
+				local classMultiplier = classCost > 1 and classCost or 1
+				local optionalFactor = optionalCount > 0 and (2 ^ optionalCount) or 1
+				local work = optionalFactor * classMultiplier
+				if work > MAX_PATTERN_WORK_BUDGET then
+					_raw_error(fnName .. " pattern complexity exceeds work budget for subject length", 3)
+				end
 				for step = 1, exponent do
 					work = (work * (subjLen + step)) / step
 					if work > MAX_PATTERN_WORK_BUDGET then
 						_raw_error(fnName .. " pattern complexity exceeds work budget for subject length", 3)
 					end
 				end
+			end
+		end
+
+		if _raw_string_byte then
+			string.byte = function(s, i, j)
+				_check_timeout()
+				local str = _coerce_string(s, 1, "byte")
+				local len = #str
+				local startPos = 1
+				if i ~= nil then
+					startPos = _require_int_arg(i, 2, "byte")
+				end
+				local relStart
+				if startPos > 0 then
+					relStart = startPos
+				elseif startPos == 0 or startPos < -len then
+					relStart = 1
+				else
+					relStart = len + startPos + 1
+				end
+				local endPos = startPos
+				if j ~= nil then
+					endPos = _require_int_arg(j, 3, "byte")
+				end
+				local relEnd
+				if endPos > len then
+					relEnd = len
+				elseif endPos >= 0 then
+					relEnd = endPos
+				elseif endPos < -len then
+					relEnd = 0
+				else
+					relEnd = len + endPos + 1
+				end
+				if relEnd >= relStart and (relEnd - relStart + 1) > MAX_UNPACK_COUNT then
+					_raw_error("string.byte range exceeds maximum allowed limit (" .. _raw_tostring(MAX_UNPACK_COUNT) .. ")", 2)
+				end
+				if j ~= nil then
+					return _raw_string_byte(str, startPos, endPos)
+				elseif i ~= nil then
+					return _raw_string_byte(str, startPos)
+				end
+				return _raw_string_byte(str)
 			end
 		end
 
@@ -609,6 +825,15 @@ do
 				if #str > MAX_STRING_OUTPUT_BYTES then
 					_raw_error("string.find subject exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
 				end
+				if #pat > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("string.find pattern exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				if #pat > 0 and #str >= #pat then
+					local plainWork = (#str - #pat + 1) * #pat
+					if plainWork > MAX_PATTERN_WORK_BUDGET then
+						_raw_error("string.find plain search complexity exceeds work budget", 2)
+					end
+				end
 				return _raw_string_find(str, pat, init, true)
 			end
 			_validate_pattern(str, pat, "string.find", true)
@@ -619,6 +844,31 @@ do
 			_check_timeout()
 			local str = _coerce_string(s, 1, "match")
 			local pat = _coerce_string(pattern, 2, "match")
+			-- O(N) fast path for Lua's canonical trim idiom on any subject length up to MAX_PATTERN_SUBJECT_BYTES
+			if pat == "^%s*(.-)%s*$" and (init == nil or init == 1) then
+				if #str > MAX_PATTERN_SUBJECT_BYTES then
+					_raw_error("string.match subject exceeds maximum allowed length (" .. _raw_tostring(MAX_PATTERN_SUBJECT_BYTES) .. " bytes)", 2)
+				end
+				local first = _raw_string_find(str, "%S")
+				if not first then
+					return ""
+				end
+				local last = #str
+				local scanned = 0
+				while last >= first do
+					scanned = scanned + 1
+					if scanned % 4096 == 0 then
+						_check_timeout()
+					end
+					local b = _raw_string_byte(str, last)
+					if b == 32 or (b >= 9 and b <= 13) then
+						last = last - 1
+					else
+						break
+					end
+				end
+				return _raw_string_sub(str, first, last)
+			end
 			_validate_pattern(str, pat, "string.match", true)
 			return _raw_string_match(str, pat, init)
 		end
@@ -896,6 +1146,34 @@ do
 					_raw_error("string.pack output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
 				end
 				return _raw_string_pack(fmtStr, ...)
+			end
+		end
+
+		if _raw_string_unpack then
+			string.unpack = function(fmt, s, pos)
+				_check_timeout()
+				local fmtStr = _coerce_string(fmt, 1, "unpack")
+				if #fmtStr > 256 then
+					_raw_error("string.unpack format exceeds maximum allowed length (256 bytes)", 2)
+				end
+				local str = _coerce_string(s, 2, "unpack")
+				local numVal = 0
+				for idx = 1, #fmtStr do
+					local b = _raw_string_byte(fmtStr, idx)
+					if b >= 48 and b <= 57 then
+						numVal = numVal * 10 + (b - 48)
+						if numVal > 65536 then
+							_raw_error("string.unpack format width exceeds maximum allowed size (65536 bytes)", 2)
+						end
+					else
+						numVal = 0
+					end
+				end
+				if pos ~= nil then
+					local posInt = _require_int_arg(pos, 3, "unpack")
+					return _raw_string_unpack(fmtStr, str, posInt)
+				end
+				return _raw_string_unpack(fmtStr, str)
 			end
 		end
 

@@ -1150,7 +1150,7 @@ class CbsEvaluator {
 				if (args.length === 0) return "";
 				if (this.ctx.deterministicMode) {
 					const salt = `random:${args.join("|")}`;
-					this.chargeScannedChars(500 + salt.length);
+					this.chargeScannedChars(500 + salt.length + this.seed.length);
 					const idx = deterministicIndex(this.seed, salt, args.length);
 					return args[idx];
 				}
@@ -1159,7 +1159,7 @@ class CbsEvaluator {
 			case "pick": {
 				if (args.length === 0) return "";
 				const salt = `pick:${args.join("|")}`;
-				this.chargeScannedChars(500 + salt.length);
+				this.chargeScannedChars(500 + salt.length + this.seed.length);
 				const idx = deterministicIndex(this.seed, salt, args.length);
 				return args[idx];
 			}
@@ -1219,7 +1219,10 @@ class CbsEvaluator {
 			}
 		}
 
-		this.chargeScannedChars(count * (this.ctx.deterministicMode ? 500 : 10));
+		this.chargeScannedChars(count * (this.ctx.deterministicMode ? 500 + trimmed.length + this.seed.length : 10));
+		if (trimmed.length > 64 || !Number.isFinite(sides) || !Number.isFinite(modifier)) {
+			return "0";
+		}
 
 		let total = modifier;
 		for (let i = 0; i < count; i++) {

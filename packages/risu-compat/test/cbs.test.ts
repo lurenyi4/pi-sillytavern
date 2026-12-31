@@ -442,4 +442,23 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		});
 		expect(ok.text).toMatch(/^\d+\|ok\|12$/);
 	});
+
+	it("bounds {{roll}} deterministicMode SHA-256 input length and rejects absurdly long roll expressions", () => {
+		// Seat B P0 PoC: 1000d<900k digits> in deterministicMode previously hashed ~900MB via SHA-256
+		const hugeRoll = `{{roll::1000d${"9".repeat(900_000)}}}`;
+		const startHuge = performance.now();
+		expect(() => evaluateCbs(hugeRoll, { deterministicMode: true })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startHuge).toBeLessThan(200);
+
+		// Sibling: large deterministic seed multiplied by 1000 dice
+		const startSeed = performance.now();
+		expect(() => evaluateCbs("{{roll::1000d6}}", { deterministicMode: true, seed: "s".repeat(100_000) })).toThrow(
+			/maximum work budget/i,
+		);
+		expect(performance.now() - startSeed).toBeLessThan(200);
+
+		// Absurdly long single-die expression returns "0" cleanly without hashing
+		const longSingle = evaluateCbs(`{{roll::1d${"9".repeat(1000)}}}`, { deterministicMode: true });
+		expect(longSingle.text).toBe("0");
+	});
 });

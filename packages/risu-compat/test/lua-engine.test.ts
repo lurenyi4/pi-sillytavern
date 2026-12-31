@@ -670,4 +670,161 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			engine.dispose();
 		}
 	});
+
+	it("preserves legitimate multi-KB RisuAI Lua patterns and table/string error semantics while blocking all CR R7 DoS/TOCTOU/OOM PoCs", async () => {
+		const engine = new RisuLuaEngine({ timeoutMs: 100 });
+		const host = new InMemoryTriggerHost();
+		try {
+			// 1. Legitimate multi-KB Lua patterns must succeed cleanly on 4 KB+ chat messages
+			const legitPatterns = (await engine.eval(
+				`
+				local msg4k = "   " .. ("hello *world* key=42 "):rep(200) .. "   "
+				local trimmed = msg4k:match("^%s*(.-)%s*$")
+				local words = 0
+				for _ in msg4k:gmatch("%w+") do
+					words = words + 1
+				end
+				local spaces = 0
+				for _ in msg4k:gmatch("%s+") do
+					spaces = spaces + 1
+				end
+				local italic = msg4k:match("%*(.-)%*")
+				local kvKey, kvVal = msg4k:match("(%w+)=(%d+)")
+				local signedNum = ("   -42   "):match("^%s*([+-]?%d+)%s*$")
+
+				-- Legitimate table.insert / table.remove / string.byte / string.unpack
+				local arr = { "a", "c" }
+				table.insert(arr, 2, "b")
+				table.insert(arr, "d")
+				local rem = table.remove(arr, 2)
+				local b1, b2 = string.byte("AB", 1, 2)
+				local packed = string.pack("I2b", 513, -5)
+				local u1, u2 = string.unpack("I2b", packed)
+
+				return {
+					msgLen = #msg4k,
+					trimStart = trimmed:sub(1, 5),
+					trimEnd = trimmed:sub(-2),
+					words = words,
+					spaces = spaces,
+					italic = italic,
+					kvKey = kvKey,
+					kvVal = kvVal,
+					signedNum = signedNum,
+					arrJoined = table.concat(arr, ","),
+					rem = rem,
+					b1 = b1,
+					b2 = b2,
+					u1 = u1,
+					u2 = u2,
+				}
+				`,
+				host,
+			)) as Record<string, unknown>;
+
+			expect(Number(legitPatterns.msgLen)).toBeGreaterThan(4096);
+			expect(legitPatterns.trimStart).toBe("hello");
+			expect(legitPatterns.trimEnd).toBe("42");
+			expect(legitPatterns.words).toBe(800);
+			expect(legitPatterns.spaces).toBe(601);
+			expect(legitPatterns.italic).toBe("world");
+			expect(legitPatterns.kvKey).toBe("key");
+			expect(legitPatterns.kvVal).toBe("42");
+			expect(legitPatterns.signedNum).toBe("-42");
+			expect(legitPatterns.arrJoined).toBe("a,c,d");
+			expect(legitPatterns.rem).toBe("b");
+			expect(legitPatterns.b1).toBe(65);
+			expect(legitPatterns.b2).toBe(66);
+			expect(legitPatterns.u1).toBe(513);
+			expect(legitPatterns.u2).toBe(-5);
+
+			// 2. Invalid non-nil i/j arguments to table.concat and table.unpack must raise bad argument errors
+			const invalidArgCases: Array<{ label: string; code: string }> = [
+				{ label: 'table.concat i="bad"', code: `return table.concat({"a", "b"}, ",", "bad")` },
+				{ label: "table.concat i=1.5", code: `return table.concat({"a", "b"}, ",", 1.5)` },
+				{ label: 'table.concat j="bad"', code: `return table.concat({"a", "b"}, ",", 1, "bad")` },
+				{ label: "table.concat j=1.5", code: `return table.concat({"a", "b"}, ",", 1, 1.5)` },
+				{ label: 'table.unpack i="bad"', code: `return table.unpack({"a", "b"}, "bad")` },
+				{ label: "table.unpack i=1.5", code: `return table.unpack({"a", "b"}, 1.5)` },
+				{ label: 'table.unpack j="bad"', code: `return table.unpack({"a", "b"}, 1, "bad")` },
+				{ label: "table.unpack j=1.5", code: `return table.unpack({"a", "b"}, 1, 1.5)` },
+			];
+			for (const tc of invalidArgCases) {
+				await expect(engine.eval(tc.code, host), tc.label).rejects.toThrow(/bad argument/i);
+			}
+
+			// 3. table.unpack stateful __len TOCTOU must call __len only once and pass snapshotted endIdx
+			const unpackToctou = (await engine.eval(
+				`
+				local calls = 0
+				local t = setmetatable({ "only" }, {
+					__len = function()
+						calls = calls + 1
+						if calls == 1 then return 1 end
+						return 900000
+					end,
+				})
+				local vals = { table.unpack(t) }
+				return { calls = calls, count = #vals, first = vals[1] }
+				`,
+				host,
+			)) as Record<string, unknown>;
+			expect(unpackToctou.calls).toBe(1);
+			expect(unpackToctou.count).toBe(1);
+			expect(unpackToctou.first).toBe("only");
+
+			// 4. All Seat B DoS / OOM / C-freeze PoCs must abort cleanly in < 200ms
+			const r7Vectors: Array<{ label: string; code: string }> = [
+				{
+					label: "bracket-class quantifier C freeze",
+					code: `return string.find(string.rep("a", 1998), "[" .. string.rep("b", 495) .. "a]*c")`,
+				},
+				{
+					label: "0-quantifier 200k subject + 500-byte bracket class",
+					code: `return string.find(string.rep("a", 200000), "[" .. string.rep("b", 495) .. "c]")`,
+				},
+				{
+					label: "frontier %f[...] large class scan",
+					code: `return string.find(string.rep("a", 100000), "%f[" .. string.rep("b", 490) .. "c]")`,
+				},
+				{
+					label: "capture backreference %1 memcmp DoS",
+					code: `return string.find(string.rep("a", 1998), "(a*)%1b")`,
+				},
+				{
+					label: "string.find plain search O(N*M) freeze",
+					code: `return string.find(string.rep("a", 500000), string.rep("a", 250000) .. "b", 1, true)`,
+				},
+				{
+					label: "table.insert __len C-loop freeze",
+					code: `local t = setmetatable({}, { __len = function() return 50000000 end }); table.insert(t, 1, "x")`,
+				},
+				{
+					label: "table.remove __len C-loop freeze",
+					code: `local t = setmetatable({}, { __len = function() return 50000000 end }); return table.remove(t, 1)`,
+				},
+				{
+					label: "table.unpack signed-int overflow range",
+					code: `return table.unpack({}, math.mininteger, math.maxinteger)`,
+				},
+				{
+					label: "string.byte 900k multi-return stack allocation",
+					code: `return string.byte(string.rep("a", 900000), 1, 900000)`,
+				},
+				{
+					label: "string.unpack 900k multi-return stack allocation",
+					code: `return string.unpack(string.rep("b", 900000), string.rep("a", 900000))`,
+				},
+			];
+
+			for (const vector of r7Vectors) {
+				const start = performance.now();
+				await expect(engine.eval(vector.code, host), vector.label).rejects.toThrow();
+				const elapsed = performance.now() - start;
+				expect(elapsed, `${vector.label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(200);
+			}
+		} finally {
+			engine.dispose();
+		}
+	});
 });
