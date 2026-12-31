@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { evaluateEjs } from "../src/prompt-template/ejs-engine.ts";
 import {
 	evaluateSafeProgram,
 	MAX_SANDBOX_ARRAY_LENGTH,
@@ -599,5 +600,96 @@ describe("SafeInterpreter sandbox memory DoS bounds", () => {
 			{},
 		);
 		expect(ok).toEqual({ len1: 1000, len2: 1002, leaf: 8 });
+	});
+
+	it("bounds 4,000-deep lazy iterator helper chains (.drop, .take, .map, .filter, .flatMap, .return) with sanitized RangeError", async () => {
+		const chainCases = [
+			{
+				label: "4000-deep .drop(0).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.drop(0); return it.next();`,
+			},
+			{
+				label: "4000-deep .drop(0).toArray()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.drop(0); return it.toArray();`,
+			},
+			{
+				label: "4000-deep .take(1).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.take(1); return it.next();`,
+			},
+			{
+				label: "4000-deep .map(x => x).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.map((x) => x); return it.next();`,
+			},
+			{
+				label: "4000-deep .filter(() => true).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.filter(() => true); return it.next();`,
+			},
+			{
+				label: "4000-deep .flatMap(x => [x]).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.flatMap((x) => [x]); return it.next();`,
+			},
+			{
+				label: "4000-deep .drop(0).return()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.drop(0); return it.return();`,
+			},
+			{
+				label: "4000-deep detached wrapper-object { next, return, drop }.drop(0)",
+				code: `const drop = [1].values().drop; let it = [1].values(); for (let i = 0; i < 4000; i++) it = { next: it.next, return: it.return, drop }.drop(0); return it.next();`,
+			},
+			{
+				label: "runtime nested flatMap inner helper chain exceeding 256",
+				code: `let it = [1].values();
+				it = it.flatMap((x) => {
+					let inner = [x].values();
+					for (let j = 0; j < 170; j++) inner = inner.drop(0);
+					return inner;
+				});
+				for (let i = 0; i < 100; i++) it = it.drop(0);
+				return it.next();`,
+			},
+		];
+
+		for (const tc of chainCases) {
+			let caught: unknown;
+			try {
+				await evaluateSafeProgram(tc.code, {});
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught, tc.label).toBeInstanceOf(RangeError);
+			expect((caught as Error).message, tc.label).toMatch(/nesting depth exceeds maximum sandbox limit \(256\)/);
+			expect((caught as Error).stack ?? "", tc.label).not.toMatch(
+				/sandbox-iterator-guards\.ts|safe-interpreter\.ts|Maximum call stack/,
+			);
+		}
+
+		// Normal chains (depth <= 16) still work cleanly
+		const normal = await evaluateSafeProgram(
+			`let it = [1, 2, 3, 4, 5].values();
+			for (let i = 0; i < 4; i++) it = it.drop(0).take(5).map((x) => x + 1).filter((x) => x > 0);
+			const arr = it.flatMap((x) => [x]).toArray();
+			const closed = [1, 2, 3].values().drop(1).take(2).map((x) => x * 10).return();
+			return { arr, closed };`,
+			{},
+		);
+		expect(normal).toEqual({
+			arr: [5, 6, 7, 8, 9],
+			closed: { value: undefined, done: true },
+		});
+	});
+
+	it("deduplicates mutable-scope Proxy wrappers in EJS templates to prevent native Proxy stack overflow", async () => {
+		const res = await evaluateEjs(
+			`<%
+				setvar("box", { count: 1 });
+				let x = getvar("box");
+				for (let i = 0; i < 2500; i++) {
+					x.self = x;
+					x = x.self;
+				}
+				x.count = 42;
+			%><%= getvar("box.count") %>`,
+		);
+		expect(res.output).toBe("42");
 	});
 });
