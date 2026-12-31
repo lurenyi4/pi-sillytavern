@@ -1029,6 +1029,7 @@ export class ChatOrchestrator {
 					generate: this.createTavernGenerateCallback(session, triggerGenContext, {
 						getHost: () => activeHost,
 						inTriggerContext: true,
+						disposalEpoch: hostDisposalEpoch,
 					}),
 				};
 				let host: InMemoryTavernHost;
@@ -1403,11 +1404,16 @@ export class ChatOrchestrator {
 			resolvedTitle = sameCharCount === 0 ? baseTitle : `${baseTitle} #${sameCharCount + 1}`;
 		}
 
+		if (this.disposed) {
+			throw this.createHostDisposedError();
+		}
+
 		const session = await this.store.chatStore.createSession({
 			characterId: character.id,
 			presetId: preset?.id,
 			title: resolvedTitle,
 		});
+		const disposalEpoch = this.getChatDisposalEpoch(session.id);
 
 		const { disabledModuleIds, disabledLorebookIds, backgroundHtml } = this.computeModuleContextFilters(modules, {
 			characterId: character.id,
@@ -1432,7 +1438,7 @@ export class ChatOrchestrator {
 		const allLorebooks = character.characterBook ? [character.characterBook, ...lorebooks] : lorebooks;
 		const seeded = seedInitialVariables({ lorebooks: allLorebooks, promptBlocks: preset?.promptBlocks }, variables);
 		const seededRisuDefaults = seedRisuDefaultVariables(character, variables);
-		if (seeded.changed || seededRisuDefaults) {
+		if ((seeded.changed || seededRisuDefaults) && !this.isChatDisposedSince(session.id, disposalEpoch)) {
 			const now = Date.now();
 			session.variables = { ...variables.chat };
 			await this.store.chatStore.replaceVariables(session.id, variables.chat, "chat", now);
@@ -1440,7 +1446,7 @@ export class ChatOrchestrator {
 		}
 
 		// Append opening greeting if present
-		if (character.firstMes.trim()) {
+		if (character.firstMes.trim() && !this.isChatDisposedSince(session.id, disposalEpoch)) {
 			const cbs = evaluateCbs(character.firstMes, {
 				char: character.name,
 				user: activeUserName,
@@ -1464,7 +1470,6 @@ export class ChatOrchestrator {
 		}
 
 		// Execute RisuAI `start` triggers on new chat creation
-		const disposalEpoch = this.getChatDisposalEpoch(session.id);
 		if (!this.isChatDisposedSince(session.id, disposalEpoch)) {
 			const chatState = this.getChatState(session.id);
 			if (triggerScripts.length > 0) {
@@ -1506,18 +1511,19 @@ export class ChatOrchestrator {
 		);
 	}
 
-	async getChatView(chatId: string): Promise<RenderedChatView | null> {
-		const disposalEpoch = this.getChatDisposalEpoch(chatId);
+	async getChatView(chatId: string, disposalEpoch?: number): Promise<RenderedChatView | null> {
+		const effectiveEpoch = disposalEpoch ?? this.getChatDisposalEpoch(chatId);
 		const session = await this.store.getChat(chatId);
-		if (!session || this.isChatDisposedSince(chatId, disposalEpoch)) return null;
+		if (!session || this.isChatDisposedSince(chatId, effectiveEpoch)) return null;
 		const ctx = await this.loadContextForSession(session);
-		if (this.isChatDisposedSince(chatId, disposalEpoch)) return null;
-		return this.renderSessionView(session, ctx, disposalEpoch);
+		if (this.isChatDisposedSince(chatId, effectiveEpoch)) return null;
+		return this.renderSessionView(session, ctx, effectiveEpoch);
 	}
 
 	async updateChatMeta(chatId: string, patch: { title?: string; presetId?: string }): Promise<RenderedChatView | null> {
+		const disposalEpoch = this.getChatDisposalEpoch(chatId);
 		const session = await this.store.getChat(chatId);
-		if (!session) return null;
+		if (!session || this.isChatDisposedSince(chatId, disposalEpoch)) return null;
 		const metaPatch: Partial<Pick<ChatSession, "title" | "presetId">> = {};
 		if (typeof patch.title === "string") {
 			metaPatch.title = patch.title.trim() || session.title;
@@ -1526,7 +1532,8 @@ export class ChatOrchestrator {
 			metaPatch.presetId = patch.presetId;
 		}
 		await this.store.chatStore.updateSessionMeta(chatId, metaPatch);
-		return this.getChatView(chatId);
+		if (this.isChatDisposedSince(chatId, disposalEpoch)) return null;
+		return this.getChatView(chatId, disposalEpoch);
 	}
 
 	async forkChat(chatId: string, upToMessageId?: string): Promise<RenderedChatView> {
@@ -1542,26 +1549,45 @@ export class ChatOrchestrator {
 			}
 			cutIndex = idx + 1;
 		}
+		if (this.disposed) {
+			throw this.createHostDisposedError();
+		}
 		const baseTitle = source.title || `Chat ${source.id.slice(0, 8)}`;
 		const forked = await this.store.chatStore.createSession({
 			characterId: source.characterId,
 			presetId: source.presetId,
 			title: `${baseTitle} (Fork)`,
 		});
+		const forkedEpoch = this.getChatDisposalEpoch(forked.id);
 		if (source.guide?.trim()) {
+			if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			await this.store.chatStore.setGuide(forked.id, source.guide);
 		}
 		if (Object.keys(source.variables).length > 0) {
+			if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			await this.store.chatStore.replaceVariables(forked.id, structuredClone(source.variables), "chat");
 		}
 		for (const msg of source.messages.slice(0, cutIndex)) {
+			if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			const clonedMsg: ChatMessage = {
 				...structuredClone(msg),
 				id: randomUUID(),
 			};
 			await this.store.chatStore.appendMessage(forked.id, clonedMsg, msg.createdAt);
 		}
-		const view = await this.getChatView(forked.id);
+		if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+			throw this.createHostDisposedError();
+		}
+		const view = await this.getChatView(forked.id, forkedEpoch);
+		if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+			throw this.createHostDisposedError();
+		}
 		if (!view) {
 			throw new Error("Failed to load forked chat");
 		}
@@ -1656,7 +1682,7 @@ export class ChatOrchestrator {
 				throw this.createHostDisposedError();
 			}
 
-			const chat = await this.getChatView(chatId);
+			const chat = await this.getChatView(chatId, disposalEpoch);
 			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
 				throw this.createHostDisposedError();
 			}
@@ -1718,6 +1744,7 @@ export class ChatOrchestrator {
 			},
 			{
 				getHost: () => activeHost,
+				disposalEpoch: effectiveEpoch,
 			},
 		);
 
@@ -1776,10 +1803,14 @@ export class ChatOrchestrator {
 		options?: {
 			getHost?: () => InMemoryTavernHost | undefined;
 			inTriggerContext?: boolean;
+			disposalEpoch?: number;
 		},
 	): (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw") => Promise<string> {
+		const disposalEpoch = options?.disposalEpoch ?? this.getChatDisposalEpoch(session.id);
 		return async (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw"): Promise<string> => {
-			const disposalEpoch = this.getChatDisposalEpoch(session.id);
+			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			const settings = await this.store.getSettings();
 			if (settings.provider === "deepseek" && settings.baseURL?.trim()) {
 				await validateProviderBaseUrl(settings.baseURL);
@@ -1874,6 +1905,9 @@ export class ChatOrchestrator {
 				}
 			}
 
+			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			const completion = await provider.complete({
 				compiledPrompt: compiled,
 				model,
@@ -1887,6 +1921,9 @@ export class ChatOrchestrator {
 					sessionId: session.id,
 				},
 			});
+			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			return completion.content;
 		};
 	}
@@ -2006,7 +2043,7 @@ export class ChatOrchestrator {
 				throw this.createHostDisposedError();
 			}
 
-			const chat = await this.getChatView(chatId);
+			const chat = await this.getChatView(chatId, disposalEpoch);
 			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
 				throw this.createHostDisposedError();
 			}
@@ -2188,7 +2225,11 @@ export class ChatOrchestrator {
 	 * Persists the session's persistent steering `guide` string via a `session_guide` JSONL record.
 	 */
 	async setSessionGuide(chatId: string, guide: string): Promise<{ chatId: string; guide: string }> {
+		const disposalEpoch = this.getChatDisposalEpoch(chatId);
 		const session = await this.store.getChat(chatId);
+		if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+			throw this.createHostDisposedError();
+		}
 		if (!session) {
 			throw new Error(`Chat "${chatId}" not found`);
 		}
@@ -2305,16 +2346,25 @@ export class ChatOrchestrator {
 	 * returns the `TurnSettlement` record.
 	 */
 	async settleTurn(chatId: string, options: SettleTurnOptions = {}): Promise<TurnSettlement> {
-		return this.withChatLock(chatId, () => this.settleTurnUnlocked(chatId, options));
+		const disposalEpoch = this.getChatDisposalEpoch(chatId);
+		return this.withChatLock(chatId, () => this.settleTurnUnlocked(chatId, options, disposalEpoch));
 	}
 
-	private async settleTurnUnlocked(chatId: string, options: SettleTurnOptions = {}): Promise<TurnSettlement> {
+	private async settleTurnUnlocked(
+		chatId: string,
+		options: SettleTurnOptions = {},
+		disposalEpoch?: number,
+	): Promise<TurnSettlement> {
+		const effectiveEpoch = disposalEpoch ?? this.getChatDisposalEpoch(chatId);
 		const { controller, cleanup } = this.registerChatAbortController(chatId, options.signal);
 		try {
-			if (controller.signal.aborted) {
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
 				throw createAbortError("Settlement aborted");
 			}
 			const session = await this.store.getChat(chatId);
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
+				throw createAbortError("Settlement aborted");
+			}
 			if (!session) {
 				throw new Error(`Chat "${chatId}" not found`);
 			}
@@ -2333,6 +2383,9 @@ export class ChatOrchestrator {
 
 			if (providerName === "deepseek" && settings.baseURL?.trim()) {
 				await validateProviderBaseUrl(settings.baseURL);
+			}
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
+				throw createAbortError("Settlement aborted");
 			}
 			const provider = this.resolveProvider(providerName, settings);
 
@@ -2405,7 +2458,7 @@ export class ChatOrchestrator {
 				cache: { enabled: false },
 			});
 
-			if (controller.signal.aborted) {
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
 				throw createAbortError("Settlement aborted");
 			}
 
@@ -2466,7 +2519,7 @@ export class ChatOrchestrator {
 				model,
 			};
 
-			if (controller.signal.aborted) {
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
 				throw createAbortError("Settlement aborted");
 			}
 
@@ -3235,12 +3288,16 @@ export class ChatOrchestrator {
 				try {
 					const settlementProvider = options.settlementProvider ?? providerName;
 					const settlementModel = options.settlementModel ?? (settlementProvider === providerName ? model : undefined);
-					settlement = await this.settleTurnUnlocked(chatId, {
-						messageId: assistantMsg.id,
-						provider: settlementProvider,
-						model: settlementModel,
-						signal: controller.signal,
-					});
+					settlement = await this.settleTurnUnlocked(
+						chatId,
+						{
+							messageId: assistantMsg.id,
+							provider: settlementProvider,
+							model: settlementModel,
+							signal: controller.signal,
+						},
+						disposalEpoch,
+					);
 					yield { event: "settlement_complete", data: settlement };
 					yield {
 						event: "options_updated",
@@ -3251,7 +3308,7 @@ export class ChatOrchestrator {
 						},
 					};
 				} catch (err) {
-					if (!controller.signal.aborted) {
+					if (!controller.signal.aborted && !this.isChatDisposedSince(chatId, disposalEpoch)) {
 						combinedWarnings.push(`Background settlement failed: ${(err as Error).message}`);
 					}
 				}
