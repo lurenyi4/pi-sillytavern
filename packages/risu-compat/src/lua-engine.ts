@@ -219,6 +219,17 @@ function toCbsVariableRecord(source: Record<string, unknown>): Record<string, st
 	return out;
 }
 
+function closeLuaEngine(engine: LuaEngine | null): void {
+	if (!engine) return;
+	try {
+		if (!engine.global.isClosed()) {
+			engine.global.close();
+		}
+	} catch {
+		// Ignore double-close errors
+	}
+}
+
 /**
  * Sandboxed `wasmoon` Lua 5.4 runtime implementing the RisuAI Trigger Lua API.
  */
@@ -227,6 +238,7 @@ export class RisuLuaEngine {
 	private disposed = false;
 	private currentHost: TriggerRuntimeHost | null = null;
 	private execChain: Promise<void> = Promise.resolve();
+	private activeOps = 0;
 	private readonly timeoutMs: number;
 	private readonly triggerId: string;
 	private readonly logs: string[] = [];
@@ -238,8 +250,26 @@ export class RisuLuaEngine {
 		this.triggerId = options.triggerId ?? "trigger";
 	}
 
+	private closeEngineNow(): void {
+		const engine = this.engine;
+		this.engine = null;
+		this.currentHost = null;
+		closeLuaEngine(engine);
+	}
+
 	private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
-		const next = this.execChain.then(fn, fn);
+		const run = async (): Promise<T> => {
+			this.activeOps += 1;
+			try {
+				return await fn();
+			} finally {
+				this.activeOps -= 1;
+				if (this.disposed && this.activeOps === 0) {
+					this.closeEngineNow();
+				}
+			}
+		};
+		const next = this.execChain.then(run, run);
 		this.execChain = next.then(
 			() => undefined,
 			() => undefined,
@@ -290,18 +320,32 @@ export class RisuLuaEngine {
 			functionTimeout: this.timeoutMs,
 		});
 
-		// Load only safe Lua 5.4 standard libraries (explicitly excluding io, package, debug)
-		engine.global.loadLibrary(LuaLibraries.Base);
-		engine.global.loadLibrary(LuaLibraries.Coroutine);
-		engine.global.loadLibrary(LuaLibraries.Table);
-		engine.global.loadLibrary(LuaLibraries.String);
-		engine.global.loadLibrary(LuaLibraries.UTF8);
-		engine.global.loadLibrary(LuaLibraries.Math);
-		engine.global.loadLibrary(LuaLibraries.OS);
+		try {
+			if (this.disposed) {
+				throw new Error("RisuLuaEngine has been disposed");
+			}
 
-		this.engine = engine;
-		this.bindHostApi(engine);
-		await this.executeInThread(SANDBOX_BOOTSTRAP_LUA);
+			// Load only safe Lua 5.4 standard libraries (explicitly excluding io, package, debug)
+			engine.global.loadLibrary(LuaLibraries.Base);
+			engine.global.loadLibrary(LuaLibraries.Coroutine);
+			engine.global.loadLibrary(LuaLibraries.Table);
+			engine.global.loadLibrary(LuaLibraries.String);
+			engine.global.loadLibrary(LuaLibraries.UTF8);
+			engine.global.loadLibrary(LuaLibraries.Math);
+			engine.global.loadLibrary(LuaLibraries.OS);
+
+			this.bindHostApi(engine);
+			await this.executeInThreadOn(engine, SANDBOX_BOOTSTRAP_LUA);
+
+			if (this.disposed) {
+				throw new Error("RisuLuaEngine has been disposed");
+			}
+
+			this.engine = engine;
+		} catch (error) {
+			closeLuaEngine(engine);
+			throw error;
+		}
 	}
 
 	/**
@@ -316,6 +360,9 @@ export class RisuLuaEngine {
 	 */
 	async loadScript(code: string, host?: TriggerRuntimeHost): Promise<unknown> {
 		return this.runExclusive(async () => {
+			if (this.disposed) {
+				throw new Error("RisuLuaEngine has been disposed");
+			}
 			if (host) {
 				await this.initUnlocked(host);
 			} else if (!this.engine) {
@@ -346,6 +393,9 @@ export class RisuLuaEngine {
 		...extraArgs: unknown[]
 	): Promise<{ result: unknown; logs: string[]; alerts: LuaAlertRecord[]; stopped: boolean }> {
 		return this.runExclusive(async () => {
+			if (this.disposed) {
+				throw new Error("RisuLuaEngine has been disposed");
+			}
 			this.resetRunState();
 			const result = fnName ? await this.callLifecycleUnlocked(fnName, host, ...extraArgs) : undefined;
 			return {
@@ -402,6 +452,9 @@ export class RisuLuaEngine {
 	 */
 	async eval(code: string, host?: TriggerRuntimeHost): Promise<unknown> {
 		return this.runExclusive(async () => {
+			if (this.disposed) {
+				throw new Error("RisuLuaEngine has been disposed");
+			}
 			if (host) {
 				await this.initUnlocked(host);
 			} else if (!this.engine) {
@@ -413,21 +466,15 @@ export class RisuLuaEngine {
 
 	/**
 	 * Closes the underlying `wasmoon` WASM Lua VM and releases all native memory.
+	 * If an exclusive Lua operation is currently in flight, marks the engine disposed immediately
+	 * and defers closing the WASM VM until the active operation finishes cleanly.
 	 */
 	dispose(): void {
 		if (this.disposed) return;
 		this.disposed = true;
-		if (this.engine) {
-			try {
-				if (!this.engine.global.isClosed()) {
-					this.engine.global.close();
-				}
-			} catch {
-				// Ignore double-close errors
-			}
-			this.engine = null;
+		if (this.activeOps === 0) {
+			this.closeEngineNow();
 		}
-		this.currentHost = null;
 	}
 
 	private async executeInThread(code: string): Promise<unknown> {
@@ -435,6 +482,10 @@ export class RisuLuaEngine {
 		if (!engine || this.disposed) {
 			throw new Error("RisuLuaEngine is not initialized or already disposed");
 		}
+		return this.executeInThreadOn(engine, code);
+	}
+
+	private async executeInThreadOn(engine: LuaEngine, code: string): Promise<unknown> {
 		const thread = engine.global.newThread();
 		try {
 			thread.loadString(code);

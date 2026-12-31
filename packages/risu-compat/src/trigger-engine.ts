@@ -206,11 +206,17 @@ export class TriggerEngine {
 	private readonly maxLoopIterations: number;
 	private readonly luaEngines = new Map<string, RisuLuaEngine>();
 	private readonly loadingLuaEngines = new Map<string, Promise<RisuLuaEngine>>();
+	private readonly inFlightLuaEngines = new Set<RisuLuaEngine>();
+	private disposed = false;
 
 	constructor(options: TriggerEngineOptions = {}) {
 		this.luaTimeoutMs = options.luaTimeoutMs ?? 5000;
 		this.maxRecursionDepth = options.maxRecursionDepth ?? 8;
 		this.maxLoopIterations = options.maxLoopIterations ?? 1000;
+	}
+
+	get isDisposed(): boolean {
+		return this.disposed;
 	}
 
 	/**
@@ -304,13 +310,18 @@ export class TriggerEngine {
 	}
 
 	/**
-	 * Disposes all cached `RisuLuaEngine` WASM instances cleanly.
+	 * Disposes all cached and in-flight `RisuLuaEngine` WASM instances cleanly.
 	 */
 	dispose(): void {
+		this.disposed = true;
 		for (const engine of this.luaEngines.values()) {
 			engine.dispose();
 		}
+		for (const engine of this.inFlightLuaEngines) {
+			engine.dispose();
+		}
 		this.luaEngines.clear();
+		this.inFlightLuaEngines.clear();
 		this.loadingLuaEngines.clear();
 	}
 
@@ -320,6 +331,9 @@ export class TriggerEngine {
 		triggerId: string,
 		host: TriggerRuntimeHost,
 	): Promise<RisuLuaEngine> {
+		if (this.disposed) {
+			throw new Error("TriggerEngine has been disposed");
+		}
 		const existing = this.luaEngines.get(key);
 		if (existing && !existing.isDisposed) {
 			return existing;
@@ -328,20 +342,29 @@ export class TriggerEngine {
 		if (pending) {
 			return pending;
 		}
-		const loadPromise = (async () => {
+		let loadPromise: Promise<RisuLuaEngine> | undefined;
+		loadPromise = (async () => {
 			const engine = new RisuLuaEngine({
 				timeoutMs: this.luaTimeoutMs,
 				triggerId,
 			});
+			this.inFlightLuaEngines.add(engine);
 			try {
 				await engine.loadScript(code, host);
+				if (this.disposed) {
+					engine.dispose();
+					throw new Error("TriggerEngine has been disposed");
+				}
 				this.luaEngines.set(key, engine);
 				return engine;
 			} catch (err) {
 				engine.dispose();
 				throw err;
 			} finally {
-				this.loadingLuaEngines.delete(key);
+				this.inFlightLuaEngines.delete(engine);
+				if (loadPromise && this.loadingLuaEngines.get(key) === loadPromise) {
+					this.loadingLuaEngines.delete(key);
+				}
 			}
 		})();
 		this.loadingLuaEngines.set(key, loadPromise);
