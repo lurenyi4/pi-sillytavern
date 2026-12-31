@@ -498,4 +498,106 @@ describe("SafeInterpreter sandbox memory DoS bounds", () => {
 		);
 		expect(moderate).toEqual({ sum: 51, mem: true, logic: 42, calls: true, syncSum: 51 });
 	});
+
+	it("bounds 4,000-deep nested array, Error, and RegExp coercions without V8 stack overflow or host path leaks", async () => {
+		const coercionCases = [
+			{
+				label: "4000-deep String(a)",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return String(a);`,
+			},
+			{
+				label: "4000-deep a.join(',')",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a.join(",");`,
+			},
+			{
+				label: "4000-deep a.toLocaleString()",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a.toLocaleString();`,
+			},
+			{
+				label: "4000-deep a + 1",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a + 1;`,
+			},
+			{
+				label: "4000-deep a == 1",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a == 1;`,
+			},
+			{
+				label: "4000-deep a < 1",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a < 1;`,
+			},
+			{
+				label: "4000-deep Error-like toString chain",
+				code: `let e = new Error("leaf"); for (let i = 0; i < 4000; i++) e = { name: "E", message: e, toString: e.toString }; return String(e);`,
+			},
+			{
+				label: "4000-deep RegExp-like toString chain",
+				code: `let r = /a/; for (let i = 0; i < 4000; i++) r = { source: r, flags: "", toString: r.toString }; return String(r);`,
+			},
+		];
+
+		for (const tc of coercionCases) {
+			let caught: unknown;
+			try {
+				await evaluateSafeProgram(tc.code, {});
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught, tc.label).toBeInstanceOf(RangeError);
+			expect((caught as Error).message, tc.label).toMatch(/nesting depth exceeds maximum sandbox limit \(256\)/);
+			expect((caught as Error).stack ?? "", tc.label).not.toMatch(/sandbox-coercion\.ts|safe-interpreter\.ts/);
+		}
+
+		// Moderate nesting (e.g. 40 levels) remains functional
+		const moderate = await evaluateSafeProgram(
+			`let a = [42]; for (let i = 0; i < 40; i++) a = [a];
+			let e = new Error("ok"); for (let i = 0; i < 10; i++) e = { name: "E", message: e, toString: e.toString };
+			return { arr: String(a), err: String(e) };`,
+			{},
+		);
+		expect(moderate).toEqual({
+			arr: "42",
+			err: `${"E: ".repeat(10)}Error: ok`,
+		});
+	});
+
+	it("pre-scans JSON.parse nesting depth before V8 reviver internalization without falsely rejecting string brackets", async () => {
+		const deepCases = [
+			{
+				label: "4000-deep array with reviver",
+				code: `const s = "[".repeat(4000) + "1" + "]".repeat(4000); return JSON.parse(s, (k, v) => v);`,
+			},
+			{
+				label: "4000-deep object with reviver",
+				code: `const s = '{"a":'.repeat(4000) + "1" + "}".repeat(4000); return JSON.parse(s, (k, v) => v);`,
+			},
+			{
+				label: "4000-deep array without reviver",
+				code: `const s = "[".repeat(4000) + "1" + "]".repeat(4000); return JSON.parse(s);`,
+			},
+		];
+
+		for (const tc of deepCases) {
+			let caught: unknown;
+			try {
+				await evaluateSafeProgram(tc.code, {});
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught, tc.label).toBeInstanceOf(RangeError);
+			expect((caught as Error).message, tc.label).toMatch(/JSON\.parse nesting depth exceeds sandbox limit \(512\)/);
+			expect((caught as Error).stack ?? "", tc.label).not.toMatch(/sandbox-json\.ts|Maximum call stack/);
+		}
+
+		// Strings containing `[` / `{` and escaped quotes/backslashes must NOT be falsely rejected
+		const ok = await evaluateSafeProgram(
+			`const s1 = JSON.parse('"' + '['.repeat(1000) + '"', (k, v) => v);
+			const s2 = JSON.parse('{"x":"\\\\\\"\\\\\\\\' + '{'.repeat(1000) + '"}', (k, v) => v);
+			const nested = JSON.parse("[".repeat(50) + "7" + "]".repeat(50), (k, v) => (v === 7 ? 8 : v));
+			let leaf = nested;
+			for (let i = 0; i < 50; i++) leaf = leaf[0];
+			return { len1: s1.length, len2: s2.x.length, leaf };`,
+			{},
+		);
+		expect(ok).toEqual({ len1: 1000, len2: 1002, leaf: 8 });
+	});
 });
