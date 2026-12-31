@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FauxProvider } from "@pi-sillytavern/ai-bridge";
+import { encodeRisup } from "@pi-sillytavern/risu-compat";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createServer, type PiSillyTavernServer } from "../src/index.ts";
 
@@ -192,5 +193,123 @@ describe("Built-in starter presets, /api/extensions, settings.language, and broa
 		const body3 = (await res3.json()) as { kind: string; id: string; name: string };
 		expect(body3.kind).toBe("preset");
 		expect(body3.name).toBe("My Custom Concise Copy");
+	});
+
+	it("prevents built-in preset ID collisions on export/re-import, SillyTavern/Risu import, and direct POST /api/presets", async () => {
+		// 1. Export built-in preset JSON and re-import directly as builtin-roleplay-default.json
+		const exportedRes = await fetch(`${baseUrl}/api/presets/builtin-roleplay-default`);
+		expect(exportedRes.status).toBe(200);
+		const { preset: builtInOriginal } = (await exportedRes.json()) as {
+			preset: { id: string; name: string; temperature?: number; promptBlocks: unknown[] };
+		};
+
+		// Re-import exact exported JSON (even with name removed so filename fallback is builtin-roleplay-default)
+		const { name: _omittedName, ...withoutName } = builtInOriginal;
+		const reimportRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"X-Filename": encodeURIComponent("builtin-roleplay-default.json"),
+			},
+			body: JSON.stringify({ ...withoutName, temperature: 0.12 }),
+		});
+		expect(reimportRes.status).toBe(201);
+		const reimported = (await reimportRes.json()) as { kind: string; id: string; preset: { id: string } };
+		expect(reimported.kind).toBe("preset");
+		expect(reimported.id).not.toMatch(/^builtin-/i);
+		expect(reimported.id).toBe("custom-builtin-roleplay-default");
+
+		// Verify built-in preset is NOT shadowed and GET /api/presets has no duplicate IDs across presets & builtInPresets
+		const checkBuiltInRes = await fetch(`${baseUrl}/api/presets/builtin-roleplay-default`);
+		expect(checkBuiltInRes.status).toBe(200);
+		const checkBuiltInBody = (await checkBuiltInRes.json()) as { preset: { id: string; temperature?: number } };
+		expect(checkBuiltInBody.preset.id).toBe("builtin-roleplay-default");
+		expect(checkBuiltInBody.preset.temperature).toBe(builtInOriginal.temperature);
+
+		const listRes = await fetch(`${baseUrl}/api/presets`);
+		const listBody = (await listRes.json()) as {
+			presets: Array<{ id: string }>;
+			builtInPresets: Array<{ id: string }>;
+		};
+		const userIds = new Set(listBody.presets.map((p) => p.id));
+		const builtInIds = new Set(listBody.builtInPresets.map((p) => p.id));
+		expect(userIds.has(reimported.id)).toBe(true);
+		for (const id of builtInIds) {
+			expect(userIds.has(id)).toBe(false);
+		}
+
+		// Re-imported preset CAN be deleted cleanly via DELETE /api/presets/:id
+		const delReimported = await fetch(`${baseUrl}/api/presets/${encodeURIComponent(reimported.id)}`, {
+			method: "DELETE",
+		});
+		expect(delReimported.status).toBe(200);
+		const delBody = (await delReimported.json()) as { deleted: boolean; id: string };
+		expect(delBody.deleted).toBe(true);
+
+		// 2. SillyTavern preset named "Builtin Roleplay Default" gets a non-builtin-* ID and is deletable
+		const stRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"X-Filename": encodeURIComponent("st-collision.json"),
+			},
+			body: JSON.stringify({
+				name: "Builtin Roleplay Default",
+				temperature: 0.77,
+				top_p: 0.9,
+				prompts: [{ identifier: "main", name: "Main", role: "system", content: "ST prompt", enabled: true }],
+			}),
+		});
+		expect(stRes.status).toBe(201);
+		const stImported = (await stRes.json()) as { kind: string; id: string };
+		expect(stImported.kind).toBe("preset");
+		expect(stImported.id).not.toMatch(/^builtin-/i);
+		const delSt = await fetch(`${baseUrl}/api/presets/${encodeURIComponent(stImported.id)}`, { method: "DELETE" });
+		expect(delSt.status).toBe(200);
+
+		// 3. RisuAI .risup preset named "Builtin Roleplay Default" gets a non-builtin-* ID and is deletable
+		const risupBytes = encodeRisup({
+			name: "Builtin Roleplay Default",
+			temperature: 0.66,
+			mainPrompt: "Risu prompt",
+		});
+		const risuRes = await fetch(`${baseUrl}/api/import`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/octet-stream",
+				"X-Filename": encodeURIComponent("builtin-roleplay-default.risup"),
+			},
+			body: Buffer.from(risupBytes),
+		});
+		expect(risuRes.status).toBe(201);
+		const risuImported = (await risuRes.json()) as { kind: string; id: string };
+		expect(risuImported.kind).toBe("preset");
+		expect(risuImported.id).not.toMatch(/^builtin-/i);
+		const delRisu = await fetch(`${baseUrl}/api/presets/${encodeURIComponent(risuImported.id)}`, { method: "DELETE" });
+		expect(delRisu.status).toBe(200);
+
+		// 4. Direct POST /api/presets with reserved built-in IDs is rejected with 403 and never shadows built-ins
+		for (const payload of [
+			{ id: "builtin-roleplay-default", name: "Shadow Attempt", temperature: 0.1, promptBlocks: [] },
+			{ id: "builtin-foo", name: "Custom Builtin Prefix", temperature: 0.2, promptBlocks: [] },
+			{ id: "BUILTIN-Bar", name: "Uppercase Prefix", temperature: 0.3, promptBlocks: [] },
+			{ id: "_builtin-roleplay-default", name: "Leading Underscore", temperature: 0.4, promptBlocks: [] },
+			{ name: "builtin-roleplay-default", temperature: 0.5, promptBlocks: [] },
+		]) {
+			const postRes = await fetch(`${baseUrl}/api/presets`, {
+				method: "POST",
+				headers: { "Content-Type": "application/json" },
+				body: JSON.stringify(payload),
+			});
+			expect(postRes.status).toBe(403);
+			const errBody = (await postRes.json()) as { error?: string };
+			expect(errBody.error).toMatch(/reserved/i);
+		}
+
+		// Built-in preset remains intact and unshadowed
+		const verifyBuiltInAfter = await fetch(`${baseUrl}/api/presets/builtin-roleplay-default`);
+		expect(verifyBuiltInAfter.status).toBe(200);
+		const verifyBody = (await verifyBuiltInAfter.json()) as { preset: { temperature?: number } };
+		expect(verifyBody.preset.temperature).toBe(builtInOriginal.temperature);
 	});
 });

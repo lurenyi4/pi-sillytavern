@@ -1,9 +1,11 @@
 import type { CharacterCard, Lorebook, Preset, RegexScript } from "@pi-sillytavern/core";
 import {
+	ensureNonBuiltInPresetId,
 	hasZipEocd,
 	isPngBuffer,
 	isRisumBuffer,
 	isZipBuffer,
+	type ParsedPreset,
 	type ParsedRisumModule,
 	parseCharacterCard,
 	parseLorebook,
@@ -206,6 +208,24 @@ async function saveParsedCharacterBundle(
 	};
 }
 
+async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): Promise<ImportResult> {
+	const safeId = ensureNonBuiltInPresetId(sanitizeId(parsed.preset.id || parsed.preset.name || "preset", "preset"));
+	const saved = await store.savePreset({
+		...parsed.preset,
+		id: safeId,
+	});
+	return {
+		kind: "preset",
+		format: parsed.format,
+		id: saved.id,
+		name: saved.name,
+		preset: saved,
+		regexScriptsCount: 0,
+		triggerScriptsCount: 0,
+		assetsCount: 0,
+	};
+}
+
 /**
  * Unified auto-detecting importer accepting `.png`, `.charx`, `.risum`, `.risup`,
  * `.risupreset`, and SillyTavern/RisuAI `.json` cards, presets, modules, and lorebooks.
@@ -234,17 +254,7 @@ export async function importArtifact(
 	// 2. `.risup` / `.risupreset` encrypted/compressed preset
 	if (ext === ".risup" || ext === ".risupreset") {
 		const parsed = parsePreset(bytes, filename || undefined);
-		const saved = await store.savePreset(parsed.preset);
-		return {
-			kind: "preset",
-			format: parsed.format,
-			id: saved.id,
-			name: saved.name,
-			preset: saved,
-			regexScriptsCount: 0,
-			triggerScriptsCount: 0,
-			assetsCount: 0,
-		};
+		return saveImportedPreset(store, parsed);
 	}
 
 	// 3. `.png` or `.charx` (ZIP / JPEG polyglot) character cards
@@ -270,17 +280,7 @@ export async function importArtifact(
 
 	if (looksLikePresetJson(record)) {
 		const parsed = parsePreset(bytes, filename || undefined);
-		const saved = await store.savePreset(parsed.preset);
-		return {
-			kind: "preset",
-			format: parsed.format,
-			id: saved.id,
-			name: saved.name,
-			preset: saved,
-			regexScriptsCount: 0,
-			triggerScriptsCount: 0,
-			assetsCount: 0,
-		};
+		return saveImportedPreset(store, parsed);
 	}
 
 	if (looksLikeLorebookJson(record)) {

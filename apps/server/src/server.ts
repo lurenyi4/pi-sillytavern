@@ -6,7 +6,13 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AIBridgeClient, FauxProvider } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Lorebook, Preset } from "@pi-sillytavern/core";
-import { BUILT_IN_EXTENSIONS, getBuiltInPreset, getBuiltInPresets, isBuiltInPresetId } from "./builtin-presets.ts";
+import {
+	BUILT_IN_EXTENSIONS,
+	getBuiltInPreset,
+	getBuiltInPresets,
+	isBuiltInPresetId,
+	isReservedBuiltInPresetId,
+} from "./builtin-presets.ts";
 import { importArtifact } from "./importer.ts";
 import {
 	ChatOrchestrator,
@@ -20,6 +26,7 @@ import {
 	type ModuleScope,
 	resolveProviderCredential,
 	type ServerSettings,
+	sanitizeId,
 } from "./store.ts";
 import { createSsrfSafeFetch, ProviderUrlValidationError, validateProviderBaseUrl } from "./url-validator.ts";
 
@@ -789,6 +796,14 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			}
 			if (method === "POST") {
 				const body = await readJsonBody<Preset>(req);
+				const candidateId = sanitizeId(body.id || body.name || "preset", "preset");
+				if (
+					(typeof body.id === "string" && isReservedBuiltInPresetId(body.id)) ||
+					isReservedBuiltInPresetId(candidateId)
+				) {
+					sendError(res, 403, `Preset ID "${body.id || candidateId}" is reserved for built-in presets`);
+					return;
+				}
 				const saved = await store.savePreset(body);
 				sendJson(res, 201, { preset: saved });
 				return;

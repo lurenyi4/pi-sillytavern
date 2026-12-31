@@ -161,6 +161,12 @@ export function getBuiltInPreset(id: string): Preset | null {
 	return found ? structuredClone(found) : null;
 }
 
+export const RESERVED_BUILT_IN_PRESET_PREFIX_RE = /^builtin-/i;
+
 export function isBuiltInPresetId(id: string): boolean {
 	return BUILT_IN_PRESET_MAP.has(id);
+}
+
+export function isReservedBuiltInPresetId(id: string): boolean {
+	return BUILT_IN_PRESET_MAP.has(id) || RESERVED_BUILT_IN_PRESET_PREFIX_RE.test(id.trim());
 }

@@ -13,6 +13,7 @@ import {
 	type TriggerScript,
 	type VariableMap,
 } from "@pi-sillytavern/core";
+import { isReservedBuiltInPresetId } from "./builtin-presets.ts";
 
 export type ModuleScope = "global" | "character" | "chat";
 
@@ -567,6 +568,9 @@ export class FileDataStore {
 
 	async savePreset(preset: Preset): Promise<Preset> {
 		const id = sanitizeId(preset.id || preset.name || "preset", "preset");
+		if ((typeof preset.id === "string" && isReservedBuiltInPresetId(preset.id)) || isReservedBuiltInPresetId(id)) {
+			throw new Error(`Preset ID "${preset.id || id}" is reserved for built-in presets`);
+		}
 		const normalized: Preset = { ...preset, id };
 		await atomicWriteJson(join(this.presetsDir, `${id}.json`), normalized);
 		return normalized;

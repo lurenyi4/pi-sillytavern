@@ -9,6 +9,18 @@ const RISU_PRESET_SECRET = "risupreset";
 const ZERO_IV_12 = new Uint8Array(12);
 const textDecoder = new TextDecoder("utf-8");
 
+export const RESERVED_BUILT_IN_PRESET_ID_RE = /^builtin-/i;
+
+/**
+ * Ensures a parsed or user-imported preset ID never collides with the reserved `builtin-*` namespace.
+ * Deterministically remaps any ID starting with `builtin-` (case-insensitive) to `custom-<id>`.
+ */
+export function ensureNonBuiltInPresetId(id: string): string {
+	const trimmed = id.trim();
+	if (!trimmed) return "custom-preset";
+	return RESERVED_BUILT_IN_PRESET_ID_RE.test(trimmed) ? `custom-${trimmed}` : trimmed;
+}
+
 export type PresetSourceFormat = "risup" | "risupreset" | "sillytavern-openai" | "risu-json";
 
 export interface ParsedPreset {
@@ -248,11 +260,12 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 	}
 
 	const name = asString(raw.name, fallbackName);
-	const id =
+	const rawSlug =
 		name
 			.toLowerCase()
 			.replace(/[^a-z0-9]+/g, "-")
 			.replace(/^-|-$/g, "") || "sillytavern-preset";
+	const id = ensureNonBuiltInPresetId(rawSlug);
 
 	// Support Text Completion / Chat Completion single system prompt fields when `prompts` array is absent
 	if (promptBlocks.length === 0) {
@@ -306,11 +319,12 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 
 function mapRisuPreset(raw: Record<string, unknown>, format: PresetSourceFormat): ParsedPreset {
 	const name = asString(raw.name, "RisuAI Preset");
-	const id =
+	const rawSlug =
 		name
 			.toLowerCase()
 			.replace(/[^a-z0-9]+/g, "-")
 			.replace(/^-|-$/g, "") || "risu-preset";
+	const id = ensureNonBuiltInPresetId(rawSlug);
 
 	const promptBlocks: PromptBlock[] = [];
 	let chatHistoryIndex: number | undefined;
@@ -462,13 +476,14 @@ function decodePresetPayloadBytes(bytes: Uint8Array): Record<string, unknown> {
 function mapNativePreset(raw: Record<string, unknown>, fallbackName = "Imported Preset"): ParsedPreset {
 	const name = asString(raw.name, fallbackName);
 	const rawId = asString(raw.id);
-	const id =
-		rawId && !rawId.startsWith("builtin-")
+	const baseId =
+		rawId && !RESERVED_BUILT_IN_PRESET_ID_RE.test(rawId.trim())
 			? rawId
 			: name
 					.toLowerCase()
 					.replace(/[^a-z0-9]+/g, "-")
 					.replace(/^-|-$/g, "") || "imported-preset";
+	const id = ensureNonBuiltInPresetId(baseId);
 	const rawBlocks = Array.isArray(raw.promptBlocks) ? raw.promptBlocks : [];
 	const promptBlocks: PromptBlock[] = [];
 	for (let i = 0; i < rawBlocks.length; i++) {
