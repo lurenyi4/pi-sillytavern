@@ -177,7 +177,7 @@ describe("real-world character card compatibility regressions", () => {
 		expect(untouched.textWithPlaceholders).toBe(twoJsWithBodyProse);
 	});
 
-	it("sanitizes circular references and depth > 12 uncloneable values before postMessage (P1-3)", () => {
+	it("sanitizes circular references and depth > 12 uncloneable values before postMessage (P1-3)", async () => {
 		const postedMessages: unknown[] = [];
 		const listeners = new Map<string, Array<(ev: unknown) => void>>();
 		const sandboxWindow: Record<string, unknown> = {
@@ -190,7 +190,15 @@ describe("real-world character card compatibility regressions", () => {
 			parent: {
 				postMessage(msg: unknown) {
 					// Must be structuredClone-safe (no DataCloneError from functions, symbols, or cycles)
-					postedMessages.push(structuredClone(msg));
+					const cloned = structuredClone(msg) as { __piStRpc?: boolean; kind?: string; id?: string };
+					postedMessages.push(cloned);
+					if (cloned && cloned.__piStRpc === true && cloned.kind === "request" && cloned.id) {
+						queueMicrotask(() => {
+							for (const fn of listeners.get("message") ?? []) {
+								fn({ data: { __piStRpc: true, kind: "response", id: cloned.id, result: true } });
+							}
+						});
+					}
 				},
 			},
 		};
@@ -238,8 +246,8 @@ describe("real-world character card compatibility regressions", () => {
 		const helper = sandboxWindow.TavernHelper as {
 			replaceVariables: (v: unknown) => Promise<unknown>;
 		};
-		// Trigger RPC postMessage with both circular Proxy and depth>12 payloads
-		void helper.replaceVariables({ circular, deep });
+		// Trigger RPC postMessage with both circular Proxy and depth>12 payloads and await resolution to clear timers
+		await expect(helper.replaceVariables({ circular, deep })).resolves.toBe(true);
 
 		expect(postedMessages).toHaveLength(1);
 		const msg = postedMessages[0] as { args: Array<{ circular: Record<string, unknown>; deep: unknown }> };
@@ -423,5 +431,223 @@ describe("real-world character card compatibility regressions", () => {
 			constant: false,
 			order: 0,
 		});
+	});
+
+	it("does not truncate ```html widgets containing inline triple-backticks inside <script> (Round 2 P1-1)", () => {
+		const content = [
+			"Intro text",
+			"```html",
+			"<div id='widget'>Ready</div>",
+			"<script>",
+			'const clean = text.replace(/```/g, "");',
+			'document.getElementById("widget").textContent = clean;',
+			"</script>",
+			"```",
+			"Outro text",
+		].join("\n");
+
+		const extracted = extractIframeBlocks(content);
+		expect(extracted.blocks).toHaveLength(1);
+		expect(extracted.blocks[0].source).toBe("fenced_html");
+		expect(extracted.blocks[0].html).toContain('const clean = text.replace(/```/g, "");');
+		expect(extracted.blocks[0].html).toContain('document.getElementById("widget").textContent = clean;');
+		expect(extracted.blocks[0].html).toContain("</script>");
+		expect(extracted.textWithPlaceholders).toBe("Intro text\n<!--PI_ST_IFRAME:iframe-block-1-->\nOutro text");
+	});
+
+	it("does not desynchronize on inline ```tag``` in prose before a ```html widget (Round 2 P1-1)", () => {
+		const midLineProse = [
+			"Use ```tag``` inline in prose before the widget.",
+			"```html",
+			"<style>.box{color:green}</style><div class='box'>OK</div>",
+			"```",
+		].join("\n");
+		const extractedMid = extractIframeBlocks(midLineProse);
+		expect(extractedMid.blocks).toHaveLength(1);
+		expect(extractedMid.blocks[0].html).toBe("<style>.box{color:green}</style><div class='box'>OK</div>");
+		expect(extractedMid.textWithPlaceholders).toBe(
+			"Use ```tag``` inline in prose before the widget.\n<!--PI_ST_IFRAME:iframe-block-1-->",
+		);
+
+		const lineStartInline = [
+			"```tag```",
+			"```html",
+			"<style>.box{color:blue}</style><div class='box'>OK2</div>",
+			"```",
+		].join("\n");
+		const extractedStart = extractIframeBlocks(lineStartInline);
+		expect(extractedStart.blocks).toHaveLength(1);
+		expect(extractedStart.blocks[0].html).toBe("<style>.box{color:blue}</style><div class='box'>OK2</div>");
+		expect(extractedStart.textWithPlaceholders).toBe("```tag```\n<!--PI_ST_IFRAME:iframe-block-1-->");
+	});
+
+	it("supports ~~~html tilde fences and never extracts ```html wrapped inside ````markdown outer fence (Round 2 P1-1)", () => {
+		const tildeHtml = [
+			"~~~html",
+			"<style>.tilde{padding:4px}</style><div class='tilde'>Tilde Widget</div>",
+			"~~~",
+		].join("\r\n");
+		const extractedTilde = extractIframeBlocks(tildeHtml);
+		expect(extractedTilde.blocks).toHaveLength(1);
+		expect(extractedTilde.blocks[0].source).toBe("fenced_html");
+		expect(extractedTilde.blocks[0].html).toBe(
+			"<style>.tilde{padding:4px}</style><div class='tilde'>Tilde Widget</div>",
+		);
+
+		const nestedMarkdownFence = [
+			"````markdown",
+			"```html",
+			"<!DOCTYPE html><html><body><script>window.parent.document.title='pwn'</script></body></html>",
+			"```",
+			"````",
+		].join("\n");
+		const extractedNested = extractIframeBlocks(nestedMarkdownFence);
+		expect(extractedNested.blocks).toHaveLength(0);
+		expect(extractedNested.textWithPlaceholders).toBe(nestedMarkdownFence);
+	});
+
+	it("never extracts raw <html> or styled HTML fragments inside ```markdown or ```txt fences via Step 3/4 (Round 2 P1-1)", () => {
+		const markdownExample = [
+			"Example HTML document:",
+			"```markdown",
+			"<!DOCTYPE html><html><head><style>body{color:red}</style></head><body><script>alert(1)</script></body></html>",
+			"```",
+			"",
+			"Example styled fragment:",
+			"```txt",
+			"<style>.demo{color:red}</style><div class='demo'><script>alert(2)</script></div>",
+			"```",
+		].join("\r\n");
+
+		const extracted = extractIframeBlocks(markdownExample);
+		expect(extracted.blocks).toHaveLength(0);
+		expect(extracted.textWithPlaceholders).toBe(markdownExample);
+
+		// Unclosed non-HTML fence at EOF must also never leak raw HTML into Step 3 or Step 4
+		const unclosedFence = [
+			"```markdown",
+			"<html><body><script>alert(3)</script></body></html>",
+			"<style>.x{}</style><div class='x'>inert</div>",
+		].join("\n");
+		const extractedUnclosed = extractIframeBlocks(unclosedFence);
+		expect(extractedUnclosed.blocks).toHaveLength(0);
+		expect(extractedUnclosed.textWithPlaceholders).toBe(unclosedFence);
+	});
+
+	it("sanitizes circular/function results in handleGlobalInvoke and guards throwing getters in sanitizeForPostMessage (Round 2 P1-2)", async () => {
+		const postedMessages: Array<Record<string, unknown>> = [];
+		const messageListeners: Array<(ev: unknown) => void> = [];
+		const sandboxWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				if (type === "message") messageListeners.push(fn);
+			},
+			removeEventListener() {},
+			parent: {
+				postMessage(msg: unknown) {
+					const cloned = structuredClone(msg) as Record<string, unknown>;
+					postedMessages.push(cloned);
+					if (cloned.__piStRpc === true && cloned.kind === "request" && cloned.id) {
+						queueMicrotask(() => {
+							for (const fn of messageListeners) {
+								fn({ data: { __piStRpc: true, kind: "response", id: cloned.id, result: true } });
+							}
+						});
+					}
+				},
+			},
+		};
+		sandboxWindow.window = sandboxWindow;
+		sandboxWindow.self = sandboxWindow;
+
+		const ctx = vm.createContext({
+			window: sandboxWindow,
+			self: sandboxWindow,
+			setTimeout,
+			clearTimeout,
+			Date,
+			RegExp,
+			Map,
+			Set,
+			Promise,
+			Error,
+			Object,
+			Array,
+			Symbol,
+			JSON,
+			Math,
+		});
+		vm.runInContext(generateIframeClientShim({ timeoutMs: 5000 }), ctx);
+
+		// 1. Register a global whose method returns a circular object containing a function & Symbol
+		const registerGlobal = sandboxWindow.initializeGlobal as (name: string, obj: Record<string, unknown>) => void;
+		registerGlobal("TestGlobal", {
+			getState() {
+				const state: Record<string, unknown> = {
+					ok: true,
+					count: 42,
+					helperFn: () => "uncloneable",
+					tag: Symbol("uncloneable"),
+				};
+				state.self = state;
+				return state;
+			},
+		});
+
+		// Trigger inbound global_invoke message from host
+		for (const fn of messageListeners) {
+			fn({
+				data: {
+					__piStRpc: true,
+					kind: "global_invoke",
+					id: "gcall-test-1",
+					name: "TestGlobal",
+					method: "getState",
+					args: [],
+				},
+			});
+		}
+
+		// Wait for Promise.resolve().then(...) microtask chain to complete
+		await new Promise((resolve) => setTimeout(resolve, 10));
+
+		const invokeReply = postedMessages.find((m) => m.kind === "global_invoke_result" && m.id === "gcall-test-1") as
+			| { result?: Record<string, unknown>; error?: unknown }
+			| undefined;
+		expect(invokeReply).toBeDefined();
+		expect(invokeReply?.error).toBeUndefined();
+		expect(invokeReply?.result).toEqual({ ok: true, count: 42 });
+
+		// 2. Verify sanitizeForPostMessage handles throwing .then getter and throwing array-element getter cleanly
+		const throwingThenObj = new Proxy(
+			{},
+			{
+				get(_target, prop) {
+					if (prop === "then") {
+						throw new Error("boom then");
+					}
+					return undefined;
+				},
+			},
+		);
+		const throwingArray: unknown[] = ["ok"];
+		Object.defineProperty(throwingArray, 1, {
+			get() {
+				throw new Error("boom array element");
+			},
+			enumerable: true,
+		});
+		throwingArray.length = 2;
+
+		const helper = sandboxWindow.TavernHelper as {
+			replaceVariables: (v: unknown) => Promise<unknown>;
+		};
+		await expect(helper.replaceVariables({ badThen: throwingThenObj, badArr: throwingArray })).resolves.toBe(true);
+
+		const rpcMsg = postedMessages.find((m) => m.kind === "request" && m.method === "replaceVariables") as {
+			args: Array<{ badThen?: unknown; badArr?: unknown[] }>;
+		};
+		expect(rpcMsg).toBeDefined();
+		expect(rpcMsg.args[0].badThen).toBeUndefined();
+		expect(rpcMsg.args[0].badArr).toEqual(["ok", undefined]);
 	});
 });

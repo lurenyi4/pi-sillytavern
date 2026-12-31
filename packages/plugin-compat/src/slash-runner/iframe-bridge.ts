@@ -5,6 +5,7 @@ import {
 	generateJQueryLiteShim,
 	generateOpaqueOriginStorageShim,
 	generateZodV4Shim,
+	replaceFencedCodeBlocks,
 } from "./iframe-compat-helpers.ts";
 import { type TavernHelper, tavern_events } from "./tavern-helper.ts";
 
@@ -709,17 +710,29 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		if (t === "string" || t === "number" || t === "boolean") return val;
 		if (t === "function" || t === "symbol" || t === "bigint") return undefined;
 		if (d > 12) return undefined;
-		if (typeof val.then === "function") return undefined;
-		if (typeof Node !== "undefined" && val instanceof Node) return undefined;
-		if (val instanceof Date) return val.toISOString();
-		if (val instanceof RegExp) return val.toString();
+		try {
+			if (typeof val.then === "function") return undefined;
+			if (typeof Node !== "undefined" && val instanceof Node) return undefined;
+			if (val instanceof Date) return val.toISOString();
+			if (val instanceof RegExp) return val.toString();
+		} catch (_inspectErr) {
+			return undefined;
+		}
 		var ancestors = seen || new Set();
 		if (ancestors.has(val)) return undefined;
 		if (Array.isArray(val)) {
 			ancestors.add(val);
 			try {
 				var arr = [];
-				for (var i = 0; i < val.length; i++) arr.push(sanitizeForPostMessage(val[i], d + 1, ancestors));
+				var arrLen = 0;
+				try { arrLen = val.length; } catch (_lenErr) { return []; }
+				for (var i = 0; i < arrLen; i++) {
+					try {
+						arr.push(sanitizeForPostMessage(val[i], d + 1, ancestors));
+					} catch (_arrErr) {
+						arr.push(undefined);
+					}
+				}
 				return arr;
 			} finally {
 				ancestors.delete(val);
@@ -2179,7 +2192,6 @@ export interface ExtractIframeBlocksResult {
 	textWithPlaceholders: string;
 }
 
-const FENCED_CODE_BLOCK_RE = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g;
 const RAW_HTML_DOC_RE = /(?:<!DOCTYPE\s+html[^>]*>\s*)?<html\b[^>]*>[\s\S]*?<\/html>/gi;
 const INTERACTIVE_HTML_HINT_RE = /<(?:!doctype|html|head|body|script|style|canvas|svg|iframe)\b/i;
 const BARE_FENCE_HTML_DOC_RE = /^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i;
@@ -2209,18 +2221,41 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		};
 	}
 
-	// 2. Extract fenced ```html ... ``` (and bare ``` ... ``` containing HTML document/body markup)
-	// Match ALL fenced code blocks sequentially so non-HTML fences (e.g. ```json, ```js) are consumed
-	// as complete pairs and never desynchronize subsequent ```html fences.
-	let working = content.replace(FENCED_CODE_BLOCK_RE, (fullMatch, langInfo: string, inner: string) => {
-		const langLower = langInfo.trim().toLowerCase();
+	// 2. Scan fenced code blocks with a line-anchored CommonMark-style balanced scanner.
+	// Extract eligible html/htm/bare-HTML fenced blocks into iframe placeholders, and mask all
+	// remaining non-HTML (or unclosed/non-interactive) fenced blocks so Steps 3 & 4 never extract
+	// inert HTML examples inside markdown/txt/js/4-backtick fences.
+	const maskedFences: string[] = [];
+	let fenceSentinel = "\uE010PI_ST_FENCE_";
+	while (content.includes(fenceSentinel)) {
+		fenceSentinel += "_";
+	}
+	const maskFence = (raw: string): string => {
+		const idx = maskedFences.length;
+		maskedFences.push(raw);
+		return `${fenceSentinel}${idx}\uE011`;
+	};
+	const restoreMaskedFences = (value: string): string => {
+		if (maskedFences.length === 0 || !value.includes(fenceSentinel)) return value;
+		let result = value;
+		for (let i = 0; i < maskedFences.length; i++) {
+			result = result.replace(`${fenceSentinel}${i}\uE011`, () => maskedFences[i]);
+		}
+		return result;
+	};
+
+	let working = replaceFencedCodeBlocks(content, (block) => {
+		if (!block.closed) {
+			return maskFence(block.fullMatch);
+		}
+		const langLower = block.infoString.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
 		const isExplicitHtml = langLower === "html" || langLower === "htm";
 		if (langLower.length > 0 && !isExplicitHtml) {
-			return fullMatch;
+			return maskFence(block.fullMatch);
 		}
-		const trimmed = inner.trim();
+		const trimmed = block.inner.trim();
 		if (isExplicitHtml ? !INTERACTIVE_HTML_HINT_RE.test(trimmed) : !BARE_FENCE_HTML_DOC_RE.test(trimmed)) {
-			return fullMatch;
+			return maskFence(block.fullMatch);
 		}
 		counter++;
 		const id = `iframe-block-${counter}`;
@@ -2231,6 +2266,8 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		});
 		return `<!--PI_ST_IFRAME:${id}-->`;
 	});
+
+	const preRawBlockCount = blocks.length;
 
 	// 3. Extract raw <!DOCTYPE html>...</html> or <html>...</html> blocks
 	working = working.replace(RAW_HTML_DOC_RE, (fullMatch) => {
@@ -2255,6 +2292,12 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		});
 		return `<!--PI_ST_IFRAME:${id}-->`;
 	});
+
+	// Restore masked non-HTML fences in both textWithPlaceholders and any Step-3/Step-4 extracted HTML blocks.
+	working = restoreMaskedFences(working);
+	for (let i = preRawBlockCount; i < blocks.length; i++) {
+		blocks[i].html = restoreMaskedFences(blocks[i].html);
+	}
 
 	return {
 		blocks,

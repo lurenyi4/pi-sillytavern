@@ -1021,6 +1021,110 @@ function findMatchingCloseTagEnd(text: string, tagName: string, searchStart: num
 	return -1;
 }
 
+export interface FencedCodeBlockMatch {
+	/** Full raw fenced code block text from opening fence line start through closing fence line end (or EOF if unclosed). */
+	fullMatch: string;
+	/** Fence marker character (` or ~). */
+	fenceChar: "`" | "~";
+	/** Opening fence length (>= 3). */
+	fenceLength: number;
+	/** Raw info string after the opening fence characters (excluding line break). */
+	infoString: string;
+	/** Inner content between the opening fence line break and the closing fence line start (or EOF if unclosed). */
+	inner: string;
+	/** Whether a matching closing fence line was found. */
+	closed: boolean;
+}
+
+const FENCE_OPEN_LINE_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
+const FENCE_CLOSE_LINE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/**
+ * Line-anchored CommonMark-style balanced fenced code block scanner.
+ * - Matches opening fences only at line start (`^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$`),
+ *   rejecting backticks inside backtick info strings.
+ * - Closes only on a line-start fence of the same character with length >= opening length
+ *   (`^[ \t]{0,3}<char>{len,}[ \t]*$`).
+ * - Preserves CRLF (`\r\n`) and handles unclosed fences cleanly (extending to EOF with `closed: false`).
+ */
+export function replaceFencedCodeBlocks(text: string, replacer: (block: FencedCodeBlockMatch) => string): string {
+	let out = "";
+	let pos = 0;
+	const len = text.length;
+
+	while (pos < len) {
+		const nlIdx = text.indexOf("\n", pos);
+		const lineEnd = nlIdx === -1 ? len : nlIdx;
+		const contentEnd = lineEnd > pos && text[lineEnd - 1] === "\r" ? lineEnd - 1 : lineEnd;
+		const nextLineStart = nlIdx === -1 ? len : nlIdx + 1;
+		const lineContent = text.slice(pos, contentEnd);
+
+		const openMatch = FENCE_OPEN_LINE_RE.exec(lineContent);
+		if (!openMatch) {
+			out += text.slice(pos, nextLineStart);
+			pos = nextLineStart;
+			continue;
+		}
+
+		const fenceRun = openMatch[1];
+		const fenceChar = fenceRun[0] as "`" | "~";
+		const fenceLength = fenceRun.length;
+		const infoString = openMatch[2];
+
+		// CommonMark: backtick fence info strings may not contain backtick characters.
+		if (fenceChar === "`" && infoString.includes("`")) {
+			out += text.slice(pos, nextLineStart);
+			pos = nextLineStart;
+			continue;
+		}
+
+		const openLineStart = pos;
+		const bodyStart = nextLineStart;
+		let scanPos = nextLineStart;
+		let closed = false;
+		let closeLineStart = len;
+		let closeContentEnd = len;
+		let closeNextLineStart = len;
+
+		while (scanPos < len) {
+			const cNlIdx = text.indexOf("\n", scanPos);
+			const cLineEnd = cNlIdx === -1 ? len : cNlIdx;
+			const cContentEnd = cLineEnd > scanPos && text[cLineEnd - 1] === "\r" ? cLineEnd - 1 : cLineEnd;
+			const cNextLineStart = cNlIdx === -1 ? len : cNlIdx + 1;
+			const cLineContent = text.slice(scanPos, cContentEnd);
+
+			const closeMatch = FENCE_CLOSE_LINE_RE.exec(cLineContent);
+			if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLength) {
+				closed = true;
+				closeLineStart = scanPos;
+				closeContentEnd = cContentEnd;
+				closeNextLineStart = cNextLineStart;
+				break;
+			}
+			scanPos = cNextLineStart;
+		}
+
+		const fullMatch = text.slice(openLineStart, closed ? closeContentEnd : len);
+		const inner = text.slice(bodyStart, closed ? closeLineStart : len);
+		out += replacer({
+			fullMatch,
+			fenceChar,
+			fenceLength,
+			infoString,
+			inner,
+			closed,
+		});
+		if (closed) {
+			out += text.slice(closeContentEnd, closeNextLineStart);
+			pos = closeNextLineStart;
+		} else {
+			pos = len;
+		}
+	}
+
+	return out;
+}
+
 /**
  * Extracts standalone styled/interactive HTML fragments (e.g. `<style>...</style><div>...</div>`,
  * `<div class="kuro-bar">...</div>`, `<section>...<script>...</script></section>`) produced by
@@ -1032,9 +1136,9 @@ function findMatchingCloseTagEnd(text: string, tagName: string, searchStart: num
 export function extractStyledHtmlFragments(working: string, onExtract: (html: string) => string): string {
 	// Protect fenced code blocks so HTML inside markdown code fences is never extracted
 	const fences: string[] = [];
-	const protectedText = working.replace(/```[\s\S]*?```/g, (m) => {
+	const protectedText = replaceFencedCodeBlocks(working, (block) => {
 		const idx = fences.length;
-		fences.push(m);
+		fences.push(block.fullMatch);
 		return `\uE010FENCE_${idx}\uE011`;
 	});
 
