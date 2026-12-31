@@ -1883,10 +1883,10 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		expect(after.savedScopes.some((s) => s.startsWith("gemini::"))).toBe(false);
 	});
 
-	it("keeps embedded character_book isolated from global lorebooks and supports module scoping + backgroundHtml + generate RPC", async () => {
-		// 1. Embedded characterBook should NOT be added to global /api/lorebooks
+	it("adopts embedded character_book as character-bound lorebook isolated from other characters and supports module scoping + backgroundHtml + generate RPC", async () => {
+		// 1. Embedded characterBook IS adopted into /api/lorebooks with scope: "character" and boundCharacterId
 		const beforeBooks = (await (await fetch(`${baseUrl}/api/lorebooks`)).json()) as {
-			lorebooks: Array<{ id: string }>;
+			lorebooks: Array<{ id: string; scope?: string; boundCharacterId?: string; name: string }>;
 		};
 		const cardWithBook = {
 			spec: "chara_card_v3",
@@ -1908,12 +1908,26 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 			body: JSON.stringify(cardWithBook),
 		});
 		expect(importCardRes.status).toBe(201);
-		const importedCard = (await importCardRes.json()) as { id: string };
+		const importedCard = (await importCardRes.json()) as {
+			id: string;
+			adoptedLorebook?: { id: string; name: string; entries?: unknown[] };
+		};
+		expect(importedCard.adoptedLorebook).toBeDefined();
+		expect(importedCard.adoptedLorebook?.name).toBe("Private Hero Lore");
+		expect(importedCard.adoptedLorebook?.entries?.length).toBe(1);
 
 		const afterBooks = (await (await fetch(`${baseUrl}/api/lorebooks`)).json()) as {
-			lorebooks: Array<{ id: string }>;
+			lorebooks: Array<{ id: string; scope?: string; boundCharacterId?: string; name: string }>;
 		};
-		expect(afterBooks.lorebooks.length).toBe(beforeBooks.lorebooks.length);
+		expect(afterBooks.lorebooks.length).toBe(beforeBooks.lorebooks.length + 1);
+		const adopted = afterBooks.lorebooks.find((b) => b.id === importedCard.adoptedLorebook?.id);
+		expect(adopted).toBeDefined();
+		expect(adopted?.scope).toBe("character");
+		expect(adopted?.boundCharacterId).toBe(importedCard.id);
+		// Global lorebook count remains unchanged
+		const beforeGlobalCount = beforeBooks.lorebooks.filter((b) => b.scope !== "character").length;
+		const afterGlobalCount = afterBooks.lorebooks.filter((b) => b.scope !== "character").length;
+		expect(afterGlobalCount).toBe(beforeGlobalCount);
 
 		// 2. Import a module with backgroundEmbedding and scope it to this character only
 		const modPayload = {

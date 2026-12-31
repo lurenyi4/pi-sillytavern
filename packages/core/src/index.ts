@@ -24,6 +24,12 @@ export {
 	matchLorebooks,
 } from "./lorebook-matcher.ts";
 export {
+	type CharacterWorldbookBindings,
+	findLorebookByRef,
+	getCharacterWorldbookBindings,
+	resolveActiveLorebooksForCharacter,
+} from "./lorebook-resolution.ts";
+export {
 	assertSafeRegex,
 	createSafeRegExp,
 	MAX_REGEX_AMBIGUOUS_CHOICES,
@@ -73,6 +79,7 @@ export type {
 	Lorebook,
 	LorebookEntry,
 	LorebookPosition,
+	LorebookScope,
 	LorebookSelectiveLogic,
 	MessageRole,
 	OriginalTurnRecord,

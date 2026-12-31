@@ -1,4 +1,11 @@
-import type { CharacterCard, ChatMessage, ChatSession, Lorebook, RegexScript } from "@pi-sillytavern/core";
+import {
+	type CharacterCard,
+	type ChatMessage,
+	type ChatSession,
+	getCharacterWorldbookBindings,
+	type Lorebook,
+	type RegexScript,
+} from "@pi-sillytavern/core";
 import type { InMemoryTavernHost } from "@pi-sillytavern/plugin-compat";
 import type { FileDataStore } from "./store.ts";
 
@@ -218,22 +225,44 @@ export async function persistRuntimeMutations(
 		currentByName.set(book.name, book);
 	}
 
-	for (const book of currentLorebooks) {
-		const isCharBook =
-			snapshot.characterBookName !== undefined &&
-			!snapshot.externalLorebooksById.has(book.id) &&
-			(book.id === snapshot.characterBookId || book.name === snapshot.characterBookName);
+	const primaryRef = getCharacterWorldbookBindings(character).primary;
+	const primaryRefLower = primaryRef?.trim().toLowerCase();
 
-		if (isCharBook) {
-			if (JSON.stringify(book) !== snapshot.characterBookJson) {
-				await store.saveCharacter({ ...character, characterBook: book });
+	for (const book of currentLorebooks) {
+		const matchesPrimaryRef =
+			primaryRef !== null &&
+			(book.id === primaryRef ||
+				book.name === primaryRef ||
+				(primaryRefLower !== undefined && book.name.trim().toLowerCase() === primaryRefLower));
+		const matchesSnapshotCharBook =
+			(snapshot.characterBookId !== undefined && book.id === snapshot.characterBookId) ||
+			(snapshot.characterBookId === undefined &&
+				snapshot.characterBookName !== undefined &&
+				book.name === snapshot.characterBookName);
+		const isBoundCharBook = matchesPrimaryRef || matchesSnapshotCharBook;
+
+		const prevExternal = snapshot.externalLorebooksById.get(book.id);
+		const bookJson = JSON.stringify(book);
+		const changedExternal = !prevExternal || prevExternal.json !== bookJson;
+
+		if (prevExternal || !isBoundCharBook) {
+			if (changedExternal) {
+				const saved = await store.saveLorebook(book);
+				if (isBoundCharBook && bookJson !== snapshot.characterBookJson) {
+					await store.saveCharacter({ ...character, characterBook: saved });
+				}
 			}
 			continue;
 		}
 
-		const prevExternal = snapshot.externalLorebooksById.get(book.id);
-		if (!prevExternal || prevExternal.json !== JSON.stringify(book)) {
-			await store.saveLorebook(book);
+		// Legacy embedded characterBook not yet in store
+		if (bookJson !== snapshot.characterBookJson) {
+			const saved = await store.saveLorebook({
+				...book,
+				scope: book.scope ?? "character",
+				boundCharacterId: book.boundCharacterId ?? character.id,
+			});
+			await store.saveCharacter({ ...character, characterBook: saved });
 		}
 	}
 

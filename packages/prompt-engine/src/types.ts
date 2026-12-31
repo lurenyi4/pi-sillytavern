@@ -1,4 +1,12 @@
-import type { CharacterCard, ChatMessage, Lorebook, MessageRole, Preset, ScopedVariables } from "@pi-sillytavern/core";
+import type {
+	CharacterCard,
+	ChatMessage,
+	Lorebook,
+	LorebookEntry,
+	MessageRole,
+	Preset,
+	ScopedVariables,
+} from "@pi-sillytavern/core";
 
 export type PromptTier = 0 | 1 | 2;
 
@@ -36,6 +44,10 @@ export interface PromptCompileOptions {
 	variableSnapshotMode?: "kv" | "json" | "none";
 	/** Strip `<think>...</think>` blocks from assistant history in Tier 1 (default: true). */
 	stripReasoningTagsFromHistory?: boolean;
+	/** Optional transform applied to activated lorebook entry content before prompt assembly (e.g. `world_info` regex). */
+	transformLorebookContent?: (content: string, entry: LorebookEntry) => string;
+	/** When true, do not auto-append `character.characterBook` (caller already resolved active lorebooks). */
+	skipEmbeddedCharacterBook?: boolean;
 }
 
 export interface PromptCompileInput {

@@ -91,14 +91,6 @@ export interface CompileCompatRawPromptInput {
 	onExitEditRequest?: () => void;
 }
 
-function collectDeduplicatedLorebooks(character: CharacterCard, lorebooks: readonly Lorebook[]): Lorebook[] {
-	if (!character.characterBook) {
-		return [...lorebooks];
-	}
-	const embeddedId = character.characterBook.id;
-	return [character.characterBook, ...lorebooks.filter((lb) => lb.id !== embeddedId)];
-}
-
 /**
  * Applies `editprocess` regex scripts and Lua `editRequest` hooks to Tier 2 blocks only,
  * preserving Tier 0 and Tier 1 prefix immutability for KV prompt caching.
@@ -162,7 +154,7 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 	const { character, preset, lorebooks, variables, activeUserName, activeUserPersona } = context;
 
 	// 1. Seed [InitialVariables] and character.extensions.risuai.defaultVariables if needed
-	const allLorebooks = collectDeduplicatedLorebooks(character, lorebooks);
+	const allLorebooks = [...lorebooks];
 	const seededResult = seedInitialVariables({ lorebooks: allLorebooks, promptBlocks: preset?.promptBlocks }, variables);
 	const seededRisuDefaults = seedRisuDefaultVariables(character, variables);
 	const seeded = seededResult.changed || seededRisuDefaults;
@@ -191,6 +183,39 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 		return res.text;
 	};
 
+	let evaluatedExtensions = character.extensions;
+	const rawDepthPrompt =
+		character.extensions && typeof character.extensions === "object" && !Array.isArray(character.extensions)
+			? (character.extensions as Record<string, unknown>).depth_prompt
+			: undefined;
+	if (
+		rawDepthPrompt &&
+		typeof rawDepthPrompt === "object" &&
+		!Array.isArray(rawDepthPrompt) &&
+		typeof (rawDepthPrompt as Record<string, unknown>).prompt === "string"
+	) {
+		const dpRec = rawDepthPrompt as Record<string, unknown>;
+		let dpText = expandVariableMacros(dpRec.prompt as string, variables).text;
+		if (dpText.includes("{{")) {
+			dpText = evaluateCbs(dpText, {
+				char: character.name,
+				user: activeUserName,
+				description: character.description,
+				personality: character.personality,
+				scenario: character.scenario,
+				variables: toCbsVariables(variables.chat),
+				globalVariables: toCbsVariables(variables.global),
+			}).text;
+		}
+		evaluatedExtensions = {
+			...character.extensions,
+			depth_prompt: {
+				...dpRec,
+				prompt: dpText,
+			},
+		};
+	}
+
 	const cbsCharacter: CharacterCard = {
 		...character,
 		systemPrompt: evalTier0Field("systemPrompt", character.systemPrompt),
@@ -198,6 +223,7 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 		personality: evalTier0Field("personality", character.personality),
 		scenario: evalTier0Field("scenario", character.scenario),
 		mesExample: evalTier0Field("mesExample", character.mesExample),
+		extensions: evaluatedExtensions,
 	};
 
 	// 3. Assemble dynamic injections (persisted injections, caller/trigger injections, userPersona)
@@ -225,29 +251,54 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 	}
 
 	// 4. Compile 3-Tier Prompt via PromptTemplatePlugin
-	const externalLorebooks = character.characterBook
-		? lorebooks.filter((lb) => lb.id !== character.characterBook?.id)
-		: lorebooks;
 	const templatePlugin = new PromptTemplatePlugin({
 		userName: activeUserName,
 		eventBus: input.eventBus,
 		getCharacter: () => cbsCharacter,
 		getPreset: () => preset,
-		getLorebooks: () => externalLorebooks,
+		getLorebooks: () => allLorebooks,
 	});
 
-	const compileOptions: { previousCheckpointIndex?: number; maxContextTokens?: number } = {};
+	const worldInfoRegexScripts = context.regexScripts.filter(
+		(script) => !script.disabled && script.placement.includes("world_info"),
+	);
+	const transformLorebookContent =
+		worldInfoRegexScripts.length > 0
+			? (content: string): string =>
+					applyRegexScripts(content, worldInfoRegexScripts, {
+						placement: "world_info",
+						isPrompt: true,
+						cbsContext: {
+							char: cbsCharacter.name,
+							user: activeUserName,
+							variables: toCbsVariables(variables.chat),
+							globalVariables: toCbsVariables(variables.global),
+						},
+					})
+			: undefined;
+
+	const compileOptions: {
+		previousCheckpointIndex?: number;
+		maxContextTokens?: number;
+		skipEmbeddedCharacterBook: boolean;
+		transformLorebookContent?: (content: string) => string;
+	} = {
+		skipEmbeddedCharacterBook: true,
+	};
 	if (input.previousCheckpointIndex !== undefined) {
 		compileOptions.previousCheckpointIndex = input.previousCheckpointIndex;
 	}
 	if (input.maxContextTokens !== undefined) {
 		compileOptions.maxContextTokens = input.maxContextTokens;
 	}
+	if (transformLorebookContent) {
+		compileOptions.transformLorebookContent = transformLorebookContent;
+	}
 
 	const compiled = await templatePlugin.compileWithTemplates({
 		character: cbsCharacter,
 		preset,
-		lorebooks: externalLorebooks,
+		lorebooks: allLorebooks,
 		history: input.history,
 		userInput: input.userInput,
 		variables,
@@ -257,7 +308,7 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 		steeringInstruction: input.steeringInstruction,
 		dynamicInjections: dynamicInjections.length > 0 ? dynamicInjections : undefined,
 		postHistoryInstructions: preset?.postHistoryInstructions || cbsCharacter.postHistoryInstructions || undefined,
-		...(Object.keys(compileOptions).length > 0 ? { options: compileOptions } : {}),
+		options: compileOptions,
 	});
 
 	session.variables = { ...variables.chat };
@@ -299,7 +350,7 @@ export async function compileCompatRawPrompt(input: CompileCompatRawPromptInput)
 	const { session, context, rawConfig } = input;
 	const { character, preset, lorebooks, variables, activeUserName } = context;
 
-	const allLorebooks = collectDeduplicatedLorebooks(character, lorebooks);
+	const allLorebooks = [...lorebooks];
 	const seededResult = seedInitialVariables({ lorebooks: allLorebooks, promptBlocks: preset?.promptBlocks }, variables);
 	const seededRisuDefaults = seedRisuDefaultVariables(character, variables);
 	if (seededResult.changed || seededRisuDefaults) {

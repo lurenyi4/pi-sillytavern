@@ -15,6 +15,7 @@ export { type LorebookMatchResult, type MatchLorebookOptions, matchLorebookEntri
 export interface ParseLorebookOptions {
 	id?: string;
 	name?: string;
+	fallbackName?: string;
 }
 
 function normalizePosition(value: unknown): LorebookPosition | undefined {
@@ -139,7 +140,7 @@ function normalizeSingleEntry(raw: unknown, index: number): LorebookEntry | null
 		enabled = !rec.disable;
 	}
 
-	const position = normalizePosition(rec.position ?? extensions.position);
+	const position = normalizePosition(extensions.position) ?? normalizePosition(rec.position);
 	const depth = readNumber(rec.depth ?? extensions.depth);
 	const role = normalizeRole(rec.role ?? extensions.role);
 
@@ -255,7 +256,7 @@ export function parseLorebook(input: unknown, options: ParseLorebookOptions = {}
 		const entries = parseLorebookEntries(parsed);
 		return {
 			id: options.id ?? "lorebook",
-			name: options.name ?? "Lorebook",
+			name: options.name ?? options.fallbackName ?? "Lorebook",
 			entries,
 		};
 	}
@@ -264,7 +265,7 @@ export function parseLorebook(input: unknown, options: ParseLorebookOptions = {}
 	if (!rec) {
 		return {
 			id: options.id ?? "lorebook",
-			name: options.name ?? "Lorebook",
+			name: options.name ?? options.fallbackName ?? "Lorebook",
 			entries: [],
 		};
 	}
@@ -273,7 +274,8 @@ export function parseLorebook(input: unknown, options: ParseLorebookOptions = {}
 	const rawEntriesSource = Array.isArray(rec.data) ? rec.data : (rec.entries ?? rec);
 	const entries = parseLorebookEntries(rawEntriesSource);
 
-	const name = options.name ?? (typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : "Lorebook");
+	const parsedName = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : undefined;
+	const name = options.name ?? parsedName ?? options.fallbackName ?? "Lorebook";
 	const id =
 		options.id ??
 		(typeof rec.id === "string" && rec.id.trim()

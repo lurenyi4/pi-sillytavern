@@ -222,6 +222,15 @@
 						<div class="asset-group">
 							<div class="section-header">
 								<h3 data-i18n="assets.lorebooks">Lorebooks</h3>
+								<button
+									id="new-lorebook-btn"
+									data-testid="new-lorebook-btn"
+									class="btn btn-xs btn-secondary"
+									type="button"
+									title="Create a new lorebook"
+									data-i18n-title="assets.newLorebookTitle"
+									data-i18n="assets.newLorebook"
+								>+ New Lorebook</button>
 							</div>
 							<ul id="lorebook-list" data-testid="lorebook-list" class="item-list compact-list"></ul>
 						</div>
@@ -693,8 +702,36 @@
 					<textarea id="char-edit-system-prompt" data-testid="char-edit-system-prompt" class="text-input" rows="3"></textarea>
 				</div>
 				<div class="field">
+					<label for="char-edit-post-history" data-i18n="charEdit.postHistory">Post-History Instructions</label>
+					<textarea id="char-edit-post-history" data-testid="char-edit-post-history" class="text-input" rows="2"></textarea>
+				</div>
+				<div class="field">
 					<label for="char-edit-first-mes" data-i18n="charEdit.firstMes">First Message</label>
 					<textarea id="char-edit-first-mes" data-testid="char-edit-first-mes" class="text-input" rows="3"></textarea>
+				</div>
+				<div class="field">
+					<div class="field-label-row">
+						<span class="settings-section-title" data-i18n="charEdit.altGreetings">Alternate Greetings</span>
+						<button id="char-add-alt-greeting-btn" data-testid="char-add-alt-greeting-btn" class="btn btn-xs btn-secondary" type="button" data-i18n="charEdit.addAltGreeting">+ Add Greeting</button>
+					</div>
+					<div id="char-edit-alt-greetings" data-testid="char-edit-alt-greetings" class="alt-greetings-list"></div>
+				</div>
+				<div class="field">
+					<label for="char-edit-primary-lorebook" data-i18n="charEdit.primaryLorebook">Primary Lorebook</label>
+					<div class="input-action-row">
+						<select id="char-edit-primary-lorebook" data-testid="char-edit-primary-lorebook" class="select-input">
+							<option value="" data-i18n="charEdit.noLorebook">None (Unbound)</option>
+						</select>
+						<button id="char-edit-open-lorebook-btn" data-testid="char-edit-open-lorebook-btn" class="btn btn-sm btn-secondary" type="button" data-i18n="charEdit.editLorebook" disabled>Edit Lorebook</button>
+					</div>
+				</div>
+				<div class="field">
+					<span class="settings-section-title" data-i18n="charEdit.extraLorebooks">Auxiliary Lorebooks</span>
+					<div id="char-edit-extra-lorebooks" data-testid="char-edit-extra-lorebooks" class="extra-lorebooks-list"></div>
+				</div>
+				<div class="field">
+					<label for="char-edit-creator-notes" data-i18n="charEdit.creatorNotes">Creator Notes</label>
+					<textarea id="char-edit-creator-notes" data-testid="char-edit-creator-notes" class="text-input" rows="2"></textarea>
 				</div>
 				<div class="field">
 					<div class="settings-section-title" data-i18n="charEdit.assetsTitle">Card Assets &amp; Metadata</div>
@@ -720,6 +757,21 @@
 				<div class="field">
 					<label for="lore-edit-name" data-i18n="loreEdit.name">Lorebook Name</label>
 					<input id="lore-edit-name" data-testid="lore-edit-name" class="text-input" type="text" required />
+				</div>
+				<div class="lore-scope-grid">
+					<div class="field">
+						<label for="lore-edit-scope" data-i18n="loreEdit.scope">Scope</label>
+						<select id="lore-edit-scope" data-testid="lore-edit-scope" class="select-input">
+							<option value="global" data-i18n="loreEdit.scopeGlobal">Global (all characters)</option>
+							<option value="character" data-i18n="loreEdit.scopeCharacter">Character-Bound</option>
+						</select>
+					</div>
+					<div id="lore-edit-bound-char-wrap" class="field hidden">
+						<label for="lore-edit-bound-char" data-i18n="loreEdit.boundCharacter">Bound Character</label>
+						<select id="lore-edit-bound-char" data-testid="lore-edit-bound-char" class="select-input">
+							<option value="" data-i18n="loreEdit.noBoundCharacter">None (reference via character settings)</option>
+						</select>
+					</div>
 				</div>
 				<div class="field-label-row">
 					<span class="settings-section-title" data-i18n="loreEdit.entries">Entries</span>

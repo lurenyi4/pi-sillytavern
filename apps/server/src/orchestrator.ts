@@ -19,6 +19,7 @@ import {
 	type OriginalTurnRecord,
 	type Preset,
 	type RegexScript,
+	resolveActiveLorebooksForCharacter,
 	type ScopedVariables,
 	type TriggerScript,
 	type TurnSettlement,
@@ -791,9 +792,7 @@ export class ChatOrchestrator {
 		const chatVars: VariableMap = readOnly ? structuredClone(context.variables.chat) : context.variables.chat;
 		const messages: ChatMessage[] = readOnly ? session.messages.map((m) => ({ ...m })) : session.messages;
 		const globalVars: VariableMap = readOnly ? structuredClone(context.variables.global) : context.variables.global;
-		const allLorebooks = context.character.characterBook
-			? [context.character.characterBook, ...context.lorebooks]
-			: [...context.lorebooks];
+		const allLorebooks = [...context.lorebooks];
 		const localLoreEntries: TriggerLorebookEntry[] = allLorebooks.flatMap((book) =>
 			book.entries.map((e) => ({
 				key: e.keys.join(", "),
@@ -1163,7 +1162,7 @@ export class ChatOrchestrator {
 			characterId: character.id,
 			chatId: session.id,
 		});
-		const lorebooks = allStoredLorebooks.filter((b) => b.enabled !== false && !disabledLorebookIds.has(b.id));
+		const lorebooks = resolveActiveLorebooksForCharacter(character, allStoredLorebooks, disabledLorebookIds);
 		const regexScripts = await this.store.listRegexScriptsForCharacter(character.id, disabledModuleIds);
 		const triggerScripts = this.assembleTriggerScripts(character, storedCharTriggers, modules, session.id);
 
@@ -1432,7 +1431,7 @@ export class ChatOrchestrator {
 			characterId: character.id,
 			chatId: session.id,
 		});
-		const lorebooks = allStoredLorebooks.filter((b) => b.enabled !== false && !disabledLorebookIds.has(b.id));
+		const lorebooks = resolveActiveLorebooksForCharacter(character, allStoredLorebooks, disabledLorebookIds);
 
 		// Phase 2: Parallelize character-scoped reads
 		const [characterVars, storedCharTriggers, regexScripts] = await Promise.all([
@@ -1448,8 +1447,7 @@ export class ChatOrchestrator {
 			preset: presetVars,
 			character: characterVars,
 		});
-		const allLorebooks = character.characterBook ? [character.characterBook, ...lorebooks] : lorebooks;
-		const seeded = seedInitialVariables({ lorebooks: allLorebooks, promptBlocks: preset?.promptBlocks }, variables);
+		const seeded = seedInitialVariables({ lorebooks, promptBlocks: preset?.promptBlocks }, variables);
 		const seededRisuDefaults = seedRisuDefaultVariables(character, variables);
 		if ((seeded.changed || seededRisuDefaults) && !this.isChatDisposedSince(session.id, disposalEpoch)) {
 			const now = Date.now();
@@ -1458,22 +1456,36 @@ export class ChatOrchestrator {
 			session.updatedAt = Math.max(session.updatedAt, now);
 		}
 
-		// Append opening greeting if present
-		if (character.firstMes.trim() && !this.isChatDisposedSince(session.id, disposalEpoch)) {
-			const cbs = evaluateCbs(character.firstMes, {
+		// Append opening greeting (with alternate_greetings as swipes) if present
+		const altGreetings = Array.isArray(character.alternateGreetings)
+			? character.alternateGreetings.filter((g): g is string => typeof g === "string" && g.trim().length > 0)
+			: [];
+		const rawGreetings: string[] = [];
+		if (character.firstMes.trim()) {
+			rawGreetings.push(character.firstMes, ...altGreetings);
+		} else if (altGreetings.length > 0) {
+			rawGreetings.push(...altGreetings);
+		}
+		if (rawGreetings.length > 0 && !this.isChatDisposedSince(session.id, disposalEpoch)) {
+			const now = Date.now();
+			const cbsCtx = {
 				char: character.name,
 				user: activeUserName,
 				variables: toCbsVariables(variables.chat),
 				globalVariables: toCbsVariables(variables.global),
 				resolveAsset: createAssetResolver(character),
-			});
-			const now = Date.now();
+			};
+			const swipes: ChatSwipe[] = rawGreetings.map((greeting) => ({
+				id: randomUUID(),
+				content: evaluateCbs(greeting, cbsCtx).text,
+				createdAt: now,
+			}));
 			const firstMessage: ChatMessage = {
 				id: randomUUID(),
 				role: "assistant",
 				name: character.name,
-				content: cbs.text,
-				swipes: [{ id: randomUUID(), content: cbs.text, createdAt: now }],
+				content: swipes[0].content,
+				swipes,
 				swipeId: 0,
 				createdAt: now,
 			};
@@ -1735,12 +1747,6 @@ export class ChatOrchestrator {
 		}
 
 		const runtimeLorebooks: Lorebook[] = [...ctx.lorebooks];
-		if (ctx.character.characterBook) {
-			const embeddedId = ctx.character.characterBook.id;
-			if (!runtimeLorebooks.some((lb) => lb.id === embeddedId)) {
-				runtimeLorebooks.push(ctx.character.characterBook);
-			}
-		}
 
 		let activeHost: InMemoryTavernHost | undefined;
 		const generateCallback = this.createTavernGenerateCallback(

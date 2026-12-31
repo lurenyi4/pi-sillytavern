@@ -23,9 +23,13 @@ interface CharacterSummary {
 	personality?: string;
 	scenario?: string;
 	systemPrompt?: string;
+	postHistoryInstructions?: string;
 	firstMes?: string;
+	alternateGreetings?: string[];
 	creatorNotes?: string;
 	tags?: string[];
+	extensions?: Record<string, unknown>;
+	characterBook?: LorebookSummary;
 	avatarUrl?: string;
 	assetPaths?: string[];
 }
@@ -59,8 +63,17 @@ interface LorebookEntryData {
 	content: string;
 	constant: boolean;
 	selective?: boolean;
+	selectiveLogic?: "AND_ANY" | "AND_ALL" | "NOT_ALL" | "NOT_ANY";
 	insertionOrder: number;
 	enabled: boolean;
+	position?: "before_char" | "after_char" | "before_an" | "after_an" | "at_depth";
+	depth?: number;
+	role?: "system" | "user" | "assistant";
+	probability?: number;
+	caseSensitive?: boolean;
+	matchWholeWords?: boolean;
+	useRegex?: boolean;
+	extensions?: Record<string, unknown>;
 }
 
 interface LorebookSummary {
@@ -68,6 +81,8 @@ interface LorebookSummary {
 	name: string;
 	description?: string;
 	enabled?: boolean;
+	scope?: "global" | "character";
+	boundCharacterId?: string;
 	entryCount?: number;
 	entries?: LorebookEntryData[];
 }
@@ -298,7 +313,10 @@ const state: {
 	autoScrollPaused: boolean;
 	retryAction: (() => Promise<void>) | null;
 	editingCharacterId: string | null;
+	editingCharacterExtensions: Record<string, unknown>;
+	editingCharacterAltGreetings: string[];
 	editingLorebookId: string | null;
+	editingLorebookMode: "edit" | "create";
 	editingLorebookEntries: LorebookEntryData[];
 } = {
 	characters: [],
@@ -336,9 +354,74 @@ const state: {
 	autoScrollPaused: false,
 	retryAction: null,
 	editingCharacterId: null,
+	editingCharacterExtensions: {},
+	editingCharacterAltGreetings: [],
 	editingLorebookId: null,
+	editingLorebookMode: "edit",
 	editingLorebookEntries: [],
 };
+
+function findLorebookByRef(ref: string | undefined): LorebookSummary | undefined {
+	if (!ref) return undefined;
+	const trimmed = ref.trim();
+	if (!trimmed) return undefined;
+	const byId = state.lorebooks.find((b) => b.id === trimmed);
+	if (byId) return byId;
+	const lower = trimmed.toLowerCase();
+	return state.lorebooks.find((b) => b.name.trim().toLowerCase() === lower);
+}
+
+function getCharacterExtraLorebookRefs(char: CharacterSummary): string[] {
+	const ext = char.extensions ?? {};
+	const sources = [ext.extraWorldbooks, ext.extra_worldbooks, ext.charLore, ext.worldbooks];
+	const out: string[] = [];
+	const seen = new Set<string>();
+	for (const raw of sources) {
+		if (!Array.isArray(raw)) continue;
+		for (const item of raw) {
+			let ref = "";
+			if (typeof item === "string" && item.trim()) {
+				ref = item.trim();
+			} else if (item && typeof item === "object" && typeof (item as Record<string, unknown>).name === "string") {
+				ref = ((item as Record<string, unknown>).name as string).trim();
+			}
+			if (!ref) continue;
+			const key = ref.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			out.push(ref);
+		}
+	}
+	return out;
+}
+
+function getCharacterPrimaryLorebook(char: CharacterSummary): LorebookSummary | undefined {
+	const ext = char.extensions ?? {};
+	const hasExplicitWorld = Object.hasOwn(ext, "world");
+	if (hasExplicitWorld) {
+		const worldVal = typeof ext.world === "string" ? ext.world.trim() : "";
+		if (!worldVal) return undefined;
+		return findLorebookByRef(worldVal);
+	}
+	if (char.characterBook?.id) {
+		const byBookId = findLorebookByRef(char.characterBook.id);
+		if (byBookId) return byBookId;
+	}
+	if (char.characterBook?.name) {
+		const byBookName = findLorebookByRef(char.characterBook.name);
+		if (byBookName) return byBookName;
+	}
+	return state.lorebooks.find((b) => b.boundCharacterId === char.id);
+}
+
+function isLorebookBoundToCharacter(book: LorebookSummary, char: CharacterSummary | undefined): boolean {
+	if (!char) return false;
+	if (book.boundCharacterId === char.id) return true;
+	const primary = getCharacterPrimaryLorebook(char);
+	if (primary?.id === book.id) return true;
+	const extras = getCharacterExtraLorebookRefs(char);
+	return extras.some((ref) => findLorebookByRef(ref)?.id === book.id);
+}
 
 function findPresetById(id: string | undefined): PresetSummary | undefined {
 	if (!id) return undefined;
@@ -1384,6 +1467,25 @@ function renderSidebar(): void {
 			const controls = document.createElement("div");
 			controls.className = "item-controls";
 
+			const boundLorebook = getCharacterPrimaryLorebook(char);
+			if (boundLorebook) {
+				const loreBtn = document.createElement("button");
+				loreBtn.type = "button";
+				loreBtn.className = "char-lorebook-btn";
+				loreBtn.textContent = "📖";
+				loreBtn.title = t("sidebar.openCharLorebookTitle", { name: boundLorebook.name });
+				loreBtn.setAttribute(
+					"aria-label",
+					t("sidebar.openCharLorebookAria", { name: boundLorebook.name, charName: char.name }),
+				);
+				loreBtn.setAttribute("data-testid", `char-lorebook-btn-${char.id}`);
+				loreBtn.addEventListener("click", (ev) => {
+					ev.stopPropagation();
+					void openLorebookEditor(boundLorebook.id);
+				});
+				controls.appendChild(loreBtn);
+			}
+
 			const editBtn = document.createElement("button");
 			editBtn.type = "button";
 			editBtn.className = "btn btn-xs btn-ghost";
@@ -1599,7 +1701,19 @@ function renderSidebar(): void {
 	// 4. Assets: Lorebooks
 	const loreList = el<HTMLUListElement>("lorebook-list");
 	loreList.innerHTML = "";
-	const filteredLorebooks = state.lorebooks.filter((b) => matchesFilter(b.name));
+	const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? undefined;
+	const activeChar = activeCharId ? state.characters.find((c) => c.id === activeCharId) : undefined;
+	const filteredLorebooks = state.lorebooks
+		.filter((b) => matchesFilter(b.name))
+		.sort((a, b) => {
+			const aActive = isLorebookBoundToCharacter(a, activeChar) ? 1 : 0;
+			const bActive = isLorebookBoundToCharacter(b, activeChar) ? 1 : 0;
+			if (aActive !== bActive) return bActive - aActive;
+			const aChar = a.scope === "character" ? 1 : 0;
+			const bChar = b.scope === "character" ? 1 : 0;
+			if (aChar !== bChar) return bChar - aChar;
+			return a.name.localeCompare(b.name);
+		});
 	if (filteredLorebooks.length === 0) {
 		const empty = document.createElement("li");
 		empty.className = "item-empty";
@@ -1608,8 +1722,13 @@ function renderSidebar(): void {
 	} else {
 		for (const book of filteredLorebooks) {
 			const enabled = book.enabled !== false;
+			const isBoundActive = isLorebookBoundToCharacter(book, activeChar);
+			const isCharScope = book.scope === "character";
+			const boundChar = book.boundCharacterId
+				? state.characters.find((c) => c.id === book.boundCharacterId)
+				: undefined;
 			const li = document.createElement("li");
-			li.className = `item-row${enabled ? "" : " disabled-asset"}`;
+			li.className = `item-row${enabled ? "" : " disabled-asset"}${isBoundActive ? " lorebook-bound-active" : ""}`;
 			li.setAttribute("data-testid", `lorebook-item-${book.id}`);
 
 			const main = document.createElement("div");
@@ -1619,13 +1738,51 @@ function renderSidebar(): void {
 			name.textContent = book.name;
 			const badges = document.createElement("div");
 			badges.className = "item-badges";
+
+			const scopeBtn = document.createElement("button");
+			scopeBtn.type = "button";
+			scopeBtn.className = `badge-scope-btn ${isCharScope ? "badge-scope-character" : "badge-scope-global"}`;
+			scopeBtn.title = t("assets.scopeToggleTitle");
+			scopeBtn.setAttribute("data-testid", `lorebook-scope-badge-${book.id}`);
+			scopeBtn.textContent = isCharScope
+				? boundChar
+					? t("assets.scopeBound", { name: boundChar.name })
+					: t("assets.scopeCharacter")
+				: t("assets.scopeGlobal");
+			scopeBtn.addEventListener("click", async () => {
+				const nextScope = isCharScope ? "global" : "character";
+				const nextBoundCharId = nextScope === "character" ? (book.boundCharacterId ?? activeChar?.id) : undefined;
+				try {
+					await apiJson(`/api/lorebooks/${encodeURIComponent(book.id)}`, {
+						method: "PATCH",
+						body: JSON.stringify({
+							scope: nextScope,
+							...(nextScope === "character" && nextBoundCharId
+								? { boundCharacterId: nextBoundCharId }
+								: { boundCharacterId: null }),
+						}),
+					});
+					await refreshAll();
+					showToast(
+						t("toast.lorebookScopeUpdated", {
+							name: book.name,
+							scope: nextScope === "character" ? t("assets.scopeCharacter") : t("assets.scopeGlobal"),
+						}),
+						"info",
+					);
+				} catch (error) {
+					showToast(t("toast.lorebookUpdateFailed", { error: (error as Error).message }), "error");
+					await refreshAll();
+				}
+			});
+
 			const countBadge = document.createElement("span");
 			countBadge.className = "badge";
 			countBadge.textContent = t("assets.entriesCount", { count: book.entryCount ?? 0 });
 			const statusBadge = document.createElement("span");
 			statusBadge.className = `badge${enabled ? " badge-active" : ""}`;
 			statusBadge.textContent = enabled ? t("assets.on") : t("assets.off");
-			badges.append(countBadge, statusBadge);
+			badges.append(scopeBtn, countBadge, statusBadge);
 			main.append(name, badges);
 
 			const controls = document.createElement("div");
@@ -3230,7 +3387,24 @@ async function importFiles(files: FileList | File[], options: { autoSelectPreset
 				throw new Error(`Unexpected import response payload for "${file.name}"`);
 			}
 			const importedName = typeof raw.name === "string" && raw.name.trim() ? raw.name : file.name;
-			imported.push(`${raw.kind}: ${importedName}`);
+			const baseItem = `${raw.kind}: ${importedName}`;
+			if (isRecord(raw.adoptedLorebook) && typeof raw.adoptedLorebook.name === "string") {
+				const entryCount =
+					typeof raw.adoptedLorebook.entryCount === "number"
+						? raw.adoptedLorebook.entryCount
+						: Array.isArray(raw.adoptedLorebook.entries)
+							? raw.adoptedLorebook.entries.length
+							: 0;
+				imported.push(
+					t("toast.importedWithLorebook", {
+						item: baseItem,
+						lorebook: raw.adoptedLorebook.name,
+						count: entryCount,
+					}),
+				);
+			} else {
+				imported.push(baseItem);
+			}
 			if (raw.kind === "preset" && typeof raw.id === "string" && raw.id.trim()) {
 				importedPresetIds.push(raw.id);
 			}
@@ -3501,6 +3675,47 @@ async function inspectSingleOriginalTurn(chatId: string, index: number): Promise
 	}
 }
 
+function renderCharacterAltGreetings(): void {
+	const container = el("char-edit-alt-greetings");
+	container.innerHTML = "";
+	if (state.editingCharacterAltGreetings.length === 0) {
+		container.innerHTML = `<div class="search-status">${escapeHtml(t("charEdit.noAltGreetings"))}</div>`;
+		return;
+	}
+	state.editingCharacterAltGreetings.forEach((greeting, idx) => {
+		const row = document.createElement("div");
+		row.className = "alt-greeting-row";
+
+		const textarea = document.createElement("textarea");
+		textarea.className = "text-input";
+		textarea.rows = 2;
+		textarea.value = greeting;
+		textarea.placeholder = t("charEdit.altGreetingPlaceholder", { num: idx + 1 });
+		textarea.setAttribute("data-testid", `char-edit-alt-greeting-${idx}`);
+		textarea.addEventListener("input", () => {
+			state.editingCharacterAltGreetings[idx] = textarea.value;
+		});
+
+		const removeBtn = document.createElement("button");
+		removeBtn.type = "button";
+		removeBtn.className = "btn btn-xs btn-ghost";
+		removeBtn.textContent = t("loreEdit.remove");
+		removeBtn.addEventListener("click", () => {
+			state.editingCharacterAltGreetings.splice(idx, 1);
+			renderCharacterAltGreetings();
+		});
+
+		row.append(textarea, removeBtn);
+		container.appendChild(row);
+	});
+}
+
+function updateCharacterEditLorebookButton(): void {
+	const primarySelect = el<HTMLSelectElement>("char-edit-primary-lorebook");
+	const openBtn = el<HTMLButtonElement>("char-edit-open-lorebook-btn");
+	openBtn.disabled = !primarySelect.value;
+}
+
 async function openCharacterEditor(charId: string): Promise<void> {
 	try {
 		const [{ character }, assetsRes] = await Promise.all([
@@ -3508,6 +3723,8 @@ async function openCharacterEditor(charId: string): Promise<void> {
 			apiJson<{ assets: Array<{ path: string; url: string }> }>(`/api/characters/${encodeURIComponent(charId)}/assets`),
 		]);
 		state.editingCharacterId = character.id;
+		state.editingCharacterExtensions = { ...(character.extensions ?? {}) };
+		state.editingCharacterAltGreetings = [...(character.alternateGreetings ?? [])];
 
 		const identity = el("char-editor-identity");
 		identity.innerHTML = "";
@@ -3521,7 +3738,57 @@ async function openCharacterEditor(charId: string): Promise<void> {
 		el<HTMLTextAreaElement>("char-edit-personality").value = character.personality ?? "";
 		el<HTMLTextAreaElement>("char-edit-scenario").value = character.scenario ?? "";
 		el<HTMLTextAreaElement>("char-edit-system-prompt").value = character.systemPrompt ?? "";
+		el<HTMLTextAreaElement>("char-edit-post-history").value = character.postHistoryInstructions ?? "";
 		el<HTMLTextAreaElement>("char-edit-first-mes").value = character.firstMes ?? "";
+		el<HTMLTextAreaElement>("char-edit-creator-notes").value = character.creatorNotes ?? "";
+
+		renderCharacterAltGreetings();
+
+		// Populate Primary Lorebook dropdown
+		const primarySelect = el<HTMLSelectElement>("char-edit-primary-lorebook");
+		primarySelect.innerHTML = "";
+		const noneOpt = document.createElement("option");
+		noneOpt.value = "";
+		noneOpt.textContent = t("charEdit.noLorebook");
+		primarySelect.appendChild(noneOpt);
+
+		const currentPrimary = getCharacterPrimaryLorebook(character);
+		for (const book of state.lorebooks) {
+			const opt = document.createElement("option");
+			opt.value = book.id;
+			const scopeTag = book.scope === "character" ? t("assets.scopeCharacter") : t("assets.scopeGlobal");
+			opt.textContent = `${book.name} (${scopeTag})`;
+			if (currentPrimary?.id === book.id) {
+				opt.selected = true;
+			}
+			primarySelect.appendChild(opt);
+		}
+		primarySelect.value = currentPrimary?.id ?? "";
+		updateCharacterEditLorebookButton();
+
+		// Populate Auxiliary Lorebooks checkboxes
+		const extraContainer = el("char-edit-extra-lorebooks");
+		extraContainer.innerHTML = "";
+		const currentExtraIds = new Set(
+			getCharacterExtraLorebookRefs(character)
+				.map((ref) => findLorebookByRef(ref)?.id)
+				.filter((id): id is string => Boolean(id)),
+		);
+		if (state.lorebooks.length === 0) {
+			extraContainer.innerHTML = `<div class="search-status">${escapeHtml(t("charEdit.noExtraLorebooks"))}</div>`;
+		} else {
+			for (const book of state.lorebooks) {
+				const lbl = document.createElement("label");
+				lbl.className = "extra-lorebook-option";
+				const cb = document.createElement("input");
+				cb.type = "checkbox";
+				cb.value = book.id;
+				cb.checked = currentExtraIds.has(book.id);
+				cb.setAttribute("data-testid", `char-edit-extra-lorebook-${book.id}`);
+				lbl.append(cb, document.createTextNode(book.name));
+				extraContainer.appendChild(lbl);
+			}
+		}
 
 		const assetsGrid = el("char-editor-assets");
 		assetsGrid.innerHTML = "";
@@ -3552,6 +3819,28 @@ async function openCharacterEditor(charId: string): Promise<void> {
 	}
 }
 
+function syncLorebookScopeBoundCharVisibility(): void {
+	const scope = el<HTMLSelectElement>("lore-edit-scope").value;
+	el("lore-edit-bound-char-wrap").classList.toggle("hidden", scope !== "character");
+}
+
+function populateLorebookBoundCharacterOptions(selectedCharId?: string): void {
+	const boundSelect = el<HTMLSelectElement>("lore-edit-bound-char");
+	boundSelect.innerHTML = "";
+	const noneOpt = document.createElement("option");
+	noneOpt.value = "";
+	noneOpt.textContent = t("loreEdit.noBoundCharacter");
+	boundSelect.appendChild(noneOpt);
+	for (const char of state.characters) {
+		const opt = document.createElement("option");
+		opt.value = char.id;
+		opt.textContent = char.name;
+		if (char.id === selectedCharId) opt.selected = true;
+		boundSelect.appendChild(opt);
+	}
+	boundSelect.value = selectedCharId ?? "";
+}
+
 function renderLorebookEditorEntries(): void {
 	const list = el("lore-entries-list");
 	list.innerHTML = "";
@@ -3564,6 +3853,33 @@ function renderLorebookEditorEntries(): void {
 		card.className = "lore-entry-card";
 		card.setAttribute("data-testid", `lore-entry-card-${idx}`);
 
+		// Row 0: Comment (title/memo) + Remove
+		const row0 = document.createElement("div");
+		row0.className = "lore-entry-row";
+
+		const commentInput = document.createElement("input");
+		commentInput.type = "text";
+		commentInput.className = "text-input";
+		commentInput.placeholder = t("loreEdit.commentPlaceholder");
+		commentInput.value = entry.comment ?? "";
+		commentInput.setAttribute("aria-label", `Entry ${idx + 1} title`);
+		commentInput.setAttribute("data-testid", `lore-entry-comment-${idx}`);
+		commentInput.addEventListener("input", () => {
+			entry.comment = commentInput.value;
+		});
+
+		const removeBtn = document.createElement("button");
+		removeBtn.type = "button";
+		removeBtn.className = "btn btn-xs btn-ghost";
+		removeBtn.textContent = t("loreEdit.remove");
+		removeBtn.addEventListener("click", () => {
+			state.editingLorebookEntries.splice(idx, 1);
+			renderLorebookEditorEntries();
+		});
+
+		row0.append(commentInput, removeBtn);
+
+		// Row 1: Primary keys + Secondary keys
 		const row1 = document.createElement("div");
 		row1.className = "lore-entry-row";
 
@@ -3581,28 +3897,144 @@ function renderLorebookEditorEntries(): void {
 				.filter(Boolean);
 		});
 
+		const secKeysInput = document.createElement("input");
+		secKeysInput.type = "text";
+		secKeysInput.className = "text-input";
+		secKeysInput.placeholder = t("loreEdit.secondaryKeysPlaceholder");
+		secKeysInput.value = (entry.secondaryKeys ?? []).join(", ");
+		secKeysInput.setAttribute("aria-label", `Entry ${idx + 1} secondary keys`);
+		secKeysInput.setAttribute("data-testid", `lore-entry-secondary-keys-${idx}`);
+		secKeysInput.addEventListener("input", () => {
+			entry.secondaryKeys = secKeysInput.value
+				.split(",")
+				.map((k) => k.trim())
+				.filter(Boolean);
+		});
+
+		row1.append(keysInput, secKeysInput);
+
+		// Row 2: Position, Depth, Role, Order, Probability
+		const metaRow = document.createElement("div");
+		metaRow.className = "lore-entry-meta-row";
+
+		const posField = document.createElement("label");
+		posField.className = "lore-entry-meta-field";
+		posField.textContent = t("loreEdit.position");
+		const posSelect = document.createElement("select");
+		posSelect.className = "select-input";
+		posSelect.setAttribute("data-testid", `lore-entry-position-${idx}`);
+		const positions: Array<{ value: NonNullable<LorebookEntryData["position"]>; label: string }> = [
+			{ value: "before_char", label: t("loreEdit.posBeforeChar") },
+			{ value: "after_char", label: t("loreEdit.posAfterChar") },
+			{ value: "before_an", label: t("loreEdit.posBeforeAn") },
+			{ value: "after_an", label: t("loreEdit.posAfterAn") },
+			{ value: "at_depth", label: t("loreEdit.posAtDepth") },
+		];
+		for (const pos of positions) {
+			const opt = document.createElement("option");
+			opt.value = pos.value;
+			opt.textContent = pos.label;
+			if ((entry.position ?? "after_char") === pos.value) opt.selected = true;
+			posSelect.appendChild(opt);
+		}
+		posField.appendChild(posSelect);
+
+		const depthField = document.createElement("label");
+		depthField.className = `lore-entry-meta-field${(entry.position ?? "after_char") === "at_depth" ? "" : " hidden"}`;
+		depthField.textContent = t("loreEdit.depth");
+		const depthInput = document.createElement("input");
+		depthInput.type = "number";
+		depthInput.min = "0";
+		depthInput.className = "text-input";
+		depthInput.value = String(entry.depth ?? 4);
+		depthInput.setAttribute("data-testid", `lore-entry-depth-${idx}`);
+		depthInput.addEventListener("input", () => {
+			const parsed = Number.parseInt(depthInput.value, 10);
+			entry.depth = Number.isFinite(parsed) && parsed >= 0 ? parsed : 4;
+		});
+		depthField.appendChild(depthInput);
+
+		const roleField = document.createElement("label");
+		roleField.className = `lore-entry-meta-field${(entry.position ?? "after_char") === "at_depth" ? "" : " hidden"}`;
+		roleField.textContent = t("loreEdit.role");
+		const roleSelect = document.createElement("select");
+		roleSelect.className = "select-input";
+		roleSelect.setAttribute("data-testid", `lore-entry-role-${idx}`);
+		for (const roleVal of ["system", "user", "assistant"] as const) {
+			const opt = document.createElement("option");
+			opt.value = roleVal;
+			opt.textContent = roleVal;
+			if ((entry.role ?? "system") === roleVal) opt.selected = true;
+			roleSelect.appendChild(opt);
+		}
+		roleSelect.addEventListener("change", () => {
+			entry.role = roleSelect.value as "system" | "user" | "assistant";
+		});
+		roleField.appendChild(roleSelect);
+
+		posSelect.addEventListener("change", () => {
+			entry.position = posSelect.value as LorebookEntryData["position"];
+			const isAtDepth = entry.position === "at_depth";
+			depthField.classList.toggle("hidden", !isAtDepth);
+			roleField.classList.toggle("hidden", !isAtDepth);
+		});
+
+		const orderField = document.createElement("label");
+		orderField.className = "lore-entry-meta-field";
+		orderField.textContent = t("loreEdit.orderTitle");
 		const orderInput = document.createElement("input");
 		orderInput.type = "number";
-		orderInput.className = "text-input lore-order-input";
+		orderInput.className = "text-input";
 		orderInput.value = String(entry.insertionOrder);
-		orderInput.title = t("loreEdit.orderTitle");
 		orderInput.setAttribute("aria-label", `Entry ${idx + 1} order`);
 		orderInput.setAttribute("data-testid", `lore-entry-order-${idx}`);
 		orderInput.addEventListener("input", () => {
 			const parsed = Number.parseInt(orderInput.value, 10);
 			entry.insertionOrder = Number.isFinite(parsed) ? parsed : 100;
 		});
+		orderField.appendChild(orderInput);
 
-		const removeBtn = document.createElement("button");
-		removeBtn.type = "button";
-		removeBtn.className = "btn btn-xs btn-ghost";
-		removeBtn.textContent = t("loreEdit.remove");
-		removeBtn.addEventListener("click", () => {
-			state.editingLorebookEntries.splice(idx, 1);
-			renderLorebookEditorEntries();
+		const probField = document.createElement("label");
+		probField.className = "lore-entry-meta-field";
+		probField.textContent = t("loreEdit.probability");
+		const probInput = document.createElement("input");
+		probInput.type = "number";
+		probInput.min = "0";
+		probInput.max = "100";
+		probInput.className = "text-input";
+		probInput.value = String(entry.probability ?? 100);
+		probInput.setAttribute("data-testid", `lore-entry-probability-${idx}`);
+		probInput.addEventListener("input", () => {
+			const parsed = Number.parseInt(probInput.value, 10);
+			entry.probability = Number.isFinite(parsed) ? Math.max(0, Math.min(100, parsed)) : 100;
 		});
+		probField.appendChild(probInput);
 
-		row1.append(keysInput, orderInput, removeBtn);
+		const logicField = document.createElement("label");
+		logicField.className = "lore-entry-meta-field";
+		logicField.textContent = t("loreEdit.selectiveLogic");
+		const logicSelect = document.createElement("select");
+		logicSelect.className = "select-input";
+		logicSelect.setAttribute("data-testid", `lore-entry-selective-logic-${idx}`);
+		const logicOptions: Array<{ value: NonNullable<LorebookEntryData["selectiveLogic"]>; label: string }> = [
+			{ value: "AND_ANY", label: t("loreEdit.logicAndAny") },
+			{ value: "AND_ALL", label: t("loreEdit.logicAndAll") },
+			{ value: "NOT_ALL", label: t("loreEdit.logicNotAll") },
+			{ value: "NOT_ANY", label: t("loreEdit.logicNotAny") },
+		];
+		for (const optDef of logicOptions) {
+			const opt = document.createElement("option");
+			opt.value = optDef.value;
+			opt.textContent = optDef.label;
+			if ((entry.selectiveLogic ?? "AND_ANY") === optDef.value) opt.selected = true;
+			logicSelect.appendChild(opt);
+		}
+		logicSelect.addEventListener("change", () => {
+			entry.selectiveLogic = logicSelect.value as LorebookEntryData["selectiveLogic"];
+		});
+		logicField.appendChild(logicSelect);
+
+		metaRow.append(posField, depthField, roleField, orderField, probField, logicField);
 
 		const contentArea = document.createElement("textarea");
 		contentArea.className = "text-input";
@@ -3618,27 +4050,53 @@ function renderLorebookEditorEntries(): void {
 		const flags = document.createElement("div");
 		flags.className = "lore-entry-flags";
 
-		const enabledLbl = document.createElement("label");
-		const enabledCb = document.createElement("input");
-		enabledCb.type = "checkbox";
-		enabledCb.checked = entry.enabled !== false;
-		enabledCb.addEventListener("change", () => {
-			entry.enabled = enabledCb.checked;
-		});
-		enabledLbl.append(enabledCb, t("loreEdit.enabled"));
+		const makeFlag = (labelText: string, checked: boolean, testId: string, onChange: (val: boolean) => void) => {
+			const lbl = document.createElement("label");
+			const cb = document.createElement("input");
+			cb.type = "checkbox";
+			cb.checked = checked;
+			cb.setAttribute("data-testid", testId);
+			cb.addEventListener("change", () => onChange(cb.checked));
+			lbl.append(cb, labelText);
+			return lbl;
+		};
 
-		const constantLbl = document.createElement("label");
-		const constantCb = document.createElement("input");
-		constantCb.type = "checkbox";
-		constantCb.checked = Boolean(entry.constant);
-		constantCb.addEventListener("change", () => {
-			entry.constant = constantCb.checked;
-		});
-		constantLbl.append(constantCb, t("loreEdit.constant"));
+		flags.append(
+			makeFlag(t("loreEdit.enabled"), entry.enabled !== false, `lore-entry-enabled-${idx}`, (v) => {
+				entry.enabled = v;
+			}),
+			makeFlag(t("loreEdit.constant"), Boolean(entry.constant), `lore-entry-constant-${idx}`, (v) => {
+				entry.constant = v;
+			}),
+			makeFlag(t("loreEdit.selective"), Boolean(entry.selective), `lore-entry-selective-${idx}`, (v) => {
+				entry.selective = v;
+			}),
+			makeFlag(t("loreEdit.caseSensitive"), Boolean(entry.caseSensitive), `lore-entry-case-${idx}`, (v) => {
+				entry.caseSensitive = v;
+			}),
+			makeFlag(t("loreEdit.matchWholeWords"), Boolean(entry.matchWholeWords), `lore-entry-whole-words-${idx}`, (v) => {
+				entry.matchWholeWords = v;
+			}),
+		);
 
-		flags.append(enabledLbl, constantLbl);
-		card.append(row1, contentArea, flags);
+		card.append(row0, row1, metaRow, contentArea, flags);
 		list.appendChild(card);
+	});
+}
+
+function openNewLorebookEditor(): void {
+	state.editingLorebookId = null;
+	state.editingLorebookMode = "create";
+	state.editingLorebookEntries = [];
+	el("lorebook-editor-title").textContent = t("loreEdit.createTitle");
+	el("save-lorebook-editor-btn").textContent = t("loreEdit.create");
+	el<HTMLInputElement>("lore-edit-name").value = "";
+	el<HTMLSelectElement>("lore-edit-scope").value = "global";
+	populateLorebookBoundCharacterOptions(state.activeChat?.characterId ?? state.activeCharacterId ?? undefined);
+	syncLorebookScopeBoundCharVisibility();
+	renderLorebookEditorEntries();
+	modalManager.open(el("lorebook-editor-modal"), {
+		initialFocus: el("lore-edit-name"),
 	});
 }
 
@@ -3646,12 +4104,21 @@ async function openLorebookEditor(bookId: string): Promise<void> {
 	try {
 		const { lorebook } = await apiJson<{ lorebook: LorebookSummary }>(`/api/lorebooks/${encodeURIComponent(bookId)}`);
 		state.editingLorebookId = lorebook.id;
+		state.editingLorebookMode = "edit";
 		state.editingLorebookEntries = (lorebook.entries ?? []).map((e) => ({
 			...e,
 			keys: [...(e.keys ?? [])],
 			secondaryKeys: [...(e.secondaryKeys ?? [])],
+			...(e.extensions && typeof e.extensions === "object" && !Array.isArray(e.extensions)
+				? { extensions: structuredClone(e.extensions) }
+				: {}),
 		}));
+		el("lorebook-editor-title").textContent = t("loreEdit.title");
+		el("save-lorebook-editor-btn").textContent = t("loreEdit.save");
 		el<HTMLInputElement>("lore-edit-name").value = lorebook.name;
+		el<HTMLSelectElement>("lore-edit-scope").value = lorebook.scope === "character" ? "character" : "global";
+		populateLorebookBoundCharacterOptions(lorebook.boundCharacterId);
+		syncLorebookScopeBoundCharVisibility();
 		renderLorebookEditorEntries();
 		modalManager.open(el("lorebook-editor-modal"), {
 			initialFocus: el("lore-edit-name"),
@@ -4187,10 +4654,37 @@ function setupEvents(): void {
 	el("close-character-editor-btn").addEventListener("click", () => modalManager.close(el("character-editor-modal")));
 	el("cancel-character-editor-btn").addEventListener("click", () => modalManager.close(el("character-editor-modal")));
 	el("character-editor-backdrop").addEventListener("click", () => modalManager.close(el("character-editor-modal")));
+	el("char-add-alt-greeting-btn").addEventListener("click", () => {
+		state.editingCharacterAltGreetings.push("");
+		renderCharacterAltGreetings();
+	});
+	el<HTMLSelectElement>("char-edit-primary-lorebook").addEventListener("change", updateCharacterEditLorebookButton);
+	el("char-edit-open-lorebook-btn").addEventListener("click", () => {
+		const selectedId = el<HTMLSelectElement>("char-edit-primary-lorebook").value;
+		if (!selectedId) return;
+		modalManager.close(el("character-editor-modal"));
+		void openLorebookEditor(selectedId);
+	});
 	el<HTMLFormElement>("character-editor-form").addEventListener("submit", async (ev) => {
 		ev.preventDefault();
 		if (!state.editingCharacterId) return;
 		try {
+			const primaryLorebookId = el<HTMLSelectElement>("char-edit-primary-lorebook").value;
+			const extraCheckboxes = el("char-edit-extra-lorebooks").querySelectorAll<HTMLInputElement>(
+				'input[type="checkbox"]:checked',
+			);
+			const extraWorldbooks = Array.from(extraCheckboxes).map((cb) => cb.value);
+			const nextExtensions: Record<string, unknown> = {
+				...state.editingCharacterExtensions,
+				world: primaryLorebookId || "",
+				extraWorldbooks,
+			};
+			delete nextExtensions.extra_worldbooks;
+			delete nextExtensions.charLore;
+			delete nextExtensions.worldbooks;
+
+			const cleanedGreetings = state.editingCharacterAltGreetings.filter((g) => g.trim().length > 0);
+
 			await apiJson(`/api/characters/${encodeURIComponent(state.editingCharacterId)}`, {
 				method: "PUT",
 				body: JSON.stringify({
@@ -4199,7 +4693,11 @@ function setupEvents(): void {
 					personality: el<HTMLTextAreaElement>("char-edit-personality").value,
 					scenario: el<HTMLTextAreaElement>("char-edit-scenario").value,
 					systemPrompt: el<HTMLTextAreaElement>("char-edit-system-prompt").value,
+					postHistoryInstructions: el<HTMLTextAreaElement>("char-edit-post-history").value,
 					firstMes: el<HTMLTextAreaElement>("char-edit-first-mes").value,
+					alternateGreetings: cleanedGreetings,
+					creatorNotes: el<HTMLTextAreaElement>("char-edit-creator-notes").value,
+					extensions: nextExtensions,
 				}),
 			});
 			modalManager.close(el("character-editor-modal"));
@@ -4211,6 +4709,8 @@ function setupEvents(): void {
 	});
 
 	// Lorebook Editor modal
+	el("new-lorebook-btn").addEventListener("click", () => openNewLorebookEditor());
+	el<HTMLSelectElement>("lore-edit-scope").addEventListener("change", syncLorebookScopeBoundCharVisibility);
 	el("close-lorebook-editor-btn").addEventListener("click", () => modalManager.close(el("lorebook-editor-modal")));
 	el("cancel-lorebook-editor-btn").addEventListener("click", () => modalManager.close(el("lorebook-editor-modal")));
 	el("lorebook-editor-backdrop").addEventListener("click", () => modalManager.close(el("lorebook-editor-modal")));
@@ -4223,24 +4723,51 @@ function setupEvents(): void {
 			content: "",
 			constant: false,
 			selective: false,
+			selectiveLogic: "AND_ANY",
 			insertionOrder: 100,
 			enabled: true,
+			position: "after_char",
+			depth: 4,
+			role: "system",
+			probability: 100,
+			caseSensitive: false,
+			matchWholeWords: false,
 		});
 		renderLorebookEditorEntries();
 	});
 	el<HTMLFormElement>("lorebook-editor-form").addEventListener("submit", async (ev) => {
 		ev.preventDefault();
-		if (!state.editingLorebookId) return;
+		const name = el<HTMLInputElement>("lore-edit-name").value.trim();
+		if (!name) return;
+		const scope = el<HTMLSelectElement>("lore-edit-scope").value === "character" ? "character" : "global";
+		const boundCharacterId =
+			scope === "character" ? el<HTMLSelectElement>("lore-edit-bound-char").value || undefined : undefined;
 		try {
-			await apiJson(`/api/lorebooks/${encodeURIComponent(state.editingLorebookId)}`, {
-				method: "PUT",
-				body: JSON.stringify({
-					name: el<HTMLInputElement>("lore-edit-name").value.trim(),
-					entries: state.editingLorebookEntries,
-				}),
-			});
-			modalManager.close(el("lorebook-editor-modal"));
-			showToast(t("toast.lorebookSaved"), "success");
+			if (state.editingLorebookMode === "create" || !state.editingLorebookId) {
+				await apiJson("/api/lorebooks", {
+					method: "POST",
+					body: JSON.stringify({
+						name,
+						scope,
+						...(boundCharacterId ? { boundCharacterId } : {}),
+						entries: state.editingLorebookEntries,
+					}),
+				});
+				modalManager.close(el("lorebook-editor-modal"));
+				showToast(t("toast.lorebookCreated"), "success");
+			} else {
+				await apiJson(`/api/lorebooks/${encodeURIComponent(state.editingLorebookId)}`, {
+					method: "PUT",
+					body: JSON.stringify({
+						name,
+						scope,
+						boundCharacterId: boundCharacterId ?? null,
+						entries: state.editingLorebookEntries,
+					}),
+				});
+				modalManager.close(el("lorebook-editor-modal"));
+				showToast(t("toast.lorebookSaved"), "success");
+			}
 			await refreshAll();
 		} catch (error) {
 			showToast(t("toast.lorebookSaveFailed", { error: (error as Error).message }), "error");
