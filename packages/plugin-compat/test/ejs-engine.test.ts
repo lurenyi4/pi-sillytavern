@@ -554,4 +554,68 @@ describe("ST-Prompt-Template EJS Engine", () => {
 			"dry=true|run=swipe|vis=false|last=Latest reply|chatLen=2|allHp=85|tpl=nested:dark|preset=MainPreset",
 		);
 	});
+
+	it("excludes disabled lorebooks and respects skipEmbeddedCharacterBook in EJS getwi()", async () => {
+		const disabledBook = {
+			id: "lb-disabled",
+			name: "Secret Grimoire",
+			enabled: false,
+			scope: "character" as const,
+			boundCharacterId: sampleCharacter.id,
+			entries: [
+				{
+					uid: "sec-1",
+					keys: ["secret"],
+					secondaryKeys: [],
+					comment: "HiddenSpell",
+					content: "FORBIDDEN_SECRET_TEXT",
+					constant: false,
+					selective: false,
+					insertionOrder: 10,
+					enabled: true,
+				},
+			],
+		};
+		const activeBook = {
+			id: "lb-active",
+			name: "Active Codex",
+			enabled: true,
+			scope: "global" as const,
+			entries: [
+				{
+					uid: "act-1",
+					keys: ["codex"],
+					secondaryKeys: [],
+					comment: "PublicEntry",
+					content: "ALLOWED_PUBLIC_TEXT",
+					constant: false,
+					selective: false,
+					insertionOrder: 10,
+					enabled: true,
+				},
+			],
+		};
+
+		// 1. Disabled lorebook passed in context.lorebooks AND on character.characterBook must NOT leak into getwi()
+		const disabledRes = await evaluateEjs(
+			`<%= await getwi("Secret Grimoire", "HiddenSpell") %>|<%= await getwi("Active Codex", "PublicEntry") %>`,
+			{
+				character: { ...sampleCharacter, characterBook: disabledBook },
+				lorebooks: [disabledBook, activeBook],
+			},
+		);
+		expect(disabledRes.output).toBe("|ALLOWED_PUBLIC_TEXT");
+
+		// 2. skipEmbeddedCharacterBook: true must omit character.characterBook even if enabled
+		const enabledEmbedded = { ...disabledBook, enabled: true };
+		const skippedRes = await evaluateEjs(
+			`<%= await getwi("Secret Grimoire", "HiddenSpell") %>|<%= await getwi("Active Codex", "PublicEntry") %>`,
+			{
+				character: { ...sampleCharacter, characterBook: enabledEmbedded },
+				lorebooks: [activeBook],
+				skipEmbeddedCharacterBook: true,
+			},
+		);
+		expect(skippedRes.output).toBe("|ALLOWED_PUBLIC_TEXT");
+	});
 });

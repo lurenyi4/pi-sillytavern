@@ -22,6 +22,7 @@ export interface ImportResult {
 	character?: CharacterCard;
 	preset?: Preset;
 	lorebooks?: Lorebook[];
+	adoptedLorebook?: Lorebook;
 	module?: StoredModule;
 	regexScriptsCount: number;
 	triggerScriptsCount: number;
@@ -154,20 +155,85 @@ async function saveParsedRisumModule(
 	};
 }
 
+async function resolveUniqueAdoptedLorebookId(
+	store: FileDataStore,
+	preferredId: string,
+	ownerCharacterId: string,
+): Promise<string> {
+	const base = sanitizeId(preferredId, "lore");
+	let candidate = base;
+	let suffix = 2;
+	while (true) {
+		const existing = await store.getLorebook(candidate);
+		if (!existing || existing.boundCharacterId === ownerCharacterId) {
+			return candidate;
+		}
+		candidate = sanitizeId(`${base}-${suffix}`, "lore");
+		suffix++;
+	}
+}
+
 async function saveParsedCharacterBundle(
 	store: FileDataStore,
 	bundle: ReturnType<typeof parseCharacterCard>,
 ): Promise<ImportResult> {
-	const savedCard = await store.saveCharacter(bundle.card);
+	let savedCard = await store.saveCharacter(bundle.card);
 
-	// Keep embedded characterBook character-owned; only persist standalone external lorebooks globally.
-	const embeddedBookId = bundle.card.characterBook?.id;
+	const embeddedBook = bundle.card.characterBook;
 	const savedLorebooks: Lorebook[] = [];
+	let adoptedLorebook: Lorebook | undefined;
+
+	if (embeddedBook) {
+		const preferredId = embeddedBook.id || `${savedCard.id}-book`;
+		const adoptedId = await resolveUniqueAdoptedLorebookId(store, preferredId, savedCard.id);
+		adoptedLorebook = await store.saveLorebook({
+			...embeddedBook,
+			id: adoptedId,
+			scope: "character",
+			boundCharacterId: savedCard.id,
+			enabled: embeddedBook.enabled ?? true,
+		});
+		savedLorebooks.push(adoptedLorebook);
+		savedCard = await store.saveCharacter({
+			...savedCard,
+			characterBook: adoptedLorebook,
+			extensions: {
+				...savedCard.extensions,
+				world: adoptedLorebook.id,
+			},
+		});
+	}
+
+	const embeddedBookId = embeddedBook?.id;
+	const extraBoundIds: string[] = [];
 	for (const book of bundle.lorebooks) {
 		if (embeddedBookId && book.id === embeddedBookId) {
 			continue;
 		}
-		savedLorebooks.push(await store.saveLorebook(book));
+		const uniqueId = await resolveUniqueAdoptedLorebookId(store, book.id || `${savedCard.id}-extra-lore`, savedCard.id);
+		const savedExtra = await store.saveLorebook({
+			...book,
+			id: uniqueId,
+			scope: "character",
+			boundCharacterId: savedCard.id,
+			enabled: book.enabled ?? true,
+		});
+		savedLorebooks.push(savedExtra);
+		extraBoundIds.push(savedExtra.id);
+	}
+
+	if (extraBoundIds.length > 0) {
+		const existingExtras = Array.isArray(savedCard.extensions?.extraWorldbooks)
+			? (savedCard.extensions.extraWorldbooks as unknown[]).filter((v): v is string => typeof v === "string")
+			: [];
+		const mergedExtras = Array.from(new Set([...existingExtras, ...extraBoundIds]));
+		savedCard = await store.saveCharacter({
+			...savedCard,
+			extensions: {
+				...savedCard.extensions,
+				extraWorldbooks: mergedExtras,
+			},
+		});
 	}
 
 	const allRegex: RegexScript[] = [...bundle.regexScripts];
@@ -202,6 +268,7 @@ async function saveParsedCharacterBundle(
 		name: savedCard.name,
 		character: savedCard,
 		lorebooks: savedLorebooks,
+		...(adoptedLorebook ? { adoptedLorebook } : {}),
 		regexScriptsCount: allRegex.length,
 		triggerScriptsCount: bundle.triggerScripts.length,
 		assetsCount,

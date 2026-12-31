@@ -3,6 +3,8 @@ import {
 	type ChatMessage,
 	flattenScopedVariables,
 	type Lorebook,
+	type LorebookEntry,
+	type MessageRole,
 	type ScopedVariables,
 } from "@pi-sillytavern/core";
 import {
@@ -91,6 +93,69 @@ function detectStaticLeaks(blocks: readonly PromptMessage[]): string[] {
 	return warnings;
 }
 
+interface DepthInjectionItem {
+	message: PromptMessage;
+	depth: number;
+	order: number;
+}
+
+function parseCharacterDepthPrompt(
+	character: CharacterCard,
+): { prompt: string; depth: number; role: MessageRole } | null {
+	const ext = character.extensions;
+	if (!ext || typeof ext !== "object" || Array.isArray(ext)) return null;
+	const raw = (ext as Record<string, unknown>).depth_prompt;
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const rec = raw as Record<string, unknown>;
+	if (typeof rec.prompt !== "string" || !rec.prompt.trim()) return null;
+	const rawDepth = rec.depth;
+	const depth = typeof rawDepth === "number" && Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : 4;
+	const rawRole = rec.role;
+	const role: MessageRole =
+		rawRole === "system" || rawRole === "user" || rawRole === "assistant"
+			? rawRole
+			: rawRole === 1
+				? "user"
+				: rawRole === 2
+					? "assistant"
+					: "system";
+	return { prompt: normalizeText(rec.prompt), depth, role };
+}
+
+function insertAtDepthMessages(
+	baseMessages: readonly PromptMessage[],
+	minInsertIndex: number,
+	chatMessageIndices: readonly number[],
+	depthZeroInsertIndex: number,
+	depthItems: readonly DepthInjectionItem[],
+): PromptMessage[] {
+	if (depthItems.length === 0) {
+		return [...baseMessages];
+	}
+	const result = [...baseMessages];
+	const chatCount = chatMessageIndices.length;
+	// Sort by depth descending (larger depth inserts earlier), preserving order for equal depths
+	const sorted = [...depthItems].sort((a, b) => {
+		if (a.depth !== b.depth) return b.depth - a.depth;
+		return a.order - b.order;
+	});
+	let insertedSoFar = 0;
+	for (const item of sorted) {
+		let targetBaseIdx: number;
+		if (item.depth === 0) {
+			targetBaseIdx = Math.max(minInsertIndex, depthZeroInsertIndex);
+		} else {
+			const chatPos = chatCount - item.depth;
+			targetBaseIdx = chatPos >= 0 ? chatMessageIndices[chatPos] : minInsertIndex;
+			targetBaseIdx = Math.max(minInsertIndex, targetBaseIdx);
+		}
+		const insertIdx = Math.min(result.length, targetBaseIdx + insertedSoFar);
+		result.splice(insertIdx, 0, item.message);
+		insertedSoFar++;
+	}
+	return result;
+}
+
 /**
  * Cache-First 3-Tier Prompt Compiler.
  *
@@ -111,11 +176,12 @@ export class PromptCompiler {
 		const includeExampleDialogue = options.includeExampleDialogue ?? true;
 		const variableSnapshotMode = options.variableSnapshotMode ?? "kv";
 		const stripReasoning = options.stripReasoningTagsFromHistory ?? true;
+		const transformLorebookContent = options.transformLorebookContent;
 
 		// Collect all lorebooks (character-embedded + external), deduplicating by id/ref
 		const allLorebooks: Lorebook[] = [];
 		const seenLorebookIds = new Set<string>();
-		if (input.character.characterBook) {
+		if (!options.skipEmbeddedCharacterBook && input.character.characterBook) {
 			allLorebooks.push(input.character.characterBook);
 			if (input.character.characterBook.id) {
 				seenLorebookIds.add(input.character.characterBook.id);
@@ -123,7 +189,7 @@ export class PromptCompiler {
 		}
 		if (input.lorebooks) {
 			for (const book of input.lorebooks) {
-				if (book === input.character.characterBook) continue;
+				if (!options.skipEmbeddedCharacterBook && book === input.character.characterBook) continue;
 				if (book.id && seenLorebookIds.has(book.id)) continue;
 				if (book.id) seenLorebookIds.add(book.id);
 				allLorebooks.push(book);
@@ -150,6 +216,60 @@ export class PromptCompiler {
 		}
 
 		const { constantEntries, dynamicEntries } = matchLorebooks(allLorebooks, scanTexts, tokenEstimator);
+
+		const formatEntryContent = (entry: LorebookEntry): string => {
+			const raw = transformLorebookContent ? transformLorebookContent(entry.content, entry) : entry.content;
+			return normalizeText(raw);
+		};
+
+		// Partition constant & dynamic entries by position while preserving deterministic insertionOrder
+		const constantBeforeChar: LorebookEntry[] = [];
+		const constantAfterChar: LorebookEntry[] = [];
+		const beforeAnEntries: Array<{ entry: LorebookEntry; isConstant: boolean }> = [];
+		const afterAnEntries: Array<{ entry: LorebookEntry; isConstant: boolean }> = [];
+		const dynamicBeforeChar: LorebookEntry[] = [];
+		const dynamicAfterChar: LorebookEntry[] = [];
+		const atDepthEntries: Array<{ entry: LorebookEntry; isConstant: boolean }> = [];
+
+		for (const entry of constantEntries) {
+			switch (entry.position) {
+				case "before_char":
+					constantBeforeChar.push(entry);
+					break;
+				case "before_an":
+					beforeAnEntries.push({ entry, isConstant: true });
+					break;
+				case "after_an":
+					afterAnEntries.push({ entry, isConstant: true });
+					break;
+				case "at_depth":
+					atDepthEntries.push({ entry, isConstant: true });
+					break;
+				default:
+					constantAfterChar.push(entry);
+					break;
+			}
+		}
+
+		for (const entry of dynamicEntries) {
+			switch (entry.position) {
+				case "before_char":
+					dynamicBeforeChar.push(entry);
+					break;
+				case "before_an":
+					beforeAnEntries.push({ entry, isConstant: false });
+					break;
+				case "after_an":
+					afterAnEntries.push({ entry, isConstant: false });
+					break;
+				case "at_depth":
+					atDepthEntries.push({ entry, isConstant: false });
+					break;
+				default:
+					dynamicAfterChar.push(entry);
+					break;
+			}
+		}
 
 		// ==================== TIER 0: IMMUTABLE STATIC PREFIX ====================
 		const tier0Blocks: PromptMessage[] = [];
@@ -195,6 +315,18 @@ export class PromptCompiler {
 			}
 		}
 
+		// Constant lorebook entries positioned before character definition
+		for (const entry of constantBeforeChar) {
+			const content = formatEntryContent(entry);
+			if (!content) continue;
+			tier0Blocks.push({
+				role: entry.role ?? "system",
+				content,
+				tier: 0,
+				source: `lorebook.constant.${entry.uid}`,
+			});
+		}
+
 		// Character definition
 		const charDef = buildCharacterDefinitionText(input.character, includeExampleDialogue);
 		if (charDef) {
@@ -206,11 +338,13 @@ export class PromptCompiler {
 			});
 		}
 
-		// Constant / always-on lorebook entries
-		for (const entry of constantEntries) {
+		// Constant / always-on lorebook entries (default: after_char)
+		for (const entry of constantAfterChar) {
+			const content = formatEntryContent(entry);
+			if (!content) continue;
 			tier0Blocks.push({
 				role: entry.role ?? "system",
-				content: normalizeText(entry.content),
+				content,
 				tier: 0,
 				source: `lorebook.constant.${entry.uid}`,
 			});
@@ -229,12 +363,16 @@ export class PromptCompiler {
 
 		// ==================== TIER 2: VOLATILE TAIL SUFFIX ====================
 		// Built before Tier 1 compaction so we know Tier 2's exact token budget.
-		const tier2Blocks: PromptMessage[] = [];
+		const tier2TailBlocks: PromptMessage[] = [];
+		const depthInjections: DepthInjectionItem[] = [];
+		let depthOrderCounter = 0;
 
-		for (const entry of dynamicEntries) {
-			tier2Blocks.push({
+		for (const entry of [...dynamicBeforeChar, ...dynamicAfterChar]) {
+			const content = formatEntryContent(entry);
+			if (!content) continue;
+			tier2TailBlocks.push({
 				role: entry.role ?? "system",
-				content: normalizeText(entry.content),
+				content,
 				tier: 2,
 				source: `lorebook.dynamic.${entry.uid}`,
 			});
@@ -243,7 +381,7 @@ export class PromptCompiler {
 		if (input.variables) {
 			const snapshot = formatVariablesSnapshot(input.variables, variableSnapshotMode);
 			if (snapshot) {
-				tier2Blocks.push({
+				tier2TailBlocks.push({
 					role: "system",
 					content: snapshot,
 					tier: 2,
@@ -252,8 +390,19 @@ export class PromptCompiler {
 			}
 		}
 
+		for (const { entry, isConstant } of beforeAnEntries) {
+			const content = formatEntryContent(entry);
+			if (!content) continue;
+			tier2TailBlocks.push({
+				role: entry.role ?? "system",
+				content,
+				tier: 2,
+				source: `lorebook.${isConstant ? "constant" : "dynamic"}.${entry.uid}`,
+			});
+		}
+
 		if (input.authorsNote?.trim()) {
-			tier2Blocks.push({
+			tier2TailBlocks.push({
 				role: "system",
 				content: normalizeText(input.authorsNote),
 				tier: 2,
@@ -261,8 +410,19 @@ export class PromptCompiler {
 			});
 		}
 
+		for (const { entry, isConstant } of afterAnEntries) {
+			const content = formatEntryContent(entry);
+			if (!content) continue;
+			tier2TailBlocks.push({
+				role: entry.role ?? "system",
+				content,
+				tier: 2,
+				source: `lorebook.${isConstant ? "constant" : "dynamic"}.${entry.uid}`,
+			});
+		}
+
 		if (input.sessionGuide?.trim()) {
-			tier2Blocks.push({
+			tier2TailBlocks.push({
 				role: "system",
 				content: `[Session Guide]\n${normalizeText(input.sessionGuide)}`,
 				tier: 2,
@@ -270,14 +430,14 @@ export class PromptCompiler {
 			});
 		}
 
-		tier2Blocks.push(...tier2PresetBlocks);
+		tier2TailBlocks.push(...tier2PresetBlocks);
 
 		const postHistory =
 			input.postHistoryInstructions?.trim() ||
 			input.preset?.postHistoryInstructions?.trim() ||
 			input.character.postHistoryInstructions.trim();
 		if (postHistory) {
-			tier2Blocks.push({
+			tier2TailBlocks.push({
 				role: "system",
 				content: normalizeText(postHistory),
 				tier: 2,
@@ -289,7 +449,7 @@ export class PromptCompiler {
 			for (let i = 0; i < input.dynamicInjections.length; i++) {
 				const inj = input.dynamicInjections[i];
 				if (!inj.content.trim()) continue;
-				tier2Blocks.push({
+				tier2TailBlocks.push({
 					role: inj.role ?? "system",
 					content: normalizeText(inj.content),
 					tier: 2,
@@ -299,7 +459,7 @@ export class PromptCompiler {
 		}
 
 		if (input.userInput?.trim()) {
-			tier2Blocks.push({
+			tier2TailBlocks.push({
 				role: "user",
 				content: normalizeText(input.userInput),
 				tier: 2,
@@ -308,7 +468,7 @@ export class PromptCompiler {
 		}
 
 		if (input.steeringInstruction?.trim()) {
-			tier2Blocks.push({
+			tier2TailBlocks.push({
 				role: "system",
 				content: `[User Steering Instruction]\n${normalizeText(input.steeringInstruction)}`,
 				tier: 2,
@@ -316,6 +476,42 @@ export class PromptCompiler {
 			});
 		}
 
+		// Collect at_depth lorebook entries (always Tier 2 so Tier 0/1 KV-cache prefix stays immutable)
+		for (const { entry, isConstant } of atDepthEntries) {
+			const content = formatEntryContent(entry);
+			if (!content) continue;
+			const depth =
+				typeof entry.depth === "number" && Number.isFinite(entry.depth) && entry.depth >= 0
+					? Math.floor(entry.depth)
+					: 4;
+			depthInjections.push({
+				depth,
+				order: depthOrderCounter++,
+				message: {
+					role: entry.role ?? "system",
+					content,
+					tier: 2,
+					source: `lorebook.${isConstant ? "constant" : "dynamic"}.${entry.uid}`,
+				},
+			});
+		}
+
+		// Collect character.extensions.depth_prompt (always Tier 2)
+		const charDepthPrompt = parseCharacterDepthPrompt(input.character);
+		if (charDepthPrompt) {
+			depthInjections.push({
+				depth: charDepthPrompt.depth,
+				order: depthOrderCounter++,
+				message: {
+					role: charDepthPrompt.role,
+					content: charDepthPrompt.prompt,
+					tier: 2,
+					source: "character.depth_prompt",
+				},
+			});
+		}
+
+		const tier2Blocks: PromptMessage[] = [...tier2TailBlocks, ...depthInjections.map((d) => d.message)];
 		const tier2Tokens = estimateMessagesTokens(tier2Blocks, tokenEstimator);
 		const tier2: Tier2VolatileTail = {
 			blocks: tier2Blocks,
@@ -388,7 +584,33 @@ export class PromptCompiler {
 			estimatedTokens: tier1Tokens,
 		};
 
-		const allMessages = [...tier0Blocks, ...tier1Messages, ...tier2Blocks];
+		const baseAllMessages = [...tier0Blocks, ...tier1Messages, ...tier2TailBlocks];
+		const chatMessageIndices: number[] = [];
+		for (let i = 0; i < tier1Messages.length; i++) {
+			chatMessageIndices.push(tier0Blocks.length + i);
+		}
+		let userInputIndex = -1;
+		let steeringIndex = -1;
+		for (let i = tier0Blocks.length + tier1Messages.length; i < baseAllMessages.length; i++) {
+			const src = baseAllMessages[i]?.source;
+			if (src === "userInput") {
+				userInputIndex = i;
+			} else if (src === "retry.steering" && steeringIndex === -1) {
+				steeringIndex = i;
+			}
+		}
+		if (userInputIndex !== -1) {
+			chatMessageIndices.push(userInputIndex);
+		}
+		const depthZeroInsertIndex =
+			userInputIndex !== -1 ? userInputIndex + 1 : steeringIndex !== -1 ? steeringIndex : baseAllMessages.length;
+		const allMessages = insertAtDepthMessages(
+			baseAllMessages,
+			tier0Blocks.length,
+			chatMessageIndices,
+			depthZeroInsertIndex,
+			depthInjections,
+		);
 		const fullCanonical = canonicalizeMessages(allMessages);
 
 		return {

@@ -171,4 +171,38 @@ describe("Lorebook / World Info parser & matcher", () => {
 		const wholeWordMatch = matchLorebookEntries(book.entries, ["the cat sat"]);
 		expect(wholeWordMatch.dynamicEntries.map((e) => e.uid)).toEqual(["fw-1"]);
 	});
+
+	it("prefers extensions.position over top-level position for SillyTavern V2/V3 character_book parity", () => {
+		const book = parseLorebook({
+			name: "V2 Card Book",
+			entries: [
+				{
+					id: 1,
+					keys: ["depthkey"],
+					content: "At depth 2 entry",
+					enabled: true,
+					position: "before_char",
+					extensions: {
+						position: 4, // at_depth
+						depth: 2,
+						role: 0,
+					},
+				},
+				{
+					id: 2,
+					keys: ["fallbackkey"],
+					content: "Top-level position fallback",
+					enabled: true,
+					position: "before_char",
+					extensions: {},
+				},
+			],
+		});
+
+		expect(book.entries).toHaveLength(2);
+		expect(book.entries[0].position).toBe("at_depth");
+		expect(book.entries[0].depth).toBe(2);
+		expect(book.entries[0].role).toBe("system");
+		expect(book.entries[1].position).toBe("before_char");
+	});
 });

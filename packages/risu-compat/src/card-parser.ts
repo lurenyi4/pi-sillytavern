@@ -325,7 +325,13 @@ function normalizeCardObject(raw: unknown): {
 		src = root;
 	}
 
-	const extensions = asRecord(src.extensions) ? { ...(src.extensions as Record<string, unknown>) } : {};
+	const rootExtensions = asRecord(root.extensions) ?? {};
+	const srcExtensions = asRecord(src.extensions) ?? {};
+	const extensions: Record<string, unknown> =
+		src === root ? { ...srcExtensions } : { ...rootExtensions, ...srcExtensions };
+	if (extensions.extraWorldbooks === undefined && Array.isArray(extensions.extra_worldbooks)) {
+		extensions.extraWorldbooks = extensions.extra_worldbooks.filter((v): v is string => typeof v === "string");
+	}
 	const name = asString(src.name, asString(root.name, "Unnamed Character"));
 	const id =
 		asString(src.id) ||
@@ -338,10 +344,11 @@ function normalizeCardObject(raw: unknown): {
 
 	const lorebooks: Lorebook[] = [];
 	let characterBook: Lorebook | undefined;
-	if (src.character_book !== undefined && src.character_book !== null) {
-		characterBook = parseLorebook(src.character_book, {
+	const rawCharacterBook = src.character_book ?? root.character_book;
+	if (rawCharacterBook !== undefined && rawCharacterBook !== null) {
+		characterBook = parseLorebook(rawCharacterBook, {
 			id: `${id}-book`,
-			name: `${name} Lorebook`,
+			fallbackName: `${name} Lorebook`,
 		});
 		lorebooks.push(characterBook);
 	}

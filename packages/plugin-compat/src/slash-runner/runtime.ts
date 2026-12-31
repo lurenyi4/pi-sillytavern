@@ -197,7 +197,7 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 		if (options.character) {
 			this.characters.set(options.character.name, options.character);
 			this.activeCharacterName = options.character.name;
-			if (options.character.characterBook) {
+			if (!options.lorebooks && options.character.characterBook) {
 				this.lorebooks.set(options.character.characterBook.name, options.character.characterBook);
 			}
 		}
@@ -263,7 +263,7 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 		if (options.character) {
 			this.characters.set(options.character.name, options.character);
 			this.activeCharacterName = options.character.name;
-			if (options.character.characterBook) {
+			if (!options.lorebooks && options.character.characterBook) {
 				this.lorebooks.set(options.character.characterBook.name, options.character.characterBook);
 			}
 		}
@@ -334,15 +334,35 @@ export class InMemoryTavernHost implements TavernRuntimeHost {
 	}
 
 	getLorebook(name: string): Lorebook | undefined {
-		return this.lorebooks.get(name);
+		const exact = this.lorebooks.get(name);
+		if (exact) return exact;
+		const trimmed = name.trim();
+		const lower = trimmed.toLowerCase();
+		for (const book of this.lorebooks.values()) {
+			if (book.id === trimmed || book.name.trim().toLowerCase() === lower) {
+				return book;
+			}
+		}
+		return undefined;
 	}
 
 	setLorebook(lorebook: Lorebook): void {
+		// Remove any existing entry with the same ID if renamed
+		for (const [key, existing] of this.lorebooks.entries()) {
+			if (existing.id === lorebook.id && key !== lorebook.name) {
+				this.lorebooks.delete(key);
+			}
+		}
 		this.lorebooks.set(lorebook.name, lorebook);
 	}
 
 	deleteLorebook(name: string): boolean {
-		return this.lorebooks.delete(name);
+		if (this.lorebooks.delete(name)) return true;
+		const found = this.getLorebook(name);
+		if (found) {
+			return this.lorebooks.delete(found.name);
+		}
+		return false;
 	}
 
 	getVariables(): ScopedVariables {
