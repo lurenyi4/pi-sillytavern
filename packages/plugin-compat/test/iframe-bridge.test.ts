@@ -461,4 +461,116 @@ describe("Sandboxed Iframe RPC Bridge & HTML Block Extractor", () => {
 		expect(messageListeners.size).toBe(0);
 		expect(pagehideListeners.size).toBe(0);
 	});
+
+	it("emits kind: ready with TARGET_ORIGIN strictly after widget load listeners and supports readyState === complete", async () => {
+		// Case 1: document.readyState !== "complete" — widget registers its own `load` listener after the bridge
+		const loadListeners: Array<() => void> = [];
+		const posted1: Array<{ msg: unknown; origin: unknown }> = [];
+		const fakeWindow1: Record<string, unknown> = {
+			addEventListener(type: string, fn: () => void) {
+				if (type === "load") loadListeners.push(fn);
+			},
+			removeEventListener(type: string, fn: () => void) {
+				if (type === "load") {
+					const idx = loadListeners.indexOf(fn);
+					if (idx >= 0) loadListeners.splice(idx, 1);
+				}
+			},
+			parent: {
+				postMessage(msg: unknown, origin: unknown) {
+					posted1.push({ msg, origin });
+				},
+			},
+		};
+		const ctx1 = vm.createContext({
+			window: fakeWindow1,
+			document: { readyState: "interactive" },
+			Map,
+			Array,
+			Promise,
+			Error,
+			Date,
+			setTimeout,
+			clearTimeout,
+		});
+		vm.runInContext(generateIframeClientShim({ targetOrigin: "https://host.example" }), ctx1);
+		// Widget registers a load listener AFTER the bridge
+		vm.runInContext(
+			`window.addEventListener("load", function () {
+				window.TavernHelper.eventOn("generation_ended", function () {});
+			});`,
+			ctx1,
+		);
+		// Fire load event synchronously for all listeners
+		for (const fn of [...loadListeners]) {
+			fn();
+		}
+		// Wait one macrotask for deferred emitReady
+		await new Promise((r) => setTimeout(r, 15));
+
+		const subIdx = posted1.findIndex((p) => (p.msg as Record<string, unknown>)?.method === "__subscribeEvent");
+		const readyIdx = posted1.findIndex((p) => (p.msg as Record<string, unknown>)?.kind === "ready");
+		expect(subIdx).toBeGreaterThanOrEqual(0);
+		expect(readyIdx).toBeGreaterThan(subIdx);
+		expect(posted1[readyIdx].origin).toBe("https://host.example");
+
+		// Case 2: document.readyState === "complete" — ready still fires via macrotask after sync subscriptions
+		const posted2: Array<{ msg: unknown; origin: unknown }> = [];
+		const fakeWindow2: Record<string, unknown> = {
+			addEventListener() {},
+			removeEventListener() {},
+			parent: {
+				postMessage(msg: unknown, origin: unknown) {
+					posted2.push({ msg, origin });
+				},
+			},
+		};
+		const ctx2 = vm.createContext({
+			window: fakeWindow2,
+			document: { readyState: "complete" },
+			Map,
+			Array,
+			Promise,
+			Error,
+			Date,
+			setTimeout,
+			clearTimeout,
+		});
+		vm.runInContext(generateIframeClientShim({ targetOrigin: "https://host.example" }), ctx2);
+		vm.runInContext(`window.TavernHelper.eventOn("message_received", function () {});`, ctx2);
+		await new Promise((r) => setTimeout(r, 15));
+
+		const subIdx2 = posted2.findIndex((p) => (p.msg as Record<string, unknown>)?.method === "__subscribeEvent");
+		const readyIdx2 = posted2.findIndex((p) => (p.msg as Record<string, unknown>)?.kind === "ready");
+		expect(subIdx2).toBeGreaterThanOrEqual(0);
+		expect(readyIdx2).toBeGreaterThan(subIdx2);
+		expect(posted2[readyIdx2].origin).toBe("https://host.example");
+
+		// Case 3: disposeBridge() before ready macrotask suppresses kind: ready
+		const posted3: unknown[] = [];
+		const fakeWindow3: Record<string, unknown> = {
+			addEventListener() {},
+			removeEventListener() {},
+			parent: {
+				postMessage(msg: unknown) {
+					posted3.push(msg);
+				},
+			},
+		};
+		const ctx3 = vm.createContext({
+			window: fakeWindow3,
+			document: { readyState: "complete" },
+			Map,
+			Array,
+			Promise,
+			Error,
+			Date,
+			setTimeout,
+			clearTimeout,
+		});
+		vm.runInContext(generateIframeClientShim({ targetOrigin: "https://host.example" }), ctx3);
+		vm.runInContext("window.__piStDispose()", ctx3);
+		await new Promise((r) => setTimeout(r, 15));
+		expect(posted3.some((m) => (m as Record<string, unknown>)?.kind === "ready")).toBe(false);
+	});
 });

@@ -1,3 +1,4 @@
+import { wrapBackgroundHtmlWithCsp } from "./background-csp.js";
 import {
 	getLocale,
 	getStoredLocale,
@@ -302,6 +303,10 @@ const state: {
 	settings: ProviderSettings;
 	abortController: AbortController | null;
 	streamingChatId: string | null;
+	sendingPrompt: boolean;
+	creatingChat: boolean;
+	forkingChat: boolean;
+	importingFiles: boolean;
 	navigationSeq: number;
 	editingMessageId: string | null;
 	steeringMessageId: string | null;
@@ -339,6 +344,10 @@ const state: {
 	},
 	abortController: null,
 	streamingChatId: null,
+	sendingPrompt: false,
+	creatingChat: false,
+	forkingChat: false,
+	importingFiles: false,
 	navigationSeq: 0,
 	editingMessageId: null,
 	steeringMessageId: null,
@@ -465,16 +474,22 @@ async function copyTextToClipboard(text: string): Promise<boolean> {
 	}
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 async function extractErrorMessage(res: Response): Promise<string> {
 	const text = await res.text();
 	if (text) {
 		try {
-			const parsed = JSON.parse(text) as { error?: unknown; message?: unknown };
-			if (typeof parsed.error === "string" && parsed.error.trim()) {
-				return parsed.error.trim();
-			}
-			if (typeof parsed.message === "string" && parsed.message.trim()) {
-				return parsed.message.trim();
+			const parsed: unknown = JSON.parse(text);
+			if (isRecord(parsed)) {
+				if (typeof parsed.error === "string" && parsed.error.trim()) {
+					return parsed.error.trim();
+				}
+				if (typeof parsed.message === "string" && parsed.message.trim()) {
+					return parsed.message.trim();
+				}
 			}
 		} catch {
 			return text.trim();
@@ -483,7 +498,7 @@ async function extractErrorMessage(res: Response): Promise<string> {
 	return res.statusText ? `HTTP ${res.status} (${res.statusText})` : `HTTP ${res.status}`;
 }
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+async function apiJson<T>(url: string, init?: RequestInit, validate?: (raw: unknown) => T): Promise<T> {
 	const res = await fetch(url, {
 		...init,
 		headers: {
@@ -494,7 +509,19 @@ async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
 	if (!res.ok) {
 		throw new Error(await extractErrorMessage(res));
 	}
-	return (await res.json()) as T;
+	let raw: unknown;
+	try {
+		raw = await res.json();
+	} catch {
+		throw new Error(`Invalid JSON response from ${url}`);
+	}
+	if (validate) {
+		return validate(raw);
+	}
+	if (raw === null || typeof raw !== "object") {
+		throw new Error(`Unexpected JSON response payload from ${url}: expected an object or array`);
+	}
+	return raw as T;
 }
 
 function showToast(message: string, variant: "info" | "success" | "error" = "info"): void {
@@ -774,6 +801,9 @@ interface PluginIframeBinding {
 	blockId: string;
 	iframe: HTMLIFrameElement;
 	allowedMethods: ReadonlySet<string>;
+	ready: boolean;
+	readyPromise: Promise<void>;
+	resolveReady: () => void;
 }
 
 const iframeBindings = new Map<Window, PluginIframeBinding>();
@@ -844,14 +874,31 @@ const BROWSER_OWNED_RPC_METHODS = new Set([
 ]);
 
 function revokeIframeBindings(): void {
+	for (const binding of iframeBindings.values()) {
+		binding.ready = true;
+		binding.resolveReady();
+	}
 	iframeBindings.clear();
 	iframeEventSubscriptions.clear();
+}
+
+async function waitForConnectedIframesReady(timeoutMs = 1000): Promise<void> {
+	const pending: Promise<void>[] = [];
+	for (const binding of iframeBindings.values()) {
+		if (!binding.iframe.isConnected || binding.ready) continue;
+		pending.push(binding.readyPromise);
+	}
+	if (pending.length > 0) {
+		await Promise.race([Promise.all(pending), new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))]);
+	}
 }
 
 function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSource?: Window | null): void {
 	for (const [win, binding] of iframeBindings.entries()) {
 		if (excludeSource && win === excludeSource) continue;
 		if (!binding.iframe.isConnected || binding.iframe.contentWindow !== win) {
+			binding.ready = true;
+			binding.resolveReady();
 			iframeBindings.delete(win);
 			iframeEventSubscriptions.delete(win);
 			continue;
@@ -1032,21 +1079,6 @@ async function handleBrowserOwnedIframeRpc(
 	return { error: { message: `Unsupported browser RPC method "${method}"`, code: "NOT_SUPPORTED" } };
 }
 
-const BACKGROUND_HTML_CSP_META =
-	"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: https: http:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';\">";
-
-function wrapBackgroundHtmlWithCsp(rawHtml: string): string {
-	const tokenRe = /<!--[\s\S]*?-->|<head\b[^>]*>/gi;
-	for (let match = tokenRe.exec(rawHtml); match !== null; match = tokenRe.exec(rawHtml)) {
-		if (match[0].startsWith("<!--")) {
-			continue;
-		}
-		const insertAt = match.index + match[0].length;
-		return `${rawHtml.slice(0, insertAt)}${BACKGROUND_HTML_CSP_META}${rawHtml.slice(insertAt)}`;
-	}
-	return `<!doctype html><html><head><meta charset="utf-8">${BACKGROUND_HTML_CSP_META}</head><body>${rawHtml}</body></html>`;
-}
-
 function renderBackgroundHtmlLayer(backgroundHtml?: string): void {
 	const chatPane = document.querySelector<HTMLElement>(".chat-pane");
 	if (!chatPane) return;
@@ -1080,12 +1112,19 @@ function registerMessageIframes(card: HTMLElement, chatId: string, messageId: st
 		const win = iframe.contentWindow;
 		if (!win) continue;
 		const blockId = iframe.dataset.blockId ?? iframe.title;
+		let resolveReady!: () => void;
+		const readyPromise = new Promise<void>((resolve) => {
+			resolveReady = resolve;
+		});
 		iframeBindings.set(win, {
 			chatId,
 			messageId,
 			blockId,
 			iframe,
 			allowedMethods: PLUGIN_IFRAME_ALLOWED_METHODS,
+			ready: false,
+			readyPromise,
+			resolveReady,
 		});
 	}
 }
@@ -2761,6 +2800,8 @@ async function refreshAll(): Promise<void> {
 }
 
 async function createNewChat(characterIdOverride?: string): Promise<void> {
+	if (state.creatingChat) return;
+	state.creatingChat = true;
 	try {
 		clearErrorBanner();
 		if (state.abortController) {
@@ -2779,11 +2820,14 @@ async function createNewChat(characterIdOverride?: string): Promise<void> {
 		el<HTMLTextAreaElement>("composer-input").focus();
 	} catch (error) {
 		showErrorBanner({ message: t("toast.createChatFailed", { error: (error as Error).message }) });
+	} finally {
+		state.creatingChat = false;
 	}
 }
 
 async function forkCurrentChat(upToMessageId?: string): Promise<void> {
-	if (!state.activeChat) return;
+	if (!state.activeChat || state.forkingChat) return;
+	state.forkingChat = true;
 	try {
 		const forked = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(state.activeChat.id)}/fork`, {
 			method: "POST",
@@ -2794,6 +2838,8 @@ async function forkCurrentChat(upToMessageId?: string): Promise<void> {
 		await openChat(forked.id);
 	} catch (error) {
 		showErrorBanner({ message: t("toast.forkFailed", { error: (error as Error).message }) });
+	} finally {
+		state.forkingChat = false;
 	}
 }
 
@@ -3091,7 +3137,9 @@ async function streamGeneration(
 			state.abortController = null;
 			state.streamingChatId = null;
 			el("stop-btn").classList.add("hidden");
-			el("send-btn").removeAttribute("disabled");
+			if (!state.sendingPrompt) {
+				el("send-btn").removeAttribute("disabled");
+			}
 			setHudStreamingState(false);
 		}
 		const completedSuccessfully = sawDone && !hadError && !wasAborted;
@@ -3112,6 +3160,9 @@ async function streamGeneration(
 			await openChat(chatId, { preserveScroll: !followBottom || state.autoScrollPaused });
 		}
 		await refreshChatsList();
+		if (stillOnOriginChat) {
+			await waitForConnectedIframesReady();
+		}
 		if (completedSuccessfully && !wasAbortedByNav) {
 			broadcastIframeEvent("js_stream_token_received_fully", [streamedText]);
 			broadcastIframeEvent("message_received", [chatId]);
@@ -3134,7 +3185,7 @@ async function streamGeneration(
 }
 
 async function regenerateLastAssistant(messageId: string): Promise<void> {
-	if (!state.activeChat || state.abortController) return;
+	if (!state.activeChat || state.abortController || state.sendingPrompt) return;
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
 	const isLastMessage = state.activeChat.messages[state.activeChat.messages.length - 1]?.id === messageId;
@@ -3155,7 +3206,7 @@ async function regenerateLastAssistant(messageId: string): Promise<void> {
 }
 
 async function steeredRetryMessage(messageId: string, steeringInstruction: string): Promise<void> {
-	if (!state.activeChat || state.abortController) return;
+	if (!state.activeChat || state.abortController || state.sendingPrompt) return;
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
 	const isLastMessage = state.activeChat.messages[state.activeChat.messages.length - 1]?.id === messageId;
@@ -3175,7 +3226,7 @@ async function steeredRetryMessage(messageId: string, steeringInstruction: strin
 }
 
 async function continueLastAssistant(messageId: string): Promise<void> {
-	if (!state.activeChat || state.abortController) return;
+	if (!state.activeChat || state.abortController || state.sendingPrompt) return;
 	clearErrorBanner();
 	const chatId = state.activeChat.id;
 	const existing = state.activeChat.messages.find((m) => m.id === messageId);
@@ -3200,106 +3251,120 @@ async function continueLastAssistant(messageId: string): Promise<void> {
 
 async function sendPrompt(inputText: string): Promise<void> {
 	const trimmed = inputText.trim();
-	if (!trimmed || state.abortController) return;
+	if (!trimmed || state.abortController || state.sendingPrompt || state.creatingChat) return;
 
-	const composerInput = el<HTMLTextAreaElement>("composer-input");
-	slashAutocomplete?.hide();
-	clearErrorBanner();
+	state.sendingPrompt = true;
+	el("send-btn").setAttribute("disabled", "true");
+	try {
+		const composerInput = el<HTMLTextAreaElement>("composer-input");
+		slashAutocomplete?.hide();
+		clearErrorBanner();
 
-	if (!state.activeChat) {
-		await createNewChat();
-	}
-	if (!state.activeChat) return;
-
-	// Slash command path
-	if (trimmed.startsWith("/")) {
-		const originChatId = state.activeChat.id;
-		try {
-			const updated = await apiJson<ChatDetail & { slashResult?: string }>(
-				`/api/chats/${encodeURIComponent(originChatId)}/messages`,
-				{
-					method: "POST",
-					body: JSON.stringify({ action: "slash", command: trimmed }),
-				},
-			);
-			if (state.activeChat?.id !== originChatId) return;
-			composerInput.value = "";
-			state.activeChat = updated;
-			syncActiveChatSummary();
-			renderChat();
-		} catch (error) {
-			if (state.activeChat?.id !== originChatId) return;
-			showErrorBanner({
-				message: t("toast.slashFailed", { error: (error as Error).message }),
-				retryAction: () => sendPrompt(trimmed),
-			});
+		if (!state.activeChat) {
+			await createNewChat();
 		}
-		return;
-	}
+		if (!state.activeChat) return;
 
-	const chatId = state.activeChat.id;
-	state.autoScrollPaused = false;
-	el("jump-to-bottom-btn").classList.add("hidden");
+		// Slash command path
+		if (trimmed.startsWith("/")) {
+			const originChatId = state.activeChat.id;
+			try {
+				const updated = await apiJson<ChatDetail & { slashResult?: string }>(
+					`/api/chats/${encodeURIComponent(originChatId)}/messages`,
+					{
+						method: "POST",
+						body: JSON.stringify({ action: "slash", command: trimmed }),
+					},
+				);
+				if (state.activeChat?.id !== originChatId) return;
+				composerInput.value = "";
+				state.activeChat = updated;
+				syncActiveChatSummary();
+				renderChat();
+			} catch (error) {
+				if (state.activeChat?.id !== originChatId) return;
+				showErrorBanner({
+					message: t("toast.slashFailed", { error: (error as Error).message }),
+					retryAction: () => sendPrompt(trimmed),
+				});
+			}
+			return;
+		}
 
-	const now = Date.now();
-	const optimisticUser: RenderedMessage = {
-		id: `pending-user-${now}`,
-		role: "user",
-		name: state.settings.userName || t("msg.you"),
-		content: trimmed,
-		displayContent: trimmed,
-		swipes: [],
-		swipeId: 0,
-	};
-	const activeChar = findActiveCharacter();
-	const pendingAssistant: RenderedMessage = {
-		id: `pending-assistant-${now}`,
-		role: "assistant",
-		name: activeChar?.name ?? t("msg.assistant"),
-		content: "",
-		displayContent: "",
-		swipes: [{ id: `pending-swipe-${now}`, content: "" }],
-		swipeId: 0,
-	};
+		const chatId = state.activeChat.id;
+		state.autoScrollPaused = false;
+		el("jump-to-bottom-btn").classList.add("hidden");
 
-	state.activeChat.messages.push(optimisticUser, pendingAssistant);
-	if (!virtualList) {
-		initVirtualList();
-	}
-	virtualList?.setItems(state.activeChat.messages, {
-		scrollToBottom: true,
-		sessionKey: chatId,
-	});
-	broadcastIframeEvent("message_sent", [trimmed]);
+		const now = Date.now();
+		const optimisticUser: RenderedMessage = {
+			id: `pending-user-${now}`,
+			role: "user",
+			name: state.settings.userName || t("msg.you"),
+			content: trimmed,
+			displayContent: trimmed,
+			swipes: [],
+			swipeId: 0,
+		};
+		const activeChar = findActiveCharacter();
+		const pendingAssistant: RenderedMessage = {
+			id: `pending-assistant-${now}`,
+			role: "assistant",
+			name: activeChar?.name ?? t("msg.assistant"),
+			content: "",
+			displayContent: "",
+			swipes: [{ id: `pending-swipe-${now}`, content: "" }],
+			swipeId: 0,
+		};
 
-	await streamGeneration(
-		chatId,
-		`/api/chats/${encodeURIComponent(chatId)}/generate`,
-		{
-			userInput: trimmed,
-			presetId: state.activePresetId || undefined,
-		},
-		pendingAssistant.id,
-		{
-			followBottom: true,
-			onAccepted: () => {
-				if (composerInput.value.trim() === trimmed) {
-					composerInput.value = "";
-				}
+		state.activeChat.messages.push(optimisticUser, pendingAssistant);
+		if (!virtualList) {
+			initVirtualList();
+		}
+		virtualList?.setItems(state.activeChat.messages, {
+			scrollToBottom: true,
+			sessionKey: chatId,
+		});
+		broadcastIframeEvent("message_sent", [trimmed]);
+
+		await streamGeneration(
+			chatId,
+			`/api/chats/${encodeURIComponent(chatId)}/generate`,
+			{
+				userInput: trimmed,
+				presetId: state.activePresetId || undefined,
 			},
-			draftToRestore: trimmed,
-			retryAction: () => sendPrompt(trimmed),
-		},
-	);
+			pendingAssistant.id,
+			{
+				followBottom: true,
+				onAccepted: () => {
+					if (composerInput.value.trim() === trimmed) {
+						composerInput.value = "";
+					}
+				},
+				draftToRestore: trimmed,
+				retryAction: () => sendPrompt(trimmed),
+			},
+		);
+	} finally {
+		state.sendingPrompt = false;
+		if (!state.abortController) {
+			el("send-btn").removeAttribute("disabled");
+		}
+	}
 }
 
 // ---- Unified File Importer ----
 
 async function importFiles(files: FileList | File[], options: { autoSelectPreset?: boolean } = {}): Promise<void> {
+	if (state.importingFiles) return;
+	const fileList = Array.from(files);
+	if (fileList.length === 0) return;
+
+	state.importingFiles = true;
 	const imported: string[] = [];
 	const importedPresetIds: string[] = [];
 	try {
-		for (const file of Array.from(files)) {
+		for (const file of fileList) {
 			const buf = await file.arrayBuffer();
 			const res = await fetch("/api/import", {
 				method: "POST",
@@ -3312,27 +3377,36 @@ async function importFiles(files: FileList | File[], options: { autoSelectPreset
 			if (!res.ok) {
 				throw new Error(await extractErrorMessage(res));
 			}
-			const result = (await res.json()) as {
-				kind: string;
-				id?: string;
-				name?: string;
-				adoptedLorebook?: { id: string; name: string; entryCount?: number; entries?: unknown[] };
-			};
-			const baseItem = `${result.kind}: ${result.name ?? file.name}`;
-			if (result.adoptedLorebook) {
-				const entryCount = result.adoptedLorebook.entryCount ?? result.adoptedLorebook.entries?.length ?? 0;
+			let raw: unknown;
+			try {
+				raw = await res.json();
+			} catch {
+				throw new Error(`Invalid JSON response from /api/import for "${file.name}"`);
+			}
+			if (!isRecord(raw) || typeof raw.kind !== "string" || !raw.kind.trim()) {
+				throw new Error(`Unexpected import response payload for "${file.name}"`);
+			}
+			const importedName = typeof raw.name === "string" && raw.name.trim() ? raw.name : file.name;
+			const baseItem = `${raw.kind}: ${importedName}`;
+			if (isRecord(raw.adoptedLorebook) && typeof raw.adoptedLorebook.name === "string") {
+				const entryCount =
+					typeof raw.adoptedLorebook.entryCount === "number"
+						? raw.adoptedLorebook.entryCount
+						: Array.isArray(raw.adoptedLorebook.entries)
+							? raw.adoptedLorebook.entries.length
+							: 0;
 				imported.push(
 					t("toast.importedWithLorebook", {
 						item: baseItem,
-						lorebook: result.adoptedLorebook.name,
+						lorebook: raw.adoptedLorebook.name,
 						count: entryCount,
 					}),
 				);
 			} else {
 				imported.push(baseItem);
 			}
-			if (result.kind === "preset" && result.id) {
-				importedPresetIds.push(result.id);
+			if (raw.kind === "preset" && typeof raw.id === "string" && raw.id.trim()) {
+				importedPresetIds.push(raw.id);
 			}
 		}
 		showToast(t("toast.imported", { items: imported.join(", ") }), "success");
@@ -3342,6 +3416,8 @@ async function importFiles(files: FileList | File[], options: { autoSelectPreset
 		}
 	} catch (error) {
 		showToast(t("toast.importFailed", { error: (error as Error).message }), "error");
+	} finally {
+		state.importingFiles = false;
 	}
 }
 
@@ -4057,7 +4133,21 @@ async function openLorebookEditor(bookId: string): Promise<void> {
 function setupIframeRpcRelay(): void {
 	window.addEventListener("message", async (event: MessageEvent) => {
 		const data = event.data as Record<string, unknown> | null;
-		if (data?.__piStRpc !== true || (data.kind !== undefined && data.kind !== "request")) {
+		if (data?.__piStRpc !== true) {
+			return;
+		}
+		if (data.kind === "ready") {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					binding.ready = true;
+					binding.resolveReady();
+				}
+			}
+			return;
+		}
+		if (data.kind !== undefined && data.kind !== "request") {
 			return;
 		}
 		const source = event.source as Window | null;
@@ -4066,6 +4156,8 @@ function setupIframeRpcRelay(): void {
 		const binding = iframeBindings.get(source);
 		if (!binding?.iframe.isConnected || binding.iframe.contentWindow !== source) {
 			if (binding) {
+				binding.ready = true;
+				binding.resolveReady();
 				iframeBindings.delete(source);
 			}
 			source.postMessage(

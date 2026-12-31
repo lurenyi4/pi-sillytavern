@@ -132,8 +132,10 @@ async function main() {
 		mkdirSync(projectDir, { recursive: true });
 		mkdirSync(dataDir, { recursive: true });
 
-		// Ensure workspace build artifacts exist (required for dist/ packaging & copy-web-assets)
-		if (!existsSync(join(repoRoot, "apps/web/dist/app.js"))) {
+		// Always build workspace packages so cold-start packaging verifies the current working tree
+		// (an explicit --skip-build flag is supported for manual debugging only).
+		const skipBuild = process.argv.includes("--skip-build");
+		if (!skipBuild) {
 			console.log("[verify:coldstart] Building workspace packages...");
 			runNpm(["run", "build"], repoRoot);
 		}

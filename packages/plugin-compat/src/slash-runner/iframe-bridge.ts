@@ -730,12 +730,31 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	helper.initializeGlobal = initializeGlobal;
 	helper.waitGlobalInitialized = waitGlobalInitialized;
+	var readyTimer = null;
+	function emitReady() {
+		readyTimer = null;
+		if (disposed) return;
+		try {
+			window.parent.postMessage({ __piStRpc: true, kind: "ready" }, TARGET_ORIGIN);
+		} catch (_e) {
+			// Ignore detached parent postMessage errors
+		}
+	}
+	function scheduleReady() {
+		if (disposed || readyTimer !== null) return;
+		readyTimer = setTimeout(emitReady, 0);
+	}
 	function disposeBridge() {
 		if (disposed) return;
 		disposed = true;
+		if (readyTimer !== null) {
+			clearTimeout(readyTimer);
+			readyTimer = null;
+		}
 		if (typeof window.removeEventListener === "function") {
 			window.removeEventListener("message", onBridgeMessage);
 			window.removeEventListener("pagehide", disposeBridge);
+			window.removeEventListener("load", scheduleReady);
 		}
 		pending.forEach(function (entry) {
 			clearTimeout(entry.timer);
@@ -754,6 +773,11 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	helper.dispose = disposeBridge;
 	window.__piStDispose = disposeBridge;
 	window.addEventListener("pagehide", disposeBridge);
+	if (typeof document !== "undefined" && document.readyState === "complete") {
+		scheduleReady();
+	} else {
+		window.addEventListener("load", scheduleReady, { once: true });
+	}
 	window.initializeGlobal = initializeGlobal;
 	window.waitGlobalInitialized = waitGlobalInitialized;
 
@@ -1132,17 +1156,179 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 })();`;
 }
 
+function isAsciiWhitespace(code: number): boolean {
+	return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d;
+}
+
+function isTagNameDelimiter(ch: string | undefined): boolean {
+	if (!ch) return true;
+	const code = ch.charCodeAt(0);
+	return isAsciiWhitespace(code) || ch === "/" || ch === ">";
+}
+
+function skipWhitespaceAndComments(html: string, start: number): number {
+	let pos = start;
+	while (pos < html.length) {
+		while (pos < html.length && isAsciiWhitespace(html.charCodeAt(pos))) {
+			pos++;
+		}
+		if (html.startsWith("<!--", pos)) {
+			// HTML5 abrupt-closing-of-empty-comment tokens: <!--> and <!--->
+			if (html.startsWith("<!-->", pos)) {
+				pos += 5;
+				continue;
+			}
+			if (html.startsWith("<!--->", pos)) {
+				pos += 6;
+				continue;
+			}
+			const endNormal = html.indexOf("-->", pos + 4);
+			const endBang = html.indexOf("--!>", pos + 4);
+			if (endNormal === -1 && endBang === -1) return -1;
+			if (endBang !== -1 && (endNormal === -1 || endBang < endNormal)) {
+				pos = endBang + 4;
+			} else {
+				pos = endNormal + 3;
+			}
+			continue;
+		}
+		break;
+	}
+	return pos;
+}
+
+type OpenTagAttrState =
+	| "before_attr_name"
+	| "attr_name"
+	| "after_attr_name"
+	| "before_attr_value"
+	| "attr_value_double"
+	| "attr_value_single"
+	| "attr_value_unquoted";
+
+function matchOpenTagEnd(html: string, start: number, tagName: string): number {
+	if (html.charCodeAt(start) !== 0x3c) return -1;
+	const nameEnd = start + 1 + tagName.length;
+	if (html.slice(start + 1, nameEnd).toLowerCase() !== tagName) return -1;
+	if (!isTagNameDelimiter(html[nameEnd])) return -1;
+
+	let pos = nameEnd;
+	let state: OpenTagAttrState = "before_attr_name";
+	while (pos < html.length) {
+		const code = html.charCodeAt(pos);
+		switch (state) {
+			case "before_attr_name":
+				if (isAsciiWhitespace(code) || code === 0x2f) {
+					// whitespace or '/'
+				} else if (code === 0x3e) {
+					return pos + 1;
+				} else {
+					state = "attr_name";
+				}
+				break;
+			case "attr_name":
+				if (isAsciiWhitespace(code)) {
+					state = "after_attr_name";
+				} else if (code === 0x2f) {
+					state = "before_attr_name";
+				} else if (code === 0x3d) {
+					state = "before_attr_value";
+				} else if (code === 0x3e) {
+					return pos + 1;
+				}
+				break;
+			case "after_attr_name":
+				if (isAsciiWhitespace(code)) {
+					// stay in after_attr_name
+				} else if (code === 0x2f) {
+					state = "before_attr_name";
+				} else if (code === 0x3d) {
+					state = "before_attr_value";
+				} else if (code === 0x3e) {
+					return pos + 1;
+				} else {
+					state = "attr_name";
+				}
+				break;
+			case "before_attr_value":
+				if (isAsciiWhitespace(code)) {
+					// stay in before_attr_value
+				} else if (code === 0x22) {
+					state = "attr_value_double";
+				} else if (code === 0x27) {
+					state = "attr_value_single";
+				} else if (code === 0x3e) {
+					return pos + 1;
+				} else {
+					state = "attr_value_unquoted";
+				}
+				break;
+			case "attr_value_double":
+				if (code === 0x22) {
+					state = "before_attr_name";
+				}
+				break;
+			case "attr_value_single":
+				if (code === 0x27) {
+					state = "before_attr_name";
+				}
+				break;
+			case "attr_value_unquoted":
+				if (isAsciiWhitespace(code)) {
+					state = "before_attr_name";
+				} else if (code === 0x3e) {
+					return pos + 1;
+				}
+				break;
+		}
+		pos++;
+	}
+	return -1;
+}
+
+function findPrologueHeadInsertion(html: string): { kind: "after_head" | "after_html" | "wrap"; index: number } {
+	let pos = skipWhitespaceAndComments(html, 0);
+	if (pos === -1) return { kind: "wrap", index: 0 };
+
+	if (html.slice(pos, pos + 9).toLowerCase() === "<!doctype") {
+		const doctypeEnd = html.indexOf(">", pos + 9);
+		if (doctypeEnd === -1) return { kind: "wrap", index: 0 };
+		pos = skipWhitespaceAndComments(html, doctypeEnd + 1);
+		if (pos === -1) return { kind: "wrap", index: 0 };
+	}
+
+	const afterHtml = matchOpenTagEnd(html, pos, "html");
+	if (afterHtml !== -1) {
+		const afterHtmlSkipped = skipWhitespaceAndComments(html, afterHtml);
+		if (afterHtmlSkipped !== -1) {
+			const afterHead = matchOpenTagEnd(html, afterHtmlSkipped, "head");
+			if (afterHead !== -1) {
+				return { kind: "after_head", index: afterHead };
+			}
+		}
+		return { kind: "after_html", index: afterHtml };
+	}
+
+	const afterHead = matchOpenTagEnd(html, pos, "head");
+	if (afterHead !== -1) {
+		return { kind: "after_head", index: afterHead };
+	}
+
+	return { kind: "wrap", index: 0 };
+}
+
 /**
  * Wraps an HTML document/fragment with the inline `TavernHelper` client shim `<script>`
  * so it can be safely rendered inside `<iframe sandbox="allow-scripts" srcdoc="...">`.
  */
 export function wrapIframeHtml(html: string, options: IframeClientShimOptions = {}): string {
 	const scriptTag = `<script>${generateIframeClientShim(options)}</script>`;
-	if (/<head[^>]*>/i.test(html)) {
-		return html.replace(/<head([^>]*)>/i, `<head$1>\n${scriptTag}`);
+	const insertion = findPrologueHeadInsertion(html);
+	if (insertion.kind === "after_head") {
+		return `${html.slice(0, insertion.index)}\n${scriptTag}${html.slice(insertion.index)}`;
 	}
-	if (/<html[^>]*>/i.test(html)) {
-		return html.replace(/<html([^>]*)>/i, `<html$1><head>${scriptTag}</head>`);
+	if (insertion.kind === "after_html") {
+		return `${html.slice(0, insertion.index)}<head>${scriptTag}</head>${html.slice(insertion.index)}`;
 	}
 	return `<!DOCTYPE html><html><head><meta charset="utf-8">${scriptTag}</head><body>${html}</body></html>`;
 }

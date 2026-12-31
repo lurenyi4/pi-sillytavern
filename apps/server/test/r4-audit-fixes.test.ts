@@ -353,36 +353,16 @@ describe("Part B — Auto-Patrol R4 Audit Fixes (Server, SSRF, Store, Gemini, We
 		expect(await server.store.getScopedVariables("preset", "p-del")).toEqual({});
 	});
 
-	it("P2 #9: wrapBackgroundHtmlWithCsp ignores <head> tags inside HTML comments", async () => {
-		// Verify directly against the compiled web app source logic
+	it("P2 #9: wrapBackgroundHtmlWithCsp uses DOMParser instead of regex <head> matching", async () => {
 		const appSource = await readFile(join(process.cwd(), "apps/web/src/app.ts"), "utf8");
-		const fnMatch = /function wrapBackgroundHtmlWithCsp[\s\S]*?\n\}/.exec(appSource);
-		expect(fnMatch).not.toBeNull();
-		const constMatch = /const BACKGROUND_HTML_CSP_META =[\s\S]*?;/.exec(appSource);
-		expect(constMatch).not.toBeNull();
+		expect(appSource).toContain('import { wrapBackgroundHtmlWithCsp } from "./background-csp.js"');
+		expect(appSource).not.toContain("tokenRe");
 
-		// Evaluate the exact token regex logic on commented <head> payloads
-		const tokenRe = /<!--[\s\S]*?-->|<head\b[^>]*>/gi;
-		const wrap = (rawHtml: string): string => {
-			tokenRe.lastIndex = 0;
-			for (let match = tokenRe.exec(rawHtml); match !== null; match = tokenRe.exec(rawHtml)) {
-				if (match[0].startsWith("<!--")) continue;
-				const insertAt = match.index + match[0].length;
-				return `${rawHtml.slice(0, insertAt)}<meta http-equiv="Content-Security-Policy">${rawHtml.slice(insertAt)}`;
-			}
-			return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"></head><body>${rawHtml}</body></html>`;
-		};
-
-		const commentedOnly = "<!-- <head> --><div>bg</div>";
-		const wrappedCommented = wrap(commentedOnly);
-		expect(wrappedCommented).toMatch(
-			/^<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy"><\/head>/,
-		);
-
-		const commentedThenReal = "<!-- <head> --><html><head><title>x</title></head><body>ok</body></html>";
-		const wrappedReal = wrap(commentedThenReal);
-		expect(wrappedReal).toBe(
-			'<!-- <head> --><html><head><meta http-equiv="Content-Security-Policy"><title>x</title></head><body>ok</body></html>',
-		);
+		const cspSource = await readFile(join(process.cwd(), "apps/web/src/background-csp.ts"), "utf8");
+		expect(cspSource).toContain('new DOMParser().parseFromString(rawHtml, "text/html")');
+		expect(cspSource).toContain('doc.querySelectorAll("base")');
+		expect(cspSource).toContain("head.prepend(cspMeta)");
+		expect(cspSource).toContain("<!doctype html>");
+		expect(cspSource).toContain("root.outerHTML");
 	});
 });
