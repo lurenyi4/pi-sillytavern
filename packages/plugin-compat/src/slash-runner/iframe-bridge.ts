@@ -705,10 +705,10 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	function sanitizeForPostMessage(val, depth, seen) {
 		var d = depth || 0;
 		if (val === null || val === undefined) return val;
-		if (d > 12) return undefined;
 		var t = typeof val;
 		if (t === "string" || t === "number" || t === "boolean") return val;
 		if (t === "function" || t === "symbol" || t === "bigint") return undefined;
+		if (d > 12) return undefined;
 		if (typeof val.then === "function") return undefined;
 		if (typeof Node !== "undefined" && val instanceof Node) return undefined;
 		if (val instanceof Date) return val.toISOString();
@@ -758,8 +758,14 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				reject(new Error("TavernHelper RPC timeout for " + method));
 			}, effectiveTimeout);
 			pending.set(id, { resolve: resolve, reject: reject, timer: timer });
-			var safeArgs = sanitizeForPostMessage(args || [], 0);
-			window.parent.postMessage({ __piStRpc: true, kind: "request", id: id, method: method, args: safeArgs }, TARGET_ORIGIN);
+			try {
+				var safeArgs = sanitizeForPostMessage(args || [], 0);
+				window.parent.postMessage({ __piStRpc: true, kind: "request", id: id, method: method, args: safeArgs }, TARGET_ORIGIN);
+			} catch (err) {
+				clearTimeout(timer);
+				pending.delete(id);
+				reject(err);
+			}
 		});
 	}
 
@@ -1152,9 +1158,18 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 					__piStRpc: true,
 					kind: "global_invoke_result",
 					id: id,
-					result: result
+					result: sanitizeForPostMessage(result, 0)
 				}, TARGET_ORIGIN);
-			} catch (_e) {}
+			} catch (err) {
+				try {
+					window.parent.postMessage({
+						__piStRpc: true,
+						kind: "global_invoke_result",
+						id: id,
+						error: { message: err && err.message ? err.message : String(err) }
+					}, TARGET_ORIGIN);
+				} catch (_e2) {}
+			}
 		}, function (err) {
 			try {
 				window.parent.postMessage({

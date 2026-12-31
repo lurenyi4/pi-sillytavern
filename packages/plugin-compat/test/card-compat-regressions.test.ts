@@ -114,7 +114,55 @@ describe("real-world character card compatibility regressions", () => {
 		expect(extracted.textWithPlaceholders).toContain('```json\n{"hp": 100}\n```');
 		expect(extracted.textWithPlaceholders).toContain("<!--PI_ST_IFRAME:iframe-block-1-->");
 
-		// (b) Prose starting with <body> between two ```js blocks must stay completely untouched
+		// (b) ```yaml followed by ```html widget must extract cleanly
+		const yamlThenHtml = [
+			"```yaml",
+			"hp: 100",
+			"mp: 50",
+			"```",
+			"",
+			"```html",
+			'<div id="app">Widget</div><script>console.log(1)</script>',
+			"```",
+		].join("\n");
+		const yamlHtmlExtracted = extractIframeBlocks(yamlThenHtml);
+		expect(yamlHtmlExtracted.blocks).toHaveLength(1);
+		expect(yamlHtmlExtracted.blocks[0].source).toBe("fenced_html");
+		expect(yamlHtmlExtracted.blocks[0].html).toBe('<div id="app">Widget</div><script>console.log(1)</script>');
+		expect(yamlHtmlExtracted.textWithPlaceholders).toContain("```yaml\nhp: 100\nmp: 50\n```");
+
+		// (c) ```json and ```yaml followed by bare ```\n<body>...</body>\n``` must extract cleanly
+		const jsonThenBareBody = [
+			"```json",
+			'{"a":1}',
+			"```",
+			"",
+			"```",
+			"<body><div id='bare-json'>Bare Widget</div></body>",
+			"```",
+		].join("\n");
+		const jsonBareExtracted = extractIframeBlocks(jsonThenBareBody);
+		expect(jsonBareExtracted.blocks).toHaveLength(1);
+		expect(jsonBareExtracted.blocks[0].source).toBe("fenced_html");
+		expect(jsonBareExtracted.blocks[0].html).toBe("<body><div id='bare-json'>Bare Widget</div></body>");
+		expect(jsonBareExtracted.textWithPlaceholders).toContain('```json\n{"a":1}\n```');
+
+		const yamlThenBareBody = [
+			"```yaml",
+			"status: active",
+			"```",
+			"",
+			"```",
+			"<body><section>YAML Bare Widget</section></body>",
+			"```",
+		].join("\n");
+		const yamlBareExtracted = extractIframeBlocks(yamlThenBareBody);
+		expect(yamlBareExtracted.blocks).toHaveLength(1);
+		expect(yamlBareExtracted.blocks[0].source).toBe("fenced_html");
+		expect(yamlBareExtracted.blocks[0].html).toBe("<body><section>YAML Bare Widget</section></body>");
+		expect(yamlBareExtracted.textWithPlaceholders).toContain("```yaml\nstatus: active\n```");
+
+		// (d) Prose starting with <body> between two ```js blocks must stay completely untouched
 		const twoJsWithBodyProse = [
 			"```js",
 			"const x = 1;",
@@ -168,17 +216,19 @@ describe("real-world character card compatibility regressions", () => {
 		});
 		vm.runInContext(generateIframeClientShim({ timeoutMs: 5000 }), ctx);
 
-		// Build a multi-branch circular object and a shared DAG node
+		// Build a Proxy-wrapped multi-branch circular object (like Vue 3 reactive proxies) and a shared DAG node
 		const shared = { ok: 1 };
-		const circular: Record<string, unknown> = { name: "cycle", a: shared, b: shared };
-		circular.self = circular;
-		circular.left = circular;
-		circular.right = circular;
+		const circularTarget: Record<string, unknown> = { name: "cycle", a: shared, b: shared };
+		const circular = new Proxy(circularTarget, {});
+		circularTarget.self = circular;
+		circularTarget.left = circular;
+		circularTarget.right = circular;
 
-		// Build an object deeper than depth 12 containing non-cloneable function & Symbol
+		// Build an object deeper than depth 12 containing non-cloneable function, Symbol, and Proxy
 		let deep: Record<string, unknown> = {
 			fn: () => "uncloneable",
 			sym: Symbol("uncloneable"),
+			proxy: new Proxy({ inner: 1 }, {}),
 			leaf: "too-deep",
 		};
 		for (let i = 0; i < 15; i++) {
@@ -188,7 +238,7 @@ describe("real-world character card compatibility regressions", () => {
 		const helper = sandboxWindow.TavernHelper as {
 			replaceVariables: (v: unknown) => Promise<unknown>;
 		};
-		// Trigger RPC postMessage with both circular and depth>12 payloads
+		// Trigger RPC postMessage with both circular Proxy and depth>12 payloads
 		void helper.replaceVariables({ circular, deep });
 
 		expect(postedMessages).toHaveLength(1);
@@ -200,7 +250,7 @@ describe("real-world character card compatibility regressions", () => {
 		expect(msg.args[0].circular.left).toBeUndefined();
 		expect(msg.args[0].circular.right).toBeUndefined();
 
-		// Walk down deep object and verify depth > 12 was pruned (no uncloneable function/symbol leaked)
+		// Walk down deep object and verify depth > 12 was pruned (no uncloneable function/symbol/Proxy leaked)
 		let cursor = msg.args[0].deep as Record<string, unknown> | undefined;
 		let depthReached = 0;
 		while (cursor && typeof cursor === "object" && "nested" in cursor) {
@@ -209,6 +259,56 @@ describe("real-world character card compatibility regressions", () => {
 		}
 		expect(depthReached).toBeLessThanOrEqual(12);
 		expect(cursor).toEqual({});
+	});
+
+	it("clears pending timer and rejects immediately when callRpc postMessage throws", async () => {
+		const activeTimers = new Set<number>();
+		let nextTimerId = 1;
+		const clearedTimers: number[] = [];
+
+		const sandboxWindow: Record<string, unknown> = {
+			addEventListener() {},
+			removeEventListener() {},
+			parent: {
+				postMessage() {
+					throw new Error("Simulated DataCloneError");
+				},
+			},
+		};
+		sandboxWindow.window = sandboxWindow;
+		sandboxWindow.self = sandboxWindow;
+
+		const ctx = vm.createContext({
+			window: sandboxWindow,
+			self: sandboxWindow,
+			setTimeout: () => {
+				const id = nextTimerId++;
+				activeTimers.add(id);
+				return id;
+			},
+			clearTimeout: (id: number) => {
+				activeTimers.delete(id);
+				clearedTimers.push(id);
+			},
+			Date,
+			RegExp,
+			Map,
+			Set,
+			Promise,
+			Error,
+			Object,
+			Array,
+			JSON,
+			Math,
+		});
+		vm.runInContext(generateIframeClientShim({ timeoutMs: 30_000 }), ctx);
+
+		const helper = sandboxWindow.TavernHelper as {
+			replaceVariables: (v: unknown) => Promise<unknown>;
+		};
+		await expect(helper.replaceVariables({ hp: 10 })).rejects.toThrow("Simulated DataCloneError");
+		expect(clearedTimers.length).toBeGreaterThanOrEqual(1);
+		expect(activeTimers.size).toBe(0);
 	});
 
 	it("preserves constant and insertionOrder from LorebookEntry in SillyTavern.loadWorldInfo (P1-4)", async () => {

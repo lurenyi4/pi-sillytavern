@@ -150,6 +150,32 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		const createdChar = (await charRes.json()) as { id: string; tavernScriptsCount?: number };
 		expect(createdChar.tavernScriptsCount).toBe(1);
 
+		// Import a minimal character-scoped Risu module with backgroundEmbedding so #risu-background-layer renders
+		const bgModRes = await page.request.post(`${baseUrl}/api/import`, {
+			headers: {
+				"content-type": "application/json",
+				"x-filename": encodeURIComponent("compat-bg-module.json"),
+			},
+			data: Buffer.from(
+				JSON.stringify({
+					type: "risuModule",
+					id: "compat-bg-mod",
+					name: "Compat Background Layer",
+					description: "Minimal backgroundEmbedding for opaque-sandbox regression assertion",
+					backgroundEmbedding: "<style>body{background:transparent}</style><div id='compat-bg'></div>",
+					regex: [],
+					trigger: [],
+				}),
+				"utf-8",
+			),
+		});
+		expect(bgModRes.status()).toBe(201);
+		const bgMod = (await bgModRes.json()) as { id: string };
+		const patchBgMod = await page.request.patch(`${baseUrl}/api/modules/${encodeURIComponent(bgMod.id)}`, {
+			data: { scope: "character", characterIds: [createdChar.id] },
+		});
+		expect(patchBgMod.ok()).toBe(true);
+
 		const chatRes = await page.request.post(`${baseUrl}/api/chats`, {
 			data: { characterId: createdChar.id, title: "Card Compat E2E Chat" },
 		});
@@ -189,11 +215,10 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 			cleanupType: "function",
 		});
 
-		// 3. Verify background layer iframe (if present) stays strictly opaque-origin (no allow-same-origin)
-		const bgIframeCount = await page.locator("#risu-background-layer").count();
-		if (bgIframeCount > 0) {
-			await expect(page.locator("#risu-background-layer")).toHaveAttribute("sandbox", "allow-scripts");
-		}
+		// 3. Verify background layer iframe is rendered and stays strictly opaque-origin (no allow-same-origin)
+		const bgIframe = page.locator("#risu-background-layer");
+		await expect(bgIframe).toHaveCount(1);
+		await expect(bgIframe).toHaveAttribute("sandbox", "allow-scripts");
 
 		// 4. Zero runtime errors
 		expect(consoleErrors).toEqual([]);
