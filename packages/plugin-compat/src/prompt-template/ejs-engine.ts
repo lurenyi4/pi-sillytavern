@@ -1462,48 +1462,56 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		return allVariables(variables);
 	};
 
-	const evalTemplateFn = async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
-		const parentFrame = frameStorage.getStore();
-		if (parentFrame) {
-			parentFrame.budget.callDepth++;
-			if (parentFrame.budget.callDepth > parentFrame.budget.maxCallDepth) {
-				parentFrame.budget.callDepth--;
-				throw new RangeError(`Maximum call stack size exceeded (${parentFrame.budget.maxCallDepth})`);
-			}
-		}
-		try {
-			const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+	const evalTemplateFn = (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
+		const promise = (async (): Promise<string> => {
+			const parentFrame = frameStorage.getStore();
 			if (parentFrame) {
-				for (const [k, v] of boundedObjectEntries(parentFrame.callOverlay, "evalTemplate")) {
-					mergedGlobals[k] = v;
+				parentFrame.budget.callDepth++;
+				if (parentFrame.budget.callDepth > parentFrame.budget.maxCallDepth) {
+					parentFrame.budget.callDepth--;
+					throw new RangeError(`Maximum call stack size exceeded (${parentFrame.budget.maxCallDepth})`);
 				}
 			}
-			if (extraGlobals && typeof extraGlobals === "object") {
-				for (const [k, v] of boundedObjectEntries(extraGlobals, "evalTemplate")) {
-					if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+			try {
+				const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+				if (parentFrame) {
+					for (const [k, v] of boundedObjectEntries(parentFrame.callOverlay, "evalTemplate")) {
 						mergedGlobals[k] = v;
 					}
 				}
-			}
-			const res = await runEjs(safeToString(nestedTemplate ?? "", "evalTemplate"), mergedGlobals, parentFrame?.budget);
-			if (parentFrame) {
-				for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
-				for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
-				for (const inj of res.injections) {
-					const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
-					if (existingIdx >= 0) {
-						parentFrame.localInjections[existingIdx] = inj;
-					} else {
-						parentFrame.localInjections.push(inj);
+				if (extraGlobals && typeof extraGlobals === "object") {
+					for (const [k, v] of boundedObjectEntries(extraGlobals, "evalTemplate")) {
+						if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+							mergedGlobals[k] = v;
+						}
 					}
 				}
+				const res = await runEjs(
+					safeToString(nestedTemplate ?? "", "evalTemplate"),
+					mergedGlobals,
+					parentFrame?.budget,
+				);
+				if (parentFrame) {
+					for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
+					for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
+					for (const inj of res.injections) {
+						const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
+						if (existingIdx >= 0) {
+							parentFrame.localInjections[existingIdx] = inj;
+						} else {
+							parentFrame.localInjections.push(inj);
+						}
+					}
+				}
+				return res.output;
+			} finally {
+				if (parentFrame) {
+					parentFrame.budget.callDepth--;
+				}
 			}
-			return res.output;
-		} finally {
-			if (parentFrame) {
-				parentFrame.budget.callDepth--;
-			}
-		}
+		})();
+		promise.catch(() => {});
+		return promise;
 	};
 
 	const sandboxEjsTemplate = freezeReadOnlyDeep({

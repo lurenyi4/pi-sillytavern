@@ -739,7 +739,13 @@ export class ChatOrchestrator {
 			activeUserPersona: string;
 		},
 		triggerType: "start" | "input" | "output" | "manual",
-		options?: { triggerName?: string; data?: string; persistVariables?: boolean; disposalEpoch?: number },
+		options?: {
+			triggerName?: string;
+			data?: string;
+			persistVariables?: boolean;
+			disposalEpoch?: number;
+			signal?: AbortSignal;
+		},
 	): Promise<TriggerRunResult> {
 		const effectiveEpoch = options?.disposalEpoch ?? this.getChatDisposalEpoch(session.id);
 		if (this.isChatDisposedSince(session.id, effectiveEpoch)) {
@@ -2862,7 +2868,10 @@ export class ChatOrchestrator {
 			// 0. Ensure start triggers / Lua scripts are initialized for this chat session
 			if (ctx.triggerScripts.length > 0 && !chatState.startTriggered) {
 				if (session.messages.length <= 1) {
-					const startRes = await this.runTriggersWithSync(session, ctx, "start", { disposalEpoch });
+					const startRes = await this.runTriggersWithSync(session, ctx, "start", {
+						disposalEpoch,
+						signal: controller.signal,
+					});
 					if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 						yield { event: "error", data: { message: "Generation aborted" } };
 						return;
@@ -3025,6 +3034,7 @@ export class ChatOrchestrator {
 				const inputRes = await this.runTriggersWithSync(session, ctx, "input", {
 					persistVariables: false,
 					disposalEpoch,
+					signal: controller.signal,
 				});
 				if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 					await rollbackAppendedUserMessage();
@@ -3396,7 +3406,10 @@ export class ChatOrchestrator {
 				!controller.signal.aborted &&
 				!this.isChatDisposedSince(chatId, disposalEpoch)
 			) {
-				await this.runTriggersWithSync(session, ctx, "output", { disposalEpoch });
+				await this.runTriggersWithSync(session, ctx, "output", {
+					disposalEpoch,
+					signal: controller.signal,
+				});
 			}
 
 			// 8. Record cache diagnostics for this turn (never overwrite real provider readback with theoretical estimate)

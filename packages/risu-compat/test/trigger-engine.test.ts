@@ -251,4 +251,129 @@ describe("TriggerEngine (RisuAI Trigger V1 + V2/Lua)", () => {
 		expect(host.getChatVar("inf")).toBe("25");
 		expect(res.warnings.some((w) => w.includes("safety iteration cap"))).toBe(true);
 	});
+
+	it("enforces cumulative execution step cap across nested v2LoopNTimes without exponential DoS", async () => {
+		const host = new InMemoryTriggerHost({ chatVars: { count: "0" } });
+		const scripts: TriggerScript[] = [
+			{
+				comment: "Nested Loop Bomb",
+				type: "manual",
+				conditions: [],
+				effect: [
+					{ type: "v2LoopNTimes", indent: 0, value: "1000" },
+					{ type: "v2LoopNTimes", indent: 1, value: "1000" },
+					{ type: "v2LoopNTimes", indent: 2, value: "1000" },
+					{ type: "v2SetVar", indent: 3, destination: "count", operator: "+=", value: "1" },
+					{ type: "v2EndIndent", indent: 2 },
+					{ type: "v2EndIndent", indent: 1 },
+					{ type: "v2EndIndent", indent: 0 },
+				],
+			},
+		];
+
+		const start = performance.now();
+		const engine = new TriggerEngine({ maxLoopIterations: 1000, maxTotalSteps: 200 });
+		const res = await engine.runTriggers("manual", scripts, host);
+		expect(performance.now() - start).toBeLessThan(200);
+		expect(res.stopped).toBe(true);
+		const executed = Number(host.getChatVar("count"));
+		expect(executed).toBeGreaterThan(0);
+		expect(executed).toBeLessThan(200);
+		const capWarnings = res.warnings.filter((w) => w.includes("cumulative execution step cap"));
+		expect(capWarnings).toHaveLength(1);
+	});
+
+	it("enforces cumulative execution step cap across v2LoopNTimes + v2RunTrigger fan-out and bounds v2AddChat", async () => {
+		const host = new InMemoryTriggerHost({ chatVars: { count: "0" } });
+		const scripts: TriggerScript[] = [
+			{
+				comment: "Outer Fanout",
+				type: "manual",
+				conditions: [],
+				effect: [
+					{ type: "v2LoopNTimes", indent: 0, value: "100" },
+					{ type: "v2RunTrigger", indent: 1, target: "Inner Worker" },
+					{ type: "v2EndIndent", indent: 0 },
+				],
+			},
+			{
+				comment: "Inner Worker",
+				type: "manual",
+				conditions: [],
+				effect: [
+					{ type: "v2LoopNTimes", indent: 0, value: "100" },
+					{ type: "v2SetVar", indent: 1, destination: "count", operator: "+=", value: "1" },
+					{ type: "v2EndIndent", indent: 0 },
+				],
+			},
+		];
+
+		const engine = new TriggerEngine({ maxLoopIterations: 100, maxTotalSteps: 150 });
+		const res = await engine.runTriggers("manual", scripts, host, { triggerName: "Outer Fanout" });
+		expect(res.stopped).toBe(true);
+		const executed = Number(host.getChatVar("count"));
+		expect(executed).toBeGreaterThan(0);
+		expect(executed).toBeLessThan(150);
+		expect(res.warnings.filter((w) => w.includes("cumulative execution step cap"))).toHaveLength(1);
+
+		// Also verify v2AddChat cap independently prevents memory/chat spam
+		const spamHost = new InMemoryTriggerHost();
+		const spamScripts: TriggerScript[] = [
+			{
+				comment: "Chat Spam",
+				type: "manual",
+				conditions: [],
+				effect: [
+					{ type: "v2LoopNTimes", indent: 0, value: "100" },
+					{ type: "v2AddChat", indent: 1, role: "char", value: "spam" },
+					{ type: "v2EndIndent", indent: 0 },
+				],
+			},
+		];
+		const spamEngine = new TriggerEngine({ maxLoopIterations: 100, maxTotalSteps: 10_000, maxChatAdditions: 10 });
+		const spamRes = await spamEngine.runTriggers("manual", spamScripts, spamHost);
+		expect(spamRes.stopped).toBe(true);
+		expect(spamHost.getChatLength()).toBe(10);
+		expect(spamRes.warnings.filter((w) => w.includes("chat message addition cap"))).toHaveLength(1);
+	});
+
+	it("aborts trigger execution cleanly when AbortSignal is aborted", async () => {
+		const controller = new AbortController();
+		let calls = 0;
+		const host = new InMemoryTriggerHost({ chatVars: { count: "0" } });
+		const origSetChatVar = host.setChatVar.bind(host);
+		host.setChatVar = (key, value) => {
+			origSetChatVar(key, value);
+			calls++;
+			if (calls >= 5) {
+				controller.abort();
+			}
+		};
+
+		const scripts: TriggerScript[] = [
+			{
+				comment: "Abortable Loop",
+				type: "manual",
+				conditions: [],
+				effect: [
+					{ type: "v2LoopNTimes", indent: 0, value: "500" },
+					{ type: "v2SetVar", indent: 1, destination: "count", operator: "+=", value: "1" },
+					{ type: "v2EndIndent", indent: 0 },
+				],
+			},
+		];
+
+		const engine = new TriggerEngine();
+		const res = await engine.runTriggers("manual", scripts, host, { signal: controller.signal });
+		expect(res.stopped).toBe(true);
+		expect(host.getChatVar("count")).toBe("5");
+		expect(res.warnings.filter((w) => w.includes("aborted via AbortSignal"))).toHaveLength(1);
+
+		// Pre-aborted signal stops immediately without running any effects
+		const host2 = new InMemoryTriggerHost({ chatVars: { count: "0" } });
+		const res2 = await engine.runTriggers("manual", scripts, host2, { signal: controller.signal });
+		expect(res2.stopped).toBe(true);
+		expect(host2.getChatVar("count")).toBe("0");
+		expect(res2.warnings.filter((w) => w.includes("aborted via AbortSignal"))).toHaveLength(1);
+	});
 });

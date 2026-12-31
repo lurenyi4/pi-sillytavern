@@ -1771,13 +1771,22 @@ function materializePromiseIterable<T>(
 	return out as Array<T | PromiseLike<T>>;
 }
 
+function disarmSandboxPromise<T>(promise: Promise<T>): Promise<T> {
+	promise.catch(() => {});
+	return promise;
+}
+
 const SAFE_PROMISE_BUILTIN = deepFreezeBuiltin({
-	resolve: <T>(v?: T) => Promise.resolve(v),
-	reject: (e?: unknown) => Promise.reject(e),
-	all: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.all(materializePromiseIterable(items, "Promise.all")),
+	resolve: <T>(v?: T) => disarmSandboxPromise(Promise.resolve(v)),
+	reject: (e?: unknown) => disarmSandboxPromise(Promise.reject(e)),
+	all: <T>(items: Iterable<T | PromiseLike<T>>) =>
+		disarmSandboxPromise(Promise.all(materializePromiseIterable(items, "Promise.all"))),
 	allSettled: <T>(items: Iterable<T | PromiseLike<T>>) =>
-		Promise.allSettled(materializePromiseIterable(items, "Promise.allSettled")),
-	race: <T>(items: Iterable<T | PromiseLike<T>>) => Promise.race(materializePromiseIterable(items, "Promise.race")),
+		disarmSandboxPromise(Promise.allSettled(materializePromiseIterable(items, "Promise.allSettled"))),
+	race: <T>(items: Iterable<T | PromiseLike<T>>) =>
+		disarmSandboxPromise(Promise.race(materializePromiseIterable(items, "Promise.race"))),
+	any: <T>(items: Iterable<T | PromiseLike<T>>) =>
+		disarmSandboxPromise(Promise.any(materializePromiseIterable(items, "Promise.any"))),
 });
 
 const SAFE_JSON_BUILTIN = deepFreezeBuiltin({
@@ -1880,9 +1889,11 @@ const SAFE_CONSTRUCTORS: Record<string, (...args: unknown[]) => unknown> = deepF
 		if (typeof executor !== "function") {
 			throw new TypeError("Promise resolver is not a function");
 		}
-		return new Promise((resolve, reject) => {
-			void (executor as (res: (v: unknown) => void, rej: (e: unknown) => void) => unknown)(resolve, reject);
-		});
+		return disarmSandboxPromise(
+			new Promise((resolve, reject) => {
+				void (executor as (res: (v: unknown) => void, rej: (e: unknown) => void) => unknown)(resolve, reject);
+			}),
+		);
 	},
 });
 
@@ -1973,6 +1984,9 @@ const GUARDED_NATIVE_FUNCTIONS: ReadonlySet<GuardedFn> = new Set([
 	Function.prototype.call,
 	Function.prototype.apply,
 	Function.prototype.bind,
+	Promise.prototype.then,
+	Promise.prototype.catch,
+	Promise.prototype.finally,
 	SAFE_OBJECT_BUILTIN.assign,
 	SAFE_ARRAY_BUILTIN.from,
 ] as GuardedFn[]);
@@ -2224,7 +2238,7 @@ class Evaluator {
 		};
 
 		if (isAsync) {
-			selfRef = (...args: unknown[]) => invoke(...args);
+			selfRef = (...args: unknown[]) => disarmSandboxPromise(invoke(...args));
 			return selfRef;
 		}
 		// Sync-looking closures used inside callbacks like Array.prototype.map / filter / sort
@@ -2905,7 +2919,8 @@ class Evaluator {
 					}
 				}
 
-				return (rawCallee as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs);
+				const callResult = (rawCallee as (...a: unknown[]) => unknown).apply(callThis, effectiveArgs);
+				return callResult instanceof Promise ? disarmSandboxPromise(callResult) : callResult;
 			},
 			this.getRemainingMs,
 		);
@@ -3410,6 +3425,7 @@ function applyBinaryOp(operator: string, l: unknown, r: unknown): unknown {
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+	disarmSandboxPromise(promise);
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	try {
 		return await Promise.race([
