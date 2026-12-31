@@ -644,7 +644,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	return `(function () {
 	if (window.__piStShimInstalled) return;
 	window.__piStShimInstalled = true;
-	// Inherit host-provided Vue 3 & Lodash runtimes when running in same-origin iframe
+	// Fallback: inherit host-provided Vue 3 & Lodash runtimes when running in same-origin iframe.
+	// wrapIframeHtml and wrapTavernHelperScriptHtml also load /vendor/vue.global.prod.js synchronously
+	// in the iframe's own realm so Vue.createApp(...).mount("#selector") binds to the iframe's document.
 	if (!window.Vue) {
 		try {
 			if (window.parent && window.parent !== window && window.parent.Vue) {
@@ -700,9 +702,10 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var stContextRef = null;
 	${storageShim}
 
-	function sanitizeForPostMessage(val, depth) {
+	function sanitizeForPostMessage(val, depth, seen) {
 		var d = depth || 0;
-		if (d > 12 || val === null || val === undefined) return val;
+		if (val === null || val === undefined) return val;
+		if (d > 12) return undefined;
 		var t = typeof val;
 		if (t === "string" || t === "number" || t === "boolean") return val;
 		if (t === "function" || t === "symbol" || t === "bigint") return undefined;
@@ -710,23 +713,35 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		if (typeof Node !== "undefined" && val instanceof Node) return undefined;
 		if (val instanceof Date) return val.toISOString();
 		if (val instanceof RegExp) return val.toString();
+		var ancestors = seen || new Set();
+		if (ancestors.has(val)) return undefined;
 		if (Array.isArray(val)) {
-			var arr = [];
-			for (var i = 0; i < val.length; i++) arr.push(sanitizeForPostMessage(val[i], d + 1));
-			return arr;
+			ancestors.add(val);
+			try {
+				var arr = [];
+				for (var i = 0; i < val.length; i++) arr.push(sanitizeForPostMessage(val[i], d + 1, ancestors));
+				return arr;
+			} finally {
+				ancestors.delete(val);
+			}
 		}
 		if (t === "object") {
-			var out = {};
-			var ks = [];
-			try { ks = Object.keys(val); } catch (_e) { return {}; }
-			for (var k = 0; k < ks.length; k++) {
-				var key = ks[k];
-				try {
-					var v = sanitizeForPostMessage(val[key], d + 1);
-					if (v !== undefined) out[key] = v;
-				} catch (_e2) {}
+			ancestors.add(val);
+			try {
+				var out = {};
+				var ks = [];
+				try { ks = Object.keys(val); } catch (_e) { return {}; }
+				for (var k = 0; k < ks.length; k++) {
+					var key = ks[k];
+					try {
+						var v = sanitizeForPostMessage(val[key], d + 1, ancestors);
+						if (v !== undefined) out[key] = v;
+					} catch (_e2) {}
+				}
+				return out;
+			} finally {
+				ancestors.delete(val);
 			}
-			return out;
 		}
 		return undefined;
 	}
@@ -1873,8 +1888,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 								comment: e.name || e.comment || "",
 								content: e.content || "",
 								disable: e.enabled === false,
-								constant: !!(e.strategy && e.strategy.type === "constant"),
-								order: (e.position && typeof e.position.order === "number") ? e.position.order : 100
+								constant: Boolean(e.constant || (e.strategy && e.strategy.type === "constant")),
+								order: typeof e.insertionOrder === "number" ? e.insertionOrder : (e.position && typeof e.position.order === "number" ? e.position.order : 100)
 							};
 						}
 					}
@@ -2123,8 +2138,10 @@ function findPrologueHeadInsertion(html: string): { kind: "after_head" | "after_
  * Wraps an HTML document/fragment with the inline `TavernHelper` client shim `<script>`
  * so it can be safely rendered inside `<iframe sandbox="allow-scripts" srcdoc="...">`.
  */
+const VENDOR_VUE_SCRIPT_TAG = '<script src="/vendor/vue.global.prod.js"></script>';
+
 export function wrapIframeHtml(html: string, options: IframeClientShimOptions = {}): string {
-	const scriptTag = `<script>${generateIframeClientShim(options)}</script>`;
+	const scriptTag = `<script>${generateIframeClientShim(options)}</script>${VENDOR_VUE_SCRIPT_TAG}`;
 	const insertion = findPrologueHeadInsertion(html);
 	if (insertion.kind === "after_head") {
 		return `${html.slice(0, insertion.index)}\n${scriptTag}${html.slice(insertion.index)}`;
@@ -2147,7 +2164,7 @@ export interface ExtractIframeBlocksResult {
 	textWithPlaceholders: string;
 }
 
-const FENCED_HTML_RE = /```(html|htm)?[ \t]*\r?\n([\s\S]*?)```/gi;
+const FENCED_CODE_BLOCK_RE = /```([^\r\n`]*)\r?\n([\s\S]*?)```/g;
 const RAW_HTML_DOC_RE = /(?:<!DOCTYPE\s+html[^>]*>\s*)?<html\b[^>]*>[\s\S]*?<\/html>/gi;
 const INTERACTIVE_HTML_HINT_RE = /<(?:!doctype|html|head|body|script|style|canvas|svg|iframe)\b/i;
 const BARE_FENCE_HTML_DOC_RE = /^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i;
@@ -2178,9 +2195,15 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 	}
 
 	// 2. Extract fenced ```html ... ``` (and bare ``` ... ``` containing HTML document/body markup)
-	let working = content.replace(FENCED_HTML_RE, (fullMatch, lang: string | undefined, inner: string) => {
+	// Match ALL fenced code blocks sequentially so non-HTML fences (e.g. ```json, ```js) are consumed
+	// as complete pairs and never desynchronize subsequent ```html fences.
+	let working = content.replace(FENCED_CODE_BLOCK_RE, (fullMatch, langInfo: string, inner: string) => {
+		const langLower = langInfo.trim().toLowerCase();
+		const isExplicitHtml = langLower === "html" || langLower === "htm";
+		if (langLower.length > 0 && !isExplicitHtml) {
+			return fullMatch;
+		}
 		const trimmed = inner.trim();
-		const isExplicitHtml = Boolean(lang);
 		if (isExplicitHtml ? !INTERACTIVE_HTML_HINT_RE.test(trimmed) : !BARE_FENCE_HTML_DOC_RE.test(trimmed)) {
 			return fullMatch;
 		}

@@ -98,8 +98,8 @@ describe("Tavern Helper script runner & styled HTML fragment extraction", () => 
 		expect(html).not.toContain("</script><img");
 		expect(html).not.toContain("</script><svg");
 		expect(html).toContain("\\u003c/script\\u003e\\u003cimg src=x\\u003e");
-		// Exactly 3 script blocks: shim, statusReporter, user script
-		expect(html.match(/<\/script>/gi)?.length).toBe(3);
+		// Exactly 4 script blocks: shim, vendor Vue, statusReporter, user script
+		expect(html.match(/<\/script>/gi)?.length).toBe(4);
 	});
 
 	it("restores fenced code placeholders inside extracted styled HTML fragments", () => {

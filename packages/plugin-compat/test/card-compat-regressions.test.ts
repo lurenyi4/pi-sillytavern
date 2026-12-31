@@ -1,8 +1,10 @@
+import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import {
 	extractIframeBlocks,
 	generateIframeClientShim,
 	TAVERN_HELPER_VERSION,
+	wrapIframeHtml,
 	wrapTavernHelperScriptHtml,
 } from "../src/index.ts";
 
@@ -82,5 +84,244 @@ describe("real-world character card compatibility regressions", () => {
 			content: "document.getElementById('world_info_sort_order').dispatchEvent(new Event('change'));",
 		});
 		expect(html).toContain('id="world_info_sort_order"');
+		expect(html).toContain('<script src="/vendor/vue.global.prod.js"></script>');
+	});
+
+	it("loads /vendor/vue.global.prod.js synchronously in wrapIframeHtml head before card scripts", () => {
+		const wrapped = wrapIframeHtml("<div id='app'></div><script>window.Vue.createApp({}).mount('#app')</script>");
+		const vueTagIdx = wrapped.indexOf('<script src="/vendor/vue.global.prod.js"></script>');
+		const cardScriptIdx = wrapped.indexOf("window.Vue.createApp");
+		expect(vueTagIdx).toBeGreaterThan(-1);
+		expect(vueTagIdx).toBeLessThan(cardScriptIdx);
+	});
+
+	it("does not desynchronize fenced HTML extraction after non-HTML code blocks (P1-1)", () => {
+		// (a) ```json followed by ```html widget must extract the HTML widget cleanly
+		const jsonThenHtml = [
+			"Here is data:",
+			"```json",
+			'{"hp": 100}',
+			"```",
+			"",
+			"```html",
+			"<style>.card{color:red}</style><div class='card'>Widget</div>",
+			"```",
+		].join("\n");
+		const extracted = extractIframeBlocks(jsonThenHtml);
+		expect(extracted.blocks).toHaveLength(1);
+		expect(extracted.blocks[0].source).toBe("fenced_html");
+		expect(extracted.blocks[0].html).toBe("<style>.card{color:red}</style><div class='card'>Widget</div>");
+		expect(extracted.textWithPlaceholders).toContain('```json\n{"hp": 100}\n```');
+		expect(extracted.textWithPlaceholders).toContain("<!--PI_ST_IFRAME:iframe-block-1-->");
+
+		// (b) Prose starting with <body> between two ```js blocks must stay completely untouched
+		const twoJsWithBodyProse = [
+			"```js",
+			"const x = 1;",
+			"```",
+			"<body>This is just prose mentioning body between JS blocks</body>",
+			"```js",
+			"const y = 2;",
+			"```",
+		].join("\n");
+		const untouched = extractIframeBlocks(twoJsWithBodyProse);
+		expect(untouched.blocks).toHaveLength(0);
+		expect(untouched.textWithPlaceholders).toBe(twoJsWithBodyProse);
+	});
+
+	it("sanitizes circular references and depth > 12 uncloneable values before postMessage (P1-3)", () => {
+		const postedMessages: unknown[] = [];
+		const listeners = new Map<string, Array<(ev: unknown) => void>>();
+		const sandboxWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				const arr = listeners.get(type) ?? [];
+				arr.push(fn);
+				listeners.set(type, arr);
+			},
+			removeEventListener() {},
+			parent: {
+				postMessage(msg: unknown) {
+					// Must be structuredClone-safe (no DataCloneError from functions, symbols, or cycles)
+					postedMessages.push(structuredClone(msg));
+				},
+			},
+		};
+		sandboxWindow.window = sandboxWindow;
+		sandboxWindow.self = sandboxWindow;
+
+		const ctx = vm.createContext({
+			window: sandboxWindow,
+			self: sandboxWindow,
+			setTimeout,
+			clearTimeout,
+			Date,
+			RegExp,
+			Map,
+			Set,
+			Promise,
+			Error,
+			Object,
+			Array,
+			Symbol,
+			JSON,
+			Math,
+		});
+		vm.runInContext(generateIframeClientShim({ timeoutMs: 5000 }), ctx);
+
+		// Build a multi-branch circular object and a shared DAG node
+		const shared = { ok: 1 };
+		const circular: Record<string, unknown> = { name: "cycle", a: shared, b: shared };
+		circular.self = circular;
+		circular.left = circular;
+		circular.right = circular;
+
+		// Build an object deeper than depth 12 containing non-cloneable function & Symbol
+		let deep: Record<string, unknown> = {
+			fn: () => "uncloneable",
+			sym: Symbol("uncloneable"),
+			leaf: "too-deep",
+		};
+		for (let i = 0; i < 15; i++) {
+			deep = { nested: deep };
+		}
+
+		const helper = sandboxWindow.TavernHelper as {
+			replaceVariables: (v: unknown) => Promise<unknown>;
+		};
+		// Trigger RPC postMessage with both circular and depth>12 payloads
+		void helper.replaceVariables({ circular, deep });
+
+		expect(postedMessages).toHaveLength(1);
+		const msg = postedMessages[0] as { args: Array<{ circular: Record<string, unknown>; deep: unknown }> };
+		expect(msg.args[0].circular.name).toBe("cycle");
+		expect(msg.args[0].circular.a).toEqual({ ok: 1 });
+		expect(msg.args[0].circular.b).toEqual({ ok: 1 });
+		expect(msg.args[0].circular.self).toBeUndefined();
+		expect(msg.args[0].circular.left).toBeUndefined();
+		expect(msg.args[0].circular.right).toBeUndefined();
+
+		// Walk down deep object and verify depth > 12 was pruned (no uncloneable function/symbol leaked)
+		let cursor = msg.args[0].deep as Record<string, unknown> | undefined;
+		let depthReached = 0;
+		while (cursor && typeof cursor === "object" && "nested" in cursor) {
+			cursor = cursor.nested as Record<string, unknown> | undefined;
+			depthReached++;
+		}
+		expect(depthReached).toBeLessThanOrEqual(12);
+		expect(cursor).toEqual({});
+	});
+
+	it("preserves constant and insertionOrder from LorebookEntry in SillyTavern.loadWorldInfo (P1-4)", async () => {
+		const messageListeners: Array<(ev: unknown) => void> = [];
+		const sandboxWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (ev: unknown) => void) {
+				if (type === "message") messageListeners.push(fn);
+			},
+			removeEventListener() {},
+			parent: {
+				postMessage(msg: { id: string; method: string }) {
+					if (msg.method === "getWorldbook") {
+						const mockEntries = [
+							{
+								uid: 7,
+								name: "World Lore",
+								keys: ["kingdom"],
+								content: "Always active lore",
+								enabled: true,
+								constant: true,
+								insertionOrder: 42,
+							},
+							{
+								uid: 8,
+								comment: "Legacy Strategy Entry",
+								strategy: { type: "constant", keys: ["legacy"] },
+								position: { order: 77 },
+								content: "Legacy constant",
+								enabled: false,
+							},
+							{
+								uid: 9,
+								name: "Zero Order Entry",
+								keys: ["zero"],
+								content: "Order zero must be preserved",
+								enabled: true,
+								constant: false,
+								insertionOrder: 0,
+							},
+						];
+						queueMicrotask(() => {
+							for (const fn of messageListeners) {
+								fn({ data: { __piStRpc: true, kind: "response", id: msg.id, result: mockEntries } });
+							}
+						});
+					}
+				},
+			},
+		};
+		sandboxWindow.window = sandboxWindow;
+		sandboxWindow.self = sandboxWindow;
+
+		const ctx = vm.createContext({
+			window: sandboxWindow,
+			self: sandboxWindow,
+			setTimeout,
+			clearTimeout,
+			Date,
+			RegExp,
+			Map,
+			Set,
+			Promise,
+			Error,
+			Object,
+			Array,
+			JSON,
+			Math,
+		});
+		vm.runInContext(generateIframeClientShim({ timeoutMs: 5000 }), ctx);
+
+		const st = sandboxWindow.SillyTavern as {
+			loadWorldInfo: (name: string) => Promise<{
+				entries: Record<
+					string,
+					{
+						uid: number;
+						key: string[];
+						comment: string;
+						content: string;
+						disable: boolean;
+						constant: boolean;
+						order: number;
+					}
+				>;
+			}>;
+		};
+		const result = await st.loadWorldInfo("TestBook");
+		expect(result.entries["7"]).toEqual({
+			uid: 7,
+			key: ["kingdom"],
+			comment: "World Lore",
+			content: "Always active lore",
+			disable: false,
+			constant: true,
+			order: 42,
+		});
+		expect(result.entries["8"]).toEqual({
+			uid: 8,
+			key: ["legacy"],
+			comment: "Legacy Strategy Entry",
+			content: "Legacy constant",
+			disable: true,
+			constant: true,
+			order: 77,
+		});
+		expect(result.entries["9"]).toEqual({
+			uid: 9,
+			key: ["zero"],
+			comment: "Zero Order Entry",
+			content: "Order zero must be preserved",
+			disable: false,
+			constant: false,
+			order: 0,
+		});
 	});
 });

@@ -95,10 +95,21 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		`;
 
 		// Greeting includes a bare fenced <body>...</body> block (no "html" language tag)
+		// that mounts a real reactive Vue 3 app onto #app inside the iframe's own DOM.
 		const firstMes = [
 			"Opening text",
 			"```",
-			"<body><div id='bare-widget-root'>Bare Widget Ready</div><script>document.getElementById('bare-widget-root').dataset.vueReady = String(Boolean(window.Vue && window._));</script></body>",
+			[
+				"<body>",
+				"<div id='bare-widget-root'>Bare Widget Ready</div>",
+				"<div id='app'></div>",
+				"<script>",
+				"document.getElementById('bare-widget-root').dataset.vueReady = String(Boolean(window.Vue && window._));",
+				"document.getElementById('bare-widget-root').dataset.ownRealmVue = String(window.Vue !== window.parent.Vue);",
+				"window.Vue.createApp({ data() { return { msg: 'Iframe Vue Mounted' }; }, template: '<span id=\"vue-mounted-text\">{{ msg }}</span>' }).mount('#app');",
+				"</script>",
+				"</body>",
+			].join(""),
 			"```",
 		].join("\n");
 
@@ -149,12 +160,17 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		await expect(chatRow).toBeVisible();
 		await chatRow.locator(".item-name-btn").click();
 
-		// 1. Verify bare fenced <body> widget rendered as an iframe.iframe-widget with Vue & Lodash
+		// 1. Verify bare fenced <body> widget rendered as an iframe.iframe-widget with its own-realm Vue & Lodash
 		const widgetIframe = page.locator("iframe.iframe-widget").first();
 		await expect(widgetIframe).toBeVisible();
 		const widgetRoot = widgetIframe.contentFrame().locator("#bare-widget-root");
 		await expect(widgetRoot).toHaveText("Bare Widget Ready");
 		await expect(widgetRoot).toHaveAttribute("data-vue-ready", "true");
+		await expect(widgetRoot).toHaveAttribute("data-own-realm-vue", "true");
+		await expect(widgetIframe.contentFrame().locator("#app #vue-mounted-text")).toHaveText("Iframe Vue Mounted");
+		// Verify parent's own <div id="app" class="app-shell"> was NOT overwritten by the iframe's Vue.mount("#app")
+		await expect(page.locator("#app.app-shell")).toBeVisible();
+		await expect(page.locator("#vue-mounted-text")).toHaveCount(0);
 
 		// 2. Verify script runner mutated parent #chat .mes[mesid="0"] .mes_text with all checks passing
 		const badge = page.locator('#chat .mes[mesid="0"] .mes_text #compat-verified-badge');
