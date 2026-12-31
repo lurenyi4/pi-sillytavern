@@ -827,4 +827,268 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			engine.dispose();
 		}
 	});
+
+	it("blocks CR R8 table.sort __len TOCTOU, callable-table comp bypass, and table.move overflow", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 120 });
+		try {
+			// Stateful __len TOCTOU: returns 1 on first call, 50_000_000 on second call.
+			// Because table.sort snapshots #list once and sorts a plain local copy, #list is only called once.
+			const lenCalls = await engine.eval(
+				`
+				local calls = 0
+				local t = setmetatable({ 42 }, {
+					__len = function()
+						calls = calls + 1
+						return calls == 1 and 1 or 50000000
+					end
+				})
+				table.sort(t)
+				return calls
+			`,
+				host,
+			);
+			expect(lenCalls).toBe(1);
+
+			// Legitimate table.sort with plain comparator and callable-table comparator still works
+			const sorted = await engine.eval(
+				`
+				local t = { 3, 1, 4, 1, 5, 9 }
+				local desc = setmetatable({}, {
+					__call = function(_, a, b) return a > b end
+				})
+				table.sort(t, desc)
+				return table.concat(t, ",")
+			`,
+				host,
+			);
+			expect(sorted).toBe("9,5,4,3,1,1");
+
+			// Callable-table comparator with infinite loop must still respect timeout
+			const compStart = performance.now();
+			await expect(
+				engine.eval(
+					`
+					local t = { 3, 1, 2 }
+					local hangComp = setmetatable({}, {
+						__call = function()
+							while true do end
+						end
+					})
+					table.sort(t, hangComp)
+				`,
+					host,
+				),
+			).rejects.toThrow(/timed out/i);
+			expect(performance.now() - compStart).toBeLessThan(1000);
+
+			// Sibling: table.move signed-integer overflow range
+			const moveStart = performance.now();
+			await expect(engine.eval(`return table.move({}, math.mininteger, math.maxinteger, 1)`, host)).rejects.toThrow(
+				/maximum allowed limit/i,
+			);
+			expect(performance.now() - moveStart).toBeLessThan(200);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("blocks CR R8 __gc finalizers and bounds __close teardown on engine.dispose()", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 200 });
+		try {
+			// setmetatable must reject __gc metamethods
+			await expect(
+				engine.eval(
+					`
+					local t = setmetatable({}, {
+						__gc = function()
+							while true do end
+						end
+					})
+					return t
+				`,
+					host,
+				),
+			).rejects.toThrow(/__gc/i);
+
+			// setmetatable rejects non-table metatables cleanly
+			await expect(engine.eval(`return setmetatable({}, 123)`, host)).rejects.toThrow(/nil or table expected/i);
+
+			// Sibling: suspended coroutine with a <close> to-be-closed infinite-loop metamethod
+			await engine.loadScript(
+				`
+				__hung_close_co = coroutine.create(function()
+					local guard <close> = setmetatable({}, {
+						__close = function()
+							while true do end
+						end
+					})
+					coroutine.yield("suspended")
+				end)
+				coroutine.resume(__hung_close_co)
+			`,
+				host,
+			);
+		} finally {
+			const disposeStart = performance.now();
+			engine.dispose();
+			expect(performance.now() - disposeStart).toBeLessThan(300);
+		}
+	});
+
+	it("bounds CR R8 utf8.codepoint multi-return stack allocation and utf8.* siblings", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 500 });
+		try {
+			// Legitimate utf8 operations remain intact
+			const normal = await engine.eval(
+				`
+				local a, b, c = utf8.codepoint("abc", 1, 3)
+				local n = utf8.len("你好")
+				local off = utf8.offset("你好", 2)
+				local sum = 0
+				for _, cp in utf8.codes("AB") do
+					sum = sum + cp
+				end
+				return a .. "," .. b .. "," .. c .. "|" .. n .. "|" .. off .. "|" .. sum
+			`,
+				host,
+			);
+			expect(normal).toBe("97,98,99|2|4|131");
+
+			// Verify utf8 is the real Lua 5.4 utf8 library (not wasmoon's buggy luaopen_string copy)
+			const noStringLeak = await engine.eval(
+				`return (utf8.rep == nil) and (utf8.dump == nil) and (utf8.gsub == nil) and (type(utf8.codepoint) == "function")`,
+				host,
+			);
+			expect(noStringLeak).toBe(true);
+
+			// Adversarial multi-return stack allocation via utf8.codepoint must be rejected immediately
+			const start = performance.now();
+			await expect(engine.eval(`return utf8.codepoint(string.rep("a", 900000), 1, 900000)`, host)).rejects.toThrow(
+				/maximum allowed limit/i,
+			);
+			expect(performance.now() - start).toBeLessThan(200);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("prevents CR R8 exponential DAG JSON serialization blowups across all JS host bindings", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 500 });
+		try {
+			// Legitimate small shared-reference non-cyclic table still serializes normally
+			const smallShared = await engine.eval(
+				`
+				local leaf = { v = 1 }
+				return json.encode({ a = leaf, b = leaf })
+			`,
+				host,
+			);
+			expect(JSON.parse(smallShared as string)).toEqual({ a: { v: 1 }, b: { v: 1 } });
+
+			const dagVectors = [
+				{
+					label: "json.encode 30-level DAG",
+					code: `local t = {"x"}; for i = 1, 30 do t = {t, t} end; return json.encode(t)`,
+				},
+				{
+					label: "setState 30-level DAG",
+					code: `local t = {"x"}; for i = 1, 30 do t = {t, t} end; setState("id", "dag", t)`,
+				},
+				{
+					label: "log 30-level DAG",
+					code: `local t = {"x"}; for i = 1, 30 do t = {t, t} end; log(t)`,
+				},
+				{
+					label: "print 30-level DAG",
+					code: `local t = {"x"}; for i = 1, 30 do t = {t, t} end; print(t)`,
+				},
+				{
+					label: "setChatVar 30-level array DAG",
+					code: `local t = {"x"}; for i = 1, 30 do t = {t, t} end; setChatVar("id", "dag", t)`,
+				},
+				{
+					label: "json.encode cyclic table",
+					code: `local a = {}; a.self = a; return json.encode(a)`,
+				},
+			];
+
+			for (const vector of dagVectors) {
+				const start = performance.now();
+				await expect(engine.eval(vector.code, host), vector.label).rejects.toThrow();
+				const elapsed = performance.now() - start;
+				expect(elapsed, `${vector.label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(200);
+			}
+
+			// Direct InMemoryTriggerHost.setState DAG guard
+			let jsDag: unknown = ["x"];
+			for (let i = 0; i < 30; i++) {
+				jsDag = [jsDag, jsDag];
+			}
+			const hostStart = performance.now();
+			expect(() => host.setState("dag", jsDag)).toThrow(/maximum (node budget|allowed length)/i);
+			expect(performance.now() - hostStart).toBeLessThan(200);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("preserves cross-invocation coroutine hook validity without WASM UAF and enforces timeout on resumed coroutines", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 150 });
+		try {
+			// Create two coroutines during loadScript: one legitimate (>10,000 instructions across yields)
+			// and one infinite loop, then resume them in later callLifecycle and eval invocations.
+			await engine.loadScript(
+				`
+				__worker_co = coroutine.create(function()
+					local acc = 0
+					for i = 1, 15000 do
+						acc = acc + 1
+						if i == 7500 then
+							coroutine.yield(acc)
+						end
+					end
+					return acc
+				end)
+
+				__inf_co = coroutine.create(function()
+					while true do end
+				end)
+
+				function onOutput(triggerId)
+					local ok, val = coroutine.resume(__worker_co)
+					if not ok then error(val) end
+					return val
+				end
+			`,
+				host,
+			);
+
+			// First cross-invocation resume via callLifecycle (>7,500 iterations -> triggers instruction hook many times)
+			const first = await engine.callLifecycle("onOutput", host);
+			expect(first).toBe(7500);
+
+			// Second cross-invocation resume via eval (>7,500 more iterations -> completes without WASM UAF)
+			const second = await engine.eval(
+				`
+				local ok, val = coroutine.resume(__worker_co)
+				if not ok then error(val) end
+				return val
+			`,
+				host,
+			);
+			expect(second).toBe(15000);
+
+			// Resuming the infinite-loop coroutine created in loadScript must still abort on timeout
+			const timeoutStart = performance.now();
+			await expect(engine.eval(`return coroutine.resume(__inf_co)`, host)).rejects.toThrow(/timed out/i);
+			expect(performance.now() - timeoutStart).toBeLessThan(1000);
+		} finally {
+			engine.dispose();
+		}
+	});
 });

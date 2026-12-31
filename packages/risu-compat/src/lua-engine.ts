@@ -1,4 +1,12 @@
-import { type LuaEngine, LuaFactory, LuaLibraries, LuaTimeoutError } from "wasmoon";
+import {
+	type LuaEngine,
+	LuaEventMasks,
+	LuaFactory,
+	LuaLibraries,
+	LuaReturn,
+	type LuaThread,
+	LuaTimeoutError,
+} from "wasmoon";
 import { type CbsContext, evaluateCbs } from "./cbs.ts";
 
 export type LuaEditType = "editDisplay" | "editInput" | "editOutput" | "editRequest";
@@ -87,6 +95,11 @@ export interface RisuLuaEngineOptions {
 }
 
 const DEFAULT_TIMEOUT_MS = 5000;
+const INSTRUCTION_HOOK_COUNT = 1000;
+const MAX_JSON_OUTPUT_BYTES = 1_000_000;
+const MAX_JSON_VISITED_NODES = 100_000;
+const MAX_JSON_DEPTH = 128;
+const MAX_SANITIZE_ENTRIES = 100_000;
 const sharedLuaFactory = new LuaFactory();
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -96,10 +109,14 @@ function isForbiddenProtoKey(key: string): boolean {
 
 /**
  * Recursively clones plain JS arrays and objects crossing the Lua <-> JS boundary
- * while stripping prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
- * and discarding any prototype-hijacked chains.
+ * while stripping prototype-pollution keys (`__proto__`, `constructor`, `prototype`),
+ * discarding any prototype-hijacked chains, and bounding total visited entries.
  */
-function sanitizeLuaValue(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
+function sanitizeLuaValue(
+	value: unknown,
+	seen = new WeakMap<object, unknown>(),
+	budget: { entries: number } = { entries: 0 },
+): unknown {
 	if (value === null || typeof value !== "object") {
 		return value;
 	}
@@ -107,11 +124,19 @@ function sanitizeLuaValue(value: unknown, seen = new WeakMap<object, unknown>())
 	if (cached !== undefined) {
 		return cached;
 	}
+	budget.entries += 1;
+	if (budget.entries > MAX_SANITIZE_ENTRIES) {
+		throw new Error(`Lua value exceeds maximum allowed complexity (${MAX_SANITIZE_ENTRIES} entries)`);
+	}
 	if (Array.isArray(value)) {
 		const out: unknown[] = [];
 		seen.set(value, out);
 		for (let i = 0; i < value.length; i++) {
-			out.push(sanitizeLuaValue(value[i], seen));
+			budget.entries += 1;
+			if (budget.entries > MAX_SANITIZE_ENTRIES) {
+				throw new Error(`Lua value exceeds maximum allowed complexity (${MAX_SANITIZE_ENTRIES} entries)`);
+			}
+			out.push(sanitizeLuaValue(value[i], seen, budget));
 		}
 		return out;
 	}
@@ -119,9 +144,126 @@ function sanitizeLuaValue(value: unknown, seen = new WeakMap<object, unknown>())
 	seen.set(value, out);
 	for (const key of Object.keys(value)) {
 		if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
-		out[key] = sanitizeLuaValue((value as Record<string, unknown>)[key], seen);
+		budget.entries += 1;
+		if (budget.entries > MAX_SANITIZE_ENTRIES) {
+			throw new Error(`Lua value exceeds maximum allowed complexity (${MAX_SANITIZE_ENTRIES} entries)`);
+		}
+		out[key] = sanitizeLuaValue((value as Record<string, unknown>)[key], seen, budget);
 	}
 	return out;
+}
+
+/**
+ * Bounded JSON serializer that enforces total visited node/edge, depth, cycle,
+ * and total output byte budgets so shared-reference Lua table DAGs cannot trigger
+ * exponential blowups inside `JSON.stringify`.
+ */
+function boundedJsonStringify(
+	value: unknown,
+	maxBytes = MAX_JSON_OUTPUT_BYTES,
+	maxNodes = MAX_JSON_VISITED_NODES,
+): string {
+	const chunks: string[] = [];
+	const activeStack = new Set<object>();
+	let totalBytes = 0;
+	let visitedNodes = 0;
+
+	const pushChunk = (chunk: string): void => {
+		totalBytes += chunk.length;
+		if (totalBytes > maxBytes) {
+			throw new Error(`Serialized JSON output exceeds maximum allowed length (${maxBytes} bytes)`);
+		}
+		chunks.push(chunk);
+	};
+
+	const visit = (val: unknown, depth: number): void => {
+		visitedNodes += 1;
+		if (visitedNodes > maxNodes) {
+			throw new Error(`Serialized JSON exceeds maximum node budget (${maxNodes} nodes)`);
+		}
+		if (val === null || val === undefined) {
+			pushChunk("null");
+			return;
+		}
+		const t = typeof val;
+		if (t === "boolean") {
+			pushChunk(val ? "true" : "false");
+			return;
+		}
+		if (t === "number") {
+			pushChunk(Number.isFinite(val) ? String(val) : "null");
+			return;
+		}
+		if (t === "string") {
+			const str = val as string;
+			if (str.length > maxBytes) {
+				throw new Error(`Serialized JSON output exceeds maximum allowed length (${maxBytes} bytes)`);
+			}
+			pushChunk(JSON.stringify(str));
+			return;
+		}
+		if (t !== "object") {
+			pushChunk("null");
+			return;
+		}
+		if (depth >= MAX_JSON_DEPTH) {
+			throw new Error(`Serialized JSON exceeds maximum nesting depth (${MAX_JSON_DEPTH})`);
+		}
+		const obj = val as object;
+		if (activeStack.has(obj)) {
+			throw new Error("Cannot serialize circular structure");
+		}
+		activeStack.add(obj);
+		try {
+			if (Array.isArray(obj)) {
+				pushChunk("[");
+				for (let i = 0; i < obj.length; i++) {
+					if (i > 0) pushChunk(",");
+					visit(obj[i], depth + 1);
+				}
+				pushChunk("]");
+			} else {
+				const rec = obj as Record<string, unknown>;
+				const keys = Object.keys(rec);
+				pushChunk("{");
+				let wroteAny = false;
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i];
+					if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
+					const propVal = rec[key];
+					if (propVal === undefined || typeof propVal === "function" || typeof propVal === "symbol") {
+						continue;
+					}
+					if (wroteAny) pushChunk(",");
+					if (key.length > maxBytes) {
+						throw new Error(`Serialized JSON output exceeds maximum allowed length (${maxBytes} bytes)`);
+					}
+					pushChunk(JSON.stringify(key));
+					pushChunk(":");
+					visit(propVal, depth + 1);
+					wroteAny = true;
+				}
+				pushChunk("}");
+			}
+		} finally {
+			activeStack.delete(obj);
+		}
+	};
+
+	visit(value, 0);
+	return chunks.join("");
+}
+
+/**
+ * Safely converts Lua values to JS strings without allowing shared-reference array DAGs
+ * to trigger exponential traversal inside `Array.prototype.toString()`.
+ */
+function safeLuaToString(value: unknown): string {
+	if (value === undefined || value === null) return "";
+	if (typeof value === "string") return value;
+	if (typeof value === "number" || typeof value === "boolean") return String(value);
+	if (typeof value === "object") return boundedJsonStringify(value);
+	return String(value);
 }
 
 const SANDBOX_BOOTSTRAP_LUA = `
@@ -155,6 +297,8 @@ do
 	local _raw_pcall = pcall
 	local _raw_xpcall = xpcall
 	local _raw_load = load
+	local _raw_setmetatable = setmetatable
+	local _raw_rawget = rawget
 	local _raw_table_pack = table.pack
 	local _raw_table_unpack = table.unpack
 	local _raw_table_concat = table.concat
@@ -175,10 +319,171 @@ do
 	local MAX_GSUB_CAPTURE_REFS = 16
 	local MAX_TABLE_OPS_COUNT = 200000
 	local MAX_UNPACK_COUNT = 65536
+	local MAX_HOST_VALUE_DEPTH = 32
+	local MAX_HOST_VALUE_NODES = 100000
 
 	local function _check_timeout()
 		if _is_timed_out() then
 			_raw_error("Lua script execution timeout", 0)
+		end
+	end
+
+	-- Validate Lua values before crossing into JS host bindings to prevent exponential DAG blowups
+	-- and wasmoon TableTypeExtension C-stack overflows on deeply nested tables.
+	local _raw_next = next
+	local function _validate_host_value(root, fnName)
+		if _raw_type(root) ~= "table" then
+			return
+		end
+		local active = {}
+		local visited = 0
+		local function walk(val, depth)
+			visited = visited + 1
+			if visited % 1024 == 0 then
+				_check_timeout()
+			end
+			if visited > MAX_HOST_VALUE_NODES then
+				_raw_error(fnName .. " value exceeds maximum node budget (" .. _raw_tostring(MAX_HOST_VALUE_NODES) .. " nodes)", 3)
+			end
+			if _raw_type(val) ~= "table" then
+				return
+			end
+			if depth >= MAX_HOST_VALUE_DEPTH then
+				_raw_error(fnName .. " value exceeds maximum nesting depth (" .. _raw_tostring(MAX_HOST_VALUE_DEPTH) .. ")", 3)
+			end
+			if active[val] then
+				_raw_error(fnName .. " cannot serialize circular structure", 3)
+			end
+			active[val] = true
+			for k, v in _raw_next, val do
+				walk(k, depth + 1)
+				walk(v, depth + 1)
+			end
+			active[val] = nil
+		end
+		walk(root, 0)
+	end
+
+	if json and json.encode then
+		local _raw_json_encode = json.encode
+		json.encode = function(val)
+			_check_timeout()
+			_validate_host_value(val, "json.encode")
+			return _raw_json_encode(val)
+		end
+	end
+
+	if setState then
+		local _raw_setState = setState
+		setState = function(triggerId, key, val)
+			_check_timeout()
+			_validate_host_value(val, "setState")
+			return _raw_setState(triggerId, key, val)
+		end
+	end
+
+	if setChatVar then
+		local _raw_setChatVar = setChatVar
+		setChatVar = function(triggerId, key, val)
+			_check_timeout()
+			_validate_host_value(val, "setChatVar")
+			return _raw_setChatVar(triggerId, key, val)
+		end
+	end
+
+	if setGlobalVar then
+		local _raw_setGlobalVar = setGlobalVar
+		setGlobalVar = function(triggerId, key, val)
+			_check_timeout()
+			_validate_host_value(val, "setGlobalVar")
+			return _raw_setGlobalVar(triggerId, key, val)
+		end
+	end
+
+	if setChat then
+		local _raw_setChat = setChat
+		setChat = function(triggerId, idx, val)
+			_check_timeout()
+			_validate_host_value(val, "setChat")
+			return _raw_setChat(triggerId, idx, val)
+		end
+	end
+
+	if addChat then
+		local _raw_addChat = addChat
+		addChat = function(triggerId, role, val)
+			_check_timeout()
+			_validate_host_value(val, "addChat")
+			return _raw_addChat(triggerId, role, val)
+		end
+	end
+
+	if insertChat then
+		local _raw_insertChat = insertChat
+		insertChat = function(triggerId, idx, role, val)
+			_check_timeout()
+			_validate_host_value(val, "insertChat")
+			return _raw_insertChat(triggerId, idx, role, val)
+		end
+	end
+
+	if setFullChat then
+		local _raw_setFullChat = setFullChat
+		setFullChat = function(triggerId, chatTable)
+			_check_timeout()
+			_validate_host_value(chatTable, "setFullChat")
+			return _raw_setFullChat(triggerId, chatTable)
+		end
+	end
+
+	if log then
+		local _raw_log = log
+		log = function(...)
+			_check_timeout()
+			local n = _raw_select("#", ...)
+			for i = 1, n do
+				_validate_host_value(_raw_select(i, ...), "log")
+			end
+			return _raw_log(...)
+		end
+	end
+
+	if print then
+		local _raw_print = print
+		print = function(...)
+			_check_timeout()
+			local n = _raw_select("#", ...)
+			for i = 1, n do
+				_validate_host_value(_raw_select(i, ...), "print")
+			end
+			return _raw_print(...)
+		end
+	end
+
+	if alertNormal then
+		local _raw_alertNormal = alertNormal
+		alertNormal = function(triggerId, msg)
+			_check_timeout()
+			_validate_host_value(msg, "alertNormal")
+			return _raw_alertNormal(triggerId, msg)
+		end
+	end
+
+	if alertError then
+		local _raw_alertError = alertError
+		alertError = function(triggerId, msg)
+			_check_timeout()
+			_validate_host_value(msg, "alertError")
+			return _raw_alertError(triggerId, msg)
+		end
+	end
+
+	if alertInput then
+		local _raw_alertInput = alertInput
+		alertInput = function(triggerId, msg)
+			_check_timeout()
+			_validate_host_value(msg, "alertInput")
+			return _raw_alertInput(triggerId, msg)
 		end
 	end
 
@@ -203,6 +508,32 @@ do
 			_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (number has no integer representation)", 3)
 		end
 		_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (number expected, got " .. vt .. ")", 3)
+	end
+
+	local function _coerce_string(val, argIdx, fnName)
+		local t = _raw_type(val)
+		if t == "string" then
+			return val
+		elseif t == "number" then
+			return _raw_tostring(val)
+		end
+		_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (string expected, got " .. t .. ")", 3)
+	end
+
+	-- Block __gc finalizers in setmetatable so lua_close() on dispose() cannot run unbounded finalizers
+	if _raw_setmetatable then
+		setmetatable = function(t, mt)
+			_check_timeout()
+			if mt ~= nil then
+				if _raw_type(mt) ~= "table" then
+					_raw_error("bad argument #2 to 'setmetatable' (nil or table expected)", 2)
+				end
+				if _raw_rawget(mt, "__gc") ~= nil then
+					_raw_error("setting __gc metamethod is not allowed in sandbox", 2)
+				end
+			end
+			return _raw_setmetatable(t, mt)
+		end
 	end
 
 	-- Wrap pcall so LuaTimeoutError / expired execution deadlines cannot be swallowed
@@ -463,19 +794,28 @@ do
 		end
 	end
 
-	-- Sibling sweep: bound table.move, table.unpack, and table.sort against huge C loops
+	-- Sibling sweep: bound table.move, table.unpack, and table.sort against huge C loops and TOCTOU
 	if _raw_table_move then
 		table.move = function(a1, f, e, t, a2)
 			_check_timeout()
-			local fInt = _to_int_arg(f)
-			local eInt = _to_int_arg(e)
-			if fInt and eInt and eInt >= fInt and (eInt - fInt + 1) > MAX_TABLE_OPS_COUNT then
-				_raw_error("table.move count exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
+			local fInt = _require_int_arg(f, 2, "move")
+			local eInt = _require_int_arg(e, 3, "move")
+			local tInt = _require_int_arg(t, 4, "move")
+			if eInt >= fInt then
+				local exceeds = false
+				if fInt < 0 and eInt >= 0 then
+					exceeds = (eInt - MAX_TABLE_OPS_COUNT) >= fInt
+				else
+					exceeds = (eInt - fInt) >= MAX_TABLE_OPS_COUNT
+				end
+				if exceeds then
+					_raw_error("table.move count exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
+				end
 			end
 			if a2 ~= nil then
-				return _raw_table_move(a1, f, e, t, a2)
+				return _raw_table_move(a1, fInt, eInt, tInt, a2)
 			end
-			return _raw_table_move(a1, f, e, t)
+			return _raw_table_move(a1, fInt, eInt, tInt)
 		end
 	end
 
@@ -513,31 +853,164 @@ do
 	if _raw_table_sort then
 		table.sort = function(list, comp)
 			_check_timeout()
-			if _raw_type(list) == "table" and #list > MAX_TABLE_OPS_COUNT then
+			if _raw_type(list) ~= "table" then
+				_raw_error("bad argument #1 to 'sort' (table expected, got " .. _raw_type(list) .. ")", 2)
+			end
+			local len = _to_int_arg(#list)
+			if len == nil then
+				_raw_error("object length is not an integer", 2)
+			end
+			if len > MAX_TABLE_OPS_COUNT then
 				_raw_error("table.sort length exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
 			end
-			if comp ~= nil then
-				if _raw_type(comp) == "function" then
-					return _raw_table_sort(list, function(a, b)
-						_check_timeout()
-						return comp(a, b)
-					end)
-				end
-				return _raw_table_sort(list, comp)
+			if len <= 1 then
+				return
 			end
-			return _raw_table_sort(list)
+			local buf = {}
+			for idx = 1, len do
+				if (idx - 1) % 1024 == 0 then
+					_check_timeout()
+				end
+				buf[idx] = list[idx]
+			end
+			local wrappedComp
+			if comp ~= nil then
+				wrappedComp = function(a, b)
+					_check_timeout()
+					return comp(a, b)
+				end
+			else
+				wrappedComp = function(a, b)
+					_check_timeout()
+					return a < b
+				end
+			end
+			_raw_table_sort(buf, wrappedComp)
+			for idx = 1, len do
+				if (idx - 1) % 1024 == 0 then
+					_check_timeout()
+				end
+				list[idx] = buf[idx]
+			end
 		end
 	end
 
-	-- Sibling sweep: bound utf8.char argument count
-	if utf8 and utf8.char then
-		local _raw_utf8_char = utf8.char
-		utf8.char = function(...)
-			_check_timeout()
-			if _raw_select("#", ...) * 4 > MAX_STRING_OUTPUT_BYTES then
-				_raw_error("utf8.char output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+	-- Sibling sweep: bound utf8.char, utf8.codepoint, utf8.codes, utf8.len, and utf8.offset
+	if utf8 then
+		if utf8.char then
+			local _raw_utf8_char = utf8.char
+			utf8.char = function(...)
+				_check_timeout()
+				if _raw_select("#", ...) * 4 > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("utf8.char output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				return _raw_utf8_char(...)
 			end
-			return _raw_utf8_char(...)
+		end
+
+		if utf8.codepoint then
+			local _raw_utf8_codepoint = utf8.codepoint
+			utf8.codepoint = function(s, i, j, lax)
+				_check_timeout()
+				local str = _coerce_string(s, 1, "codepoint")
+				local len = #str
+				if len > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("utf8.codepoint input exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				local startPos = 1
+				if i ~= nil then
+					startPos = _require_int_arg(i, 2, "codepoint")
+				end
+				local relStart
+				if startPos > 0 then
+					relStart = startPos
+				elseif startPos == 0 or startPos < -len then
+					relStart = 0
+				else
+					relStart = len + startPos + 1
+				end
+				local endPos = relStart
+				local relEnd = relStart
+				if j ~= nil then
+					endPos = _require_int_arg(j, 3, "codepoint")
+					if endPos > 0 then
+						relEnd = endPos
+					elseif endPos == 0 or endPos < -len then
+						relEnd = 0
+					else
+						relEnd = len + endPos + 1
+					end
+				end
+				if relStart >= 1 and relEnd <= len and relEnd >= relStart and (relEnd - relStart + 1) > MAX_UNPACK_COUNT then
+					_raw_error("utf8.codepoint range exceeds maximum allowed limit (" .. _raw_tostring(MAX_UNPACK_COUNT) .. ")", 2)
+				end
+				if lax ~= nil then
+					return _raw_utf8_codepoint(str, startPos, endPos, lax)
+				elseif j ~= nil then
+					return _raw_utf8_codepoint(str, startPos, endPos)
+				elseif i ~= nil then
+					return _raw_utf8_codepoint(str, startPos)
+				end
+				return _raw_utf8_codepoint(str)
+			end
+		end
+
+		if utf8.codes then
+			local _raw_utf8_codes = utf8.codes
+			utf8.codes = function(s, lax)
+				_check_timeout()
+				local str = _coerce_string(s, 1, "codes")
+				if #str > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("utf8.codes input exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				local rawIter, state, init
+				if lax ~= nil then
+					rawIter, state, init = _raw_utf8_codes(str, lax)
+				else
+					rawIter, state, init = _raw_utf8_codes(str)
+				end
+				local wrappedIter = function(st, var)
+					_check_timeout()
+					return rawIter(st, var)
+				end
+				return wrappedIter, state, init
+			end
+		end
+
+		if utf8.len then
+			local _raw_utf8_len = utf8.len
+			utf8.len = function(s, i, j, lax)
+				_check_timeout()
+				local str = _coerce_string(s, 1, "len")
+				if #str > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("utf8.len input exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				if lax ~= nil then
+					return _raw_utf8_len(str, i, j, lax)
+				elseif j ~= nil then
+					return _raw_utf8_len(str, i, j)
+				elseif i ~= nil then
+					return _raw_utf8_len(str, i)
+				end
+				return _raw_utf8_len(str)
+			end
+		end
+
+		if utf8.offset then
+			local _raw_utf8_offset = utf8.offset
+			utf8.offset = function(s, n, i)
+				_check_timeout()
+				local str = _coerce_string(s, 1, "offset")
+				if #str > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("utf8.offset input exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				local nInt = _require_int_arg(n, 2, "offset")
+				if i ~= nil then
+					local iInt = _require_int_arg(i, 3, "offset")
+					return _raw_utf8_offset(str, nInt, iInt)
+				end
+				return _raw_utf8_offset(str, nInt)
+			end
 		end
 	end
 
@@ -556,16 +1029,6 @@ do
 		local _raw_string_format = string.format
 		local _raw_string_pack = string.pack
 		local _raw_string_unpack = string.unpack
-
-		local function _coerce_string(val, argIdx, fnName)
-			local t = _raw_type(val)
-			if t == "string" then
-				return val
-			elseif t == "number" then
-				return _raw_tostring(val)
-			end
-			_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (string expected, got " .. t .. ")", 3)
-		end
 
 		local function _validate_pattern(subject, pattern, fnName, allowAnchor)
 			local subjLen = #subject
@@ -1291,13 +1754,13 @@ function toCbsVariableRecord(source: Record<string, unknown>): Record<string, st
 		if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
 			out[k] = v;
 		} else if (v !== null && v !== undefined) {
-			out[k] = JSON.stringify(v);
+			out[k] = boundedJsonStringify(v);
 		}
 	}
 	return out;
 }
 
-function closeLuaEngine(engine: LuaEngine | null): void {
+function closeLuaEngine(engine: LuaEngine | null, hookPointer: number | null): void {
 	if (!engine) return;
 	try {
 		if (!engine.global.isClosed()) {
@@ -1305,6 +1768,14 @@ function closeLuaEngine(engine: LuaEngine | null): void {
 		}
 	} catch {
 		// Ignore double-close errors
+	} finally {
+		if (hookPointer !== null) {
+			try {
+				engine.global.lua.module.removeFunction(hookPointer);
+			} catch {
+				// Ignore hook cleanup errors
+			}
+		}
 	}
 }
 
@@ -1313,6 +1784,7 @@ function closeLuaEngine(engine: LuaEngine | null): void {
  */
 export class RisuLuaEngine {
 	private engine: LuaEngine | null = null;
+	private engineHookPointer: number | null = null;
 	private disposed = false;
 	private currentHost: TriggerRuntimeHost | null = null;
 	private execChain: Promise<void> = Promise.resolve();
@@ -1331,9 +1803,18 @@ export class RisuLuaEngine {
 
 	private closeEngineNow(): void {
 		const engine = this.engine;
+		const hookPointer = this.engineHookPointer;
 		this.engine = null;
+		this.engineHookPointer = null;
 		this.currentHost = null;
-		closeLuaEngine(engine);
+		// Keep the engine-lifetime instruction hook active with an expired deadline during lua_close
+		// so any to-be-closed (__close) finalizers on suspended coroutines abort immediately.
+		this.activeDeadlineMs = 0;
+		try {
+			closeLuaEngine(engine, hookPointer);
+		} finally {
+			this.activeDeadlineMs = null;
+		}
 	}
 
 	private runExclusive<T>(fn: () => Promise<T>): Promise<T> {
@@ -1397,20 +1878,37 @@ export class RisuLuaEngine {
 		const engine = await sharedLuaFactory.createEngine({
 			openStandardLibs: false,
 			enableProxy: false,
-			functionTimeout: this.timeoutMs,
 		});
 
+		let hookPointer: number | null = null;
 		try {
 			if (this.disposed) {
 				throw new Error("RisuLuaEngine has been disposed");
 			}
+
+			// Install a single engine-lifetime instruction hook on engine.global before creating any
+			// threads or coroutines. Every thread/coroutine inherits this hook pointer and never hits
+			// a freed per-thread WASM function table slot across invocations.
+			// Use lua_pushstring (not JS userdata ErrorTypeExtension) so the hook is also safe if
+			// triggered during lua_close() teardown (e.g., to-be-closed __close metamethods).
+			const lua = engine.global.lua;
+			hookPointer = lua.module.addFunction((L: number) => {
+				if (this.activeDeadlineMs !== null && Date.now() >= this.activeDeadlineMs) {
+					lua.lua_pushstring(L, "Lua script execution timeout");
+					lua.lua_error(L);
+				}
+			}, "vii");
+			lua.lua_sethook(engine.global.address, hookPointer, LuaEventMasks.Count, INSTRUCTION_HOOK_COUNT);
 
 			// Load only safe Lua 5.4 standard libraries (explicitly excluding io, package, debug)
 			engine.global.loadLibrary(LuaLibraries.Base);
 			engine.global.loadLibrary(LuaLibraries.Coroutine);
 			engine.global.loadLibrary(LuaLibraries.Table);
 			engine.global.loadLibrary(LuaLibraries.String);
-			engine.global.loadLibrary(LuaLibraries.UTF8);
+			// Note: wasmoon's loadLibrary(LuaLibraries.UTF8) has an upstream bug calling luaopen_string;
+			// invoke luaopen_utf8 directly so utf8 exposes the real UTF-8 library and not an unhardened string copy.
+			lua.luaopen_utf8(engine.global.address);
+			lua.lua_setglobal(engine.global.address, LuaLibraries.UTF8);
 			engine.global.loadLibrary(LuaLibraries.Math);
 			engine.global.loadLibrary(LuaLibraries.OS);
 
@@ -1422,8 +1920,14 @@ export class RisuLuaEngine {
 			}
 
 			this.engine = engine;
+			this.engineHookPointer = hookPointer;
 		} catch (error) {
-			closeLuaEngine(engine);
+			this.activeDeadlineMs = 0;
+			try {
+				closeLuaEngine(engine, hookPointer);
+			} finally {
+				this.activeDeadlineMs = null;
+			}
 			throw error;
 		}
 	}
@@ -1565,13 +2069,67 @@ export class RisuLuaEngine {
 		return this.executeInThreadOn(engine, code);
 	}
 
+	private awaitWithDeadline<T>(promise: Promise<T>, remainingMs: number): Promise<T> {
+		if (remainingMs <= 0) {
+			return Promise.reject(new LuaTimeoutError("thread timeout exceeded"));
+		}
+		return new Promise<T>((resolve, reject) => {
+			const timer = setTimeout(() => {
+				reject(new LuaTimeoutError("thread timeout exceeded"));
+			}, remainingMs);
+			promise.then(
+				(val) => {
+					clearTimeout(timer);
+					resolve(val);
+				},
+				(err) => {
+					clearTimeout(timer);
+					reject(err);
+				},
+			);
+		});
+	}
+
+	private async runThreadWithDeadline(thread: LuaThread, deadlineMs: number): Promise<unknown[]> {
+		let resumeResult = thread.resume(0);
+		while (resumeResult.result === LuaReturn.Yield) {
+			const remainingMs = deadlineMs - Date.now();
+			if (remainingMs <= 0) {
+				if (resumeResult.resultCount > 0) {
+					thread.pop(resumeResult.resultCount);
+				}
+				throw new LuaTimeoutError("thread timeout exceeded");
+			}
+			if (resumeResult.resultCount > 0) {
+				const lastValue = thread.getValue(-1);
+				thread.pop(resumeResult.resultCount);
+				if (lastValue === Promise.resolve(lastValue)) {
+					await this.awaitWithDeadline(lastValue as Promise<unknown>, remainingMs);
+				} else {
+					await new Promise<void>((resolve) => setImmediate(resolve));
+				}
+			} else {
+				await new Promise<void>((resolve) => setImmediate(resolve));
+			}
+			if (Date.now() >= deadlineMs) {
+				throw new LuaTimeoutError("thread timeout exceeded");
+			}
+			resumeResult = thread.resume(0);
+		}
+		thread.assertOk(resumeResult.result);
+		thread.lua.lua_checkstack(thread.address, 512);
+		return thread.getStackValues();
+	}
+
 	private async executeInThreadOn(engine: LuaEngine, code: string): Promise<unknown> {
 		const thread = engine.global.newThread();
+		const threadIndex = engine.global.getTop();
 		const prevDeadline = this.activeDeadlineMs;
-		this.activeDeadlineMs = Date.now() + this.timeoutMs;
+		const deadlineMs = Date.now() + this.timeoutMs;
+		this.activeDeadlineMs = deadlineMs;
 		try {
 			thread.loadString(code);
-			const result = await thread.run(0, { timeout: this.timeoutMs });
+			const result = await this.runThreadWithDeadline(thread, deadlineMs);
 			return sanitizeLuaValue(result[0]);
 		} catch (error) {
 			if (error instanceof LuaTimeoutError || (error instanceof Error && /timeout|timed out/i.test(error.message))) {
@@ -1584,6 +2142,13 @@ export class RisuLuaEngine {
 				thread.close();
 			} catch {
 				// Ignore thread cleanup errors
+			}
+			try {
+				if (!engine.global.isClosed()) {
+					engine.global.remove(threadIndex);
+				}
+			} catch {
+				// Ignore stack cleanup errors
 			}
 		}
 	}
@@ -1614,8 +2179,20 @@ export class RisuLuaEngine {
 
 		// JSON helper table
 		g.set("json", {
-			encode: (val: unknown): string => JSON.stringify(sanitizeLuaValue(val)),
-			decode: (str: string): unknown => sanitizeLuaValue(JSON.parse(str)),
+			encode: (val: unknown): string | undefined => {
+				const safeValue = sanitizeLuaValue(val);
+				if (safeValue === undefined) return undefined;
+				return boundedJsonStringify(safeValue);
+			},
+			decode: (str: string): unknown => {
+				if (typeof str !== "string") {
+					throw new Error("json.decode expects a string");
+				}
+				if (str.length > MAX_JSON_OUTPUT_BYTES) {
+					throw new Error(`json.decode input exceeds maximum allowed length (${MAX_JSON_OUTPUT_BYTES} bytes)`);
+				}
+				return sanitizeLuaValue(JSON.parse(str));
+			},
 		});
 
 		// ---- Variables & State ----
@@ -1626,7 +2203,7 @@ export class RisuLuaEngine {
 
 		g.set("setChatVar", (_triggerId: string, key: string, value: unknown): void => {
 			if (typeof key !== "string" || isForbiddenProtoKey(key)) return;
-			this.getHost().setChatVar(key, value === undefined || value === null ? "" : String(value));
+			this.getHost().setChatVar(key, safeLuaToString(value));
 		});
 
 		g.set("getState", (_triggerId: string, key: string): unknown => {
@@ -1649,12 +2226,13 @@ export class RisuLuaEngine {
 		g.set("setState", (_triggerId: string, key: string, value: unknown): void => {
 			if (typeof key !== "string" || isForbiddenProtoKey(key)) return;
 			const safeValue = sanitizeLuaValue(value);
+			const serialized = boundedJsonStringify(safeValue ?? null);
 			const host = this.getHost();
 			if (host.setState) {
 				host.setState(key, safeValue);
 				return;
 			}
-			host.setChatVar(key, JSON.stringify(safeValue ?? null));
+			host.setChatVar(key, serialized);
 		});
 
 		g.set("getGlobalVar", (_triggerId: string, key: string): string => {
@@ -1664,7 +2242,7 @@ export class RisuLuaEngine {
 
 		g.set("setGlobalVar", (_triggerId: string, key: string, value: unknown): void => {
 			if (typeof key !== "string" || isForbiddenProtoKey(key)) return;
-			this.getHost().setGlobalVar?.(key, value === undefined || value === null ? "" : String(value));
+			this.getHost().setGlobalVar?.(key, safeLuaToString(value));
 		});
 
 		// ---- Chat Inspection & Mutation ----
@@ -1675,7 +2253,7 @@ export class RisuLuaEngine {
 
 		g.set("setChat", (_triggerId: string, index: number, data: unknown): void => {
 			const idx = typeof index === "number" ? Math.trunc(index) : 0;
-			this.getHost().setChat(idx, data === undefined || data === null ? "" : String(data));
+			this.getHost().setChat(idx, safeLuaToString(data));
 		});
 
 		g.set("setChatRole", (_triggerId: string, index: number, role: string): void => {
@@ -1684,19 +2262,12 @@ export class RisuLuaEngine {
 		});
 
 		g.set("addChat", (_triggerId: string, role: string, data: unknown): void => {
-			this.getHost().addChat(
-				typeof role === "string" ? role : "char",
-				data === undefined || data === null ? "" : String(data),
-			);
+			this.getHost().addChat(typeof role === "string" ? role : "char", safeLuaToString(data));
 		});
 
 		g.set("insertChat", (_triggerId: string, index: number, role: string, data: unknown): void => {
 			const idx = typeof index === "number" ? Math.trunc(index) : 0;
-			this.getHost().insertChat(
-				idx,
-				typeof role === "string" ? role : "char",
-				data === undefined || data === null ? "" : String(data),
-			);
+			this.getHost().insertChat(idx, typeof role === "string" ? role : "char", safeLuaToString(data));
 		});
 
 		g.set("removeChat", (_triggerId: string, index: number): void => {
@@ -1831,7 +2402,7 @@ export class RisuLuaEngine {
 		g.set("log", (...args: unknown[]): void => {
 			const safeArgs = args.map((a) => sanitizeLuaValue(a));
 			const formatted = safeArgs
-				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : JSON.stringify(a)))
+				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : boundedJsonStringify(a)))
 				.join(" ");
 			this.logs.push(formatted);
 			this.getHost().log?.(...safeArgs);
@@ -1840,26 +2411,26 @@ export class RisuLuaEngine {
 		g.set("print", (...args: unknown[]): void => {
 			const safeArgs = args.map((a) => sanitizeLuaValue(a));
 			const formatted = safeArgs
-				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : JSON.stringify(a)))
+				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : boundedJsonStringify(a)))
 				.join("\t");
 			this.logs.push(formatted);
 			this.getHost().log?.(...safeArgs);
 		});
 
 		g.set("alertNormal", (_triggerId: string, msg: unknown): void => {
-			const text = msg === undefined || msg === null ? "" : String(msg);
+			const text = safeLuaToString(msg);
 			this.alerts.push({ type: "normal", message: text });
 			this.getHost().alertNormal?.(text);
 		});
 
 		g.set("alertError", (_triggerId: string, msg: unknown): void => {
-			const text = msg === undefined || msg === null ? "" : String(msg);
+			const text = safeLuaToString(msg);
 			this.alerts.push({ type: "error", message: text });
 			this.getHost().alertError?.(text);
 		});
 
 		g.set("alertInput", (_triggerId: string, msg: unknown): string | Promise<string> => {
-			const text = msg === undefined || msg === null ? "" : String(msg);
+			const text = safeLuaToString(msg);
 			this.alerts.push({ type: "input", message: text });
 			const host = this.getHost();
 			if (host.alertInput) {
@@ -1953,8 +2524,9 @@ export class InMemoryTriggerHost implements TriggerRuntimeHost {
 
 	setState(key: string, value: unknown): void {
 		if (isForbiddenProtoKey(key)) return;
+		const serialized = boundedJsonStringify(value ?? null);
 		this.state[key] = structuredClone(value);
-		this.chatVars[key] = JSON.stringify(value ?? null);
+		this.chatVars[key] = serialized;
 	}
 
 	getGlobalVar(key: string): string {
