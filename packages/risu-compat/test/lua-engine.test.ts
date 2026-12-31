@@ -237,4 +237,116 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 		}
 		expect(engine.isDisposed).toBe(true);
 	});
+
+	it("prevents Object.prototype and Array.prototype pollution from Lua while preserving host APIs", async () => {
+		const host = new InMemoryTriggerHost({
+			chat: [{ role: "user", data: "hello" }],
+			state: { obj: { hp: 100 } },
+			lorebooks: [
+				{
+					key: "hello",
+					comment: "Greeting",
+					content: "Lore entry",
+					insertorder: 1,
+					alwaysActive: true,
+					selective: false,
+				},
+			],
+		});
+
+		const engine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			await engine.init(host);
+
+			// Attempt every JS proxy prototype-pollution vector inside pcall so the script completes
+			const exploitAudit = (await engine.eval(
+				`
+				local results = {}
+				local vectors = {
+					json_proto = function() json.__proto__.polluted = 1 end,
+					json_decode_proto = function() json.decode("{}").__proto__.polluted = 1 end,
+					get_chat_proto = function() getChat("t", 0).__proto__.polluted = 1 end,
+					get_full_chat_proto = function() getFullChat("t").__proto__.__proto__.polluted = 1 end,
+					get_lorebooks_proto = function() getLoreBooks("t").__proto__.__proto__.polluted = 1 end,
+					load_lorebooks_proto = function() loadLoreBooks("t").__proto__.__proto__.polluted = 1 end,
+					get_state_proto = function() getState("t", "obj").__proto__.polluted = 1 end,
+				}
+				for name, fn in pairs(vectors) do
+					local ok = pcall(fn)
+					results[name] = ok
+				end
+
+				-- Also attempt passing forbidden prototype keys from Lua tables back into JS
+				setState("t", "payload", {
+					["__proto__"] = { polluted = 1 },
+					constructor = { polluted = 1 },
+					prototype = { polluted = 1 },
+					safe = "ok",
+				})
+				setState("t", "__proto__", { polluted = 1 })
+				setChatVar("t", "__proto__", "polluted")
+
+				local encoded = json.encode({
+					["__proto__"] = { polluted = 1 },
+					constructor = { polluted = 1 },
+					a = 42,
+				})
+				local decoded = json.decode('{"__proto__":{"polluted":1},"b":99}')
+
+				return {
+					vectors = results,
+					encoded = encoded,
+					decoded_b = decoded.b,
+					chat_data = getChat("t", 0).data,
+					full_chat_len = #getFullChat("t"),
+					lore_len = #getLoreBooks("t"),
+					loaded_lore_len = #loadLoreBooks("t"),
+					state_hp = getState("t", "obj").hp,
+				}
+				`,
+				host,
+			)) as {
+				vectors: Record<string, boolean>;
+				encoded: string;
+				decoded_b: number;
+				chat_data: string;
+				full_chat_len: number;
+				lore_len: number;
+				loaded_lore_len: number;
+				state_hp: number;
+			};
+
+			// Every exploit vector must fail (because __proto__ is nil on pure Lua tables)
+			for (const ok of Object.values(exploitAudit.vectors)) {
+				expect(ok).toBe(false);
+			}
+
+			// Global prototypes must remain completely unpolluted
+			expect(Object.hasOwn(Object.prototype, "polluted")).toBe(false);
+			expect(Object.hasOwn(Array.prototype, "polluted")).toBe(false);
+			expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+			expect(([] as unknown as Record<string, unknown>).polluted).toBeUndefined();
+
+			// Forbidden keys stripped on Lua -> JS state and JSON boundaries
+			const savedPayload = host.getState("payload") as Record<string, unknown>;
+			expect(savedPayload).toEqual({ safe: "ok" });
+			expect(Object.getPrototypeOf(savedPayload)).toBe(Object.prototype);
+			expect(Object.hasOwn(savedPayload, "__proto__")).toBe(false);
+			expect(Object.hasOwn(savedPayload, "constructor")).toBe(false);
+			expect(Object.hasOwn(savedPayload, "prototype")).toBe(false);
+			expect(exploitAudit.encoded).toBe('{"a":42}');
+
+			// Normal host APIs remain fully functional
+			expect(exploitAudit.decoded_b).toBe(99);
+			expect(exploitAudit.chat_data).toBe("hello");
+			expect(exploitAudit.full_chat_len).toBe(1);
+			expect(exploitAudit.lore_len).toBe(1);
+			expect(exploitAudit.loaded_lore_len).toBe(1);
+			expect(exploitAudit.state_hp).toBe(100);
+		} finally {
+			delete (Object.prototype as Record<string, unknown>).polluted;
+			delete (Array.prototype as unknown as Record<string, unknown>).polluted;
+			engine.dispose();
+		}
+	});
 });

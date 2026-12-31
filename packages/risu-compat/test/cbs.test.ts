@@ -315,4 +315,65 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		const replaceBomb = `{{replace::${"a".repeat(2000)}::a::${"b".repeat(1000)}}}`;
 		expect(() => evaluateCbs(replaceBomb)).toThrow(/maximum output length/i);
 	});
+
+	it("handles {{trim}} sentinel stripping in linear time without ReDoS and preserves exact trimming semantics", () => {
+		// Exact semantics: single, leading, trailing, consecutive {{trim}} with whitespace between them, and non-ASCII NBSP preserved
+		expect(evaluateCbs("a   {{trim}}   b").text).toBe("ab");
+		expect(evaluateCbs("  \t\r\n{{trim}}\t\r\n  x").text).toBe("x");
+		expect(evaluateCbs("x  \t\r\n{{trim}}  \t\r\n").text).toBe("x");
+		expect(evaluateCbs("a  {{trim}}   \t\n  {{trim}}  b").text).toBe("ab");
+		expect(evaluateCbs("a  {{trim}}{{trim}}  b").text).toBe("ab");
+		expect(evaluateCbs("  keep-left  {{trim}}  mid  {{trim}}  keep-right  ").text).toBe("  keep-leftmidkeep-right  ");
+		expect(evaluateCbs("a\u00A0 {{trim}} \u00A0b").text).toBe("a\u00A0\u00A0b");
+
+		// ReDoS regression: 200k spaces after {{trim}}x must complete well under 200ms
+		const spaces = " ".repeat(200_000);
+		const start = performance.now();
+		const res = evaluateCbs(`{{trim}}x${spaces}y`);
+		const elapsed = performance.now() - start;
+		expect(res.text).toBe(`x${spaces}y`);
+		expect(elapsed).toBeLessThan(200);
+	});
+
+	it("handles repeated unclosed block tags (#if, #if_pure, #when, #each) in linear time without O(N^2) DoS", () => {
+		// Nested unclosed outer + closed inner must still evaluate the inner block
+		expect(evaluateCbs("{{#if a}}{{#if 1}}hello{{/if}}").text).toBe("{{#if a}}hello");
+		expect(evaluateCbs("{{#each a,b}}{{#if 1}}ok{{/if}}").text).toBe("{{#each a,b}}ok");
+
+		const cases: Array<{ label: string; input: string; expected: string }> = [
+			{
+				label: "unclosed #if x 20k",
+				input: "{{#if a}}".repeat(20_000),
+				expected: "{{#if a}}".repeat(20_000),
+			},
+			{
+				label: "unclosed #if x 20k + single closing tag",
+				input: `${"{{#if a}}".repeat(20_000)}ok{{/if}}`,
+				expected: `${"{{#if a}}".repeat(19_999)}ok`,
+			},
+			{
+				label: "unclosed #if_pure x 20k",
+				input: "{{#if_pure a}}".repeat(20_000),
+				expected: "{{#if_pure a}}".repeat(20_000),
+			},
+			{
+				label: "unclosed #when x 20k",
+				input: "{{#when::1::is::1}}".repeat(20_000),
+				expected: "{{#when::1::is::1}}".repeat(20_000),
+			},
+			{
+				label: "unclosed #each x 20k",
+				input: "{{#each a,b}}".repeat(20_000),
+				expected: "{{#each a,b}}".repeat(20_000),
+			},
+		];
+
+		for (const tc of cases) {
+			const start = performance.now();
+			const res = evaluateCbs(tc.input);
+			const elapsed = performance.now() - start;
+			expect(res.text, tc.label).toBe(tc.expected);
+			expect(elapsed, `${tc.label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(200);
+		}
+	});
 });

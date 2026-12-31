@@ -88,6 +88,41 @@ export interface RisuLuaEngineOptions {
 
 const DEFAULT_TIMEOUT_MS = 5000;
 const sharedLuaFactory = new LuaFactory();
+const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function isForbiddenProtoKey(key: string): boolean {
+	return FORBIDDEN_PROTO_KEYS.has(key);
+}
+
+/**
+ * Recursively clones plain JS arrays and objects crossing the Lua <-> JS boundary
+ * while stripping prototype-pollution keys (`__proto__`, `constructor`, `prototype`)
+ * and discarding any prototype-hijacked chains.
+ */
+function sanitizeLuaValue(value: unknown, seen = new WeakMap<object, unknown>()): unknown {
+	if (value === null || typeof value !== "object") {
+		return value;
+	}
+	const cached = seen.get(value);
+	if (cached !== undefined) {
+		return cached;
+	}
+	if (Array.isArray(value)) {
+		const out: unknown[] = [];
+		seen.set(value, out);
+		for (let i = 0; i < value.length; i++) {
+			out.push(sanitizeLuaValue(value[i], seen));
+		}
+		return out;
+	}
+	const out: Record<string, unknown> = {};
+	seen.set(value, out);
+	for (const key of Object.keys(value)) {
+		if (FORBIDDEN_PROTO_KEYS.has(key)) continue;
+		out[key] = sanitizeLuaValue((value as Record<string, unknown>)[key], seen);
+	}
+	return out;
+}
 
 const SANDBOX_BOOTSTRAP_LUA = `
 io = nil
@@ -317,6 +352,7 @@ export class RisuLuaEngine {
 
 		const engine = await sharedLuaFactory.createEngine({
 			openStandardLibs: false,
+			enableProxy: false,
 			functionTimeout: this.timeoutMs,
 		});
 
@@ -490,7 +526,7 @@ export class RisuLuaEngine {
 		try {
 			thread.loadString(code);
 			const result = await thread.run(0, { timeout: this.timeoutMs });
-			return result[0];
+			return sanitizeLuaValue(result[0]);
 		} catch (error) {
 			if (error instanceof LuaTimeoutError || (error instanceof Error && /timeout/i.test(error.message))) {
 				throw new Error(`Lua script execution timed out after ${this.timeoutMs}ms`);
@@ -526,55 +562,56 @@ export class RisuLuaEngine {
 
 		// JSON helper table
 		g.set("json", {
-			encode: (val: unknown): string => JSON.stringify(val),
-			decode: (str: string): unknown => JSON.parse(str),
+			encode: (val: unknown): string => JSON.stringify(sanitizeLuaValue(val)),
+			decode: (str: string): unknown => sanitizeLuaValue(JSON.parse(str)),
 		});
 
 		// ---- Variables & State ----
 		g.set("getChatVar", (_triggerId: string, key: string): string => {
-			if (typeof key !== "string") return "";
+			if (typeof key !== "string" || isForbiddenProtoKey(key)) return "";
 			return this.getHost().getChatVar(key) ?? "";
 		});
 
 		g.set("setChatVar", (_triggerId: string, key: string, value: unknown): void => {
-			if (typeof key !== "string") return;
+			if (typeof key !== "string" || isForbiddenProtoKey(key)) return;
 			this.getHost().setChatVar(key, value === undefined || value === null ? "" : String(value));
 		});
 
 		g.set("getState", (_triggerId: string, key: string): unknown => {
-			if (typeof key !== "string") return undefined;
+			if (typeof key !== "string" || isForbiddenProtoKey(key)) return undefined;
 			const host = this.getHost();
 			if (host.getState) {
 				const v = host.getState(key);
-				return v === null ? undefined : v;
+				return v === null ? undefined : sanitizeLuaValue(v);
 			}
 			const raw = host.getChatVar(key);
 			if (!raw) return undefined;
 			try {
 				const parsed = JSON.parse(raw) as unknown;
-				return parsed === null ? undefined : parsed;
+				return parsed === null ? undefined : sanitizeLuaValue(parsed);
 			} catch {
 				return raw;
 			}
 		});
 
 		g.set("setState", (_triggerId: string, key: string, value: unknown): void => {
-			if (typeof key !== "string") return;
+			if (typeof key !== "string" || isForbiddenProtoKey(key)) return;
+			const safeValue = sanitizeLuaValue(value);
 			const host = this.getHost();
 			if (host.setState) {
-				host.setState(key, value);
+				host.setState(key, safeValue);
 				return;
 			}
-			host.setChatVar(key, JSON.stringify(value ?? null));
+			host.setChatVar(key, JSON.stringify(safeValue ?? null));
 		});
 
 		g.set("getGlobalVar", (_triggerId: string, key: string): string => {
-			if (typeof key !== "string") return "";
+			if (typeof key !== "string" || isForbiddenProtoKey(key)) return "";
 			return this.getHost().getGlobalVar?.(key) ?? "";
 		});
 
 		g.set("setGlobalVar", (_triggerId: string, key: string, value: unknown): void => {
-			if (typeof key !== "string") return;
+			if (typeof key !== "string" || isForbiddenProtoKey(key)) return;
 			this.getHost().setGlobalVar?.(key, value === undefined || value === null ? "" : String(value));
 		});
 
@@ -701,7 +738,17 @@ export class RisuLuaEngine {
 				},
 			): void => {
 				if (typeof name !== "string") return;
-				this.getHost().upsertLocalLoreBook?.(name, typeof content === "string" ? content : "", options);
+				const safeOptions =
+					options && typeof options === "object"
+						? {
+								...(typeof options.alwaysActive === "boolean" ? { alwaysActive: options.alwaysActive } : {}),
+								...(typeof options.insertOrder === "number" ? { insertOrder: options.insertOrder } : {}),
+								...(typeof options.key === "string" ? { key: options.key } : {}),
+								...(typeof options.secondKey === "string" ? { secondKey: options.secondKey } : {}),
+								...(typeof options.regex === "boolean" ? { regex: options.regex } : {}),
+							}
+						: undefined;
+				this.getHost().upsertLocalLoreBook?.(name, typeof content === "string" ? content : "", safeOptions);
 			},
 		);
 
@@ -730,19 +777,21 @@ export class RisuLuaEngine {
 		});
 
 		g.set("log", (...args: unknown[]): void => {
-			const formatted = args
+			const safeArgs = args.map((a) => sanitizeLuaValue(a));
+			const formatted = safeArgs
 				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : JSON.stringify(a)))
 				.join(" ");
 			this.logs.push(formatted);
-			this.getHost().log?.(...args);
+			this.getHost().log?.(...safeArgs);
 		});
 
 		g.set("print", (...args: unknown[]): void => {
-			const formatted = args
+			const safeArgs = args.map((a) => sanitizeLuaValue(a));
+			const formatted = safeArgs
 				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : JSON.stringify(a)))
 				.join("\t");
 			this.logs.push(formatted);
-			this.getHost().log?.(...args);
+			this.getHost().log?.(...safeArgs);
 		});
 
 		g.set("alertNormal", (_triggerId: string, msg: unknown): void => {
@@ -827,18 +876,21 @@ export class InMemoryTriggerHost implements TriggerRuntimeHost {
 	}
 
 	getChatVar(key: string): string {
+		if (isForbiddenProtoKey(key) || !Object.hasOwn(this.chatVars, key)) return "";
 		return this.chatVars[key] ?? "";
 	}
 
 	setChatVar(key: string, value: string): void {
+		if (isForbiddenProtoKey(key)) return;
 		this.chatVars[key] = value;
 	}
 
 	getState(key: string): unknown {
-		if (key in this.state) {
+		if (isForbiddenProtoKey(key)) return undefined;
+		if (Object.hasOwn(this.state, key)) {
 			return structuredClone(this.state[key]);
 		}
-		const raw = this.chatVars[key];
+		const raw = Object.hasOwn(this.chatVars, key) ? this.chatVars[key] : undefined;
 		if (!raw) return undefined;
 		try {
 			return JSON.parse(raw) as unknown;
@@ -848,15 +900,18 @@ export class InMemoryTriggerHost implements TriggerRuntimeHost {
 	}
 
 	setState(key: string, value: unknown): void {
+		if (isForbiddenProtoKey(key)) return;
 		this.state[key] = structuredClone(value);
 		this.chatVars[key] = JSON.stringify(value ?? null);
 	}
 
 	getGlobalVar(key: string): string {
+		if (isForbiddenProtoKey(key) || !Object.hasOwn(this.globalVars, key)) return "";
 		return this.globalVars[key] ?? "";
 	}
 
 	setGlobalVar(key: string, value: string): void {
+		if (isForbiddenProtoKey(key)) return;
 		this.globalVars[key] = value;
 	}
 

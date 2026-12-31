@@ -207,88 +207,114 @@ function isEachOpenTag(lower: string): boolean {
 	);
 }
 
-/**
- * Scans forward from `startPos` (right after `{{#if ...}}` or `{{#when ...}}`) to find the matching
- * `{{/if}}` / `{{/when}}` / `{{/}}` and optional top-level `{{:else}}` / `{{else}}`.
- */
-function findMatchingIfEnd(input: string, startPos: number): IfBlockMatch | null {
-	let nesting = 0;
-	let elseStart = -1;
-	let elseEnd = -1;
-	let i = startPos;
-
-	while (i < input.length - 1) {
-		if (input[i] === "{" && input[i + 1] === "{") {
-			const closeIdx = findMatchingClose(input, i);
-			if (closeIdx === -1) return null;
-			const rawInner = input.slice(i + 2, closeIdx).trim();
-			const lower = rawInner.toLowerCase();
-
-			if (isConditionalOpenTag(lower) || isEachOpenTag(lower)) {
-				nesting++;
-			} else if (lower === "/if" || lower === "/if_pure" || lower === "/when" || lower === "/each" || lower === "/") {
-				if (nesting === 0) {
-					if (elseStart !== -1) {
-						return {
-							trueBranch: input.slice(startPos, elseStart),
-							falseBranch: input.slice(elseEnd, i),
-							endIndex: closeIdx + 2,
-						};
-					}
-					return {
-						trueBranch: input.slice(startPos, i),
-						falseBranch: "",
-						endIndex: closeIdx + 2,
-					};
-				}
-				nesting--;
-			} else if (nesting === 0 && elseStart === -1 && (lower === ":else" || lower === "else")) {
-				elseStart = i;
-				elseEnd = closeIdx + 2;
-			}
-
-			i = closeIdx + 2;
-			continue;
-		}
-		i++;
-	}
-
-	return null;
+function isTrimWhitespaceCode(code: number): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13;
 }
 
 /**
- * Scans forward from `startPos` (right after `{{#each ...}}`) to find the matching `{{/each}}` or `{{/}}`.
+ * Strips `[ \t\r\n]*` immediately surrounding each `TRIM_SENTINEL` in strict O(N) time
+ * without regex backtracking.
  */
-function findMatchingEachEnd(input: string, startPos: number): EachBlockMatch | null {
-	let nesting = 0;
-	let i = startPos;
+function applyTrimSentinels(rawOut: string): string {
+	if (!rawOut.includes(TRIM_SENTINEL)) {
+		return rawOut;
+	}
+	const segments = rawOut.split(TRIM_SENTINEL);
+	const lastIdx = segments.length - 1;
+	for (let idx = 0; idx <= lastIdx; idx++) {
+		const seg = segments[idx];
+		let start = 0;
+		let end = seg.length;
+		if (idx > 0) {
+			while (start < end && isTrimWhitespaceCode(seg.charCodeAt(start))) {
+				start++;
+			}
+		}
+		if (idx < lastIdx) {
+			while (end > start && isTrimWhitespaceCode(seg.charCodeAt(end - 1))) {
+				end--;
+			}
+		}
+		if (start !== 0 || end !== seg.length) {
+			segments[idx] = seg.slice(start, end);
+		}
+	}
+	return segments.join("");
+}
+
+interface CbsBlockIndex {
+	ifBlocks: Map<number, IfBlockMatch>;
+	eachBlocks: Map<number, EachBlockMatch>;
+}
+
+interface OpenBlockFrame {
+	kind: "if" | "each";
+	bodyStart: number;
+	elseStart: number;
+	elseEnd: number;
+}
+
+/**
+ * Computes exact matching closing tags for all `{{#if}}`, `{{#if_pure}}`, `{{#when}}`,
+ * and `{{#each}}` blocks in `input` (from `scanStart`) in a single O(N) stack pass.
+ * Eliminates O(N^2) rescans on repeated unclosed block tags while preserving nested
+ * block matching semantics even when outer tags are unclosed.
+ */
+function buildBlockIndex(input: string, scanStart: number): CbsBlockIndex {
+	const ifBlocks = new Map<number, IfBlockMatch>();
+	const eachBlocks = new Map<number, EachBlockMatch>();
+	const stack: OpenBlockFrame[] = [];
+	let i = scanStart;
 
 	while (i < input.length - 1) {
-		if (input[i] === "{" && input[i + 1] === "{") {
-			const closeIdx = findMatchingClose(input, i);
-			if (closeIdx === -1) return null;
-			const rawInner = input.slice(i + 2, closeIdx).trim();
-			const lower = rawInner.toLowerCase();
+		const openIdx = input.indexOf("{{", i);
+		if (openIdx === -1) break;
+		const closeIdx = findMatchingClose(input, openIdx);
+		if (closeIdx === -1) break;
 
-			if (isEachOpenTag(lower) || isConditionalOpenTag(lower)) {
-				nesting++;
-			} else if (lower === "/each" || lower === "/if" || lower === "/if_pure" || lower === "/when" || lower === "/") {
-				if (nesting === 0) {
-					return {
-						body: input.slice(startPos, i),
+		const rawInner = input.slice(openIdx + 2, closeIdx).trim();
+		const lower = rawInner.toLowerCase();
+
+		if (isConditionalOpenTag(lower)) {
+			stack.push({ kind: "if", bodyStart: closeIdx + 2, elseStart: -1, elseEnd: -1 });
+		} else if (isEachOpenTag(lower)) {
+			stack.push({ kind: "each", bodyStart: closeIdx + 2, elseStart: -1, elseEnd: -1 });
+		} else if (lower === "/if" || lower === "/if_pure" || lower === "/when" || lower === "/each" || lower === "/") {
+			const frame = stack.pop();
+			if (frame) {
+				if (frame.kind === "if") {
+					if (frame.elseStart !== -1) {
+						ifBlocks.set(frame.bodyStart, {
+							trueBranch: input.slice(frame.bodyStart, frame.elseStart),
+							falseBranch: input.slice(frame.elseEnd, openIdx),
+							endIndex: closeIdx + 2,
+						});
+					} else {
+						ifBlocks.set(frame.bodyStart, {
+							trueBranch: input.slice(frame.bodyStart, openIdx),
+							falseBranch: "",
+							endIndex: closeIdx + 2,
+						});
+					}
+				} else {
+					eachBlocks.set(frame.bodyStart, {
+						body: input.slice(frame.bodyStart, openIdx),
 						endIndex: closeIdx + 2,
-					};
+					});
 				}
-				nesting--;
 			}
-
-			i = closeIdx + 2;
-			continue;
+		} else if (lower === ":else" || lower === "else") {
+			const top = stack[stack.length - 1];
+			if (top && top.kind === "if" && top.elseStart === -1) {
+				top.elseStart = openIdx;
+				top.elseEnd = closeIdx + 2;
+			}
 		}
-		i++;
+
+		i = closeIdx + 2;
 	}
 
-	return null;
+	return { ifBlocks, eachBlocks };
 }
 
 /**
@@ -690,9 +716,7 @@ class CbsEvaluator {
 
 	evaluate(input: string): CbsEvalResult {
 		const rawOut = this.evalSegment(input);
-		const text = rawOut.includes(TRIM_SENTINEL)
-			? rawOut.replace(new RegExp(`[ \\t\\r\\n]*${TRIM_SENTINEL}[ \\t\\r\\n]*`, "g"), "")
-			: rawOut;
+		const text = applyTrimSentinels(rawOut);
 
 		return {
 			text,
@@ -712,6 +736,7 @@ class CbsEvaluator {
 		try {
 			let out = "";
 			let i = 0;
+			let blockIndex: CbsBlockIndex | null = null;
 
 			while (i < input.length) {
 				const openIdx = input.indexOf("{{", i);
@@ -744,7 +769,10 @@ class CbsEvaluator {
 				if (ifPureMatch || ifMatch || whenMatch) {
 					const isPure = Boolean(ifPureMatch);
 					const condExpr = (ifPureMatch ? ifPureMatch[1] : ifMatch ? ifMatch[1] : whenMatch?.[1]) ?? "";
-					const block = findMatchingIfEnd(input, closeIdx + 2);
+					if (!blockIndex) {
+						blockIndex = buildBlockIndex(input, openIdx);
+					}
+					const block = blockIndex.ifBlocks.get(closeIdx + 2) ?? null;
 					if (block) {
 						let passed: boolean;
 						let keepWhitespace = isPure;
@@ -766,7 +794,10 @@ class CbsEvaluator {
 				// Handle iteration block {{#each <array> [itemVar]}}...{{/each}}
 				const eachMatch = /^#each((?:\s+|::)[\s\S]*)?$/i.exec(trimmedInner);
 				if (eachMatch) {
-					const block = findMatchingEachEnd(input, closeIdx + 2);
+					if (!blockIndex) {
+						blockIndex = buildBlockIndex(input, openIdx);
+					}
+					const block = blockIndex.eachBlocks.get(closeIdx + 2) ?? null;
 					if (block) {
 						const { arrayExpr, itemVar } = parseEachHeader(eachMatch[1] ?? "");
 						const evaluatedArray = this.evalSegment(arrayExpr);
