@@ -429,6 +429,60 @@ describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", 
 				messages: Array<{ content: string }>;
 			};
 			expect(edited.messages[0].content).toBe("EDITED_OK and EDIT_NO");
+
+			// Add a maxDepth: 0 edit script and verify editing an older message (depth 1) respects depth
+			await server.store.saveRegexScripts("global", [
+				{
+					id: "global-order-test",
+					scriptName: "Global Step 1",
+					findRegex: "/ORDER_TOKEN/g",
+					replaceString: "GLOBAL_FIRST",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: true,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+				},
+				{
+					id: "edit-depth-0-only",
+					scriptName: "Edit Depth 0 Only",
+					findRegex: "/DEPTH_TAG/g",
+					replaceString: "DEPTH_MATCHED",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: false,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+					minDepth: 0,
+					maxDepth: 0,
+				},
+			]);
+			await server.store.chatStore.appendMessage(chat.id, {
+				id: "msg-newer",
+				role: "user",
+				name: "User",
+				content: "newer message so index 0 is depth 1",
+				createdAt: Date.now(),
+				swipes: [{ id: "swipe-newer-0", content: "newer message so index 0 is depth 1", createdAt: Date.now() }],
+				swipeId: 0,
+			});
+			const editOlderRes = await fetch(`${baseUrl}/api/chats/${chat.id}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					action: "edit",
+					messageId: chat.messages[0].id,
+					content: "DEPTH_TAG",
+				}),
+			});
+			expect(editOlderRes.status).toBe(200);
+			const editedOlder = (await editOlderRes.json()) as { messages: Array<{ content: string }> };
+			// Message at index 0 is now depth 1 (> maxDepth: 0), so DEPTH_TAG must remain unchanged
+			expect(editedOlder.messages[0].content).toBe("DEPTH_TAG");
 		} finally {
 			await server.stop();
 		}

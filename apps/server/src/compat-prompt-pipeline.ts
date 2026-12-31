@@ -307,7 +307,7 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 		variables: toCbsVariables(variables.chat),
 		globalVariables: toCbsVariables(variables.global),
 	};
-	const visibleHistory = input.history.filter((m) => !m.isHidden);
+	const visibleHistory = input.history.filter((m) => !m.isHidden && m.role !== "system");
 	const promptHistory =
 		promptHistoryRegexScripts.length > 0
 			? input.history.map((msg) => {

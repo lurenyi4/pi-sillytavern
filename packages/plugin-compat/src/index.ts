@@ -96,6 +96,8 @@ export {
 	type IframeRpcMessage,
 	type IframeRpcRequest,
 	type IframeRpcResponse,
+	type InitialIframeStorageSnapshot,
+	injectInitialIframeStorage,
 	type PostMessageTarget,
 	wrapIframeHtml,
 } from "./slash-runner/iframe-bridge.ts";

@@ -347,14 +347,6 @@ const MAX_ST_REGEX_PATTERN_LENGTH = 8_192;
 const MAX_REGEX_PIPELINE_TEXT_LENGTH = Math.max(MAX_REGEX_INPUT_LENGTH, 512_000);
 const COMPILED_REGEX_CACHE = new Map<string, { regex: RegExp | null; forceVm: boolean; reason?: string }>();
 
-/**
- * Detects adjacent or optional-only-separated overlapping quantifier chains like
- * `(a+)(a+)`, `(?:a+)(?:a+)`, `(a+)b?(a+)`, `(.*)(.*)` while allowing real-world
- * SillyTavern tag/delimiter-separated patterns like `\s*<KURO>([\s\S]*?)</KURO>\s*`.
- */
-const ADJACENT_QUANTIFIER_HAZARD_RE =
-	/(?:[*+]|\{\d+,\d*\})\??\)?(?:\s*|\(\?:[^)]+\)\?|\\?.?\?)\(?(?:\?:)?(?:\\.|\[[^\]]+\]|[^()|*+?{}])(?:[*+]|\{\d+,\d*\})/;
-
 const RELAXED_ST_REGEX_OPTIONS = {
 	maxPatternLength: MAX_ST_REGEX_PATTERN_LENGTH,
 	allowLookarounds: true,
@@ -388,7 +380,7 @@ function compileRegex(rawPattern: string): { regex: RegExp | null; forceVm: bool
 		const strictSafety = validateSafeRegex(body, flags);
 		if (strictSafety.safe) {
 			compiled = new RegExp(body, flags);
-		} else if (!ADJACENT_QUANTIFIER_HAZARD_RE.test(body)) {
+		} else {
 			const relaxedSafety = validateSafeRegex(body, flags, RELAXED_ST_REGEX_OPTIONS);
 			if (relaxedSafety.safe) {
 				compiled = new RegExp(body, flags);
@@ -396,8 +388,6 @@ function compileRegex(rawPattern: string): { regex: RegExp | null; forceVm: bool
 			} else {
 				reason = relaxedSafety.reason;
 			}
-		} else {
-			reason = strictSafety.reason;
 		}
 	} catch (err) {
 		compiled = null;

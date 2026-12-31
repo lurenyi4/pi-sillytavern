@@ -14,8 +14,22 @@ export function generateOpaqueOriginStorageShim(): string {
 	// ==================== Opaque-origin localStorage / sessionStorage shim ====================
 	(function () {
 		var STORAGE_NS = (typeof STORAGE_NAMESPACE === "string" && STORAGE_NAMESPACE) ? STORAGE_NAMESPACE : "default";
-		function createMemoryStorage(scopeName, syncToParent) {
+		var initialSnapshot = (window.__piStInitialStorage && typeof window.__piStInitialStorage === "object")
+			? window.__piStInitialStorage
+			: null;
+		try { delete window.__piStInitialStorage; } catch (_delErr) {}
+		function createMemoryStorage(scopeName, syncToParent, initialEntries) {
 			var store = Object.create(null);
+			var dirtyKeys = Object.create(null);
+			var clearedLocally = false;
+			if (initialEntries && typeof initialEntries === "object") {
+				var initKeys = Object.keys(initialEntries);
+				for (var j = 0; j < initKeys.length; j++) {
+					if (typeof initialEntries[initKeys[j]] === "string") {
+						store[initKeys[j]] = initialEntries[initKeys[j]];
+					}
+				}
+			}
 			function keys() { return Object.keys(store); }
 			var api = {
 				getItem: function (k) {
@@ -26,6 +40,7 @@ export function generateOpaqueOriginStorageShim(): string {
 					var key = String(k);
 					var val = String(v);
 					store[key] = val;
+					dirtyKeys[key] = true;
 					if (syncToParent) {
 						try {
 							window.parent.postMessage({
@@ -43,6 +58,7 @@ export function generateOpaqueOriginStorageShim(): string {
 				removeItem: function (k) {
 					var key = String(k);
 					delete store[key];
+					dirtyKeys[key] = true;
 					if (syncToParent) {
 						try {
 							window.parent.postMessage({
@@ -59,6 +75,7 @@ export function generateOpaqueOriginStorageShim(): string {
 				clear: function () {
 					var all = keys();
 					for (var i = 0; i < all.length; i++) delete store[all[i]];
+					clearedLocally = true;
 					if (syncToParent) {
 						try {
 							window.parent.postMessage({
@@ -76,11 +93,13 @@ export function generateOpaqueOriginStorageShim(): string {
 					return index >= 0 && index < all.length ? all[index] : null;
 				},
 				__hydrate: function (entries) {
-					if (!entries || typeof entries !== "object") return;
+					if (clearedLocally || !entries || typeof entries !== "object") return;
 					var ks = Object.keys(entries);
 					for (var i = 0; i < ks.length; i++) {
-						if (typeof entries[ks[i]] === "string") {
-							store[ks[i]] = entries[ks[i]];
+						var k = ks[i];
+						if (dirtyKeys[k]) continue;
+						if (typeof entries[k] === "string") {
+							store[k] = entries[k];
 						}
 					}
 				}
@@ -92,6 +111,7 @@ export function generateOpaqueOriginStorageShim(): string {
 			});
 			return api;
 		}
+		var shimsByScope = Object.create(null);
 		function installStorageFallback(propName, scopeName, syncToParent) {
 			var accessible = false;
 			try {
@@ -104,7 +124,11 @@ export function generateOpaqueOriginStorageShim(): string {
 				accessible = false;
 			}
 			if (!accessible) {
-				var shim = createMemoryStorage(scopeName, syncToParent);
+				var seed = initialSnapshot && initialSnapshot[scopeName] && typeof initialSnapshot[scopeName] === "object"
+					? initialSnapshot[scopeName]
+					: null;
+				var shim = createMemoryStorage(scopeName, syncToParent, seed);
+				shimsByScope[scopeName] = shim;
 				try {
 					Object.defineProperty(window, propName, {
 						value: shim,
@@ -113,13 +137,16 @@ export function generateOpaqueOriginStorageShim(): string {
 						writable: true
 					});
 				} catch (_defErr) {}
-				if (propName === "localStorage") {
-					window.__piStHydrateStorage = function (entries) { shim.__hydrate(entries); };
-				}
 			}
 		}
 		installStorageFallback("localStorage", "local", true);
-		installStorageFallback("sessionStorage", "session", false);
+		installStorageFallback("sessionStorage", "session", true);
+		window.__piStHydrateStorage = function (entries, scopeName) {
+			var scope = scopeName === "session" ? "session" : "local";
+			if (shimsByScope[scope]) {
+				shimsByScope[scope].__hydrate(entries);
+			}
+		};
 	})();`;
 }
 

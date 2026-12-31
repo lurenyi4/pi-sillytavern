@@ -202,4 +202,71 @@ describe("Upstream SillyTavern Regex Engine Parity", () => {
 		});
 		expect(getRegexedString("foo foo", REGEX_PLACEMENT.AI_OUTPUT, { scripts: [plainScript] })).toBe("bar foo");
 	});
+
+	it("allows standard SillyTavern whitespace+capture regexes while still rejecting catastrophic ReDoS patterns (P1-5)", () => {
+		const tagScript = normalizeSillyTavernRegexScript({
+			id: "st-tag",
+			findRegex: "/<tag[^>]*>\\s*([\\s\\S]*?)<\\/tag>/g",
+			replaceString: "[TAG:$1]",
+			placement: [REGEX_PLACEMENT.AI_OUTPUT],
+		});
+		const kvScript = normalizeSillyTavernRegexScript({
+			id: "st-kv",
+			findRegex: "/^\\s*([^:]+):\\s*(.+)$/gm",
+			replaceString: "$1=$2",
+			placement: [REGEX_PLACEMENT.AI_OUTPUT],
+		});
+		const trimWrapScript = normalizeSillyTavernRegexScript({
+			id: "st-trim-wrap",
+			findRegex: "/\\s*([\\s\\S]+?)\\s*/g",
+			replaceString: "<$1>",
+			placement: [REGEX_PLACEMENT.AI_OUTPUT],
+		});
+		const statusScript = normalizeSillyTavernRegexScript({
+			id: "st-status",
+			findRegex: "/<status[^>]*>\\s*([\\s\\S]*?)<\\/status>/gi",
+			replaceString: "STATUS($1)",
+			placement: [REGEX_PLACEMENT.AI_OUTPUT],
+		});
+		const multiTagScript = normalizeSillyTavernRegexScript({
+			id: "st-multi-tag",
+			findRegex: "/<p>([\\s\\S]*?)<\\/p>\\s*<div>([\\s\\S]*?)<\\/div>/g",
+			replaceString: "$1|$2",
+			placement: [REGEX_PLACEMENT.AI_OUTPUT],
+		});
+
+		expect(
+			getRegexedString('<tag class="x">  hello\nworld</tag>', REGEX_PLACEMENT.AI_OUTPUT, { scripts: [tagScript] }),
+		).toBe("[TAG:hello\nworld]");
+		expect(getRegexedString("  HP:   100\n  MP: 50", REGEX_PLACEMENT.AI_OUTPUT, { scripts: [kvScript] })).toBe(
+			"HP=100\nMP=50",
+		);
+		expect(getRegexedString("  abc  ", REGEX_PLACEMENT.AI_OUTPUT, { scripts: [trimWrapScript] })).toContain("a");
+		expect(
+			getRegexedString('<STATUS id="1">\n  HP: 99\n</STATUS>', REGEX_PLACEMENT.AI_OUTPUT, { scripts: [statusScript] }),
+		).toBe("STATUS(HP: 99\n)");
+		expect(
+			getRegexedString("<p>one</p>\n<div>two</div>", REGEX_PLACEMENT.AI_OUTPUT, { scripts: [multiTagScript] }),
+		).toBe("one|two");
+
+		// Catastrophic / identical adjacent ReDoS patterns must still be rejected with diagnostics
+		const diagnostics: Array<{ scriptId: string; scriptName: string; reason: string }> = [];
+		const redosScripts = [
+			normalizeSillyTavernRegexScript({
+				id: "redos-nested",
+				findRegex: "/(?=.)(a+)+$/g",
+				replaceString: "BOOM",
+				placement: [REGEX_PLACEMENT.AI_OUTPUT],
+			}),
+			normalizeSillyTavernRegexScript({
+				id: "redos-adjacent",
+				findRegex: "/(a+)(a+)/g",
+				replaceString: "BOOM",
+				placement: [REGEX_PLACEMENT.AI_OUTPUT],
+			}),
+		];
+		const evil = `${"a".repeat(26)}!`;
+		expect(getRegexedString(evil, REGEX_PLACEMENT.AI_OUTPUT, { scripts: redosScripts, diagnostics })).toBe(evil);
+		expect(diagnostics).toHaveLength(2);
+	});
 });

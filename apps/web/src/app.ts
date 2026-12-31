@@ -923,6 +923,11 @@ const BROWSER_OWNED_RPC_METHODS = new Set([
 ]);
 
 const SCRIPT_STORAGE_PREFIX = "pi-st:script-storage:";
+const MAX_STORAGE_KEY_LENGTH = 256;
+const MAX_STORAGE_VALUE_LENGTH = 65_536;
+const MAX_STORAGE_KEYS_PER_NAMESPACE = 128;
+const STORAGE_BOOTSTRAP_TAG_RE =
+	/<script\s+data-pi-st-storage-bootstrap><\/script>|<script\s+data-pi-st-storage-bootstrap>[\s\S]*?<\/script>/i;
 
 interface RegisteredIframeGlobal {
 	ownerWin: Window;
@@ -931,8 +936,43 @@ interface RegisteredIframeGlobal {
 }
 
 const registeredIframeGlobals = new Map<string, RegisteredIframeGlobal>();
-const pendingGlobalCalls = new Map<string, { callerWin: Window; originalId: string }>();
+const pendingGlobalCalls = new Map<
+	string,
+	{ callerWin: Window; ownerWin: Window; originalId: string; globalName: string }
+>();
+const pendingGlobalWaiters = new Map<string, Set<Window>>();
 let lastOpenedChatId: string | null = null;
+
+function hasBootingScriptRunners(): boolean {
+	for (const [win, binding] of iframeBindings.entries()) {
+		if (!binding.isScriptRunner) continue;
+		if (!binding.iframe.isConnected || binding.iframe.contentWindow !== win) continue;
+		const scriptId = binding.iframe.dataset.scriptId;
+		if (!scriptId) continue;
+		const status = state.tavernScriptStatuses[scriptId]?.status;
+		if (status !== "loaded" && status !== "error") {
+			return true;
+		}
+	}
+	return false;
+}
+
+function flushPendingGlobalWaitersIfSettled(): void {
+	if (hasBootingScriptRunners() || pendingGlobalWaiters.size === 0) return;
+	for (const [name, waiters] of Array.from(pendingGlobalWaiters.entries())) {
+		pendingGlobalWaiters.delete(name);
+		if (registeredIframeGlobals.has(name)) continue;
+		for (const waiterWin of waiters) {
+			const binding = iframeBindings.get(waiterWin);
+			if (!binding?.iframe.isConnected || binding.iframe.contentWindow !== waiterWin) continue;
+			try {
+				waiterWin.postMessage({ __piStRpc: true, kind: "global_not_found", name }, "*");
+			} catch {
+				// Ignore detached postMessage errors
+			}
+		}
+	}
+}
 
 function cleanupGlobalsForWindow(win: Window): void {
 	for (const [name, rec] of Array.from(registeredIframeGlobals.entries())) {
@@ -943,8 +983,33 @@ function cleanupGlobalsForWindow(win: Window): void {
 	for (const [callId, rec] of Array.from(pendingGlobalCalls.entries())) {
 		if (rec.callerWin === win) {
 			pendingGlobalCalls.delete(callId);
+		} else if (rec.ownerWin === win) {
+			pendingGlobalCalls.delete(callId);
+			const callerBinding = iframeBindings.get(rec.callerWin);
+			if (callerBinding?.iframe.isConnected && callerBinding.iframe.contentWindow === rec.callerWin) {
+				try {
+					rec.callerWin.postMessage(
+						{
+							__piStRpc: true,
+							kind: "global_call_result",
+							id: rec.originalId,
+							error: { message: `Global "${rec.globalName}" owner window was torn down` },
+						},
+						"*",
+					);
+				} catch {
+					// Ignore detached postMessage errors
+				}
+			}
 		}
 	}
+	for (const [name, waiters] of Array.from(pendingGlobalWaiters.entries())) {
+		waiters.delete(win);
+		if (waiters.size === 0) {
+			pendingGlobalWaiters.delete(name);
+		}
+	}
+	flushPendingGlobalWaitersIfSettled();
 }
 
 function getStorageNamespaceForBinding(binding: PluginIframeBinding): string {
@@ -953,24 +1018,76 @@ function getStorageNamespaceForBinding(binding: PluginIframeBinding): string {
 	return `${charId}:${scriptId}`;
 }
 
+function readHostStorageEntries(storage: Storage, prefix: string): Record<string, string> {
+	const entries: Record<string, string> = {};
+	let count = 0;
+	for (let i = 0; i < storage.length && count < MAX_STORAGE_KEYS_PER_NAMESPACE; i++) {
+		const fullKey = storage.key(i);
+		if (fullKey?.startsWith(prefix)) {
+			const val = storage.getItem(fullKey);
+			if (val !== null && val.length <= MAX_STORAGE_VALUE_LENGTH) {
+				entries[fullKey.slice(prefix.length)] = val;
+				count++;
+			}
+		}
+	}
+	return entries;
+}
+
+function safeJsonForInlineScript(value: unknown): string {
+	return JSON.stringify(value)
+		.replace(/</g, "\\u003c")
+		.replace(/>/g, "\\u003e")
+		.replace(/\u2028/g, "\\u2028")
+		.replace(/\u2029/g, "\\u2029")
+		.replace(/<\/(script)/gi, "<\\/$1");
+}
+
+function injectIframeStorageBootstrap(html: string, namespace: string): string {
+	const cleaned = html.replace(STORAGE_BOOTSTRAP_TAG_RE, "");
+	const prefix = `${SCRIPT_STORAGE_PREFIX}${namespace}:`;
+	let localEntries: Record<string, string> = {};
+	let sessionEntries: Record<string, string> = {};
+	try {
+		localEntries = readHostStorageEntries(window.localStorage, prefix);
+	} catch {
+		// Ignore host localStorage access errors
+	}
+	try {
+		sessionEntries = readHostStorageEntries(window.sessionStorage, prefix);
+	} catch {
+		// Ignore host sessionStorage access errors
+	}
+	const hasLocal = Object.keys(localEntries).length > 0;
+	const hasSession = Object.keys(sessionEntries).length > 0;
+	if (!hasLocal && !hasSession) {
+		return cleaned;
+	}
+	const payload = safeJsonForInlineScript({
+		...(hasLocal ? { local: localEntries } : {}),
+		...(hasSession ? { session: sessionEntries } : {}),
+	});
+	const bootstrapTag = `<script data-pi-st-storage-bootstrap>window.__piStInitialStorage=${payload};</script>`;
+	if (/<head\b[^>]*>/i.test(cleaned)) {
+		return cleaned.replace(/<head\b[^>]*>/i, (match) => `${match}\n${bootstrapTag}`);
+	}
+	if (/<script\b/i.test(cleaned)) {
+		return cleaned.replace(/<script\b/i, `${bootstrapTag}\n<script`);
+	}
+	return `${bootstrapTag}\n${cleaned}`;
+}
+
 function hydrateIframeStorage(win: Window, binding: PluginIframeBinding): void {
 	try {
 		const ns = getStorageNamespaceForBinding(binding);
 		const prefix = `${SCRIPT_STORAGE_PREFIX}${ns}:`;
-		const entries: Record<string, string> = {};
-		let count = 0;
-		for (let i = 0; i < window.localStorage.length; i++) {
-			const fullKey = window.localStorage.key(i);
-			if (fullKey?.startsWith(prefix)) {
-				const val = window.localStorage.getItem(fullKey);
-				if (val !== null) {
-					entries[fullKey.slice(prefix.length)] = val;
-					count++;
-				}
-			}
+		const localEntries = readHostStorageEntries(window.localStorage, prefix);
+		if (Object.keys(localEntries).length > 0) {
+			win.postMessage({ __piStRpc: true, kind: "storage_hydrate", scope: "local", entries: localEntries }, "*");
 		}
-		if (count > 0) {
-			win.postMessage({ __piStRpc: true, kind: "storage_hydrate", entries }, "*");
+		const sessionEntries = readHostStorageEntries(window.sessionStorage, prefix);
+		if (Object.keys(sessionEntries).length > 0) {
+			win.postMessage({ __piStRpc: true, kind: "storage_hydrate", scope: "session", entries: sessionEntries }, "*");
 		}
 	} catch {
 		// Ignore host storage access errors
@@ -1110,7 +1227,8 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 				isScriptRunner: true,
 			});
 		}
-		iframe.srcdoc = script.wrappedHtml;
+		const scriptNs = `${chat.characterId || "global"}:${script.id}`;
+		iframe.srcdoc = injectIframeStorageBootstrap(script.wrappedHtml, scriptNs);
 	}
 
 	renderTavernScriptsList();
@@ -1214,7 +1332,8 @@ async function handleBrowserOwnedIframeRpc(
 					iframeEventSubscriptions.delete(targetIframe.contentWindow);
 				}
 				const currentSrcdoc = targetIframe.srcdoc;
-				targetIframe.srcdoc = currentSrcdoc;
+				const reloadNs = getStorageNamespaceForBinding(targetBinding);
+				targetIframe.srcdoc = injectIframeStorageBootstrap(currentSrcdoc, reloadNs);
 			}
 		}, 0);
 		broadcastIframeEvent("iframe_reload_requested", [targetName]);
@@ -2801,7 +2920,8 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 			iframe.setAttribute("sandbox", "allow-scripts");
 			iframe.dataset.blockId = scopedBlockId;
 			iframe.dataset.messageId = msg.id;
-			iframe.srcdoc = block.wrappedHtml;
+			const widgetNs = `${state.activeChat?.characterId || state.activeCharacterId || "global"}:${scopedBlockId}`;
+			iframe.srcdoc = injectIframeStorageBootstrap(block.wrappedHtml, widgetNs);
 			iframe.title = `Widget ${scopedBlockId}`;
 			card.appendChild(iframe);
 		}
@@ -4971,18 +5091,34 @@ function setupIframeRpcRelay(): void {
 				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
 					const ns = getStorageNamespaceForBinding(binding);
 					const prefix = `${SCRIPT_STORAGE_PREFIX}${ns}:`;
+					const hostStorage = data.scope === "session" ? window.sessionStorage : window.localStorage;
 					try {
 						if (data.op === "set" && typeof data.key === "string" && typeof data.value === "string") {
-							window.localStorage.setItem(`${prefix}${data.key}`, data.value);
+							if (data.key.length <= MAX_STORAGE_KEY_LENGTH && data.value.length <= MAX_STORAGE_VALUE_LENGTH) {
+								const fullKey = `${prefix}${data.key}`;
+								const isNewKey = hostStorage.getItem(fullKey) === null;
+								if (isNewKey) {
+									let existingCount = 0;
+									for (let i = 0; i < hostStorage.length; i++) {
+										if (hostStorage.key(i)?.startsWith(prefix)) existingCount++;
+									}
+									if (existingCount >= MAX_STORAGE_KEYS_PER_NAMESPACE) {
+										return;
+									}
+								}
+								hostStorage.setItem(fullKey, data.value);
+							}
 						} else if (data.op === "remove" && typeof data.key === "string") {
-							window.localStorage.removeItem(`${prefix}${data.key}`);
+							if (data.key.length <= MAX_STORAGE_KEY_LENGTH) {
+								hostStorage.removeItem(`${prefix}${data.key}`);
+							}
 						} else if (data.op === "clear") {
 							const toDelete: string[] = [];
-							for (let i = 0; i < window.localStorage.length; i++) {
-								const k = window.localStorage.key(i);
+							for (let i = 0; i < hostStorage.length; i++) {
+								const k = hostStorage.key(i);
 								if (k?.startsWith(prefix)) toDelete.push(k);
 							}
-							for (const k of toDelete) window.localStorage.removeItem(k);
+							for (const k of toDelete) hostStorage.removeItem(k);
 						}
 					} catch {
 						// Ignore host storage quota/security errors
@@ -5027,6 +5163,7 @@ function setupIframeRpcRelay(): void {
 							? (data.snapshot as Record<string, unknown>)
 							: {};
 					registeredIframeGlobals.set(data.name, { ownerWin: source, methods, snapshot });
+					pendingGlobalWaiters.delete(data.name);
 					for (const [win, other] of iframeBindings.entries()) {
 						if (win === source || !other.iframe.isConnected || other.iframe.contentWindow !== win) continue;
 						try {
@@ -5069,6 +5206,26 @@ function setupIframeRpcRelay(): void {
 						} catch {
 							// Ignore
 						}
+					} else if (!hasBootingScriptRunners()) {
+						try {
+							source.postMessage(
+								{
+									__piStRpc: true,
+									kind: "global_not_found",
+									name: data.name,
+								},
+								"*",
+							);
+						} catch {
+							// Ignore
+						}
+					} else {
+						let waiters = pendingGlobalWaiters.get(data.name);
+						if (!waiters) {
+							waiters = new Set();
+							pendingGlobalWaiters.set(data.name, waiters);
+						}
+						waiters.add(source);
 					}
 				}
 			}
@@ -5103,7 +5260,12 @@ function setupIframeRpcRelay(): void {
 						return;
 					}
 					const relayId = `${data.id}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
-					pendingGlobalCalls.set(relayId, { callerWin: source, originalId: data.id });
+					pendingGlobalCalls.set(relayId, {
+						callerWin: source,
+						ownerWin: rec.ownerWin,
+						originalId: data.id,
+						globalName: data.name,
+					});
 					try {
 						rec.ownerWin.postMessage(
 							{
@@ -5138,7 +5300,7 @@ function setupIframeRpcRelay(): void {
 		}
 		if (data.kind === "global_invoke_result" && typeof data.id === "string") {
 			const pendingCall = pendingGlobalCalls.get(data.id);
-			if (pendingCall) {
+			if (pendingCall && event.source === pendingCall.ownerWin) {
 				pendingGlobalCalls.delete(data.id);
 				const callerBinding = iframeBindings.get(pendingCall.callerWin);
 				if (callerBinding?.iframe.isConnected && callerBinding.iframe.contentWindow === pendingCall.callerWin) {
@@ -5179,6 +5341,9 @@ function setupIframeRpcRelay(): void {
 									: state.tavernScriptStatuses[scriptId]?.isEsModule,
 						};
 						renderTavernScriptsList();
+						if (rawStatus === "loaded" || rawStatus === "error") {
+							flushPendingGlobalWaitersIfSettled();
+						}
 					}
 				}
 			}

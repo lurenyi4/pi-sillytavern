@@ -2060,19 +2060,24 @@ export class ChatOrchestrator {
 				if (!body.messageId || typeof body.content !== "string") {
 					throw new Error("edit action requires messageId and content");
 				}
-				const existing = session.messages.find((m) => m.id === body.messageId);
+				const existingIdx = session.messages.findIndex((m) => m.id === body.messageId);
+				const existing = existingIdx >= 0 ? session.messages[existingIdx] : undefined;
 				if (!existing) throw new Error(`Message "${body.messageId}" not found`);
 				let nextContent = body.content;
 				if (existing.role !== "system") {
 					const ctx = await this.loadContextForSession(session);
 					if (ctx.regexScripts.length > 0) {
 						const editPlacement = existing.role === "user" ? "user_input" : "ai_output";
+						const editDepth = session.messages
+							.slice(existingIdx + 1)
+							.filter((m) => !m.isHidden && m.role !== "system").length;
 						nextContent = applyRegexScripts(nextContent, ctx.regexScripts, {
 							placement: editPlacement,
 							characterOverride: existing.name ?? ctx.character.name,
 							isMarkdown: false,
 							isPrompt: false,
 							isEdit: true,
+							depth: editDepth,
 							cbsContext: {
 								char: ctx.character.name,
 								user: ctx.activeUserName,

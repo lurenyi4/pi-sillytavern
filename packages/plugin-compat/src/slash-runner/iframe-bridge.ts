@@ -571,12 +571,46 @@ export interface IframeClientShimOptions {
 	contextSnapshot?: IframeContextSnapshot;
 }
 
+export interface InitialIframeStorageSnapshot {
+	local?: Record<string, string>;
+	session?: Record<string, string>;
+}
+
 export function safeJsonForInlineScript(value: unknown): string {
 	return JSON.stringify(value)
 		.replace(/</g, "\\u003c")
 		.replace(/>/g, "\\u003e")
 		.replace(/\u2028/g, "\\u2028")
 		.replace(/\u2029/g, "\\u2029");
+}
+
+const STORAGE_BOOTSTRAP_TAG_RE =
+	/<script\s+data-pi-st-storage-bootstrap><\/script>|<script\s+data-pi-st-storage-bootstrap>[\s\S]*?<\/script>/i;
+
+/**
+ * Synchronously injects a pre-escaped `window.__piStInitialStorage` bootstrap `<script>`
+ * into an iframe `srcdoc` HTML document BEFORE the client shim executes, eliminating
+ * post-`load` hydration races for top-level ESM/classic scripts.
+ */
+export function injectInitialIframeStorage(html: string, initialStorage: InitialIframeStorageSnapshot): string {
+	const cleaned = html.replace(STORAGE_BOOTSTRAP_TAG_RE, "");
+	const hasLocal = Boolean(initialStorage.local && Object.keys(initialStorage.local).length > 0);
+	const hasSession = Boolean(initialStorage.session && Object.keys(initialStorage.session).length > 0);
+	if (!hasLocal && !hasSession) {
+		return cleaned;
+	}
+	const payload = safeJsonForInlineScript({
+		...(hasLocal ? { local: initialStorage.local } : {}),
+		...(hasSession ? { session: initialStorage.session } : {}),
+	}).replace(/<\/(script)/gi, "<\\/$1");
+	const bootstrapTag = `<script data-pi-st-storage-bootstrap>window.__piStInitialStorage=${payload};</script>`;
+	if (/<head\b[^>]*>/i.test(cleaned)) {
+		return cleaned.replace(/<head\b[^>]*>/i, (match) => `${match}\n${bootstrapTag}`);
+	}
+	if (/<script\b/i.test(cleaned)) {
+		return cleaned.replace(/<script\b/i, `${bootstrapTag}\n<script`);
+	}
+	return `${bootstrapTag}\n${cleaned}`;
 }
 
 /**
@@ -635,7 +669,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		var data = event && event.data;
 		if (!data || data.__piStRpc !== true) return;
 		if (data.kind === "storage_hydrate" && typeof window.__piStHydrateStorage === "function") {
-			window.__piStHydrateStorage(data.entries);
+			window.__piStHydrateStorage(data.entries, data.scope);
 			return;
 		}
 		if (data.kind === "context_sync" && stContextRef) {
@@ -869,6 +903,36 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		});
 	}
 
+	function localGetMvuVariable(mvuData, path, defaultOrOpts) {
+		var hasOpts = defaultOrOpts && typeof defaultOrOpts === "object" && !Array.isArray(defaultOrOpts) &&
+			(Object.prototype.hasOwnProperty.call(defaultOrOpts, "default_value") || Object.prototype.hasOwnProperty.call(defaultOrOpts, "category"));
+		var defVal = hasOpts ? defaultOrOpts.default_value : defaultOrOpts;
+		var category = hasOpts && typeof defaultOrOpts.category === "string" ? defaultOrOpts.category : null;
+		if (!mvuData || typeof mvuData !== "object" || !window._) return defVal;
+		if (category && mvuData[category] && typeof mvuData[category] === "object") {
+			return window._.get(mvuData[category], path, defVal);
+		}
+		if (window._.has(mvuData, path)) {
+			return window._.get(mvuData, path, defVal);
+		}
+		if (mvuData.stat_data && typeof mvuData.stat_data === "object" && window._.has(mvuData.stat_data, path)) {
+			return window._.get(mvuData.stat_data, path, defVal);
+		}
+		return defVal;
+	}
+
+	function localSetMvuVariableInPlace(mvuData, path, value, option) {
+		if (!mvuData || typeof mvuData !== "object" || !window._) return;
+		var category = option && typeof option === "object" && typeof option.category === "string" ? option.category : null;
+		if (category && mvuData[category] && typeof mvuData[category] === "object") {
+			window._.set(mvuData[category], path, value);
+		} else if (mvuData.stat_data && typeof mvuData.stat_data === "object" && !window._.has(mvuData, path)) {
+			window._.set(mvuData.stat_data, path, value);
+		} else {
+			window._.set(mvuData, path, value);
+		}
+	}
+
 	function createRemoteGlobalProxy(globalName, methods, snapshot) {
 		var target = Object.assign({}, snapshot && typeof snapshot === "object" ? snapshot : {});
 		if (Array.isArray(methods)) {
@@ -879,6 +943,17 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 					};
 				})(methods[i]);
 			}
+		}
+		if (globalName === "Mvu") {
+			// MagVarUpdate contract: getMvuVariable is synchronous on local mvuData,
+			// and setMvuVariable mutates local mvuData in-place before async remote persistence.
+			target.getMvuVariable = function (mvuData, path, defaultOrOpts) {
+				return localGetMvuVariable(mvuData, path, defaultOrOpts);
+			};
+			target.setMvuVariable = function (mvuData, path, value, option) {
+				localSetMvuVariableInPlace(mvuData, path, value, option);
+				return callRemoteGlobalMethod(globalName, "setMvuVariable", [mvuData, path, value, option]);
+			};
 		}
 		if (typeof Proxy === "function") {
 			return new Proxy(target, {
@@ -1014,7 +1089,6 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			};
 			if (typeof timeoutMs === "number" && timeoutMs > 0) {
 				waiter.timer = setTimeout(function () {
-					if (waiter.fallbackTimer) clearTimeout(waiter.fallbackTimer);
 					removeWaiter();
 					if (fallbackGlobals.has(key)) {
 						resolve(fallbackGlobals.get(key));
@@ -1022,14 +1096,6 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 						reject(new Error("waitGlobalInitialized timeout for " + key));
 					}
 				}, timeoutMs);
-			}
-			if (fallbackGlobals.has(key)) {
-				var grace = typeof timeoutMs === "number" && timeoutMs > 0 ? Math.min(Math.floor(timeoutMs / 2), 120) : 120;
-				waiter.fallbackTimer = setTimeout(function () {
-					if (waiter.timer) clearTimeout(waiter.timer);
-					removeWaiter();
-					resolve(initializedGlobals.has(key) ? initializedGlobals.get(key) : fallbackGlobals.get(key));
-				}, Math.max(10, grace));
 			}
 			list.push(waiter);
 			try {
@@ -1369,13 +1435,11 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			replaceMvuData: function (data, option) {
 				return callRpc("replaceVariables", [data, option || { type: "chat" }]);
 			},
-			getMvuVariable: function (mvuData, path, defaultValue) {
-				return window._.get(mvuData, path, defaultValue);
+			getMvuVariable: function (mvuData, path, defaultOrOpts) {
+				return localGetMvuVariable(mvuData, path, defaultOrOpts);
 			},
 			setMvuVariable: function (mvuData, path, value, option) {
-				if (mvuData && typeof mvuData === "object") {
-					window._.set(mvuData, path, value);
-				}
+				localSetMvuVariableInPlace(mvuData, path, value, option);
 				return callRpc("setVariable", [path, value, option && option.type ? option : { type: "chat" }]);
 			}
 		};
