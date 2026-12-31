@@ -5,6 +5,7 @@ import {
 	encodeRisup,
 	encodeRPack,
 	encryptRisuBuffer,
+	ensureNonBuiltInPresetId,
 	parsePreset,
 } from "@pi-sillytavern/risu-compat";
 import { describe, expect, it } from "vitest";
@@ -234,5 +235,45 @@ describe("Preset parser (.risup, .risupreset, SillyTavern OpenAI JSON)", () => {
 		expect(() => parsePreset(gzipBomb, "bomb.risupreset")).toThrow(
 			/Invalid preset: decompressed payload exceeds maximum/i,
 		);
+	});
+
+	it("deterministically remaps reserved builtin-* IDs across SillyTavern, RisuAI, and native preset parsers", () => {
+		expect(ensureNonBuiltInPresetId("builtin-roleplay-default")).toBe("custom-builtin-roleplay-default");
+		expect(ensureNonBuiltInPresetId("BUILTIN-Custom")).toBe("custom-BUILTIN-Custom");
+		expect(ensureNonBuiltInPresetId("my-normal-preset")).toBe("my-normal-preset");
+
+		// SillyTavern preset named "Builtin Roleplay Default"
+		const stParsed = parsePreset(
+			JSON.stringify({
+				name: "Builtin Roleplay Default",
+				temperature: 0.8,
+				top_p: 0.9,
+				prompts: [{ identifier: "main", name: "Main", role: "system", content: "Hello", enabled: true }],
+			}),
+			"builtin-roleplay-default.json",
+		);
+		expect(stParsed.preset.id).toBe("custom-builtin-roleplay-default");
+		expect(stParsed.preset.id).not.toMatch(/^builtin-/i);
+
+		// RisuAI binary .risup preset named "Builtin Creative Story"
+		const risupBytes = encodeRisup({
+			name: "Builtin Creative Story",
+			temperature: 0.9,
+			mainPrompt: "Tell a story.",
+		});
+		const risuParsed = parsePreset(risupBytes, "builtin-creative-story.risup");
+		expect(risuParsed.preset.id).toBe("custom-builtin-creative-story");
+		expect(risuParsed.preset.id).not.toMatch(/^builtin-/i);
+
+		// Native exported preset with uppercase BUILTIN- id and colliding filename fallback
+		const nativeParsed = parsePreset(
+			JSON.stringify({
+				id: "BUILTIN-roleplay-default",
+				promptBlocks: [{ identifier: "main", name: "Main", role: "system", content: "Hi", enabled: true, tier: 0 }],
+			}),
+			"builtin-roleplay-default.json",
+		);
+		expect(nativeParsed.preset.id).toBe("custom-builtin-roleplay-default");
+		expect(nativeParsed.preset.id).not.toMatch(/^builtin-/i);
 	});
 });

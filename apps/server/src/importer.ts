@@ -1,9 +1,11 @@
 import type { CharacterCard, Lorebook, Preset, RegexScript } from "@pi-sillytavern/core";
 import {
+	ensureNonBuiltInPresetId,
 	hasZipEocd,
 	isPngBuffer,
 	isRisumBuffer,
 	isZipBuffer,
+	type ParsedPreset,
 	type ParsedRisumModule,
 	parseCharacterCard,
 	parseLorebook,
@@ -42,15 +44,48 @@ function looksLikeRisuModuleJson(obj: Record<string, unknown>): boolean {
 	return obj.type === "risuModule" || obj.type === "risu";
 }
 
-function looksLikePresetJson(obj: Record<string, unknown>): boolean {
+function looksLikeCharacterCardJson(obj: Record<string, unknown>): boolean {
 	return (
+		obj.spec === "chara_card_v2" ||
+		obj.spec === "chara_card_v3" ||
+		typeof obj.first_mes === "string" ||
+		typeof obj.mes_example === "string" ||
+		(typeof obj.data === "object" &&
+			obj.data !== null &&
+			!Array.isArray(obj.data) &&
+			(typeof (obj.data as Record<string, unknown>).first_mes === "string" ||
+				typeof (obj.data as Record<string, unknown>).description === "string"))
+	);
+}
+
+function looksLikePresetJson(obj: Record<string, unknown>): boolean {
+	if (looksLikeCharacterCardJson(obj) || looksLikeRisuModuleJson(obj)) {
+		return false;
+	}
+	if (
 		Array.isArray(obj.prompts) ||
 		Array.isArray(obj.prompt_order) ||
 		Array.isArray(obj.promptTemplate) ||
 		Array.isArray(obj.promptBlocks) ||
 		typeof obj.openai_max_tokens === "number" ||
-		typeof obj.max_context === "number"
-	);
+		typeof obj.openai_max_context === "number" ||
+		typeof obj.max_context === "number" ||
+		typeof obj.chat_completion_source === "string" ||
+		typeof obj.sysprompt === "string"
+	) {
+		return true;
+	}
+	const hasTemp = typeof obj.temp === "number" || typeof obj.temperature === "number";
+	if (
+		hasTemp &&
+		(typeof obj.top_p === "number" ||
+			typeof obj.top_k === "number" ||
+			typeof obj.system_prompt === "string" ||
+			(typeof obj.instruct === "object" && obj.instruct !== null))
+	) {
+		return true;
+	}
+	return false;
 }
 
 function looksLikeLorebookJson(obj: Record<string, unknown>): boolean {
@@ -173,6 +208,24 @@ async function saveParsedCharacterBundle(
 	};
 }
 
+async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): Promise<ImportResult> {
+	const safeId = ensureNonBuiltInPresetId(sanitizeId(parsed.preset.id || parsed.preset.name || "preset", "preset"));
+	const saved = await store.savePreset({
+		...parsed.preset,
+		id: safeId,
+	});
+	return {
+		kind: "preset",
+		format: parsed.format,
+		id: saved.id,
+		name: saved.name,
+		preset: saved,
+		regexScriptsCount: 0,
+		triggerScriptsCount: 0,
+		assetsCount: 0,
+	};
+}
+
 /**
  * Unified auto-detecting importer accepting `.png`, `.charx`, `.risum`, `.risup`,
  * `.risupreset`, and SillyTavern/RisuAI `.json` cards, presets, modules, and lorebooks.
@@ -201,17 +254,7 @@ export async function importArtifact(
 	// 2. `.risup` / `.risupreset` encrypted/compressed preset
 	if (ext === ".risup" || ext === ".risupreset") {
 		const parsed = parsePreset(bytes, filename || undefined);
-		const saved = await store.savePreset(parsed.preset);
-		return {
-			kind: "preset",
-			format: parsed.format,
-			id: saved.id,
-			name: saved.name,
-			preset: saved,
-			regexScriptsCount: 0,
-			triggerScriptsCount: 0,
-			assetsCount: 0,
-		};
+		return saveImportedPreset(store, parsed);
 	}
 
 	// 3. `.png` or `.charx` (ZIP / JPEG polyglot) character cards
@@ -237,17 +280,7 @@ export async function importArtifact(
 
 	if (looksLikePresetJson(record)) {
 		const parsed = parsePreset(bytes, filename || undefined);
-		const saved = await store.savePreset(parsed.preset);
-		return {
-			kind: "preset",
-			format: parsed.format,
-			id: saved.id,
-			name: saved.name,
-			preset: saved,
-			regexScriptsCount: 0,
-			triggerScriptsCount: 0,
-			assetsCount: 0,
-		};
+		return saveImportedPreset(store, parsed);
 	}
 
 	if (looksLikeLorebookJson(record)) {

@@ -1,4 +1,15 @@
 import { wrapBackgroundHtmlWithCsp } from "./background-csp.js";
+import {
+	getLocale,
+	getStoredLocale,
+	getUrlLocaleOverride,
+	initLocale,
+	type Locale,
+	onLocaleChange,
+	resolveInitialLocale,
+	setLocale,
+	t,
+} from "./i18n.js";
 import { escapeHtml, renderRichMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
@@ -22,6 +33,22 @@ interface CharacterSummary {
 interface PresetSummary {
 	id: string;
 	name: string;
+	builtIn?: boolean;
+	description?: string;
+}
+
+interface BuiltInExtensionSummary {
+	id: string;
+	name: string;
+	displayName: string;
+	displayNameZh: string;
+	version: string;
+	type: "system";
+	enabled: boolean;
+	builtIn: boolean;
+	description: string;
+	descriptionZh: string;
+	aliases: string[];
 }
 
 interface LorebookEntryData {
@@ -134,6 +161,7 @@ interface ProviderSettings {
 	baseURL?: string;
 	geminiExplicitCache: boolean;
 	backgroundSettlement?: boolean;
+	language?: Locale;
 	userName?: string;
 	userPersona?: string;
 	temperature?: number;
@@ -247,6 +275,8 @@ const PROVIDER_MODELS: Record<ProviderKind, string[]> = {
 const state: {
 	characters: CharacterSummary[];
 	presets: PresetSummary[];
+	builtInPresets: PresetSummary[];
+	extensions: BuiltInExtensionSummary[];
 	lorebooks: LorebookSummary[];
 	modules: ModuleSummary[];
 	chats: ChatSummary[];
@@ -273,6 +303,8 @@ const state: {
 } = {
 	characters: [],
 	presets: [],
+	builtInPresets: [],
+	extensions: [],
 	lorebooks: [],
 	modules: [],
 	chats: [],
@@ -307,6 +339,11 @@ const state: {
 	editingLorebookId: null,
 	editingLorebookEntries: [],
 };
+
+function findPresetById(id: string | undefined): PresetSummary | undefined {
+	if (!id) return undefined;
+	return state.presets.find((p) => p.id === id) ?? state.builtInPresets.find((p) => p.id === id);
+}
 
 const modalManager = new ModalFocusManager();
 let virtualList: VirtualMessageList<RenderedMessage> | null = null;
@@ -514,7 +551,7 @@ function confirmAction(options: { title: string; description: string; confirmLab
 
 	titleEl.textContent = options.title;
 	descEl.textContent = options.description;
-	confirmBtn.textContent = options.confirmLabel ?? "Delete";
+	confirmBtn.textContent = options.confirmLabel ?? t("confirm.delete");
 
 	modalManager.open(modal, {
 		initialFocus: cancelBtn,
@@ -667,6 +704,7 @@ const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
 	// Cross-plugin
 	"getExtensionType",
 	"isInstalledExtension",
+	"getTavernHelperVersion",
 	"importRawCharacter",
 	"reloadIframe",
 	// Generation
@@ -1150,17 +1188,77 @@ async function persistPresetSelection(presetId: string): Promise<void> {
 				state.activeChat = updated;
 			}
 		}
-		const presetName = presetId ? (state.presets.find((p) => p.id === presetId)?.name ?? presetId) : "Default Preset";
-		showToast(`Active preset: ${presetName}`, "info");
+		const presetName = presetId ? (findPresetById(presetId)?.name ?? presetId) : t("assets.defaultPreset");
+		showToast(t("toast.activePreset", { name: presetName }), "info");
 	} catch (error) {
-		showToast(`Failed to persist preset: ${(error as Error).message}`, "error");
+		showToast(t("toast.presetPersistFailed", { error: (error as Error).message }), "error");
+	}
+}
+
+async function exportPresetAsJson(preset: PresetSummary): Promise<void> {
+	try {
+		const { preset: fullPreset } = await apiJson<{ preset: Record<string, unknown> }>(
+			`/api/presets/${encodeURIComponent(preset.id)}`,
+		);
+		const safeName = preset.name.replace(/[^a-zA-Z0-9._-]+/g, "_") || preset.id;
+		downloadFile(`${safeName}.json`, JSON.stringify(fullPreset, null, 2), "application/json;charset=utf-8");
+		showToast(t("toast.presetExported", { name: preset.name }), "success");
+	} catch (error) {
+		showToast(t("toast.presetPersistFailed", { error: (error as Error).message }), "error");
+	}
+}
+
+function renderBuiltInExtensions(): void {
+	const extList = document.getElementById("extensions-list") as HTMLUListElement | null;
+	if (!extList) return;
+	extList.innerHTML = "";
+	const isZh = getLocale() === "zh-CN";
+	const filtered = state.extensions.filter((ext) =>
+		matchesFilter(`${ext.name} ${ext.displayName} ${ext.displayNameZh} ${ext.description} ${ext.descriptionZh}`),
+	);
+	for (const ext of filtered) {
+		const li = document.createElement("li");
+		li.className = "item-row";
+		li.setAttribute("data-testid", `extension-item-${ext.id}`);
+
+		const main = document.createElement("div");
+		main.className = "item-main";
+
+		const name = document.createElement("span");
+		name.className = "item-name";
+		name.textContent = isZh ? ext.displayNameZh : ext.displayName;
+
+		const badges = document.createElement("div");
+		badges.className = "item-badges";
+
+		const statusBadge = document.createElement("span");
+		statusBadge.className = "badge badge-enabled";
+		statusBadge.textContent = t("assets.builtInEnabledBadge");
+		badges.appendChild(statusBadge);
+
+		if (ext.version) {
+			const verBadge = document.createElement("span");
+			verBadge.className = "badge";
+			verBadge.textContent = `v${ext.version}`;
+			badges.appendChild(verBadge);
+		}
+
+		const desc = document.createElement("span");
+		desc.className = "extension-desc";
+		desc.textContent = isZh ? ext.descriptionZh : ext.description;
+
+		main.append(name, badges, desc);
+		li.appendChild(main);
+		extList.appendChild(li);
 	}
 }
 
 function renderSidebar(): void {
 	el("tab-count-chats").textContent = String(state.chats.length);
 	el("tab-count-characters").textContent = String(state.characters.length);
-	el("tab-count-assets").textContent = String(state.presets.length + state.lorebooks.length + state.modules.length);
+	el("tab-count-assets").textContent = String(
+		state.presets.length + state.builtInPresets.length + state.lorebooks.length + state.modules.length,
+	);
 
 	// 1. Chats
 	const chatList = el<HTMLUListElement>("chat-list");
@@ -1169,7 +1267,7 @@ function renderSidebar(): void {
 	if (filteredChats.length === 0) {
 		const empty = document.createElement("li");
 		empty.className = "item-empty";
-		empty.textContent = state.chats.length === 0 ? "No chats yet. Click + New Chat to begin." : "No matching chats.";
+		empty.textContent = state.chats.length === 0 ? t("sidebar.emptyChats") : t("sidebar.noMatchingChats");
 		chatList.appendChild(empty);
 	} else {
 		for (const chat of filteredChats) {
@@ -1208,7 +1306,7 @@ function renderSidebar(): void {
 				badges.className = "item-badges";
 				const countBadge = document.createElement("span");
 				countBadge.className = "badge";
-				countBadge.textContent = `${chat.messageCount} msg`;
+				countBadge.textContent = t("sidebar.msgCount", { count: chat.messageCount });
 				badges.appendChild(countBadge);
 				main.appendChild(badges);
 			}
@@ -1219,14 +1317,14 @@ function renderSidebar(): void {
 			delBtn.type = "button";
 			delBtn.className = "item-delete";
 			delBtn.textContent = "✕";
-			delBtn.setAttribute("aria-label", `Delete chat ${chat.title || chat.id}`);
+			delBtn.setAttribute("aria-label", `${t("confirm.deleteChatTitle")} ${chat.title || chat.id}`);
 			delBtn.setAttribute("data-testid", `delete-chat-${chat.id}`);
 			delBtn.addEventListener("click", async (ev) => {
 				ev.stopPropagation();
 				const confirmed = await confirmAction({
-					title: "Delete Chat",
-					description: `Delete "${chat.title || chat.id}"? This cannot be undone.`,
-					confirmLabel: "Delete Chat",
+					title: t("confirm.deleteChatTitle"),
+					description: t("confirm.deleteChatDesc", { name: chat.title || chat.id }),
+					confirmLabel: t("confirm.deleteChatTitle"),
 				});
 				if (!confirmed) return;
 				if (state.streamingChatId === chat.id && state.abortController) {
@@ -1238,10 +1336,10 @@ function renderSidebar(): void {
 					if (state.activeChat?.id === chat.id) {
 						state.activeChat = null;
 					}
-					showToast("Chat deleted", "info");
+					showToast(t("toast.chatDeleted"), "info");
 					await refreshAll();
 				} catch (error) {
-					showToast(`Failed to delete chat: ${(error as Error).message}`, "error");
+					showToast(t("toast.chatDeleteFailed", { error: (error as Error).message }), "error");
 				}
 			});
 
@@ -1258,9 +1356,7 @@ function renderSidebar(): void {
 		const empty = document.createElement("li");
 		empty.className = "item-empty";
 		empty.textContent =
-			state.characters.length === 0
-				? "No characters yet. Import a card or start a demo chat."
-				: "No matching characters.";
+			state.characters.length === 0 ? t("sidebar.emptyCharacters") : t("sidebar.noMatchingCharacters");
 		charList.appendChild(empty);
 	} else {
 		for (const char of filteredChars) {
@@ -1291,8 +1387,8 @@ function renderSidebar(): void {
 			const editBtn = document.createElement("button");
 			editBtn.type = "button";
 			editBtn.className = "btn btn-xs btn-ghost";
-			editBtn.textContent = "Edit";
-			editBtn.setAttribute("aria-label", `Edit character ${char.name}`);
+			editBtn.textContent = t("sidebar.edit");
+			editBtn.setAttribute("aria-label", `${t("sidebar.edit")} ${char.name}`);
 			editBtn.setAttribute("data-testid", `edit-character-${char.id}`);
 			editBtn.addEventListener("click", (ev) => {
 				ev.stopPropagation();
@@ -1302,8 +1398,8 @@ function renderSidebar(): void {
 			const startBtn = document.createElement("button");
 			startBtn.type = "button";
 			startBtn.className = "btn btn-xs btn-secondary";
-			startBtn.textContent = "Chat";
-			startBtn.setAttribute("aria-label", `Start new chat with ${char.name}`);
+			startBtn.textContent = t("sidebar.chat");
+			startBtn.setAttribute("aria-label", t("sidebar.startChatAria", { name: char.name }));
 			startBtn.addEventListener("click", async (ev) => {
 				ev.stopPropagation();
 				state.activeCharacterId = char.id;
@@ -1315,14 +1411,14 @@ function renderSidebar(): void {
 			delBtn.type = "button";
 			delBtn.className = "item-delete";
 			delBtn.textContent = "✕";
-			delBtn.setAttribute("aria-label", `Delete character ${char.name}`);
+			delBtn.setAttribute("aria-label", `${t("confirm.deleteCharTitle")} ${char.name}`);
 			delBtn.setAttribute("data-testid", `delete-character-${char.id}`);
 			delBtn.addEventListener("click", async (ev) => {
 				ev.stopPropagation();
 				const confirmed = await confirmAction({
-					title: "Delete Character",
-					description: `Delete "${char.name}" and any chats associated with this character?`,
-					confirmLabel: "Delete Character",
+					title: t("confirm.deleteCharTitle"),
+					description: t("confirm.deleteCharDesc", { name: char.name }),
+					confirmLabel: t("confirm.deleteCharTitle"),
 				});
 				if (!confirmed) return;
 				if (state.abortController && state.streamingChatId) {
@@ -1349,10 +1445,10 @@ function renderSidebar(): void {
 					) {
 						state.activeChat = null;
 					}
-					showToast(`Deleted character "${char.name}"`, "info");
+					showToast(t("toast.charDeleted", { name: char.name }), "info");
 					await refreshAll();
 				} catch (error) {
-					showToast(`Failed to delete character: ${(error as Error).message}`, "error");
+					showToast(t("toast.charDeleteFailed", { error: (error as Error).message }), "error");
 				}
 			});
 
@@ -1362,32 +1458,67 @@ function renderSidebar(): void {
 		}
 	}
 
-	// 3. Assets: Presets
+	// 3. Assets: Presets (User-imported + Built-in Starter Presets)
 	const presetSelect = el<HTMLSelectElement>("preset-select");
-	if (state.activePresetId && !state.presets.some((p) => p.id === state.activePresetId)) {
+	if (state.activePresetId && !findPresetById(state.activePresetId)) {
 		state.activePresetId = "";
 	}
-	presetSelect.innerHTML = '<option value="">Default Preset</option>';
-	for (const preset of state.presets) {
-		const opt = document.createElement("option");
-		opt.value = preset.id;
-		opt.textContent = preset.name;
-		if (preset.id === state.activePresetId) opt.selected = true;
-		presetSelect.appendChild(opt);
+	presetSelect.innerHTML = "";
+	const defaultOpt = document.createElement("option");
+	defaultOpt.value = "";
+	defaultOpt.textContent = t("assets.defaultPreset");
+	if (!state.activePresetId) defaultOpt.selected = true;
+	presetSelect.appendChild(defaultOpt);
+
+	if (state.builtInPresets.length > 0) {
+		const builtInGroup = document.createElement("optgroup");
+		builtInGroup.label = t("assets.builtInPresetsGroup");
+		for (const preset of state.builtInPresets) {
+			const opt = document.createElement("option");
+			opt.value = preset.id;
+			opt.textContent = preset.name;
+			if (preset.id === state.activePresetId) opt.selected = true;
+			builtInGroup.appendChild(opt);
+		}
+		presetSelect.appendChild(builtInGroup);
 	}
+
+	if (state.presets.length > 0) {
+		const customGroup = document.createElement("optgroup");
+		customGroup.label = t("assets.customPresetsGroup");
+		for (const preset of state.presets) {
+			const opt = document.createElement("option");
+			opt.value = preset.id;
+			opt.textContent = preset.name;
+			if (preset.id === state.activePresetId) opt.selected = true;
+			customGroup.appendChild(opt);
+		}
+		presetSelect.appendChild(customGroup);
+	}
+	presetSelect.value = state.activePresetId;
 
 	const presetList = el<HTMLUListElement>("preset-list");
 	presetList.innerHTML = "";
-	const filteredPresets = state.presets.filter((p) => matchesFilter(p.name));
-	if (filteredPresets.length === 0) {
+	const filteredUserPresets = state.presets.filter((p) => matchesFilter(p.name));
+	const filteredBuiltInPresets = state.builtInPresets.filter((p) => matchesFilter(p.name));
+	const allFilteredPresets: Array<PresetSummary & { builtIn: boolean }> = [
+		...filteredUserPresets.map((p) => ({ ...p, builtIn: false })),
+		...filteredBuiltInPresets.map((p) => ({ ...p, builtIn: true })),
+	];
+
+	if (allFilteredPresets.length === 0) {
 		const empty = document.createElement("li");
 		empty.className = "item-empty";
-		empty.textContent = state.presets.length === 0 ? "No custom presets imported." : "No matching presets.";
+		empty.textContent =
+			state.presets.length === 0 && state.builtInPresets.length === 0
+				? t("assets.noCustomPresets")
+				: t("assets.noMatchingPresets");
 		presetList.appendChild(empty);
 	} else {
-		for (const preset of filteredPresets) {
+		for (const preset of allFilteredPresets) {
+			const isActive = preset.id === state.activePresetId;
 			const li = document.createElement("li");
-			li.className = `item-row${preset.id === state.activePresetId ? " active" : ""}`;
+			li.className = `item-row${isActive ? " active" : ""}`;
 			li.setAttribute("data-testid", `preset-item-${preset.id}`);
 
 			const main = document.createElement("div");
@@ -1401,35 +1532,69 @@ function renderSidebar(): void {
 			});
 			main.appendChild(nameBtn);
 
-			const delBtn = document.createElement("button");
-			delBtn.type = "button";
-			delBtn.className = "item-delete";
-			delBtn.textContent = "✕";
-			delBtn.setAttribute("aria-label", `Delete preset ${preset.name}`);
-			delBtn.setAttribute("data-testid", `delete-preset-${preset.id}`);
-			delBtn.addEventListener("click", async () => {
-				const confirmed = await confirmAction({
-					title: "Delete Preset",
-					description: `Delete preset "${preset.name}"?`,
-					confirmLabel: "Delete Preset",
-				});
-				if (!confirmed) return;
-				try {
-					await apiJson(`/api/presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
-					if (state.activePresetId === preset.id) {
-						state.activePresetId = "";
-					}
-					showToast(`Deleted preset "${preset.name}"`, "info");
-					await refreshAll();
-				} catch (error) {
-					showToast(`Failed to delete preset: ${(error as Error).message}`, "error");
+			if (preset.builtIn || isActive) {
+				const badges = document.createElement("div");
+				badges.className = "item-badges";
+				if (preset.builtIn) {
+					const b = document.createElement("span");
+					b.className = "badge badge-builtin";
+					b.textContent = t("assets.builtInBadge");
+					badges.appendChild(b);
 				}
-			});
+				if (isActive) {
+					const a = document.createElement("span");
+					a.className = "badge badge-active";
+					a.textContent = t("assets.activeBadge");
+					badges.appendChild(a);
+				}
+				main.appendChild(badges);
+			}
 
-			li.append(main, delBtn);
+			if (preset.builtIn) {
+				const exportBtn = document.createElement("button");
+				exportBtn.type = "button";
+				exportBtn.className = "btn btn-xs btn-ghost";
+				exportBtn.textContent = t("assets.exportJson");
+				exportBtn.setAttribute("aria-label", t("assets.exportPresetAria", { name: preset.name }));
+				exportBtn.setAttribute("data-testid", `export-preset-${preset.id}`);
+				exportBtn.addEventListener("click", () => {
+					void exportPresetAsJson(preset);
+				});
+				li.append(main, exportBtn);
+			} else {
+				const delBtn = document.createElement("button");
+				delBtn.type = "button";
+				delBtn.className = "item-delete";
+				delBtn.textContent = "✕";
+				delBtn.setAttribute("aria-label", `${t("confirm.deletePresetTitle")} ${preset.name}`);
+				delBtn.setAttribute("data-testid", `delete-preset-${preset.id}`);
+				delBtn.addEventListener("click", async () => {
+					const confirmed = await confirmAction({
+						title: t("confirm.deletePresetTitle"),
+						description: t("confirm.deletePresetDesc", { name: preset.name }),
+						confirmLabel: t("confirm.deletePresetTitle"),
+					});
+					if (!confirmed) return;
+					try {
+						await apiJson(`/api/presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
+						if (state.activePresetId === preset.id) {
+							state.activePresetId = "";
+						}
+						showToast(t("toast.presetDeleted", { name: preset.name }), "info");
+						await refreshAll();
+					} catch (error) {
+						showToast(t("toast.presetDeleteFailed", { error: (error as Error).message }), "error");
+					}
+				});
+				li.append(main, delBtn);
+			}
+
 			presetList.appendChild(li);
 		}
 	}
+
+	// 3b. Assets: Built-in Extensions
+	renderBuiltInExtensions();
 
 	// 4. Assets: Lorebooks
 	const loreList = el<HTMLUListElement>("lorebook-list");
@@ -1438,7 +1603,7 @@ function renderSidebar(): void {
 	if (filteredLorebooks.length === 0) {
 		const empty = document.createElement("li");
 		empty.className = "item-empty";
-		empty.textContent = state.lorebooks.length === 0 ? "No lorebooks imported." : "No matching lorebooks.";
+		empty.textContent = state.lorebooks.length === 0 ? t("assets.noLorebooks") : t("assets.noMatchingLorebooks");
 		loreList.appendChild(empty);
 	} else {
 		for (const book of filteredLorebooks) {
@@ -1456,10 +1621,10 @@ function renderSidebar(): void {
 			badges.className = "item-badges";
 			const countBadge = document.createElement("span");
 			countBadge.className = "badge";
-			countBadge.textContent = `${book.entryCount ?? 0} entries`;
+			countBadge.textContent = t("assets.entriesCount", { count: book.entryCount ?? 0 });
 			const statusBadge = document.createElement("span");
 			statusBadge.className = `badge${enabled ? " badge-active" : ""}`;
-			statusBadge.textContent = enabled ? "On" : "Off";
+			statusBadge.textContent = enabled ? t("assets.on") : t("assets.off");
 			badges.append(countBadge, statusBadge);
 			main.append(name, badges);
 
@@ -1469,8 +1634,8 @@ function renderSidebar(): void {
 			const editBtn = document.createElement("button");
 			editBtn.type = "button";
 			editBtn.className = "btn btn-xs btn-ghost";
-			editBtn.textContent = "Edit";
-			editBtn.setAttribute("aria-label", `Edit lorebook ${book.name}`);
+			editBtn.textContent = t("sidebar.edit");
+			editBtn.setAttribute("aria-label", `${t("sidebar.edit")} ${book.name}`);
 			editBtn.setAttribute("data-testid", `edit-lorebook-${book.id}`);
 			editBtn.addEventListener("click", () => {
 				void openLorebookEditor(book.id);
@@ -1488,9 +1653,15 @@ function renderSidebar(): void {
 						});
 						book.enabled = nextEnabled;
 						renderSidebar();
-						showToast(`${book.name} ${nextEnabled ? "enabled" : "disabled"}`, "info");
+						showToast(
+							t("toast.lorebookToggled", {
+								name: book.name,
+								state: nextEnabled ? t("toast.enabled") : t("toast.disabled"),
+							}),
+							"info",
+						);
 					} catch (error) {
-						showToast(`Failed to update lorebook: ${(error as Error).message}`, "error");
+						showToast(t("toast.lorebookUpdateFailed", { error: (error as Error).message }), "error");
 						await refreshAll();
 					}
 				},
@@ -1500,21 +1671,21 @@ function renderSidebar(): void {
 			delBtn.type = "button";
 			delBtn.className = "item-delete";
 			delBtn.textContent = "✕";
-			delBtn.setAttribute("aria-label", `Delete lorebook ${book.name}`);
+			delBtn.setAttribute("aria-label", `${t("confirm.deleteLorebookTitle")} ${book.name}`);
 			delBtn.setAttribute("data-testid", `delete-lorebook-${book.id}`);
 			delBtn.addEventListener("click", async () => {
 				const confirmed = await confirmAction({
-					title: "Delete Lorebook",
-					description: `Delete lorebook "${book.name}"?`,
-					confirmLabel: "Delete Lorebook",
+					title: t("confirm.deleteLorebookTitle"),
+					description: t("confirm.deleteLorebookDesc", { name: book.name }),
+					confirmLabel: t("confirm.deleteLorebookTitle"),
 				});
 				if (!confirmed) return;
 				try {
 					await apiJson(`/api/lorebooks/${encodeURIComponent(book.id)}`, { method: "DELETE" });
-					showToast(`Deleted lorebook "${book.name}"`, "info");
+					showToast(t("toast.lorebookDeleted", { name: book.name }), "info");
 					await refreshAll();
 				} catch (error) {
-					showToast(`Failed to delete lorebook: ${(error as Error).message}`, "error");
+					showToast(t("toast.lorebookDeleteFailed", { error: (error as Error).message }), "error");
 				}
 			});
 
@@ -1531,7 +1702,7 @@ function renderSidebar(): void {
 	if (filteredModules.length === 0) {
 		const empty = document.createElement("li");
 		empty.className = "item-empty";
-		empty.textContent = state.modules.length === 0 ? "No RisuAI modules imported." : "No matching modules.";
+		empty.textContent = state.modules.length === 0 ? t("assets.noModules") : t("assets.noMatchingModules");
 		modList.appendChild(empty);
 	} else {
 		for (const mod of filteredModules) {
@@ -1549,24 +1720,24 @@ function renderSidebar(): void {
 			badges.className = "item-badges";
 			const statusBadge = document.createElement("span");
 			statusBadge.className = `badge${enabled ? " badge-active" : ""}`;
-			statusBadge.textContent = enabled ? "On" : "Off";
+			statusBadge.textContent = enabled ? t("assets.on") : t("assets.off");
 			badges.appendChild(statusBadge);
 			if ((mod.regexCount ?? 0) > 0) {
 				const b = document.createElement("span");
 				b.className = "badge";
-				b.textContent = `${mod.regexCount} regex`;
+				b.textContent = t("assets.regexCount", { count: mod.regexCount ?? 0 });
 				badges.appendChild(b);
 			}
 			if ((mod.triggerCount ?? 0) > 0) {
 				const b = document.createElement("span");
 				b.className = "badge";
-				b.textContent = `${mod.triggerCount} trigger`;
+				b.textContent = t("assets.triggerCount", { count: mod.triggerCount ?? 0 });
 				badges.appendChild(b);
 			}
 			if (mod.lorebookId) {
 				const b = document.createElement("span");
 				b.className = "badge";
-				b.textContent = "lorebook";
+				b.textContent = t("assets.lorebookBadge");
 				badges.appendChild(b);
 			}
 			main.append(name, badges);
@@ -1586,9 +1757,15 @@ function renderSidebar(): void {
 						});
 						mod.enabled = nextEnabled;
 						renderSidebar();
-						showToast(`Module "${mod.name}" ${nextEnabled ? "enabled" : "disabled"}`, "info");
+						showToast(
+							t("toast.moduleToggled", {
+								name: mod.name,
+								state: nextEnabled ? t("toast.enabled") : t("toast.disabled"),
+							}),
+							"info",
+						);
 					} catch (error) {
-						showToast(`Failed to update module: ${(error as Error).message}`, "error");
+						showToast(t("toast.moduleUpdateFailed", { error: (error as Error).message }), "error");
 						await refreshAll();
 					}
 				},
@@ -1598,21 +1775,21 @@ function renderSidebar(): void {
 			delBtn.type = "button";
 			delBtn.className = "item-delete";
 			delBtn.textContent = "✕";
-			delBtn.setAttribute("aria-label", `Delete module ${mod.name}`);
+			delBtn.setAttribute("aria-label", `${t("confirm.deleteModuleTitle")} ${mod.name}`);
 			delBtn.setAttribute("data-testid", `delete-module-${mod.id}`);
 			delBtn.addEventListener("click", async () => {
 				const confirmed = await confirmAction({
-					title: "Delete Module",
-					description: `Delete module "${mod.name}" and its associated scripts?`,
-					confirmLabel: "Delete Module",
+					title: t("confirm.deleteModuleTitle"),
+					description: t("confirm.deleteModuleDesc", { name: mod.name }),
+					confirmLabel: t("confirm.deleteModuleTitle"),
 				});
 				if (!confirmed) return;
 				try {
 					await apiJson(`/api/modules/${encodeURIComponent(mod.id)}`, { method: "DELETE" });
-					showToast(`Deleted module "${mod.name}"`, "info");
+					showToast(t("toast.moduleDeleted", { name: mod.name }), "info");
 					await refreshAll();
 				} catch (error) {
-					showToast(`Failed to delete module: ${(error as Error).message}`, "error");
+					showToast(t("toast.moduleDeleteFailed", { error: (error as Error).message }), "error");
 				}
 			});
 
@@ -1638,7 +1815,11 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 	authorWrap.className = "message-author-wrap";
 	const displayAuthor =
 		msg.name ||
-		(msg.role === "user" ? state.settings.userName || "You" : msg.role === "assistant" ? "Assistant" : "System");
+		(msg.role === "user"
+			? state.settings.userName || t("msg.you")
+			: msg.role === "assistant"
+				? t("msg.assistant")
+				: t("msg.system"));
 	const activeChar = findActiveCharacter();
 	const avatarUrl = msg.role === "assistant" ? activeChar?.avatarUrl : undefined;
 	authorWrap.appendChild(createAvatarElement(displayAuthor, avatarUrl, "sm"));
@@ -1657,7 +1838,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		prevSwipe.type = "button";
 		prevSwipe.className = "msg-btn";
 		prevSwipe.textContent = "◀";
-		prevSwipe.setAttribute("aria-label", "Previous swipe");
+		prevSwipe.setAttribute("aria-label", t("msg.prevSwipeAria"));
 		prevSwipe.setAttribute("data-testid", "msg-swipe-prev-btn");
 		prevSwipe.addEventListener(
 			"click",
@@ -1673,7 +1854,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		nextSwipe.type = "button";
 		nextSwipe.className = "msg-btn";
 		nextSwipe.textContent = "▶";
-		nextSwipe.setAttribute("aria-label", "Next swipe");
+		nextSwipe.setAttribute("aria-label", t("msg.nextSwipeAria"));
 		nextSwipe.setAttribute("data-testid", "msg-swipe-next-btn");
 		nextSwipe.addEventListener("click", () => void mutateMessage({ action: "swipe", messageId: msg.id, direction: 1 }));
 
@@ -1684,8 +1865,8 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const continueBtn = document.createElement("button");
 		continueBtn.type = "button";
 		continueBtn.className = "msg-btn";
-		continueBtn.textContent = "▸ Continue";
-		continueBtn.title = "Continue this assistant response";
+		continueBtn.textContent = t("msg.continue");
+		continueBtn.title = t("msg.continueTitle");
 		continueBtn.setAttribute("data-testid", "msg-continue-btn");
 		continueBtn.addEventListener("click", () => {
 			void continueLastAssistant(msg.id);
@@ -1694,8 +1875,8 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const regenBtn = document.createElement("button");
 		regenBtn.type = "button";
 		regenBtn.className = "msg-btn regen-btn";
-		regenBtn.textContent = "↻ Regenerate";
-		regenBtn.title = "Generate a new swipe";
+		regenBtn.textContent = t("msg.regenerate");
+		regenBtn.title = t("msg.regenerateTitle");
 		regenBtn.setAttribute("data-testid", "msg-regen-btn");
 		regenBtn.addEventListener("click", () => {
 			void regenerateLastAssistant(msg.id);
@@ -1708,8 +1889,8 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const steerBtn = document.createElement("button");
 		steerBtn.type = "button";
 		steerBtn.className = "msg-btn";
-		steerBtn.textContent = "✎ Steer";
-		steerBtn.title = "Steered retry (带意见重写)";
+		steerBtn.textContent = t("msg.steer");
+		steerBtn.title = t("msg.steerTitle");
 		steerBtn.setAttribute("data-testid", "msg-steer-btn");
 		steerBtn.addEventListener("click", () => {
 			state.steeringMessageId = state.steeringMessageId === msg.id ? null : msg.id;
@@ -1731,15 +1912,15 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const copyBtn = document.createElement("button");
 		copyBtn.type = "button";
 		copyBtn.className = "msg-btn";
-		copyBtn.textContent = "Copy";
-		copyBtn.setAttribute("aria-label", `Copy message from ${displayAuthor}`);
+		copyBtn.textContent = t("msg.copy");
+		copyBtn.setAttribute("aria-label", t("msg.copyAria", { author: displayAuthor }));
 		copyBtn.setAttribute("data-testid", "msg-copy-btn");
 		copyBtn.addEventListener("click", async () => {
 			await copyTextToClipboard(msg.content);
-			copyBtn.textContent = "Copied ✓";
-			announceStreamStatus("Message copied to clipboard.");
+			copyBtn.textContent = t("msg.copied");
+			announceStreamStatus(t("status.msgCopied"));
 			window.setTimeout(() => {
-				if (copyBtn.isConnected) copyBtn.textContent = "Copy";
+				if (copyBtn.isConnected) copyBtn.textContent = t("msg.copy");
 			}, 1500);
 		});
 		actions.appendChild(copyBtn);
@@ -1748,15 +1929,15 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 			const forkBtn = document.createElement("button");
 			forkBtn.type = "button";
 			forkBtn.className = "msg-btn";
-			forkBtn.textContent = "Fork";
-			forkBtn.title = "Fork conversation from this message";
+			forkBtn.textContent = t("msg.fork");
+			forkBtn.title = t("msg.forkTitle");
 			forkBtn.setAttribute("data-testid", "msg-fork-btn");
 			forkBtn.addEventListener("click", () => void forkCurrentChat(msg.id));
 
 			const editBtn = document.createElement("button");
 			editBtn.type = "button";
 			editBtn.className = "msg-btn";
-			editBtn.textContent = "Edit";
+			editBtn.textContent = t("msg.edit");
 			editBtn.setAttribute("data-testid", "msg-edit-btn");
 			editBtn.addEventListener("click", () => {
 				state.editingMessageId = msg.id;
@@ -1771,13 +1952,13 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 			const delBtn = document.createElement("button");
 			delBtn.type = "button";
 			delBtn.className = "msg-btn msg-btn-danger";
-			delBtn.textContent = "Delete";
+			delBtn.textContent = t("msg.delete");
 			delBtn.setAttribute("data-testid", "msg-delete-btn");
 			delBtn.addEventListener("click", async () => {
 				const confirmed = await confirmAction({
-					title: "Delete Message",
-					description: "Delete this message from the conversation?",
-					confirmLabel: "Delete Message",
+					title: t("confirm.deleteMsgTitle"),
+					description: t("confirm.deleteMsgDesc"),
+					confirmLabel: t("confirm.deleteMsgTitle"),
 				});
 				if (!confirmed) return;
 				await mutateMessage({ action: "delete", messageId: msg.id });
@@ -1802,20 +1983,20 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const steerInput = document.createElement("input");
 		steerInput.type = "text";
 		steerInput.className = "text-input";
-		steerInput.placeholder = "Steering instruction (e.g. 'Make the tone warmer and shorter')...";
-		steerInput.setAttribute("aria-label", "Steering instruction for retry");
+		steerInput.placeholder = t("msg.steerPlaceholder");
+		steerInput.setAttribute("aria-label", t("msg.steerAria"));
 		steerInput.setAttribute("data-testid", "steer-retry-input");
 
 		const submitBtn = document.createElement("button");
 		submitBtn.type = "submit";
 		submitBtn.className = "btn btn-xs btn-primary";
-		submitBtn.textContent = "Steered Retry";
+		submitBtn.textContent = t("msg.steerSubmit");
 		submitBtn.setAttribute("data-testid", "steer-retry-submit");
 
 		const cancelBtn = document.createElement("button");
 		cancelBtn.type = "button";
 		cancelBtn.className = "btn btn-xs btn-ghost";
-		cancelBtn.textContent = "Cancel";
+		cancelBtn.textContent = t("toolbar.cancel");
 		cancelBtn.addEventListener("click", () => {
 			state.steeringMessageId = null;
 			virtualList?.invalidateHeight(msg.id);
@@ -1851,7 +2032,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const details = document.createElement("details");
 		details.className = "reasoning-block";
 		const summary = document.createElement("summary");
-		summary.textContent = "Thought Process";
+		summary.textContent = t("msg.thoughtProcess");
 		const content = document.createElement("div");
 		content.className = "reasoning-content";
 		content.textContent = msg.reasoning;
@@ -1866,7 +2047,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const textarea = document.createElement("textarea");
 		textarea.className = "inline-editor-textarea";
 		textarea.value = msg.content;
-		textarea.setAttribute("aria-label", "Edit message content");
+		textarea.setAttribute("aria-label", t("msg.editAria"));
 		textarea.setAttribute("data-testid", "msg-edit-textarea");
 
 		const saveEdit = async () => {
@@ -1902,7 +2083,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 
 		const hint = document.createElement("span");
 		hint.className = "inline-editor-hint";
-		hint.textContent = "Ctrl/Cmd+Enter to save · Esc to cancel";
+		hint.textContent = t("msg.editHint");
 
 		const buttons = document.createElement("div");
 		buttons.className = "inline-editor-buttons";
@@ -1910,14 +2091,14 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		const cancelBtn = document.createElement("button");
 		cancelBtn.type = "button";
 		cancelBtn.className = "btn btn-xs btn-secondary";
-		cancelBtn.textContent = "Cancel";
+		cancelBtn.textContent = t("toolbar.cancel");
 		cancelBtn.setAttribute("data-testid", "msg-edit-cancel-btn");
 		cancelBtn.addEventListener("click", cancelEdit);
 
 		const saveBtn = document.createElement("button");
 		saveBtn.type = "button";
 		saveBtn.className = "btn btn-xs btn-primary";
-		saveBtn.textContent = "Save";
+		saveBtn.textContent = t("toolbar.save");
 		saveBtn.setAttribute("data-testid", "msg-edit-save-btn");
 		saveBtn.addEventListener("click", () => void saveEdit());
 
@@ -1958,8 +2139,8 @@ function buildWelcomeElement(): HTMLDivElement {
 	const header = document.createElement("div");
 	header.className = "welcome-header";
 	header.innerHTML = `
-		<h2>Welcome to pi-sillytavern</h2>
-		<p>Fast, cache-first roleplay engine. Start an offline demo chat, import your SillyTavern/RisuAI cards &amp; modules, or configure an AI provider.</p>
+		<h2>${escapeHtml(t("welcome.title"))}</h2>
+		<p>${escapeHtml(t("welcome.subtitle"))}</p>
 	`;
 	wrap.appendChild(header);
 
@@ -1971,8 +2152,8 @@ function buildWelcomeElement(): HTMLDivElement {
 	startBtn.className = "welcome-card-btn primary";
 	startBtn.setAttribute("data-testid", "welcome-new-chat-btn");
 	startBtn.innerHTML = `
-		<span class="welcome-card-title">+ Start New Chat</span>
-		<span class="welcome-card-desc">Launch immediately with ${escapeHtml(state.characters[0]?.name ?? "Aria (Demo)")}</span>
+		<span class="welcome-card-title">${escapeHtml(t("welcome.startTitle"))}</span>
+		<span class="welcome-card-desc">${escapeHtml(t("welcome.startDesc", { name: state.characters[0]?.name ?? t("welcome.demoChar") }))}</span>
 	`;
 	startBtn.addEventListener("click", () => void createNewChat());
 
@@ -1981,7 +2162,7 @@ function buildWelcomeElement(): HTMLDivElement {
 	importBtn.className = "welcome-card-btn";
 	importBtn.setAttribute("data-testid", "welcome-import-btn");
 	importBtn.innerHTML = `
-		<span class="welcome-card-title">Import Card or Asset</span>
+		<span class="welcome-card-title">${escapeHtml(t("welcome.importTitle"))}</span>
 		<span class="welcome-card-desc">.png · .charx · .risum · .risup · .json</span>
 	`;
 	importBtn.addEventListener("click", () => el<HTMLInputElement>("import-file-input").click());
@@ -1991,8 +2172,8 @@ function buildWelcomeElement(): HTMLDivElement {
 	settingsBtn.className = "welcome-card-btn";
 	settingsBtn.setAttribute("data-testid", "welcome-settings-btn");
 	settingsBtn.innerHTML = `
-		<span class="welcome-card-title">Configure AI Provider</span>
-		<span class="welcome-card-desc">Current: ${escapeHtml(state.settings.provider)} (${escapeHtml(state.settings.model)})</span>
+		<span class="welcome-card-title">${escapeHtml(t("welcome.settingsTitle"))}</span>
+		<span class="welcome-card-desc">${escapeHtml(t("welcome.settingsDesc", { provider: state.settings.provider, model: state.settings.model }))}</span>
 	`;
 	settingsBtn.addEventListener("click", openSettingsModal);
 
@@ -2004,7 +2185,7 @@ function buildWelcomeElement(): HTMLDivElement {
 		charsWrap.className = "welcome-chars";
 		const label = document.createElement("div");
 		label.className = "welcome-chars-label";
-		label.textContent = "Quick-start with character";
+		label.textContent = t("welcome.quickStart");
 		const pills = document.createElement("div");
 		pills.className = "welcome-char-pills";
 		for (const char of state.characters.slice(0, 6)) {
@@ -2066,7 +2247,7 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 	if (!state.activeChat) {
 		virtualList?.clear();
 		revokeIframeBindings();
-		titleEl.textContent = "No active chat";
+		titleEl.textContent = t("topbar.noActiveChat");
 		toolbar.classList.add("hidden");
 		guidePanel.classList.add("hidden");
 		el("session-guide-toggle").setAttribute("aria-expanded", "false");
@@ -2099,15 +2280,15 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 
 function setHudStreamingState(streaming: boolean): void {
 	el("hud-status-dot").className = streaming ? "status-dot status-streaming" : "status-dot status-idle";
-	el("hud-status-text").textContent = streaming ? "Streaming" : "Idle";
+	el("hud-status-text").textContent = streaming ? t("hud.streaming") : t("hud.idle");
 }
 
 function resetCacheHud(): void {
 	syncProviderIndicators();
 	setHudStreamingState(false);
 	el("hud-hit-rate").textContent = "--%";
-	el("hud-hit-badge").textContent = "Cache: --";
-	el("hud-cached-tokens").textContent = "0 / 0 prompt tokens cached";
+	el("hud-hit-badge").textContent = t("topbar.cacheEmpty");
+	el("hud-cached-tokens").textContent = t("hud.cachedTokens", { cached: 0, total: 0 });
 	const expectedEl = document.getElementById("hud-expected-hit-rate");
 	if (expectedEl) {
 		expectedEl.textContent = "";
@@ -2119,7 +2300,7 @@ function resetCacheHud(): void {
 	stableEl.style.color = "";
 	updateTierBudgetBar(0, 0, 0, DEFAULT_MAX_CONTEXT_TOKENS);
 	const warnList = el<HTMLUListElement>("hud-warnings");
-	warnList.innerHTML = '<li class="warning-ok">✓ No cache leaks detected</li>';
+	warnList.innerHTML = `<li class="warning-ok">${escapeHtml(t("hud.noLeaks"))}</li>`;
 	el<HTMLUListElement>("hud-history").innerHTML = "";
 }
 
@@ -2168,8 +2349,17 @@ function updateTierBudgetBar(t0: number, t1: number, t2: number, maxContextToken
 
 	const pct = Math.round((total / budget) * 100);
 	const summaryText = isOverflow
-		? `${total.toLocaleString()} / ${budget.toLocaleString()} tokens (${pct}% — OVERFLOW +${overflow.toLocaleString()})`
-		: `${total.toLocaleString()} / ${budget.toLocaleString()} tokens (${pct}%)`;
+		? t("hud.tierSummaryOverflow", {
+				total: total.toLocaleString(),
+				budget: budget.toLocaleString(),
+				pct,
+				overflow: overflow.toLocaleString(),
+			})
+		: t("hud.tierSummary", {
+				total: total.toLocaleString(),
+				budget: budget.toLocaleString(),
+				pct,
+			});
 	el("tier-budget-summary").textContent = summaryText;
 
 	tierBar.setAttribute("aria-valuemax", String(budget));
@@ -2189,13 +2379,13 @@ function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload & { prov
 
 	const stableEl = el("hud-prefix-stable");
 	if (meta.tier0Preserved === undefined) {
-		stableEl.textContent = "Turn 1";
+		stableEl.textContent = t("hud.turn1");
 		stableEl.style.color = "var(--accent)";
 	} else if (meta.tier0Preserved) {
-		stableEl.textContent = "Stable ✓";
+		stableEl.textContent = t("hud.stable");
 		stableEl.style.color = "var(--tier0)";
 	} else {
-		stableEl.textContent = "Broken ✕";
+		stableEl.textContent = t("hud.broken");
 		stableEl.style.color = "var(--danger)";
 	}
 
@@ -2207,7 +2397,7 @@ function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload & { prov
 	if (!meta.warnings || meta.warnings.length === 0) {
 		const li = document.createElement("li");
 		li.className = "warning-ok";
-		li.textContent = "✓ No cache leaks detected";
+		li.textContent = t("hud.noLeaks");
 		warnList.appendChild(li);
 	} else {
 		for (const warning of meta.warnings) {
@@ -2222,7 +2412,7 @@ function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload & { prov
 	if (expectedEl) {
 		if (meta.expectedPrefixHitRatio !== undefined && meta.tier0Preserved !== undefined) {
 			const estPct = Math.round(meta.expectedPrefixHitRatio * 100);
-			expectedEl.textContent = `Est. prefix match: ${estPct}% (local theoretical)`;
+			expectedEl.textContent = t("hud.estPrefixMatch", { pct: estPct });
 			expectedEl.classList.remove("hidden");
 		} else {
 			expectedEl.textContent = "";
@@ -2238,7 +2428,7 @@ function updateHudFromMeta(meta: CacheMetaPayload, usage?: UsagePayload & { prov
 
 	const total = meta.tier0Tokens + meta.tier1Tokens + meta.tier2Tokens;
 	if (total > maxCtx) {
-		announceHudStatus(`Context budget overflow: ${total} of ${maxCtx} tokens.`);
+		announceHudStatus(t("status.overflowAnnounce", { total, budget: maxCtx }));
 	}
 }
 
@@ -2249,16 +2439,19 @@ function updateHudUsage(
 	const reported = options.providerUsageReported ?? usage.providerUsageReported ?? true;
 	if (!reported) {
 		el("hud-hit-rate").textContent = "--%";
-		el("hud-hit-badge").textContent = "Cache: --";
-		el("hud-cached-tokens").textContent = "Provider usage unavailable";
-		announceHudStatus("Provider cache usage unavailable.");
+		el("hud-hit-badge").textContent = t("topbar.cacheEmpty");
+		el("hud-cached-tokens").textContent = t("hud.providerUsageUnavailable");
+		announceHudStatus(t("status.cacheUnavailable"));
 		return;
 	}
 	const pct = Math.round(usage.cacheHitRate * 100);
 	el("hud-hit-rate").textContent = `${pct}%`;
-	el("hud-hit-badge").textContent = `Cache: ${pct}%`;
-	el("hud-cached-tokens").textContent = `${usage.cacheReadTokens} / ${usage.inputTokens} prompt tokens cached`;
-	announceHudStatus(`Cache hit rate updated: ${pct} percent.`);
+	el("hud-hit-badge").textContent = t("topbar.cacheRate", { pct });
+	el("hud-cached-tokens").textContent = t("hud.cachedTokens", {
+		cached: usage.cacheReadTokens,
+		total: usage.inputTokens,
+	});
+	announceHudStatus(t("status.cacheUpdated", { pct }));
 }
 
 async function refreshDiagnostics(chatId: string): Promise<void> {
@@ -2274,9 +2467,9 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 			const providerLabel = reported ? `${Math.round(turn.cacheHitRate * 100)}%` : "--";
 			const estSuffix =
 				turn.expectedPrefixHitRatio !== undefined && turn.turn > 1
-					? ` (Est. prefix: ${Math.round(turn.expectedPrefixHitRatio * 100)}%)`
+					? t("hud.turnEstSuffix", { pct: Math.round(turn.expectedPrefixHitRatio * 100) })
 					: "";
-			li.title = `Turn ${turn.turn}: Provider cache hit ${providerLabel}${estSuffix}`;
+			li.title = t("hud.turnTooltip", { turn: turn.turn, rate: providerLabel, est: estSuffix });
 			li.innerHTML = `<span>T${turn.turn} · ${escapeHtml(turn.prefixHash.slice(0, 8))}</span><span>${providerLabel}</span>`;
 			histList.appendChild(li);
 		}
@@ -2358,7 +2551,7 @@ async function openChat(
 			state.autoScrollPaused = false;
 		}
 		if (detail.presetId !== undefined) {
-			state.activePresetId = state.presets.some((p) => p.id === detail.presetId) ? detail.presetId : "";
+			state.activePresetId = findPresetById(detail.presetId) ? detail.presetId : "";
 		}
 		const summary = state.chats.find((c) => c.id === detail.id);
 		if (summary) {
@@ -2374,7 +2567,7 @@ async function openChat(
 		await Promise.all([refreshDiagnostics(chatId), fetchSessionOptions(chatId)]);
 	} catch (error) {
 		if (navToken === state.navigationSeq) {
-			showErrorBanner({ message: `Failed to load chat: ${(error as Error).message}` });
+			showErrorBanner({ message: t("toast.loadChatFailed", { error: (error as Error).message }) });
 		}
 	}
 }
@@ -2385,22 +2578,34 @@ async function refreshAll(): Promise<void> {
 	const focusTestId = activeEl?.getAttribute("data-testid") || null;
 
 	try {
-		const [chars, presets, lorebooks, modules, chats, settings] = await Promise.all([
+		const [chars, presets, lorebooks, modules, chats, settings, extRes] = await Promise.all([
 			apiJson<{ characters: CharacterSummary[] }>("/api/characters"),
-			apiJson<{ presets: PresetSummary[] }>("/api/presets"),
+			apiJson<{ presets: PresetSummary[]; builtInPresets?: PresetSummary[] }>("/api/presets"),
 			apiJson<{ lorebooks: LorebookSummary[] }>("/api/lorebooks"),
 			apiJson<{ modules: ModuleSummary[] }>("/api/modules"),
 			apiJson<{ chats: ChatSummary[] }>("/api/chats"),
 			apiJson<ProviderSettings>("/api/settings"),
+			apiJson<{ extensions: BuiltInExtensionSummary[] }>("/api/extensions").catch(() => ({ extensions: [] })),
 		]);
 		state.characters = chars.characters;
 		state.presets = presets.presets;
+		state.builtInPresets = presets.builtInPresets ?? [];
+		state.extensions = extRes.extensions ?? [];
 		state.lorebooks = lorebooks.lorebooks;
 		state.modules = modules.modules;
 		state.chats = chats.chats;
 		state.settings = settings;
+
+		// Apply server-persisted language only when user has no URL or localStorage override
+		if (!getUrlLocaleOverride() && !getStoredLocale() && settings.language) {
+			const resolved = resolveInitialLocale(settings.language);
+			if (resolved !== getLocale()) {
+				setLocale(resolved, { persist: false });
+			}
+		}
+
 		if (settings.activePresetId !== undefined) {
-			state.activePresetId = state.presets.some((p) => p.id === settings.activePresetId) ? settings.activePresetId : "";
+			state.activePresetId = findPresetById(settings.activePresetId) ? settings.activePresetId : "";
 		}
 
 		if (!state.activeCharacterId || !state.characters.some((c) => c.id === state.activeCharacterId)) {
@@ -2433,7 +2638,7 @@ async function refreshAll(): Promise<void> {
 			}
 		}
 	} catch (error) {
-		showErrorBanner({ message: `Failed to load workspace: ${(error as Error).message}` });
+		showErrorBanner({ message: t("toast.loadWorkspaceFailed", { error: (error as Error).message }) });
 	}
 }
 
@@ -2457,7 +2662,7 @@ async function createNewChat(characterIdOverride?: string): Promise<void> {
 		await openChat(res.id);
 		el<HTMLTextAreaElement>("composer-input").focus();
 	} catch (error) {
-		showErrorBanner({ message: `Failed to create chat: ${(error as Error).message}` });
+		showErrorBanner({ message: t("toast.createChatFailed", { error: (error as Error).message }) });
 	} finally {
 		state.creatingChat = false;
 	}
@@ -2471,11 +2676,11 @@ async function forkCurrentChat(upToMessageId?: string): Promise<void> {
 			method: "POST",
 			body: JSON.stringify(upToMessageId ? { messageId: upToMessageId } : {}),
 		});
-		showToast(`Forked chat: ${forked.title ?? forked.id}`, "success");
+		showToast(t("toast.forkedChat", { title: forked.title ?? forked.id }), "success");
 		await refreshChatsList();
 		await openChat(forked.id);
 	} catch (error) {
-		showErrorBanner({ message: `Failed to fork chat: ${(error as Error).message}` });
+		showErrorBanner({ message: t("toast.forkFailed", { error: (error as Error).message }) });
 	} finally {
 		state.forkingChat = false;
 	}
@@ -2499,7 +2704,7 @@ function exportActiveChat(format: "json" | "md"): void {
 	if (format === "json") {
 		const payload = JSON.stringify(state.activeChat, null, 2);
 		downloadFile(`${safeName}.json`, payload, "application/json;charset=utf-8");
-		showToast("Exported chat as JSON", "success");
+		showToast(t("toast.exportedJson"), "success");
 	} else {
 		const lines: string[] = [`# ${state.activeChat.title || state.activeChat.id}`, ""];
 		if (state.activeChat.guide?.trim()) {
@@ -2510,7 +2715,7 @@ function exportActiveChat(format: "json" | "md"): void {
 			lines.push(`### ${speaker}`, "", msg.content, "");
 		}
 		downloadFile(`${safeName}.md`, lines.join("\n"), "text/markdown;charset=utf-8");
-		showToast("Exported chat as Markdown", "success");
+		showToast(t("toast.exportedMd"), "success");
 	}
 }
 
@@ -2540,7 +2745,7 @@ async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
 			broadcastIframeEvent("message_swiped", [payload.messageId]);
 		}
 	} catch (error) {
-		showErrorBanner({ message: `Message action failed: ${(error as Error).message}` });
+		showErrorBanner({ message: t("toast.msgActionFailed", { error: (error as Error).message }) });
 	}
 }
 
@@ -2565,7 +2770,7 @@ async function runManualTrigger(triggerData: string, buttonEl?: HTMLButtonElemen
 		renderChat();
 		await refreshDiagnostics(chatId);
 	} catch (error) {
-		showErrorBanner({ message: `Trigger failed: ${(error as Error).message}` });
+		showErrorBanner({ message: t("toast.triggerFailed", { error: (error as Error).message }) });
 	} finally {
 		if (buttonEl) {
 			buttonEl.disabled = false;
@@ -2598,7 +2803,7 @@ async function streamGeneration(
 	el("stop-btn").classList.remove("hidden");
 	el("send-btn").setAttribute("disabled", "true");
 	setHudStreamingState(true);
-	announceStreamStatus("Generating response...");
+	announceStreamStatus(t("status.generating"));
 
 	let streamedText = options.initialContent ?? "";
 	let streamedReasoning = "";
@@ -2624,7 +2829,7 @@ async function streamGeneration(
 			if (!reasoningDetails) {
 				reasoningDetails = document.createElement("details");
 				reasoningDetails.className = "reasoning-block";
-				reasoningDetails.innerHTML = '<summary>Thought Process</summary><div class="reasoning-content"></div>';
+				reasoningDetails.innerHTML = `<summary>${escapeHtml(t("msg.thoughtProcess"))}</summary><div class="reasoning-content"></div>`;
 				const bodyEl = liveCard.querySelector(".message-body");
 				if (bodyEl) {
 					liveCard.insertBefore(reasoningDetails, bodyEl);
@@ -2755,7 +2960,7 @@ async function streamGeneration(
 			wasAborted = true;
 		} else if (!sawDone && !hadError && !wasAborted) {
 			hadError = true;
-			errorMessage = "Connection closed before response completed.";
+			errorMessage = t("status.connectionClosed");
 		}
 	} catch (error) {
 		const err = error as Error;
@@ -2764,11 +2969,11 @@ async function streamGeneration(
 			if (state.navigationSeq !== streamNavSeq || state.activeChat?.id !== chatId) {
 				wasAbortedByNav = true;
 			} else {
-				showToast("Generation stopped", "info");
+				showToast(t("toast.genStopped"), "info");
 			}
 		} else {
 			hadError = true;
-			errorMessage = err.message || "Network error during generation";
+			errorMessage = err.message || t("status.networkError");
 		}
 	} finally {
 		if (state.abortController === abortController) {
@@ -2782,13 +2987,13 @@ async function streamGeneration(
 		}
 		const completedSuccessfully = sawDone && !hadError && !wasAborted;
 		if (hadError) {
-			announceStreamStatus("Generation failed.");
+			announceStreamStatus(t("status.genFailed"));
 		} else if (wasAborted) {
 			if (!wasAbortedByNav) {
-				announceStreamStatus("Generation stopped.");
+				announceStreamStatus(t("status.genStopped"));
 			}
 		} else if (completedSuccessfully) {
-			announceStreamStatus("Response complete.");
+			announceStreamStatus(t("status.genComplete"));
 		}
 
 		// Product Excellence: never hijack navigation if user switched chats during streaming!
@@ -2922,7 +3127,7 @@ async function sendPrompt(inputText: string): Promise<void> {
 			} catch (error) {
 				if (state.activeChat?.id !== originChatId) return;
 				showErrorBanner({
-					message: `Slash command failed: ${(error as Error).message}`,
+					message: t("toast.slashFailed", { error: (error as Error).message }),
 					retryAction: () => sendPrompt(trimmed),
 				});
 			}
@@ -2937,7 +3142,7 @@ async function sendPrompt(inputText: string): Promise<void> {
 		const optimisticUser: RenderedMessage = {
 			id: `pending-user-${now}`,
 			role: "user",
-			name: state.settings.userName || "You",
+			name: state.settings.userName || t("msg.you"),
 			content: trimmed,
 			displayContent: trimmed,
 			swipes: [],
@@ -2947,7 +3152,7 @@ async function sendPrompt(inputText: string): Promise<void> {
 		const pendingAssistant: RenderedMessage = {
 			id: `pending-assistant-${now}`,
 			role: "assistant",
-			name: activeChar?.name ?? "Assistant",
+			name: activeChar?.name ?? t("msg.assistant"),
 			content: "",
 			displayContent: "",
 			swipes: [{ id: `pending-swipe-${now}`, content: "" }],
@@ -2993,13 +3198,14 @@ async function sendPrompt(inputText: string): Promise<void> {
 
 // ---- Unified File Importer ----
 
-async function importFiles(files: FileList | File[]): Promise<void> {
+async function importFiles(files: FileList | File[], options: { autoSelectPreset?: boolean } = {}): Promise<void> {
 	if (state.importingFiles) return;
 	const fileList = Array.from(files);
 	if (fileList.length === 0) return;
 
 	state.importingFiles = true;
 	const imported: string[] = [];
+	const importedPresetIds: string[] = [];
 	try {
 		for (const file of fileList) {
 			const buf = await file.arrayBuffer();
@@ -3025,11 +3231,17 @@ async function importFiles(files: FileList | File[]): Promise<void> {
 			}
 			const importedName = typeof raw.name === "string" && raw.name.trim() ? raw.name : file.name;
 			imported.push(`${raw.kind}: ${importedName}`);
+			if (raw.kind === "preset" && typeof raw.id === "string" && raw.id.trim()) {
+				importedPresetIds.push(raw.id);
+			}
 		}
-		showToast(`Imported ${imported.join(", ")}`, "success");
+		showToast(t("toast.imported", { items: imported.join(", ") }), "success");
 		await refreshAll();
+		if (options.autoSelectPreset && importedPresetIds.length === 1) {
+			await persistPresetSelection(importedPresetIds[0]);
+		}
 	} catch (error) {
-		showToast(`Import failed: ${(error as Error).message}`, "error");
+		showToast(t("toast.importFailed", { error: (error as Error).message }), "error");
 	} finally {
 		state.importingFiles = false;
 	}
@@ -3071,20 +3283,18 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 	const keySource = resolveClientKeySource(provider, currentBaseUrl);
 	const customEndpoint = isCustomClientEndpoint(provider, currentBaseUrl);
 
-	apiKeyInput.placeholder = customEndpoint
-		? "Enter API key for this custom endpoint"
-		: "Enter API key (or leave blank to keep current / use env)";
+	apiKeyInput.placeholder = customEndpoint ? t("settings.apiKeyCustomPlaceholder") : t("settings.apiKeyPlaceholder");
 
 	if (keySource === "settings") {
-		keyStatus.textContent = "Saved in settings";
+		keyStatus.textContent = t("settings.keySaved");
 		keyStatus.className = "key-status-badge configured";
 		clearKeyBtn.classList.remove("hidden");
 	} else if (keySource === "env") {
-		keyStatus.textContent = "Using env var";
+		keyStatus.textContent = t("settings.keyEnv");
 		keyStatus.className = "key-status-badge configured";
 		clearKeyBtn.classList.add("hidden");
 	} else {
-		keyStatus.textContent = "Not configured";
+		keyStatus.textContent = t("settings.keyNotConfigured");
 		keyStatus.className = "key-status-badge";
 		clearKeyBtn.classList.add("hidden");
 	}
@@ -3104,7 +3314,9 @@ function showTestResult(result: { ok: boolean; message: string } | null): void {
 function openSettingsModal(): void {
 	const providerSelect = el<HTMLSelectElement>("setting-provider");
 	const modelInput = el<HTMLInputElement>("setting-model");
+	const langSelect = el<HTMLSelectElement>("setting-language");
 
+	langSelect.value = getLocale();
 	providerSelect.value = state.settings.provider;
 	modelInput.value = state.settings.model;
 	el<HTMLInputElement>("setting-api-key").value = "";
@@ -3143,7 +3355,7 @@ function openShortcutsModal(): void {
 
 function openGlobalSearchModal(): void {
 	const input = el<HTMLInputElement>("global-search-input");
-	el("global-search-status").textContent = "Enter a keyword to search across all chat sessions.";
+	el("global-search-status").textContent = t("search.initialStatus");
 	el("global-search-results").innerHTML = "";
 	modalManager.open(el("global-search-modal"), { initialFocus: input });
 }
@@ -3153,19 +3365,22 @@ async function runGlobalSearch(query: string): Promise<void> {
 	const list = el<HTMLUListElement>("global-search-results");
 	const q = query.trim();
 	if (!q) {
-		status.textContent = "Enter a search query.";
+		status.textContent = t("search.emptyQuery");
 		list.innerHTML = "";
 		return;
 	}
-	status.textContent = "Searching...";
+	status.textContent = t("search.searching");
 	try {
 		const res = await apiJson<{ results: GlobalSearchResult[] }>(`/api/chats/search?q=${encodeURIComponent(q)}`);
 		list.innerHTML = "";
-		status.textContent = `${res.results.length} match${res.results.length === 1 ? "" : "es"} found.`;
+		status.textContent = t("search.matchesFound", {
+			count: res.results.length,
+			plural: res.results.length === 1 ? "" : "es",
+		});
 		if (res.results.length === 0) {
 			const empty = document.createElement("li");
 			empty.className = "item-empty";
-			empty.textContent = `No messages matching "${q}".`;
+			empty.textContent = t("search.noMatches", { query: q });
 			list.appendChild(empty);
 			return;
 		}
@@ -3193,7 +3408,7 @@ async function runGlobalSearch(query: string): Promise<void> {
 			list.appendChild(li);
 		}
 	} catch (error) {
-		status.textContent = `Search failed: ${(error as Error).message}`;
+		status.textContent = t("search.failed", { error: (error as Error).message });
 	}
 }
 
@@ -3202,7 +3417,7 @@ async function openOriginalTurnsModal(): Promise<void> {
 	el<HTMLInputElement>("turns-query-input").value = "";
 	el<HTMLInputElement>("turns-from-input").value = "";
 	el<HTMLInputElement>("turns-to-input").value = "";
-	el("turn-detail").innerHTML = '<div class="item-empty">Select a turn to inspect its verbatim record.</div>';
+	el("turn-detail").innerHTML = `<div class="item-empty">${escapeHtml(t("turns.selectPrompt"))}</div>`;
 	modalManager.open(el("original-turns-modal"), {
 		initialFocus: el("turns-query-input"),
 	});
@@ -3223,18 +3438,18 @@ async function queryOriginalTurns(): Promise<void> {
 
 	const summaryEl = el("turns-summary");
 	const list = el<HTMLUListElement>("turns-list");
-	summaryEl.textContent = "Loading verbatim turns...";
+	summaryEl.textContent = t("turns.loading");
 	try {
 		const res = await apiJson<{ totalTurns: number; turns: OriginalTurnItem[] }>(
 			`/api/chats/${encodeURIComponent(chatId)}/turns${params.toString() ? `?${params.toString()}` : ""}`,
 		);
 		if (state.activeChat?.id !== chatId) return;
-		summaryEl.textContent = `Showing ${res.turns.length} of ${res.totalTurns} verbatim turns.`;
+		summaryEl.textContent = t("turns.showing", { shown: res.turns.length, total: res.totalTurns });
 		list.innerHTML = "";
 		if (res.turns.length === 0) {
 			const empty = document.createElement("li");
 			empty.className = "item-empty";
-			empty.textContent = "No matching turns.";
+			empty.textContent = t("turns.noMatching");
 			list.appendChild(empty);
 			return;
 		}
@@ -3256,25 +3471,33 @@ async function queryOriginalTurns(): Promise<void> {
 			list.appendChild(li);
 		}
 	} catch (error) {
-		summaryEl.textContent = `Failed to load turns: ${(error as Error).message}`;
+		summaryEl.textContent = t("turns.loadFailed", { error: (error as Error).message });
 	}
 }
 
 async function inspectSingleOriginalTurn(chatId: string, index: number): Promise<void> {
 	const detail = el("turn-detail");
-	detail.textContent = "Loading turn...";
+	detail.textContent = t("turns.loadingSingle");
 	try {
 		const res = await apiJson<{ turn: OriginalTurnItem; totalTurns: number }>(
 			`/api/chats/${encodeURIComponent(chatId)}/turns/${index}`,
 		);
 		if (state.activeChat?.id !== chatId) return;
-		const t = res.turn;
+		const turn = res.turn;
+		const metaText = t("turns.detailMeta", {
+			turnNumber: turn.turnNumber,
+			index: turn.index,
+			role: turn.role,
+			name: turn.name ? ` · ${turn.name}` : "",
+			swipe: turn.swipeId + 1,
+			count: turn.swipeCount,
+		});
 		detail.innerHTML = `
-			<div class="turn-detail-meta">Turn #${t.turnNumber} (index ${t.index}) · ${escapeHtml(t.role)}${t.name ? ` · ${escapeHtml(t.name)}` : ""} · Swipe ${t.swipeId + 1}/${t.swipeCount}</div>
-			<div class="turn-detail-content">${escapeHtml(t.content)}</div>
+			<div class="turn-detail-meta">${escapeHtml(metaText)}</div>
+			<div class="turn-detail-content">${escapeHtml(turn.content)}</div>
 		`;
 	} catch (error) {
-		detail.textContent = `Failed to inspect turn: ${(error as Error).message}`;
+		detail.textContent = t("turns.inspectFailed", { error: (error as Error).message });
 	}
 }
 
@@ -3303,7 +3526,7 @@ async function openCharacterEditor(charId: string): Promise<void> {
 		const assetsGrid = el("char-editor-assets");
 		assetsGrid.innerHTML = "";
 		if (assetsRes.assets.length === 0) {
-			assetsGrid.innerHTML = '<div class="search-status">No bundled binary assets on this card.</div>';
+			assetsGrid.innerHTML = `<div class="search-status">${escapeHtml(t("charEdit.noAssets"))}</div>`;
 		} else {
 			for (const asset of assetsRes.assets) {
 				const card = document.createElement("div");
@@ -3325,7 +3548,7 @@ async function openCharacterEditor(charId: string): Promise<void> {
 			initialFocus: el("char-edit-name"),
 		});
 	} catch (error) {
-		showToast(`Failed to load character: ${(error as Error).message}`, "error");
+		showToast(t("toast.charLoadFailed", { error: (error as Error).message }), "error");
 	}
 }
 
@@ -3333,7 +3556,7 @@ function renderLorebookEditorEntries(): void {
 	const list = el("lore-entries-list");
 	list.innerHTML = "";
 	if (state.editingLorebookEntries.length === 0) {
-		list.innerHTML = '<div class="item-empty">No entries yet. Click + Add Entry.</div>';
+		list.innerHTML = `<div class="item-empty">${escapeHtml(t("loreEdit.noEntries"))}</div>`;
 		return;
 	}
 	state.editingLorebookEntries.forEach((entry, idx) => {
@@ -3347,7 +3570,7 @@ function renderLorebookEditorEntries(): void {
 		const keysInput = document.createElement("input");
 		keysInput.type = "text";
 		keysInput.className = "text-input";
-		keysInput.placeholder = "Trigger keys (comma-separated)";
+		keysInput.placeholder = t("loreEdit.keysPlaceholder");
 		keysInput.value = entry.keys.join(", ");
 		keysInput.setAttribute("aria-label", `Entry ${idx + 1} keys`);
 		keysInput.setAttribute("data-testid", `lore-entry-keys-${idx}`);
@@ -3362,7 +3585,7 @@ function renderLorebookEditorEntries(): void {
 		orderInput.type = "number";
 		orderInput.className = "text-input lore-order-input";
 		orderInput.value = String(entry.insertionOrder);
-		orderInput.title = "Insertion order";
+		orderInput.title = t("loreEdit.orderTitle");
 		orderInput.setAttribute("aria-label", `Entry ${idx + 1} order`);
 		orderInput.setAttribute("data-testid", `lore-entry-order-${idx}`);
 		orderInput.addEventListener("input", () => {
@@ -3373,7 +3596,7 @@ function renderLorebookEditorEntries(): void {
 		const removeBtn = document.createElement("button");
 		removeBtn.type = "button";
 		removeBtn.className = "btn btn-xs btn-ghost";
-		removeBtn.textContent = "Remove";
+		removeBtn.textContent = t("loreEdit.remove");
 		removeBtn.addEventListener("click", () => {
 			state.editingLorebookEntries.splice(idx, 1);
 			renderLorebookEditorEntries();
@@ -3384,7 +3607,7 @@ function renderLorebookEditorEntries(): void {
 		const contentArea = document.createElement("textarea");
 		contentArea.className = "text-input";
 		contentArea.rows = 2;
-		contentArea.placeholder = "Lorebook entry content...";
+		contentArea.placeholder = t("loreEdit.contentPlaceholder");
 		contentArea.value = entry.content;
 		contentArea.setAttribute("aria-label", `Entry ${idx + 1} content`);
 		contentArea.setAttribute("data-testid", `lore-entry-content-${idx}`);
@@ -3402,7 +3625,7 @@ function renderLorebookEditorEntries(): void {
 		enabledCb.addEventListener("change", () => {
 			entry.enabled = enabledCb.checked;
 		});
-		enabledLbl.append(enabledCb, " Enabled");
+		enabledLbl.append(enabledCb, t("loreEdit.enabled"));
 
 		const constantLbl = document.createElement("label");
 		const constantCb = document.createElement("input");
@@ -3411,7 +3634,7 @@ function renderLorebookEditorEntries(): void {
 		constantCb.addEventListener("change", () => {
 			entry.constant = constantCb.checked;
 		});
-		constantLbl.append(constantCb, " Constant (Tier 0)");
+		constantLbl.append(constantCb, t("loreEdit.constant"));
 
 		flags.append(enabledLbl, constantLbl);
 		card.append(row1, contentArea, flags);
@@ -3434,7 +3657,7 @@ async function openLorebookEditor(bookId: string): Promise<void> {
 			initialFocus: el("lore-edit-name"),
 		});
 	} catch (error) {
-		showToast(`Failed to load lorebook: ${(error as Error).message}`, "error");
+		showToast(t("toast.lorebookLoadFailed", { error: (error as Error).message }), "error");
 	}
 }
 
@@ -3596,7 +3819,7 @@ function setupEvents(): void {
 	el("close-hud-btn").addEventListener("click", closeAllMobileDrawers);
 	el("drawer-backdrop").addEventListener("click", closeAllMobileDrawers);
 
-	// Header inline model switcher, Global Search, Shortcuts Help
+	// Header inline model switcher, Language Switcher, Global Search, Shortcuts Help
 	el<HTMLSelectElement>("header-model-switcher").addEventListener("change", async (ev) => {
 		const raw = (ev.target as HTMLSelectElement).value;
 		const [provider, ...modelParts] = raw.split("::");
@@ -3608,11 +3831,28 @@ function setupEvents(): void {
 				body: JSON.stringify({ provider, model }),
 			});
 			syncProviderIndicators();
-			showToast(`Switched to ${state.settings.provider} · ${state.settings.model}`, "success");
+			showToast(
+				t("toast.switchedModel", { provider: state.settings.provider, model: state.settings.model }),
+				"success",
+			);
 		} catch (error) {
-			showToast(`Model switch failed: ${(error as Error).message}`, "error");
+			showToast(t("toast.modelSwitchFailed", { error: (error as Error).message }), "error");
 			syncProviderIndicators();
 		}
+	});
+	el("lang-switcher").addEventListener("click", () => {
+		const next: Locale = getLocale() === "zh-CN" ? "en" : "zh-CN";
+		setLocale(next, { persist: true });
+		void apiJson<ProviderSettings>("/api/settings", {
+			method: "PUT",
+			body: JSON.stringify({ language: next }),
+		})
+			.then((updated) => {
+				state.settings = updated;
+			})
+			.catch(() => {
+				// Local storage persistence already succeeded
+			});
 	});
 	el("global-search-btn").addEventListener("click", openGlobalSearchModal);
 	el("shortcuts-help-btn").addEventListener("click", openShortcutsModal);
@@ -3676,9 +3916,9 @@ function setupEvents(): void {
 			} else {
 				renderSidebar();
 			}
-			showToast("Chat renamed", "success");
+			showToast(t("toast.chatRenamed"), "success");
 		} catch (error) {
-			showToast(`Rename failed: ${(error as Error).message}`, "error");
+			showToast(t("toast.renameFailed", { error: (error as Error).message }), "error");
 		}
 	});
 
@@ -3715,9 +3955,9 @@ function setupEvents(): void {
 			if (state.activeChat?.id === originChatId) {
 				state.activeChat.guide = guide;
 			}
-			showToast("Session Guide saved", "success");
+			showToast(t("toast.guideSaved"), "success");
 		} catch (error) {
-			showToast(`Failed to save guide: ${(error as Error).message}`, "error");
+			showToast(t("toast.guideSaveFailed", { error: (error as Error).message }), "error");
 		}
 	});
 
@@ -3727,7 +3967,7 @@ function setupEvents(): void {
 		const originChatId = state.activeChat.id;
 		const btn = el<HTMLButtonElement>("settle-turn-btn");
 		btn.disabled = true;
-		btn.textContent = "Settling...";
+		btn.textContent = t("toolbar.settling");
 		try {
 			const res = await apiJson<{ suggestedOptions?: string[] }>(
 				`/api/chats/${encodeURIComponent(originChatId)}/settle`,
@@ -3738,14 +3978,14 @@ function setupEvents(): void {
 				state.activeChat.suggestedOptions = res.suggestedOptions;
 				renderSuggestedOptions(state.activeChat.suggestedOptions);
 			}
-			showToast("Turn settled & options updated", "success");
+			showToast(t("toast.turnSettled"), "success");
 		} catch (error) {
 			if (state.activeChat?.id === originChatId) {
-				showToast(`Settlement failed: ${(error as Error).message}`, "error");
+				showToast(t("toast.settlementFailed", { error: (error as Error).message }), "error");
 			}
 		} finally {
 			btn.disabled = false;
-			btn.textContent = "Settle Turn";
+			btn.textContent = t("toolbar.settleTurn");
 		}
 	});
 	el("fork-chat-btn").addEventListener("click", () => void forkCurrentChat());
@@ -3767,10 +4007,10 @@ function setupEvents(): void {
 			const rawEncoded = codeCopyBtn.dataset.codeRaw ?? "";
 			const decoded = rawEncoded ? decodeURIComponent(rawEncoded) : "";
 			void copyTextToClipboard(decoded).then(() => {
-				codeCopyBtn.textContent = "Copied ✓";
-				announceStreamStatus("Code copied to clipboard.");
+				codeCopyBtn.textContent = t("msg.copied");
+				announceStreamStatus(t("status.codeCopied"));
 				window.setTimeout(() => {
-					if (codeCopyBtn.isConnected) codeCopyBtn.textContent = "Copy";
+					if (codeCopyBtn.isConnected) codeCopyBtn.textContent = t("msg.copy");
 				}, 1500);
 			});
 			return;
@@ -3786,6 +4026,16 @@ function setupEvents(): void {
 	el<HTMLSelectElement>("preset-select").addEventListener("change", (ev) => {
 		const nextPresetId = (ev.target as HTMLSelectElement).value;
 		void persistPresetSelection(nextPresetId);
+	});
+
+	// Dedicated + Import Preset button in Active Preset header
+	const presetFileInput = el<HTMLInputElement>("import-preset-input");
+	el("import-preset-btn").addEventListener("click", () => presetFileInput.click());
+	presetFileInput.addEventListener("change", () => {
+		if (presetFileInput.files && presetFileInput.files.length > 0) {
+			void importFiles(presetFileInput.files, { autoSelectPreset: true });
+			presetFileInput.value = "";
+		}
 	});
 
 	// Error banner actions
@@ -3953,10 +4203,10 @@ function setupEvents(): void {
 				}),
 			});
 			modalManager.close(el("character-editor-modal"));
-			showToast("Character saved", "success");
+			showToast(t("toast.charSaved"), "success");
 			await refreshAll();
 		} catch (error) {
-			showToast(`Failed to save character: ${(error as Error).message}`, "error");
+			showToast(t("toast.charSaveFailed", { error: (error as Error).message }), "error");
 		}
 	});
 
@@ -3990,10 +4240,10 @@ function setupEvents(): void {
 				}),
 			});
 			modalManager.close(el("lorebook-editor-modal"));
-			showToast("Lorebook saved", "success");
+			showToast(t("toast.lorebookSaved"), "success");
 			await refreshAll();
 		} catch (error) {
-			showToast(`Failed to save lorebook: ${(error as Error).message}`, "error");
+			showToast(t("toast.lorebookSaveFailed", { error: (error as Error).message }), "error");
 		}
 	});
 
@@ -4003,9 +4253,15 @@ function setupEvents(): void {
 	el("cancel-settings-btn").addEventListener("click", closeSettingsModal);
 	el("settings-backdrop").addEventListener("click", closeSettingsModal);
 
+	const langSelect = el<HTMLSelectElement>("setting-language");
 	const providerSelect = el<HTMLSelectElement>("setting-provider");
 	const modelInput = el<HTMLInputElement>("setting-model");
 	const baseUrlInput = el<HTMLInputElement>("setting-base-url");
+
+	langSelect.addEventListener("change", () => {
+		const nextLocale: Locale = langSelect.value === "zh-CN" ? "zh-CN" : "en";
+		setLocale(nextLocale, { persist: true });
+	});
 
 	providerSelect.addEventListener("change", () => {
 		const nextProvider = providerSelect.value as ProviderKind;
@@ -4045,8 +4301,8 @@ function setupEvents(): void {
 			el<HTMLInputElement>("setting-api-key").value = "";
 			syncProviderIndicators();
 			updateSettingsFieldVisibility(provider);
-			showTestResult({ ok: true, message: "Saved API key cleared." });
-			showToast("Saved API key cleared", "info");
+			showTestResult({ ok: true, message: t("toast.keyClearedMsg") });
+			showToast(t("toast.keyCleared"), "info");
 		} catch (error) {
 			showTestResult({ ok: false, message: (error as Error).message });
 		}
@@ -4055,7 +4311,7 @@ function setupEvents(): void {
 	el("settings-test-btn").addEventListener("click", async () => {
 		const testBtn = el<HTMLButtonElement>("settings-test-btn");
 		testBtn.disabled = true;
-		testBtn.textContent = "Testing...";
+		testBtn.textContent = t("settings.testing");
 		showTestResult(null);
 		try {
 			const provider = providerSelect.value as ProviderKind;
@@ -4076,12 +4332,13 @@ function setupEvents(): void {
 			showTestResult({ ok: false, message: (error as Error).message });
 		} finally {
 			testBtn.disabled = false;
-			testBtn.textContent = "Test Connection";
+			testBtn.textContent = t("settings.testConnection");
 		}
 	});
 
 	el<HTMLFormElement>("settings-form").addEventListener("submit", async (ev) => {
 		ev.preventDefault();
+		const language: Locale = langSelect.value === "zh-CN" ? "zh-CN" : "en";
 		const provider = providerSelect.value as ProviderKind;
 		const model = modelInput.value.trim() || PROVIDER_MODELS[provider][0];
 		const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
@@ -4095,6 +4352,7 @@ function setupEvents(): void {
 		const userPersona = el<HTMLTextAreaElement>("setting-user-persona").value;
 
 		const payload: Record<string, unknown> = {
+			language,
 			provider,
 			model,
 			geminiExplicitCache,
@@ -4115,8 +4373,12 @@ function setupEvents(): void {
 				method: "PUT",
 				body: JSON.stringify(payload),
 			});
+			setLocale(language, { persist: true });
 			syncProviderIndicators();
-			showToast(`Settings saved (${state.settings.provider} · ${state.settings.model})`, "success");
+			showToast(
+				t("toast.settingsSaved", { provider: state.settings.provider, model: state.settings.model }),
+				"success",
+			);
 			closeSettingsModal();
 		} catch (error) {
 			showTestResult({ ok: false, message: (error as Error).message });
@@ -4124,6 +4386,21 @@ function setupEvents(): void {
 	});
 }
 
+initLocale();
+onLocaleChange((locale) => {
+	const langSelect = document.getElementById("setting-language") as HTMLSelectElement | null;
+	if (langSelect) {
+		langSelect.value = locale;
+	}
+	syncProviderIndicators();
+	renderSidebar();
+	renderChat({ preserveScroll: true });
+	const settingsModal = document.getElementById("settings-modal");
+	if (settingsModal && !settingsModal.classList.contains("hidden")) {
+		const providerSelect = el<HTMLSelectElement>("setting-provider");
+		updateSettingsFieldVisibility(providerSelect.value as ProviderKind);
+	}
+});
 initResponsiveDrawers();
 initVirtualList();
 setupEvents();
