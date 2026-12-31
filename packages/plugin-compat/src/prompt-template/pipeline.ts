@@ -608,11 +608,14 @@ export class PromptTemplatePlugin {
 			globals,
 		});
 
+		const evalCharacter =
+			skipEmbedded && input.character ? { ...input.character, characterBook: undefined } : input.character;
 		const evalCtx: EjsEvalContext = {
 			variables,
-			character: input.character,
+			character: evalCharacter,
 			preset: input.preset,
 			lorebooks: allLorebooks,
+			skipEmbeddedCharacterBook: skipEmbedded,
 			userName: this.options.userName,
 			chatId: input.chatId,
 			messages: input.history,

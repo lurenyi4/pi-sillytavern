@@ -125,13 +125,15 @@ function parseCharacterDepthPrompt(
 function insertAtDepthMessages(
 	baseMessages: readonly PromptMessage[],
 	minInsertIndex: number,
+	chatMessageIndices: readonly number[],
+	depthZeroInsertIndex: number,
 	depthItems: readonly DepthInjectionItem[],
 ): PromptMessage[] {
 	if (depthItems.length === 0) {
 		return [...baseMessages];
 	}
 	const result = [...baseMessages];
-	const baseLen = baseMessages.length;
+	const chatCount = chatMessageIndices.length;
 	// Sort by depth descending (larger depth inserts earlier), preserving order for equal depths
 	const sorted = [...depthItems].sort((a, b) => {
 		if (a.depth !== b.depth) return b.depth - a.depth;
@@ -139,7 +141,14 @@ function insertAtDepthMessages(
 	});
 	let insertedSoFar = 0;
 	for (const item of sorted) {
-		const targetBaseIdx = Math.max(minInsertIndex, baseLen - item.depth);
+		let targetBaseIdx: number;
+		if (item.depth === 0) {
+			targetBaseIdx = Math.max(minInsertIndex, depthZeroInsertIndex);
+		} else {
+			const chatPos = chatCount - item.depth;
+			targetBaseIdx = chatPos >= 0 ? chatMessageIndices[chatPos] : minInsertIndex;
+			targetBaseIdx = Math.max(minInsertIndex, targetBaseIdx);
+		}
 		const insertIdx = Math.min(result.length, targetBaseIdx + insertedSoFar);
 		result.splice(insertIdx, 0, item.message);
 		insertedSoFar++;
@@ -576,7 +585,32 @@ export class PromptCompiler {
 		};
 
 		const baseAllMessages = [...tier0Blocks, ...tier1Messages, ...tier2TailBlocks];
-		const allMessages = insertAtDepthMessages(baseAllMessages, tier0Blocks.length, depthInjections);
+		const chatMessageIndices: number[] = [];
+		for (let i = 0; i < tier1Messages.length; i++) {
+			chatMessageIndices.push(tier0Blocks.length + i);
+		}
+		let userInputIndex = -1;
+		let steeringIndex = -1;
+		for (let i = tier0Blocks.length + tier1Messages.length; i < baseAllMessages.length; i++) {
+			const src = baseAllMessages[i]?.source;
+			if (src === "userInput") {
+				userInputIndex = i;
+			} else if (src === "retry.steering" && steeringIndex === -1) {
+				steeringIndex = i;
+			}
+		}
+		if (userInputIndex !== -1) {
+			chatMessageIndices.push(userInputIndex);
+		}
+		const depthZeroInsertIndex =
+			userInputIndex !== -1 ? userInputIndex + 1 : steeringIndex !== -1 ? steeringIndex : baseAllMessages.length;
+		const allMessages = insertAtDepthMessages(
+			baseAllMessages,
+			tier0Blocks.length,
+			chatMessageIndices,
+			depthZeroInsertIndex,
+			depthInjections,
+		);
 		const fullCanonical = canonicalizeMessages(allMessages);
 
 		return {

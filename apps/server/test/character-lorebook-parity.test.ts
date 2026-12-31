@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FauxProvider, type GenerateRequest } from "@pi-sillytavern/ai-bridge";
@@ -18,7 +18,7 @@ describe("Character-Bound Lorebook & SillyTavern Parity", () => {
 			return { content: "Parity test reply." };
 		};
 		const faux = new FauxProvider({
-			responses: [recordAndReply, recordAndReply, recordAndReply, recordAndReply],
+			responses: Array.from({ length: 20 }, () => recordAndReply),
 		});
 		server = createServer({ dataDir, port: 0, host: "127.0.0.1", fauxProvider: faux });
 		const started = await server.start();
@@ -265,5 +265,511 @@ describe("Character-Bound Lorebook & SillyTavern Parity", () => {
 		};
 		expect(booksAfterDelete.lorebooks.some((b) => b.id === importedClone.adoptedLorebook?.id)).toBe(false);
 		expect(booksAfterDelete.lorebooks.some((b) => b.id === importedA.adoptedLorebook?.id)).toBe(true);
+	});
+
+	it("auto-adopts legacy pre-PR character.characterBook on load and preserves it across unrelated PUT edits", async () => {
+		// Simulate a legacy pre-PR character JSON directly on disk: has characterBook, no extensions.world, no lorebooks/ file
+		const legacyChar = {
+			id: "legacy-char-1",
+			spec: "chara_card_v2",
+			specVersion: "2.0",
+			name: "Legacy Sage",
+			description: "An ancient sage.",
+			personality: "Wise",
+			scenario: "Library",
+			firstMes: "Greetings, traveler.",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "",
+			characterVersion: "",
+			extensions: {},
+			characterBook: {
+				id: "legacy-sage-book",
+				name: "Legacy Sage Tome",
+				enabled: true,
+				entries: [
+					{
+						uid: "leg-1",
+						keys: ["prophecy"],
+						secondaryKeys: [],
+						comment: "Prophecy",
+						content: "LEGACY_PROPHECY_CONTENT",
+						constant: false,
+						selective: false,
+						insertionOrder: 100,
+						enabled: true,
+					},
+				],
+			},
+		};
+		await writeFile(join(dataDir, "characters", "legacy-char-1.json"), JSON.stringify(legacyChar, null, 2), "utf8");
+
+		// GET /api/lorebooks must auto-adopt and expose the legacy characterBook
+		const lorebooksRes = await fetch(`${baseUrl}/api/lorebooks`);
+		expect(lorebooksRes.status).toBe(200);
+		const { lorebooks } = (await lorebooksRes.json()) as {
+			lorebooks: Array<{ id: string; name: string; scope?: string; boundCharacterId?: string; entryCount?: number }>;
+		};
+		const adopted = lorebooks.find((b) => b.name === "Legacy Sage Tome");
+		expect(adopted).toBeDefined();
+		expect(adopted?.scope).toBe("character");
+		expect(adopted?.boundCharacterId).toBe("legacy-char-1");
+		expect(adopted?.entryCount).toBe(1);
+
+		// Unrelated PUT edit to character (e.g. description only) must NOT wipe characterBook or extensions.world
+		const editRes = await fetch(`${baseUrl}/api/characters/legacy-char-1`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ description: "Updated ancient sage description." }),
+		});
+		expect(editRes.status).toBe(200);
+		const edited = (await editRes.json()) as {
+			character: {
+				description: string;
+				extensions?: { world?: string };
+				characterBook?: { id: string; entries: Array<{ content: string }> };
+			};
+		};
+		expect(edited.character.description).toBe("Updated ancient sage description.");
+		expect(edited.character.extensions?.world).toBe(adopted?.id);
+		expect(edited.character.characterBook?.entries[0]?.content).toBe("LEGACY_PROPHECY_CONTENT");
+	});
+
+	it("synchronizes bidirectional bindings on POST/PATCH lorebooks, PUT character unbind, TavernHelper.getCharWorldbookNames, and lorebook renames", async () => {
+		// Create a fresh character with no lorebooks
+		const charRes = await fetch(`${baseUrl}/api/characters`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "sync-char-1",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Sync Hero",
+				description: "Hero for sync tests.",
+				personality: "",
+				scenario: "",
+				firstMes: "Ready.",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "",
+				extensions: {},
+			}),
+		});
+		expect(charRes.status).toBe(201);
+
+		// 1. POST /api/lorebooks with scope: "character" and boundCharacterId -> links immediately and activates in chat
+		const postBookRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				name: "Hero Codex",
+				scope: "character",
+				boundCharacterId: "sync-char-1",
+				entries: [
+					{
+						uid: "hc-1",
+						keys: ["aegis"],
+						secondaryKeys: [],
+						content: "HERO_AEGIS_LORE",
+						constant: false,
+						selective: false,
+						insertionOrder: 50,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(postBookRes.status).toBe(201);
+		const { lorebook: heroBook } = (await postBookRes.json()) as { lorebook: { id: string; name: string } };
+
+		const charAfterPost = (await (await fetch(`${baseUrl}/api/characters/sync-char-1`)).json()) as {
+			character: { extensions?: { world?: string } };
+		};
+		expect(charAfterPost.character.extensions?.world).toBe(heroBook.id);
+
+		const chatRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ characterId: "sync-char-1", title: "Sync Chat" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const syncChat = (await chatRes.json()) as { id: string };
+
+		capturedRequests.length = 0;
+		const genRes = await fetch(`${baseUrl}/api/chats/${syncChat.id}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Raise the aegis!" }),
+		});
+		expect(genRes.status).toBe(200);
+		await genRes.text();
+		expect(capturedRequests[capturedRequests.length - 1].compiledPrompt.fullCanonical).toContain("HERO_AEGIS_LORE");
+
+		// 2. Name-bound lorebook survives rename by migrating character.extensions.world to stable ID
+		await fetch(`${baseUrl}/api/characters/sync-char-1`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ extensions: { world: "Hero Codex" } }),
+		});
+		const renameRes = await fetch(`${baseUrl}/api/lorebooks/${heroBook.id}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ name: "Renamed Hero Codex" }),
+		});
+		expect(renameRes.status).toBe(200);
+		const charAfterRename = (await (await fetch(`${baseUrl}/api/characters/sync-char-1`)).json()) as {
+			character: { extensions?: { world?: string } };
+		};
+		expect(charAfterRename.character.extensions?.world).toBe(heroBook.id);
+
+		// 3. PUT /api/characters/:id with extensions.world: "" clears boundCharacterId AND TavernHelper.getCharWorldbookNames returns primary: null
+		const unbindRes = await fetch(`${baseUrl}/api/characters/sync-char-1`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ extensions: { world: "" } }),
+		});
+		expect(unbindRes.status).toBe(200);
+
+		const bookAfterUnbind = (await (await fetch(`${baseUrl}/api/lorebooks/${heroBook.id}`)).json()) as {
+			lorebook: { boundCharacterId?: string };
+		};
+		expect(bookAfterUnbind.lorebook.boundCharacterId).toBeUndefined();
+
+		const rpcRes = await fetch(`${baseUrl}/api/chats/${syncChat.id}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				kind: "request",
+				id: "rpc-get-wb-1",
+				method: "getCharWorldbookNames",
+				args: [],
+			}),
+		});
+		expect(rpcRes.status).toBe(200);
+		const rpcJson = (await rpcRes.json()) as { result?: { primary: string | null; additional: string[] } };
+		expect(rpcJson.result?.primary).toBeNull();
+
+		// 4. PATCH /api/lorebooks/:id to bind a global lorebook to sync-char-1 immediately activates it in chat
+		const globalBookRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				name: "Patch Bind Tome",
+				scope: "global",
+				entries: [
+					{
+						uid: "pb-1",
+						keys: ["sunblade"],
+						secondaryKeys: [],
+						content: "PATCH_BOUND_SUNBLADE_LORE",
+						constant: false,
+						selective: false,
+						insertionOrder: 40,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(globalBookRes.status).toBe(201);
+		const { lorebook: patchBook } = (await globalBookRes.json()) as { lorebook: { id: string } };
+
+		const patchBindRes = await fetch(`${baseUrl}/api/lorebooks/${patchBook.id}`, {
+			method: "PATCH",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ scope: "character", boundCharacterId: "sync-char-1" }),
+		});
+		expect(patchBindRes.status).toBe(200);
+
+		capturedRequests.length = 0;
+		const genPatchRes = await fetch(`${baseUrl}/api/chats/${syncChat.id}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Draw the sunblade!" }),
+		});
+		expect(genPatchRes.status).toBe(200);
+		await genPatchRes.text();
+		expect(capturedRequests[capturedRequests.length - 1].compiledPrompt.fullCanonical).toContain(
+			"PATCH_BOUND_SUNBLADE_LORE",
+		);
+	});
+
+	it("allocates unique suffixed IDs on duplicate POST /api/lorebooks and preserves selectiveLogic, extensions, and 0/false boundaries on PUT", async () => {
+		const firstRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				name: "Duplicate Book",
+				entries: [
+					{
+						uid: "orig-1",
+						keys: ["alpha"],
+						secondaryKeys: [],
+						content: "ORIGINAL_CONTENT",
+						constant: false,
+						selective: false,
+						insertionOrder: 10,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(firstRes.status).toBe(201);
+		const first = (await firstRes.json()) as { lorebook: { id: string } };
+
+		const secondRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				name: "Duplicate Book",
+				entries: [
+					{
+						uid: "dup-1",
+						keys: ["beta"],
+						secondaryKeys: [],
+						content: "SECOND_CONTENT",
+						constant: false,
+						selective: false,
+						insertionOrder: 20,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(secondRes.status).toBe(201);
+		const second = (await secondRes.json()) as { lorebook: { id: string } };
+		expect(second.lorebook.id).not.toBe(first.lorebook.id);
+		expect(second.lorebook.id).toBe(`${first.lorebook.id}-2`);
+
+		// Original lorebook must remain completely intact
+		const checkFirst = (await (await fetch(`${baseUrl}/api/lorebooks/${first.lorebook.id}`)).json()) as {
+			lorebook: { entries: Array<{ content: string }> };
+		};
+		expect(checkFirst.lorebook.entries[0]?.content).toBe("ORIGINAL_CONTENT");
+
+		// PUT /api/lorebooks/:id preserves selectiveLogic, extensions, and 0/false boundary values
+		const putRes = await fetch(`${baseUrl}/api/lorebooks/${second.lorebook.id}`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				name: "Duplicate Book",
+				entries: [
+					{
+						uid: "boundary-1",
+						keys: ["magic"],
+						secondaryKeys: ["cursed"],
+						comment: "Boundary Entry",
+						content: "BOUNDARY_CONTENT",
+						constant: false,
+						selective: false,
+						selectiveLogic: "NOT_ANY",
+						insertionOrder: 0,
+						enabled: false,
+						position: "at_depth",
+						depth: 0,
+						role: "system",
+						probability: 0,
+						extensions: { st_prompt_template: { decorator: "@@depth 0" }, customFlag: true },
+					},
+				],
+			}),
+		});
+		expect(putRes.status).toBe(200);
+		const updated = (await putRes.json()) as {
+			lorebook: {
+				entries: Array<{
+					selectiveLogic?: string;
+					extensions?: Record<string, unknown>;
+					depth?: number;
+					probability?: number;
+					insertionOrder: number;
+					enabled: boolean;
+					constant: boolean;
+					selective: boolean;
+				}>;
+			};
+		};
+		const entry = updated.lorebook.entries[0];
+		expect(entry.selectiveLogic).toBe("NOT_ANY");
+		expect(entry.extensions).toEqual({ st_prompt_template: { decorator: "@@depth 0" }, customFlag: true });
+		expect(entry.depth).toBe(0);
+		expect(entry.probability).toBe(0);
+		expect(entry.insertionOrder).toBe(0);
+		expect(entry.enabled).toBe(false);
+		expect(entry.constant).toBe(false);
+		expect(entry.selective).toBe(false);
+	});
+
+	it("does not overwrite character.characterBook when mutating an auxiliary character-bound lorebook via TavernHelper RPC", async () => {
+		// Create character with primary lorebook and auxiliary lorebook (both with boundCharacterId === char.id)
+		const charRes = await fetch(`${baseUrl}/api/characters`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "rpc-aux-char",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Aux Test Char",
+				description: "Has primary and aux lorebooks.",
+				personality: "",
+				scenario: "",
+				firstMes: "Hi.",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "",
+				extensions: {},
+			}),
+		});
+		expect(charRes.status).toBe(201);
+
+		const primaryRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				name: "Primary Char Book",
+				scope: "character",
+				boundCharacterId: "rpc-aux-char",
+				entries: [
+					{
+						uid: "p-1",
+						keys: ["primary"],
+						secondaryKeys: [],
+						content: "PRIMARY_BOOK_CONTENT",
+						constant: false,
+						selective: false,
+						insertionOrder: 10,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(primaryRes.status).toBe(201);
+		const { lorebook: primaryBook } = (await primaryRes.json()) as { lorebook: { id: string; name: string } };
+
+		const auxRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				name: "Auxiliary Charx Book",
+				scope: "character",
+				boundCharacterId: "rpc-aux-char",
+				entries: [
+					{
+						uid: "a-1",
+						keys: ["aux"],
+						secondaryKeys: [],
+						content: "AUX_INITIAL",
+						constant: false,
+						selective: false,
+						insertionOrder: 20,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(auxRes.status).toBe(201);
+		const { lorebook: auxBook } = (await auxRes.json()) as { lorebook: { id: string; name: string } };
+
+		const chatRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ characterId: "rpc-aux-char", title: "Aux RPC Chat" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const auxChat = (await chatRes.json()) as { id: string };
+
+		// Mutate the auxiliary lorebook via TavernHelper RPC createLorebookEntries
+		const rpcRes = await fetch(`${baseUrl}/api/chats/${auxChat.id}/rpc`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				__piStRpc: true,
+				kind: "request",
+				id: "rpc-mut-aux",
+				method: "createLorebookEntries",
+				args: [
+					auxBook.name,
+					[
+						{
+							comment: "Added via RPC",
+							content: "AUX_MUTATED_VIA_RPC",
+							keys: ["auxnew"],
+							enabled: true,
+						},
+					],
+				],
+			}),
+		});
+		expect(rpcRes.status).toBe(200);
+
+		// Auxiliary lorebook should be updated on disk, while character.characterBook MUST remain Primary Char Book
+		const auxAfter = (await (await fetch(`${baseUrl}/api/lorebooks/${auxBook.id}`)).json()) as {
+			lorebook: { entries: Array<{ content: string }> };
+		};
+		expect(auxAfter.lorebook.entries.some((e) => e.content === "AUX_MUTATED_VIA_RPC")).toBe(true);
+
+		const charAfter = (await (await fetch(`${baseUrl}/api/characters/rpc-aux-char`)).json()) as {
+			character: { characterBook?: { id: string; name: string; entries: Array<{ content: string }> } };
+		};
+		expect(charAfter.character.characterBook?.id).toBe(primaryBook.id);
+		expect(charAfter.character.characterBook?.name).toBe("Primary Char Book");
+		expect(charAfter.character.characterBook?.entries[0]?.content).toBe("PRIMARY_BOOK_CONTENT");
+	});
+
+	it("populates opening message swipes cleanly when firstMes is empty and alternateGreetings is non-empty", async () => {
+		const charRes = await fetch(`${baseUrl}/api/characters`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "alt-only-char",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Alt Only",
+				description: "Only alternate greetings.",
+				personality: "",
+				scenario: "",
+				firstMes: "   ",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: ["Alt greeting one for {{user}}.", "Alt greeting two for {{user}}."],
+				tags: [],
+				creator: "",
+				characterVersion: "",
+				extensions: {},
+			}),
+		});
+		expect(charRes.status).toBe(201);
+
+		const chatRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ characterId: "alt-only-char", title: "Alt Greeting Chat" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const chat = (await chatRes.json()) as {
+			messages: Array<{ content: string; swipeId: number; swipes: Array<{ content: string }> }>;
+		};
+		expect(chat.messages).toHaveLength(1);
+		expect(chat.messages[0].swipeId).toBe(0);
+		expect(chat.messages[0].swipes).toHaveLength(2);
+		expect(chat.messages[0].content).toContain("Alt greeting one");
+		expect(chat.messages[0].swipes[0].content).toContain("Alt greeting one");
+		expect(chat.messages[0].swipes[1].content).toContain("Alt greeting two");
 	});
 });

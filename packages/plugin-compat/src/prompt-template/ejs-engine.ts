@@ -430,6 +430,8 @@ export interface EjsEvalContext {
 	globals?: Record<string, unknown>;
 	/** Shared injection sink across multiple template evaluations in a single compile pass. */
 	injections?: TemplatePromptInjection[];
+	/** When true, do not automatically include `character.characterBook` (use `lorebooks` exclusively). */
+	skipEmbeddedCharacterBook?: boolean;
 	/** Maximum execution time in milliseconds (both sync VM and async promise). Default: 2000. */
 	timeoutMs?: number;
 }
@@ -946,15 +948,24 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	const frameStorage = new AsyncLocalStorage<ActiveEvalFrame>();
 
 	const allBooks: Lorebook[] = [];
-	if (context.character?.characterBook) {
-		allBooks.push(context.character.characterBook);
-	}
+	const seenBookIds = new Set<string>();
+	const seenBookRefs = new Set<Lorebook>();
+	const addBook = (book: Lorebook | undefined): void => {
+		if (!book) return;
+		if (book.enabled === false) return;
+		if (seenBookRefs.has(book)) return;
+		if (book.id && seenBookIds.has(book.id)) return;
+		seenBookRefs.add(book);
+		if (book.id) seenBookIds.add(book.id);
+		allBooks.push(book);
+	};
 	if (context.lorebooks) {
 		for (const book of context.lorebooks) {
-			if (book !== context.character?.characterBook) {
-				allBooks.push(book);
-			}
+			addBook(book);
 		}
+	}
+	if (!context.skipEmbeddedCharacterBook && context.character?.characterBook) {
+		addBook(context.character.characterBook);
 	}
 
 	const isStaticScope = (scope: VariableScope): boolean => !MUTABLE_SCOPES.has(scope);

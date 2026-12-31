@@ -62,6 +62,7 @@ interface LorebookEntryData {
 	content: string;
 	constant: boolean;
 	selective?: boolean;
+	selectiveLogic?: "AND_ANY" | "AND_ALL" | "NOT_ALL" | "NOT_ANY";
 	insertionOrder: number;
 	enabled: boolean;
 	position?: "before_char" | "after_char" | "before_an" | "after_an" | "at_depth";
@@ -70,6 +71,8 @@ interface LorebookEntryData {
 	probability?: number;
 	caseSensitive?: boolean;
 	matchWholeWords?: boolean;
+	useRegex?: boolean;
+	extensions?: Record<string, unknown>;
 }
 
 interface LorebookSummary {
@@ -361,15 +364,23 @@ function findLorebookByRef(ref: string | undefined): LorebookSummary | undefined
 
 function getCharacterExtraLorebookRefs(char: CharacterSummary): string[] {
 	const ext = char.extensions ?? {};
-	const raw = ext.extraWorldbooks ?? ext.extra_worldbooks ?? ext.charLore ?? ext.worldbooks;
-	if (!Array.isArray(raw)) return [];
+	const sources = [ext.extraWorldbooks, ext.extra_worldbooks, ext.charLore, ext.worldbooks];
 	const out: string[] = [];
-	for (const item of raw) {
-		if (typeof item === "string" && item.trim()) {
-			out.push(item.trim());
-		} else if (item && typeof item === "object" && typeof (item as Record<string, unknown>).name === "string") {
-			const name = ((item as Record<string, unknown>).name as string).trim();
-			if (name) out.push(name);
+	const seen = new Set<string>();
+	for (const raw of sources) {
+		if (!Array.isArray(raw)) continue;
+		for (const item of raw) {
+			let ref = "";
+			if (typeof item === "string" && item.trim()) {
+				ref = item.trim();
+			} else if (item && typeof item === "object" && typeof (item as Record<string, unknown>).name === "string") {
+				ref = ((item as Record<string, unknown>).name as string).trim();
+			}
+			if (!ref) continue;
+			const key = ref.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			out.push(ref);
 		}
 	}
 	return out;
@@ -1712,9 +1723,7 @@ function renderSidebar(): void {
 								: { boundCharacterId: null }),
 						}),
 					});
-					book.scope = nextScope;
-					book.boundCharacterId = nextScope === "character" ? nextBoundCharId : undefined;
-					renderSidebar();
+					await refreshAll();
 					showToast(
 						t("toast.lorebookScopeUpdated", {
 							name: book.name,
@@ -3925,7 +3934,31 @@ function renderLorebookEditorEntries(): void {
 		});
 		probField.appendChild(probInput);
 
-		metaRow.append(posField, depthField, roleField, orderField, probField);
+		const logicField = document.createElement("label");
+		logicField.className = "lore-entry-meta-field";
+		logicField.textContent = t("loreEdit.selectiveLogic");
+		const logicSelect = document.createElement("select");
+		logicSelect.className = "select-input";
+		logicSelect.setAttribute("data-testid", `lore-entry-selective-logic-${idx}`);
+		const logicOptions: Array<{ value: NonNullable<LorebookEntryData["selectiveLogic"]>; label: string }> = [
+			{ value: "AND_ANY", label: t("loreEdit.logicAndAny") },
+			{ value: "AND_ALL", label: t("loreEdit.logicAndAll") },
+			{ value: "NOT_ALL", label: t("loreEdit.logicNotAll") },
+			{ value: "NOT_ANY", label: t("loreEdit.logicNotAny") },
+		];
+		for (const optDef of logicOptions) {
+			const opt = document.createElement("option");
+			opt.value = optDef.value;
+			opt.textContent = optDef.label;
+			if ((entry.selectiveLogic ?? "AND_ANY") === optDef.value) opt.selected = true;
+			logicSelect.appendChild(opt);
+		}
+		logicSelect.addEventListener("change", () => {
+			entry.selectiveLogic = logicSelect.value as LorebookEntryData["selectiveLogic"];
+		});
+		logicField.appendChild(logicSelect);
+
+		metaRow.append(posField, depthField, roleField, orderField, probField, logicField);
 
 		const contentArea = document.createElement("textarea");
 		contentArea.className = "text-input";
@@ -4000,6 +4033,9 @@ async function openLorebookEditor(bookId: string): Promise<void> {
 			...e,
 			keys: [...(e.keys ?? [])],
 			secondaryKeys: [...(e.secondaryKeys ?? [])],
+			...(e.extensions && typeof e.extensions === "object" && !Array.isArray(e.extensions)
+				? { extensions: structuredClone(e.extensions) }
+				: {}),
 		}));
 		el("lorebook-editor-title").textContent = t("loreEdit.title");
 		el("save-lorebook-editor-btn").textContent = t("loreEdit.save");
@@ -4552,6 +4588,8 @@ function setupEvents(): void {
 				extraWorldbooks,
 			};
 			delete nextExtensions.extra_worldbooks;
+			delete nextExtensions.charLore;
+			delete nextExtensions.worldbooks;
 
 			const cleanedGreetings = state.editingCharacterAltGreetings.filter((g) => g.trim().length > 0);
 
@@ -4593,6 +4631,7 @@ function setupEvents(): void {
 			content: "",
 			constant: false,
 			selective: false,
+			selectiveLogic: "AND_ANY",
 			insertionOrder: 100,
 			enabled: true,
 			position: "after_char",

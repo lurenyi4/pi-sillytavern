@@ -226,4 +226,74 @@ describe("PromptCompiler lorebook position, depth_prompt, and transformLorebookC
 		expect(c2.allMessages.some((m) => m.content.includes("RAW_TOKEN"))).toBe(false);
 		expect(c1.tier0.prefixHash).toBe(c2.tier0.prefixHash);
 	});
+
+	it("measures at_depth relative to chat messages (tier1 + userInput), not tier2TailBlocks", () => {
+		const compiler = new PromptCompiler();
+		const book: Lorebook = {
+			id: "lb-depth-exact",
+			name: "Depth Exact",
+			enabled: true,
+			entries: [
+				{
+					uid: "d0",
+					keys: ["crystal"],
+					secondaryKeys: [],
+					comment: "Depth 0",
+					content: "DEPTH_ZERO_ENTRY",
+					constant: false,
+					selective: false,
+					insertionOrder: 10,
+					enabled: true,
+					position: "at_depth",
+					depth: 0,
+					role: "system",
+				},
+				{
+					uid: "d2",
+					keys: ["crystal"],
+					secondaryKeys: [],
+					comment: "Depth 2",
+					content: "DEPTH_TWO_ENTRY",
+					constant: false,
+					selective: false,
+					insertionOrder: 20,
+					enabled: true,
+					position: "at_depth",
+					depth: 2,
+					role: "system",
+				},
+			],
+		};
+
+		const compiled = compiler.compile({
+			character: makeCard({ postHistoryInstructions: "POST_HISTORY_MARKER" }),
+			history: makeMessages(), // m1, m2, m3 (3 history chat messages)
+			userInput: "CURRENT_USER_INPUT_CRYSTAL",
+			authorsNote: "AUTHORS_NOTE_MARKER",
+			sessionGuide: "SESSION_GUIDE_MARKER",
+			variables: { global: {}, character: {}, preset: {}, chat: { hp: 100 }, message: {} },
+			steeringInstruction: "STEERING_MARKER",
+			lorebooks: [book],
+			options: { skipEmbeddedCharacterBook: true },
+		});
+
+		const idxM1 = compiled.allMessages.findIndex((m) => m.content.includes("Tell me about the crystal core."));
+		const idxM2 = compiled.allMessages.findIndex((m) => m.content.includes("The crystal core powers our engines."));
+		const idxM3 = compiled.allMessages.findIndex((m) => m.content.includes("Where is the crystal core hidden?"));
+		const idxUserInput = compiled.allMessages.findIndex((m) => m.source === "userInput");
+		const idxSteering = compiled.allMessages.findIndex((m) => m.source === "retry.steering");
+		const idxD0 = compiled.allMessages.findIndex((m) => m.content === "DEPTH_ZERO_ENTRY");
+		const idxD2 = compiled.allMessages.findIndex((m) => m.content === "DEPTH_TWO_ENTRY");
+
+		// Chat messages are [m1, m2, m3, userInput] (4 chat messages).
+		// depth: 0 MUST be immediately after userInput and before steeringInstruction
+		expect(idxUserInput).toBeGreaterThan(idxM3);
+		expect(idxD0).toBe(idxUserInput + 1);
+		expect(idxSteering).toBe(idxD0 + 1);
+
+		// depth: 2 MUST be 2 chat messages from the end (before m3, after m2) even with variables/authorsNote/postHistory in tier2TailBlocks
+		expect(idxD2).toBeGreaterThan(idxM1);
+		expect(idxD2).toBeGreaterThan(idxM2);
+		expect(idxD2).toBe(idxM3 - 1);
+	});
 });

@@ -1,4 +1,11 @@
-import type { CharacterCard, ChatMessage, ChatSession, Lorebook, RegexScript } from "@pi-sillytavern/core";
+import {
+	type CharacterCard,
+	type ChatMessage,
+	type ChatSession,
+	getCharacterWorldbookBindings,
+	type Lorebook,
+	type RegexScript,
+} from "@pi-sillytavern/core";
 import type { InMemoryTavernHost } from "@pi-sillytavern/plugin-compat";
 import type { FileDataStore } from "./store.ts";
 
@@ -218,13 +225,21 @@ export async function persistRuntimeMutations(
 		currentByName.set(book.name, book);
 	}
 
+	const primaryRef = getCharacterWorldbookBindings(character).primary;
+	const primaryRefLower = primaryRef?.trim().toLowerCase();
+
 	for (const book of currentLorebooks) {
-		const isBoundCharBook =
-			book.boundCharacterId === character.id ||
+		const matchesPrimaryRef =
+			primaryRef !== null &&
+			(book.id === primaryRef ||
+				book.name === primaryRef ||
+				(primaryRefLower !== undefined && book.name.trim().toLowerCase() === primaryRefLower));
+		const matchesSnapshotCharBook =
 			(snapshot.characterBookId !== undefined && book.id === snapshot.characterBookId) ||
-			(snapshot.characterBookName !== undefined && book.name === snapshot.characterBookName) ||
-			(typeof character.extensions?.world === "string" &&
-				(character.extensions.world === book.id || character.extensions.world === book.name));
+			(snapshot.characterBookId === undefined &&
+				snapshot.characterBookName !== undefined &&
+				book.name === snapshot.characterBookName);
+		const isBoundCharBook = matchesPrimaryRef || matchesSnapshotCharBook;
 
 		const prevExternal = snapshot.externalLorebooksById.get(book.id);
 		const bookJson = JSON.stringify(book);

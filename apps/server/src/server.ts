@@ -842,6 +842,29 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					sendError(res, 404, `Character "${id}" not found`);
 					return;
 				}
+				// Clear boundCharacterId on any lorebook previously owned by this character that is no longer referenced
+				if (
+					body.extensions &&
+					typeof body.extensions === "object" &&
+					!Array.isArray(body.extensions) &&
+					(Object.hasOwn(body.extensions, "world") || Object.hasOwn(body.extensions, "extraWorldbooks"))
+				) {
+					const allBooks = await store.listLorebooks();
+					const updatedBindings = getCharacterWorldbookBindings(updated);
+					const newPrimaryId = updatedBindings.primary
+						? findLorebookByRef(updatedBindings.primary, allBooks)?.id
+						: undefined;
+					const newAuxIds = new Set<string>();
+					for (const ref of updatedBindings.additional) {
+						const matched = findLorebookByRef(ref, allBooks);
+						if (matched) newAuxIds.add(matched.id);
+					}
+					for (const book of allBooks) {
+						if (book.boundCharacterId === id && book.id !== newPrimaryId && !newAuxIds.has(book.id)) {
+							await store.updateLorebook(book.id, { boundCharacterId: undefined });
+						}
+					}
+				}
 				sendJson(res, 200, { character: await attachAvatarUrl(updated) });
 				return;
 			}
@@ -922,6 +945,17 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			if (!Array.isArray(rawEntries)) return undefined;
 			return rawEntries.map((raw, idx) => {
 				const entry = (raw ?? {}) as Partial<Lorebook["entries"][number]>;
+				const validSelectiveLogic =
+					entry.selectiveLogic === "AND_ANY" ||
+					entry.selectiveLogic === "AND_ALL" ||
+					entry.selectiveLogic === "NOT_ALL" ||
+					entry.selectiveLogic === "NOT_ANY"
+						? entry.selectiveLogic
+						: undefined;
+				const validExtensions =
+					entry.extensions && typeof entry.extensions === "object" && !Array.isArray(entry.extensions)
+						? (entry.extensions as Record<string, unknown>)
+						: undefined;
 				return {
 					uid: typeof entry.uid === "string" && entry.uid.trim() ? entry.uid.trim() : `entry-${idx + 1}`,
 					keys: Array.isArray(entry.keys) ? entry.keys.map((k) => String(k).trim()).filter(Boolean) : [],
@@ -932,6 +966,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					content: typeof entry.content === "string" ? entry.content : "",
 					constant: Boolean(entry.constant),
 					selective: Boolean(entry.selective),
+					...(validSelectiveLogic ? { selectiveLogic: validSelectiveLogic } : {}),
 					insertionOrder:
 						typeof entry.insertionOrder === "number" && Number.isFinite(entry.insertionOrder)
 							? entry.insertionOrder
@@ -946,8 +981,44 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					...(typeof entry.probability === "number" && Number.isFinite(entry.probability)
 						? { probability: entry.probability }
 						: {}),
+					...(validExtensions ? { extensions: validExtensions } : {}),
 				};
 			});
+		};
+
+		const linkCharacterToLorebook = async (characterId: string, book: Lorebook): Promise<void> => {
+			const targetChar = await store.getCharacter(characterId);
+			if (!targetChar) return;
+			const ext: Record<string, unknown> =
+				targetChar.extensions && typeof targetChar.extensions === "object" && !Array.isArray(targetChar.extensions)
+					? { ...targetChar.extensions }
+					: {};
+			const currentWorld = typeof ext.world === "string" ? ext.world.trim() : "";
+			const isAlreadyPrimary =
+				currentWorld === book.id ||
+				(currentWorld !== "" && currentWorld.toLowerCase() === book.name.trim().toLowerCase());
+			if (isAlreadyPrimary) {
+				await store.updateCharacter(targetChar.id, { characterBook: book });
+				return;
+			}
+			if (!currentWorld && !targetChar.characterBook) {
+				ext.world = book.id;
+				await store.updateCharacter(targetChar.id, {
+					extensions: ext,
+					characterBook: book,
+				});
+				return;
+			}
+			const existingExtras = Array.isArray(ext.extraWorldbooks)
+				? (ext.extraWorldbooks as unknown[]).filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+				: [];
+			const alreadyInExtras = existingExtras.some(
+				(ref) => ref.trim() === book.id || ref.trim().toLowerCase() === book.name.trim().toLowerCase(),
+			);
+			if (!alreadyInExtras) {
+				ext.extraWorldbooks = [...existingExtras, book.id];
+				await store.updateCharacter(targetChar.id, { extensions: ext });
+			}
 		};
 
 		if (pathname === "/api/lorebooks") {
@@ -962,17 +1033,24 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				const body = await readJsonBody<Partial<Lorebook>>(req);
 				const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : "New Lorebook";
 				const scope: LorebookScope = body.scope === "character" ? "character" : "global";
+				const preferredId = typeof body.id === "string" && body.id.trim() ? body.id.trim() : name;
+				const uniqueId = await store.allocateUniqueLorebookId(preferredId);
+				const boundCharacterId =
+					scope === "character" && typeof body.boundCharacterId === "string" && body.boundCharacterId.trim()
+						? body.boundCharacterId.trim()
+						: undefined;
 				const saved = await store.saveLorebook({
-					id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : "",
+					id: uniqueId,
 					name,
 					...(typeof body.description === "string" ? { description: body.description } : {}),
 					enabled: body.enabled !== false,
 					scope,
-					...(typeof body.boundCharacterId === "string" && body.boundCharacterId.trim()
-						? { boundCharacterId: body.boundCharacterId.trim() }
-						: {}),
+					...(boundCharacterId ? { boundCharacterId } : {}),
 					entries: normalizeLorebookEntriesInput(body.entries) ?? [],
 				});
+				if (scope === "character" && boundCharacterId) {
+					await linkCharacterToLorebook(boundCharacterId, saved);
+				}
 				sendJson(res, 201, { lorebook: serializeLorebook(saved) });
 				return;
 			}
@@ -999,6 +1077,15 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				return;
 			}
 			if (method === "PATCH" || method === "PUT") {
+				const existing = await store.getLorebook(id);
+				if (!existing) {
+					sendError(res, 404, `Lorebook "${id}" not found`);
+					return;
+				}
+				const prevName = existing.name;
+				const prevScope: LorebookScope = existing.scope ?? "global";
+				const prevBoundCharId = existing.boundCharacterId;
+
 				const body = await readJsonBody<{
 					enabled?: boolean;
 					name?: string;
@@ -1015,6 +1102,8 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					boundPatch.boundCharacterId = undefined;
 				} else if (typeof body.boundCharacterId === "string" && body.boundCharacterId.trim()) {
 					boundPatch.boundCharacterId = body.boundCharacterId.trim();
+				} else if (body.scope === "global") {
+					boundPatch.boundCharacterId = undefined;
 				}
 				const updated = await store.updateLorebook(id, {
 					...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
@@ -1028,16 +1117,140 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					sendError(res, 404, `Lorebook "${id}" not found`);
 					return;
 				}
-				// Synchronize bound character.characterBook snapshots when their primary lorebook is updated
+
+				// Synchronize character bindings, renames, ownership changes, and characterBook snapshots
+				const nextScope: LorebookScope = updated.scope ?? "global";
+				const nextBoundCharId = updated.boundCharacterId;
+				const prevNameLower = prevName.trim().toLowerCase();
+				const nextNameLower = updated.name.trim().toLowerCase();
+				const renamed = prevNameLower !== nextNameLower;
+				const ownerUnbound =
+					prevBoundCharId !== undefined && (nextScope !== "character" || nextBoundCharId !== prevBoundCharId);
+				const auxKeys = ["extraWorldbooks", "extra_worldbooks", "charLore", "worldbooks"] as const;
+
+				const matchesRef = (rawRef: unknown, matchPrevName: boolean): boolean => {
+					const str =
+						typeof rawRef === "string"
+							? rawRef.trim()
+							: rawRef && typeof rawRef === "object" && typeof (rawRef as Record<string, unknown>).name === "string"
+								? ((rawRef as Record<string, unknown>).name as string).trim()
+								: "";
+					if (!str) return false;
+					if (str === updated.id) return true;
+					const lower = str.toLowerCase();
+					if (lower === nextNameLower) return true;
+					if (matchPrevName && lower === prevNameLower) return true;
+					return false;
+				};
+
 				const characters = await store.listCharacters();
 				for (const char of characters) {
-					const worldRef = typeof char.extensions?.world === "string" ? char.extensions.world.trim() : "";
-					if (
-						char.characterBook?.id === updated.id ||
-						worldRef === updated.id ||
-						(worldRef && worldRef.toLowerCase() === updated.name.trim().toLowerCase())
-					) {
-						await store.updateCharacter(char.id, { characterBook: updated });
+					const ext: Record<string, unknown> =
+						char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
+							? { ...char.extensions }
+							: {};
+					let extChanged = false;
+					let hasCharBookPatch = false;
+					let nextCharBook: Lorebook | undefined;
+
+					// 1. Migrate name-based bindings to stable lorebook ID when renamed
+					if (renamed) {
+						if (typeof ext.world === "string" && ext.world.trim().toLowerCase() === prevNameLower) {
+							ext.world = updated.id;
+							extChanged = true;
+						}
+						for (const key of auxKeys) {
+							const arr = ext[key];
+							if (!Array.isArray(arr)) continue;
+							let arrChanged = false;
+							const migrated = arr.map((item) => {
+								if (typeof item === "string" && item.trim().toLowerCase() === prevNameLower) {
+									arrChanged = true;
+									return updated.id;
+								}
+								if (
+									item &&
+									typeof item === "object" &&
+									!Array.isArray(item) &&
+									typeof (item as Record<string, unknown>).name === "string" &&
+									((item as Record<string, unknown>).name as string).trim().toLowerCase() === prevNameLower
+								) {
+									arrChanged = true;
+									return updated.id;
+								}
+								return item;
+							});
+							if (arrChanged) {
+								ext[key] = migrated;
+								extChanged = true;
+							}
+						}
+					}
+
+					// 2. Clean up previous owner references if ownership was removed or reassigned
+					if (ownerUnbound && char.id === prevBoundCharId) {
+						if (
+							(typeof ext.world === "string" && matchesRef(ext.world, true)) ||
+							char.characterBook?.id === updated.id
+						) {
+							ext.world = "";
+							extChanged = true;
+							nextCharBook = undefined;
+							hasCharBookPatch = true;
+						}
+						if (prevScope === "character") {
+							for (const key of auxKeys) {
+								const arr = ext[key];
+								if (!Array.isArray(arr)) continue;
+								const filtered = arr.filter((item) => !matchesRef(item, true));
+								if (filtered.length !== arr.length) {
+									ext[key] = filtered;
+									extChanged = true;
+								}
+							}
+						}
+					}
+
+					// 3. Link new owner if scope === "character" and boundCharacterId matches this character
+					if (nextScope === "character" && nextBoundCharId === char.id) {
+						const currentWorld = typeof ext.world === "string" ? ext.world.trim() : "";
+						const isPrimary = currentWorld !== "" && matchesRef(currentWorld, false);
+						if (!currentWorld && (!char.characterBook || (hasCharBookPatch && nextCharBook === undefined))) {
+							ext.world = updated.id;
+							extChanged = true;
+							nextCharBook = updated;
+							hasCharBookPatch = true;
+						} else if (!isPrimary) {
+							const existingExtras = Array.isArray(ext.extraWorldbooks)
+								? (ext.extraWorldbooks as unknown[]).filter(
+										(v): v is string => typeof v === "string" && v.trim().length > 0,
+									)
+								: [];
+							if (!existingExtras.some((ref) => matchesRef(ref, false))) {
+								ext.extraWorldbooks = [...existingExtras, updated.id];
+								extChanged = true;
+							}
+						}
+					}
+
+					// 4. Keep primary characterBook snapshot in sync
+					if (!hasCharBookPatch) {
+						const worldRef = typeof ext.world === "string" ? ext.world.trim() : "";
+						if (
+							char.characterBook?.id === updated.id ||
+							worldRef === updated.id ||
+							(worldRef && worldRef.toLowerCase() === nextNameLower)
+						) {
+							nextCharBook = updated;
+							hasCharBookPatch = true;
+						}
+					}
+
+					if (extChanged || hasCharBookPatch) {
+						await store.updateCharacter(char.id, {
+							...(extChanged ? { extensions: ext } : {}),
+							...(hasCharBookPatch ? { characterBook: nextCharBook } : {}),
+						});
 					}
 				}
 				sendJson(res, 200, {

@@ -1141,8 +1141,13 @@ export class TavernHelper {
 			const matched = findLorebookByRef(ref, lorebooks);
 			return matched ? matched.name : ref;
 		};
+		const ext =
+			char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
+				? (char.extensions as Record<string, unknown>)
+				: undefined;
+		const hasExplicitWorldKey = Boolean(ext && Object.hasOwn(ext, "world"));
 		let primary = resolveDisplayName(bindings.primary);
-		if (!primary) {
+		if (!primary && !hasExplicitWorldKey) {
 			const boundById = lorebooks.find((book) => book.boundCharacterId === char.id);
 			if (boundById) {
 				primary = boundById.name;

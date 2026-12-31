@@ -140,7 +140,7 @@ function normalizeSingleEntry(raw: unknown, index: number): LorebookEntry | null
 		enabled = !rec.disable;
 	}
 
-	const position = normalizePosition(rec.position ?? extensions.position);
+	const position = normalizePosition(extensions.position) ?? normalizePosition(rec.position);
 	const depth = readNumber(rec.depth ?? extensions.depth);
 	const role = normalizeRole(rec.role ?? extensions.role);
 
