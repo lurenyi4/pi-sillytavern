@@ -4,6 +4,8 @@ import {
 	type ChatMessage,
 	type CoreEventName,
 	createSafeRegExp,
+	findLorebookByRef,
+	getCharacterWorldbookBindings,
 	type LorebookEntry,
 	MAX_REGEX_INPUT_LENGTH,
 	type MessageRole,
@@ -995,15 +997,18 @@ export class TavernHelper {
 		const cloned = cloneDeep(entries);
 		this.host.setLorebook({
 			id: existing?.id ?? `wb-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
-			name,
+			name: existing?.name ?? name,
 			description: existing?.description,
+			enabled: existing?.enabled ?? true,
+			scope: existing?.scope,
+			boundCharacterId: existing?.boundCharacterId,
 			scanDepth: existing?.scanDepth,
 			tokenBudget: existing?.tokenBudget,
 			recursiveScanning: existing?.recursiveScanning,
 			entries: cloned,
 			extensions: existing?.extensions,
 		});
-		void this.eventEmit(tavern_events.WORLDINFO_UPDATED, name);
+		void this.eventEmit(tavern_events.WORLDINFO_UPDATED, existing?.name ?? name);
 		return cloneDeep(cloned);
 	}
 
@@ -1128,9 +1133,31 @@ export class TavernHelper {
 
 	getCharWorldbookNames(target?: string): { primary: string | null; additional: string[] } {
 		const char = this.host.getCharacter(target);
-		const primary = char?.characterBook?.name ?? null;
-		const extAdditional = (char?.extensions as Record<string, unknown> | undefined)?.worldbooks;
-		const additional = Array.isArray(extAdditional) ? extAdditional.map(String) : [];
+		if (!char) return { primary: null, additional: [] };
+		const lorebooks = this.host.getLorebooks();
+		const bindings = getCharacterWorldbookBindings(char);
+		const resolveDisplayName = (ref: string | null): string | null => {
+			if (!ref) return null;
+			const matched = findLorebookByRef(ref, lorebooks);
+			return matched ? matched.name : ref;
+		};
+		let primary = resolveDisplayName(bindings.primary);
+		if (!primary) {
+			const boundById = lorebooks.find((book) => book.boundCharacterId === char.id);
+			if (boundById) {
+				primary = boundById.name;
+			}
+		}
+		const additional: string[] = [];
+		const seen = new Set<string>(primary ? [primary.toLowerCase()] : []);
+		for (const ref of bindings.additional) {
+			const name = resolveDisplayName(ref);
+			if (!name) continue;
+			const key = name.toLowerCase();
+			if (seen.has(key)) continue;
+			seen.add(key);
+			additional.push(name);
+		}
 		return { primary, additional };
 	}
 

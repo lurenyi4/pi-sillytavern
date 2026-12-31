@@ -219,21 +219,35 @@ export async function persistRuntimeMutations(
 	}
 
 	for (const book of currentLorebooks) {
-		const isCharBook =
-			snapshot.characterBookName !== undefined &&
-			!snapshot.externalLorebooksById.has(book.id) &&
-			(book.id === snapshot.characterBookId || book.name === snapshot.characterBookName);
+		const isBoundCharBook =
+			book.boundCharacterId === character.id ||
+			(snapshot.characterBookId !== undefined && book.id === snapshot.characterBookId) ||
+			(snapshot.characterBookName !== undefined && book.name === snapshot.characterBookName) ||
+			(typeof character.extensions?.world === "string" &&
+				(character.extensions.world === book.id || character.extensions.world === book.name));
 
-		if (isCharBook) {
-			if (JSON.stringify(book) !== snapshot.characterBookJson) {
-				await store.saveCharacter({ ...character, characterBook: book });
+		const prevExternal = snapshot.externalLorebooksById.get(book.id);
+		const bookJson = JSON.stringify(book);
+		const changedExternal = !prevExternal || prevExternal.json !== bookJson;
+
+		if (prevExternal || !isBoundCharBook) {
+			if (changedExternal) {
+				const saved = await store.saveLorebook(book);
+				if (isBoundCharBook && bookJson !== snapshot.characterBookJson) {
+					await store.saveCharacter({ ...character, characterBook: saved });
+				}
 			}
 			continue;
 		}
 
-		const prevExternal = snapshot.externalLorebooksById.get(book.id);
-		if (!prevExternal || prevExternal.json !== JSON.stringify(book)) {
-			await store.saveLorebook(book);
+		// Legacy embedded characterBook not yet in store
+		if (bookJson !== snapshot.characterBookJson) {
+			const saved = await store.saveLorebook({
+				...book,
+				scope: book.scope ?? "character",
+				boundCharacterId: book.boundCharacterId ?? character.id,
+			});
+			await store.saveCharacter({ ...character, characterBook: saved });
 		}
 	}
 

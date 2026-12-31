@@ -112,11 +112,17 @@ export interface LorebookEntry {
 	extensions?: Record<string, unknown>;
 }
 
+export type LorebookScope = "global" | "character";
+
 export interface Lorebook {
 	id: string;
 	name: string;
 	description?: string;
 	enabled?: boolean;
+	/** Scoping mode: "global" (default for standalone/legacy lorebooks) or "character" (strictly isolated). */
+	scope?: LorebookScope;
+	/** Optional owner/origin character ID when adopted from a character card. */
+	boundCharacterId?: string;
 	scanDepth?: number;
 	tokenBudget?: number;
 	recursiveScanning?: boolean;

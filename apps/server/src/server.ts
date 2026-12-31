@@ -5,7 +5,14 @@ import type { AddressInfo } from "node:net";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AIBridgeClient, FauxProvider } from "@pi-sillytavern/ai-bridge";
-import type { CharacterCard, Lorebook, Preset } from "@pi-sillytavern/core";
+import {
+	type CharacterCard,
+	findLorebookByRef,
+	getCharacterWorldbookBindings,
+	type Lorebook,
+	type LorebookScope,
+	type Preset,
+} from "@pi-sillytavern/core";
 import {
 	BUILT_IN_EXTENSIONS,
 	getBuiltInPreset,
@@ -675,8 +682,13 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		const deleteCharacterAndOrphanedChats = async (id: string) => {
 			const deleted = await store.deleteCharacter(id);
 			const deletedChatIds: string[] = [];
+			const deletedLorebookIds: string[] = [];
 			if (deleted) {
-				const chats = await store.listChats();
+				const [chats, remainingCharacters, storedLorebooks] = await Promise.all([
+					store.listChats(),
+					store.listCharacters(),
+					store.listLorebooks(),
+				]);
 				for (const chat of chats) {
 					if (chat.characterId === id) {
 						orchestrator.disposeChat(chat.id);
@@ -684,8 +696,25 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 						deletedChatIds.push(chat.id);
 					}
 				}
+				// Clean up or unbind exclusive character-bound lorebooks owned by this deleted character
+				for (const book of storedLorebooks) {
+					if (book.boundCharacterId !== id) continue;
+					const referencedElsewhere = remainingCharacters.some((char) => {
+						if (char.characterBook?.id === book.id) return true;
+						const bindings = getCharacterWorldbookBindings(char);
+						const refs = [bindings.primary, ...bindings.additional].filter((r): r is string => Boolean(r));
+						return refs.some((ref) => ref === book.id || ref.toLowerCase() === book.name.trim().toLowerCase());
+					});
+					if (!referencedElsewhere) {
+						if (await store.deleteLorebook(book.id)) {
+							deletedLorebookIds.push(book.id);
+						}
+					} else {
+						await store.updateLorebook(book.id, { boundCharacterId: undefined });
+					}
+				}
 			}
-			return { deleted, id, deletedChatIds };
+			return { deleted, id, deletedChatIds, deletedLorebookIds };
 		};
 
 		const attachAvatarUrl = async (char: CharacterCard) => {
@@ -758,6 +787,37 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			}
 			if (!sub && (method === "PUT" || method === "PATCH")) {
 				const body = await readJsonBody<Partial<CharacterCard>>(req);
+				const existing = await store.getCharacter(id);
+				if (!existing) {
+					sendError(res, 404, `Character "${id}" not found`);
+					return;
+				}
+				let nextExtensions: Record<string, unknown> | undefined;
+				let nextCharacterBook: Lorebook | undefined | null = null;
+				if (body.extensions && typeof body.extensions === "object" && !Array.isArray(body.extensions)) {
+					nextExtensions = {
+						...(existing.extensions ?? {}),
+						...body.extensions,
+					};
+					if (Object.hasOwn(body.extensions, "extraWorldbooks")) {
+						const rawExtras = (body.extensions as Record<string, unknown>).extraWorldbooks;
+						nextExtensions.extraWorldbooks = Array.isArray(rawExtras)
+							? rawExtras.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+							: [];
+					}
+					if (Object.hasOwn(body.extensions, "world")) {
+						const rawWorld = (body.extensions as Record<string, unknown>).world;
+						const worldRef = typeof rawWorld === "string" ? rawWorld.trim() : "";
+						nextExtensions.world = worldRef;
+						if (worldRef) {
+							const allBooks = await store.listLorebooks();
+							const matched = findLorebookByRef(worldRef, allBooks);
+							nextCharacterBook = matched;
+						} else {
+							nextCharacterBook = undefined;
+						}
+					}
+				}
 				const updated = await store.updateCharacter(id, {
 					...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
 					...(typeof body.nickname === "string" ? { nickname: body.nickname } : {}),
@@ -771,7 +831,12 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					...(typeof body.postHistoryInstructions === "string"
 						? { postHistoryInstructions: body.postHistoryInstructions }
 						: {}),
+					...(Array.isArray(body.alternateGreetings)
+						? { alternateGreetings: body.alternateGreetings.filter((g): g is string => typeof g === "string") }
+						: {}),
 					...(Array.isArray(body.tags) ? { tags: body.tags.filter((t): t is string => typeof t === "string") } : {}),
+					...(nextExtensions !== undefined ? { extensions: nextExtensions } : {}),
+					...(nextCharacterBook !== null ? { characterBook: nextCharacterBook } : {}),
 				});
 				if (!updated) {
 					sendError(res, 404, `Character "${id}" not found`);
@@ -846,22 +911,69 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		}
 
 		// ---- Lorebooks ----
+		const serializeLorebook = (b: Lorebook) => ({
+			...b,
+			enabled: b.enabled !== false,
+			scope: (b.scope ?? "global") as LorebookScope,
+			entryCount: b.entries.length,
+		});
+
+		const normalizeLorebookEntriesInput = (rawEntries: unknown): Lorebook["entries"] | undefined => {
+			if (!Array.isArray(rawEntries)) return undefined;
+			return rawEntries.map((raw, idx) => {
+				const entry = (raw ?? {}) as Partial<Lorebook["entries"][number]>;
+				return {
+					uid: typeof entry.uid === "string" && entry.uid.trim() ? entry.uid.trim() : `entry-${idx + 1}`,
+					keys: Array.isArray(entry.keys) ? entry.keys.map((k) => String(k).trim()).filter(Boolean) : [],
+					secondaryKeys: Array.isArray(entry.secondaryKeys)
+						? entry.secondaryKeys.map((k) => String(k).trim()).filter(Boolean)
+						: [],
+					comment: typeof entry.comment === "string" ? entry.comment : "",
+					content: typeof entry.content === "string" ? entry.content : "",
+					constant: Boolean(entry.constant),
+					selective: Boolean(entry.selective),
+					insertionOrder:
+						typeof entry.insertionOrder === "number" && Number.isFinite(entry.insertionOrder)
+							? entry.insertionOrder
+							: 100,
+					enabled: entry.enabled !== false,
+					...(entry.position ? { position: entry.position } : {}),
+					...(typeof entry.depth === "number" && Number.isFinite(entry.depth) ? { depth: entry.depth } : {}),
+					...(entry.role ? { role: entry.role } : {}),
+					...(typeof entry.caseSensitive === "boolean" ? { caseSensitive: entry.caseSensitive } : {}),
+					...(typeof entry.matchWholeWords === "boolean" ? { matchWholeWords: entry.matchWholeWords } : {}),
+					...(typeof entry.useRegex === "boolean" ? { useRegex: entry.useRegex } : {}),
+					...(typeof entry.probability === "number" && Number.isFinite(entry.probability)
+						? { probability: entry.probability }
+						: {}),
+				};
+			});
+		};
+
 		if (pathname === "/api/lorebooks") {
 			if (method === "GET") {
 				const lorebooks = await store.listLorebooks();
 				sendJson(res, 200, {
-					lorebooks: lorebooks.map((b) => ({
-						...b,
-						enabled: b.enabled !== false,
-						entryCount: b.entries.length,
-					})),
+					lorebooks: lorebooks.map(serializeLorebook),
 				});
 				return;
 			}
 			if (method === "POST") {
-				const body = await readJsonBody<Lorebook>(req);
-				const saved = await store.saveLorebook(body);
-				sendJson(res, 201, { lorebook: saved });
+				const body = await readJsonBody<Partial<Lorebook>>(req);
+				const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : "New Lorebook";
+				const scope: LorebookScope = body.scope === "character" ? "character" : "global";
+				const saved = await store.saveLorebook({
+					id: typeof body.id === "string" && body.id.trim() ? body.id.trim() : "",
+					name,
+					...(typeof body.description === "string" ? { description: body.description } : {}),
+					enabled: body.enabled !== false,
+					scope,
+					...(typeof body.boundCharacterId === "string" && body.boundCharacterId.trim()
+						? { boundCharacterId: body.boundCharacterId.trim() }
+						: {}),
+					entries: normalizeLorebookEntriesInput(body.entries) ?? [],
+				});
+				sendJson(res, 201, { lorebook: serializeLorebook(saved) });
 				return;
 			}
 			if (method === "DELETE") {
@@ -883,7 +995,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					sendError(res, 404, `Lorebook "${id}" not found`);
 					return;
 				}
-				sendJson(res, 200, { lorebook: { ...lorebook, enabled: lorebook.enabled !== false } });
+				sendJson(res, 200, { lorebook: serializeLorebook(lorebook) });
 				return;
 			}
 			if (method === "PATCH" || method === "PUT") {
@@ -891,49 +1003,45 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					enabled?: boolean;
 					name?: string;
 					description?: string;
+					scope?: LorebookScope;
+					boundCharacterId?: string | null;
 					entries?: Lorebook["entries"];
 				}>(req);
-				const normalizedEntries = Array.isArray(body.entries)
-					? body.entries.map((entry, idx) => ({
-							uid: typeof entry.uid === "string" && entry.uid.trim() ? entry.uid.trim() : `entry-${idx + 1}`,
-							keys: Array.isArray(entry.keys) ? entry.keys.map((k) => String(k).trim()).filter(Boolean) : [],
-							secondaryKeys: Array.isArray(entry.secondaryKeys)
-								? entry.secondaryKeys.map((k) => String(k).trim()).filter(Boolean)
-								: [],
-							comment: typeof entry.comment === "string" ? entry.comment : "",
-							content: typeof entry.content === "string" ? entry.content : "",
-							constant: Boolean(entry.constant),
-							selective: Boolean(entry.selective),
-							insertionOrder:
-								typeof entry.insertionOrder === "number" && Number.isFinite(entry.insertionOrder)
-									? entry.insertionOrder
-									: 100,
-							enabled: entry.enabled !== false,
-							...(entry.position ? { position: entry.position } : {}),
-							...(typeof entry.depth === "number" ? { depth: entry.depth } : {}),
-							...(entry.role ? { role: entry.role } : {}),
-							...(typeof entry.caseSensitive === "boolean" ? { caseSensitive: entry.caseSensitive } : {}),
-							...(typeof entry.matchWholeWords === "boolean" ? { matchWholeWords: entry.matchWholeWords } : {}),
-							...(typeof entry.useRegex === "boolean" ? { useRegex: entry.useRegex } : {}),
-							...(typeof entry.probability === "number" ? { probability: entry.probability } : {}),
-						}))
-					: undefined;
+				const normalizedEntries = normalizeLorebookEntriesInput(body.entries);
+				const scopePatch: { scope?: LorebookScope } =
+					body.scope === "global" || body.scope === "character" ? { scope: body.scope } : {};
+				const boundPatch: { boundCharacterId?: string } = {};
+				if (body.boundCharacterId === null || body.boundCharacterId === "") {
+					boundPatch.boundCharacterId = undefined;
+				} else if (typeof body.boundCharacterId === "string" && body.boundCharacterId.trim()) {
+					boundPatch.boundCharacterId = body.boundCharacterId.trim();
+				}
 				const updated = await store.updateLorebook(id, {
 					...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
 					...(typeof body.name === "string" && body.name.trim() ? { name: body.name.trim() } : {}),
 					...(typeof body.description === "string" ? { description: body.description } : {}),
+					...scopePatch,
+					...(Object.hasOwn(boundPatch, "boundCharacterId") ? boundPatch : {}),
 					...(normalizedEntries !== undefined ? { entries: normalizedEntries } : {}),
 				});
 				if (!updated) {
 					sendError(res, 404, `Lorebook "${id}" not found`);
 					return;
 				}
+				// Synchronize bound character.characterBook snapshots when their primary lorebook is updated
+				const characters = await store.listCharacters();
+				for (const char of characters) {
+					const worldRef = typeof char.extensions?.world === "string" ? char.extensions.world.trim() : "";
+					if (
+						char.characterBook?.id === updated.id ||
+						worldRef === updated.id ||
+						(worldRef && worldRef.toLowerCase() === updated.name.trim().toLowerCase())
+					) {
+						await store.updateCharacter(char.id, { characterBook: updated });
+					}
+				}
 				sendJson(res, 200, {
-					lorebook: {
-						...updated,
-						enabled: updated.enabled !== false,
-						entryCount: updated.entries.length,
-					},
+					lorebook: serializeLorebook(updated),
 				});
 				return;
 			}

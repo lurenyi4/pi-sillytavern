@@ -498,7 +498,10 @@ export class FileDataStore {
 				| "creatorNotes"
 				| "systemPrompt"
 				| "postHistoryInstructions"
+				| "alternateGreetings"
 				| "tags"
+				| "extensions"
+				| "characterBook"
 			>
 		>,
 	): Promise<CharacterCard | null> {
@@ -601,14 +604,19 @@ export class FileDataStore {
 
 	async saveLorebook(lorebook: Lorebook): Promise<Lorebook> {
 		const id = sanitizeId(lorebook.id || lorebook.name || "lorebook", "lore");
-		const normalized: Lorebook = { ...lorebook, id, enabled: lorebook.enabled ?? true };
+		const normalized: Lorebook = {
+			...lorebook,
+			id,
+			enabled: lorebook.enabled ?? true,
+			scope: lorebook.scope ?? "global",
+		};
 		await atomicWriteJson(join(this.lorebooksDir, `${id}.json`), normalized);
 		return normalized;
 	}
 
 	async updateLorebook(
 		id: string,
-		patch: Partial<Pick<Lorebook, "enabled" | "name" | "description" | "entries">>,
+		patch: Partial<Pick<Lorebook, "enabled" | "name" | "description" | "entries" | "scope" | "boundCharacterId">>,
 	): Promise<Lorebook | null> {
 		assertSafeId(id);
 		const existing = await this.getLorebook(id);
@@ -618,6 +626,9 @@ export class FileDataStore {
 			...patch,
 			id: existing.id,
 		};
+		if (Object.hasOwn(patch, "boundCharacterId") && patch.boundCharacterId === undefined) {
+			delete updated.boundCharacterId;
+		}
 		await atomicWriteJson(join(this.lorebooksDir, `${id}.json`), updated);
 		return updated;
 	}

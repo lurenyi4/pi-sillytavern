@@ -1215,7 +1215,12 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		const targetEntry = safeToString(entryNameOrUid ?? "", "getwi").trim();
 
 		for (const book of allBooks) {
-			if (targetBook && targetBook !== "*" && book.name.trim().toLowerCase() !== targetBook) {
+			if (
+				targetBook &&
+				targetBook !== "*" &&
+				book.name.trim().toLowerCase() !== targetBook &&
+				book.id.trim().toLowerCase() !== targetBook
+			) {
 				continue;
 			}
 			for (const entry of book.entries) {

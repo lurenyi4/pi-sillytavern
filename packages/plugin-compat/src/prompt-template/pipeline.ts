@@ -585,7 +585,8 @@ export class PromptTemplatePlugin {
 		input: PromptCompileInput & { runType?: string; isDryRun?: boolean; chatId?: string },
 	): Promise<CompiledPrompt> {
 		const variables = input.variables ?? createScopedVariables();
-		const allLorebooks = this.collectAllLorebooks(input.character, input.lorebooks);
+		const skipEmbedded = input.options?.skipEmbeddedCharacterBook === true;
+		const allLorebooks = this.collectAllLorebooks(skipEmbedded ? undefined : input.character, input.lorebooks);
 		const injections: TemplatePromptInjection[] = [];
 		const allDirectives: InjectDirective[] = [];
 		const pluginWarnings: string[] = [];
@@ -772,9 +773,10 @@ export class PromptTemplatePlugin {
 			return { ...book, entries: processedEntries };
 		};
 
-		const processedCharacter: CharacterCard = input.character.characterBook
-			? { ...input.character, characterBook: await processLorebook(input.character.characterBook) }
-			: input.character;
+		const processedCharacter: CharacterCard =
+			!skipEmbedded && input.character.characterBook
+				? { ...input.character, characterBook: await processLorebook(input.character.characterBook) }
+				: input.character;
 
 		let processedLorebooks: Lorebook[] | undefined;
 		if (input.lorebooks) {
