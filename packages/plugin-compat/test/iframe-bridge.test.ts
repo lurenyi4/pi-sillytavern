@@ -687,4 +687,255 @@ describe("Sandboxed Iframe RPC Bridge & HTML Block Extractor", () => {
 		rpcHost.dispose();
 		helper.dispose();
 	});
+
+	it("does not double-prefix brand-new keys written via explicit stat_data.* paths", async () => {
+		const host = new InMemoryTavernHost({ userName: "Alice" });
+		const helper = new TavernHelper(host);
+		helper.insertOrAssignVariables({ stat_data: { hp: 100 } }, { type: "chat" });
+
+		const rpcHost = new IframeRpcHost(helper);
+		const iframeMessageListeners: Array<(evt: { data: unknown }) => void> = [];
+		const iframeTarget: PostMessageTarget = {
+			postMessage(message: unknown) {
+				for (const listener of iframeMessageListeners) {
+					listener({ data: message });
+				}
+			},
+		};
+		rpcHost.registerTarget("iframe-mvu-new-key", iframeTarget);
+
+		const fakeWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (evt: { data: unknown }) => void) {
+				if (type === "message") iframeMessageListeners.push(fn);
+			},
+			parent: {
+				postMessage(msg: unknown) {
+					void rpcHost.handleMessage(msg, iframeTarget, { targetId: "iframe-mvu-new-key" });
+				},
+			},
+		};
+
+		const iframeCtx = vm.createContext({
+			window: fakeWindow,
+			Map,
+			Array,
+			Object,
+			Promise,
+			Error,
+			Date,
+			Math,
+			JSON,
+			RegExp,
+			Number,
+			String,
+			Boolean,
+			setTimeout,
+			clearTimeout,
+			console,
+		});
+
+		vm.runInContext(generateIframeClientShim(), iframeCtx);
+
+		const mvuData = await vm.runInContext('window.Mvu.getMvuData({ type: "chat" })', iframeCtx);
+		(fakeWindow as Record<string, unknown>).__mvuData = mvuData;
+
+		// Brand-new key via dot string "stat_data.mp"
+		await vm.runInContext('window.Mvu.setMvuVariable(window.__mvuData, "stat_data.mp", 40)', iframeCtx);
+		expect((mvuData.stat_data as Record<string, unknown>).mp).toBe(40);
+		expect(Object.hasOwn(mvuData.stat_data as Record<string, unknown>, "stat_data")).toBe(false);
+		let hostChatVars = helper.getVariables({ type: "chat" });
+		expect((hostChatVars.stat_data as Record<string, unknown>).mp).toBe(40);
+		expect(Object.hasOwn(hostChatVars.stat_data as Record<string, unknown>, "stat_data")).toBe(false);
+
+		// Brand-new key via array path ["stat_data", "sp"]
+		await vm.runInContext('window.Mvu.setMvuVariable(window.__mvuData, ["stat_data", "sp"], 25)', iframeCtx);
+		expect((mvuData.stat_data as Record<string, unknown>).sp).toBe(25);
+		expect(Object.hasOwn(mvuData.stat_data as Record<string, unknown>, "stat_data")).toBe(false);
+		hostChatVars = helper.getVariables({ type: "chat" });
+		expect((hostChatVars.stat_data as Record<string, unknown>).sp).toBe(25);
+		expect(Object.hasOwn(hostChatVars.stat_data as Record<string, unknown>, "stat_data")).toBe(false);
+
+		// Brand-new key via bracket-quoted ["stat_data"] prefix
+		await vm.runInContext("window.Mvu.setMvuVariable(window.__mvuData, \"['stat_data'].xp\", 12)", iframeCtx);
+		expect((mvuData.stat_data as Record<string, unknown>).xp).toBe(12);
+		expect(Object.hasOwn(mvuData.stat_data as Record<string, unknown>, "stat_data")).toBe(false);
+		hostChatVars = helper.getVariables({ type: "chat" });
+		expect((hostChatVars.stat_data as Record<string, unknown>).xp).toBe(12);
+		expect(Object.hasOwn(hostChatVars.stat_data as Record<string, unknown>, "stat_data")).toBe(false);
+
+		rpcHost.dispose();
+		helper.dispose();
+	});
+
+	it("rejects prototype-polluting option.category and forbidden path segments on read and write", async () => {
+		const host = new InMemoryTavernHost({ userName: "Alice" });
+		const helper = new TavernHelper(host);
+		helper.insertOrAssignVariables({ stat_data: { hp: 100 } }, { type: "chat" });
+
+		const rpcHost = new IframeRpcHost(helper);
+		const iframeMessageListeners: Array<(evt: { data: unknown }) => void> = [];
+		const iframeTarget: PostMessageTarget = {
+			postMessage(message: unknown) {
+				for (const listener of iframeMessageListeners) {
+					listener({ data: message });
+				}
+			},
+		};
+		rpcHost.registerTarget("iframe-mvu-proto", iframeTarget);
+
+		const fakeWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (evt: { data: unknown }) => void) {
+				if (type === "message") iframeMessageListeners.push(fn);
+			},
+			parent: {
+				postMessage(msg: unknown) {
+					void rpcHost.handleMessage(msg, iframeTarget, { targetId: "iframe-mvu-proto" });
+				},
+			},
+		};
+
+		const iframeCtx = vm.createContext({
+			window: fakeWindow,
+			Map,
+			Array,
+			Object,
+			Promise,
+			Error,
+			Date,
+			Math,
+			JSON,
+			RegExp,
+			Number,
+			String,
+			Boolean,
+			setTimeout,
+			clearTimeout,
+			console,
+		});
+
+		vm.runInContext(generateIframeClientShim(), iframeCtx);
+
+		const mvuData = await vm.runInContext('window.Mvu.getMvuData({ type: "chat" })', iframeCtx);
+		(fakeWindow as Record<string, unknown>).__mvuData = mvuData;
+
+		for (const forbiddenCat of ["__proto__", "constructor", "prototype"]) {
+			// Read side returns default_value and never leaks Object.prototype properties
+			const readRes = vm.runInContext(
+				`window.Mvu.getMvuVariable(window.__mvuData, "toString", { category: ${JSON.stringify(forbiddenCat)}, default_value: "SAFE_DEFAULT" })`,
+				iframeCtx,
+			);
+			expect(readRes).toBe("SAFE_DEFAULT");
+
+			// Write side rejects without polluting Object.prototype or persisting to host
+			await expect(
+				vm.runInContext(
+					`window.Mvu.setMvuVariable(window.__mvuData, "polluted", "pwned", { category: ${JSON.stringify(forbiddenCat)} })`,
+					iframeCtx,
+				),
+			).rejects.toThrow(/Forbidden/i);
+			expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+			expect(vm.runInContext("({}).polluted", iframeCtx)).toBeUndefined();
+		}
+
+		// Forbidden path segment also rejected
+		await expect(
+			vm.runInContext('window.Mvu.setMvuVariable(window.__mvuData, "__proto__.polluted", "pwned")', iframeCtx),
+		).rejects.toThrow(/Forbidden/i);
+		expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+		expect(vm.runInContext("({}).polluted", iframeCtx)).toBeUndefined();
+
+		// Sibling check: YAML.parse ignores forbidden keys and EjsTemplate.jsonPatch rejects them
+		const yamlParsed = vm.runInContext('window.YAML.parse("__proto__:\\n  polluted: true\\nsafe: 1")', iframeCtx);
+		expect(yamlParsed).toEqual({ safe: 1 });
+		expect(vm.runInContext("({}).polluted", iframeCtx)).toBeUndefined();
+		expect(() =>
+			vm.runInContext(
+				'window.EjsTemplate.jsonPatch({}, [{ op: "add", path: "/__proto__/polluted", value: true }])',
+				iframeCtx,
+			),
+		).toThrow(/Forbidden/i);
+		expect(vm.runInContext("({}).polluted", iframeCtx)).toBeUndefined();
+
+		// Host chat variables remained untouched
+		expect(helper.getVariables({ type: "chat" })).toEqual({ stat_data: { hp: 100 } });
+
+		rpcHost.dispose();
+		helper.dispose();
+	});
+
+	it("parses bracket-quoted keys with embedded dots and escaped quotes identically between iframe and host", async () => {
+		const host = new InMemoryTavernHost({ userName: "Alice" });
+		const helper = new TavernHelper(host);
+		helper.insertOrAssignVariables({ stat_data: {} }, { type: "chat" });
+
+		const rpcHost = new IframeRpcHost(helper);
+		const iframeMessageListeners: Array<(evt: { data: unknown }) => void> = [];
+		const iframeTarget: PostMessageTarget = {
+			postMessage(message: unknown) {
+				for (const listener of iframeMessageListeners) {
+					listener({ data: message });
+				}
+			},
+		};
+		rpcHost.registerTarget("iframe-mvu-dot-keys", iframeTarget);
+
+		const fakeWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (evt: { data: unknown }) => void) {
+				if (type === "message") iframeMessageListeners.push(fn);
+			},
+			parent: {
+				postMessage(msg: unknown) {
+					void rpcHost.handleMessage(msg, iframeTarget, { targetId: "iframe-mvu-dot-keys" });
+				},
+			},
+		};
+
+		const iframeCtx = vm.createContext({
+			window: fakeWindow,
+			Map,
+			Array,
+			Object,
+			Promise,
+			Error,
+			Date,
+			Math,
+			JSON,
+			RegExp,
+			Number,
+			String,
+			Boolean,
+			setTimeout,
+			clearTimeout,
+			console,
+		});
+
+		vm.runInContext(generateIframeClientShim(), iframeCtx);
+
+		const mvuData = await vm.runInContext('window.Mvu.getMvuData({ type: "chat" })', iframeCtx);
+		(fakeWindow as Record<string, unknown>).__mvuData = mvuData;
+
+		// Single-quoted key containing a dot: a['x.y']
+		await vm.runInContext(`window.Mvu.setMvuVariable(window.__mvuData, "a['x.y']", 42)`, iframeCtx);
+		expect(((mvuData.stat_data as Record<string, unknown>).a as Record<string, unknown>)["x.y"]).toBe(42);
+		expect(Object.hasOwn((mvuData.stat_data as Record<string, unknown>).a as Record<string, unknown>, "x")).toBe(false);
+		let hostChatVars = helper.getVariables({ type: "chat" });
+		expect(((hostChatVars.stat_data as Record<string, unknown>).a as Record<string, unknown>)["x.y"]).toBe(42);
+		expect(Object.hasOwn((hostChatVars.stat_data as Record<string, unknown>).a as Record<string, unknown>, "x")).toBe(
+			false,
+		);
+
+		// Double-quoted key containing dots and escaped quotes: a["m.n\"k"]
+		await vm.runInContext(`window.Mvu.setMvuVariable(window.__mvuData, 'a["m.n\\\\"k"]', 99)`, iframeCtx);
+		expect(((mvuData.stat_data as Record<string, unknown>).a as Record<string, unknown>)['m.n"k']).toBe(99);
+		hostChatVars = helper.getVariables({ type: "chat" });
+		expect(((hostChatVars.stat_data as Record<string, unknown>).a as Record<string, unknown>)['m.n"k']).toBe(99);
+
+		// Read back via Mvu.getMvuVariable and window._.get / has / unset
+		expect(vm.runInContext(`window.Mvu.getMvuVariable(window.__mvuData, "a['x.y']")`, iframeCtx)).toBe(42);
+		expect(vm.runInContext(`window._.has(window.__mvuData.stat_data, "a['x.y']")`, iframeCtx)).toBe(true);
+		expect(vm.runInContext(`window._.get(window.__mvuData.stat_data, 'a["m.n\\\\"k"]')`, iframeCtx)).toBe(99);
+
+		rpcHost.dispose();
+		helper.dispose();
+	});
 });

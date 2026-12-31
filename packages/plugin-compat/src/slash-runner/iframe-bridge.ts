@@ -1051,19 +1051,84 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		});
 	}
 
+	function isForbiddenKey(key) {
+		return key === "__proto__" || key === "constructor" || key === "prototype";
+	}
+
+	function splitPath(path) {
+		if (Array.isArray(path)) {
+			var arrSegs = [];
+			for (var ai = 0; ai < path.length; ai++) {
+				arrSegs.push(String(path[ai]));
+			}
+			return arrSegs;
+		}
+		var str = String(path == null ? "" : path).trim();
+		if (str === "") return [];
+		var segments = [];
+		var i = 0;
+		while (i < str.length) {
+			if (str[i] === ".") {
+				i++;
+				continue;
+			}
+			if (str[i] === "[") {
+				i++;
+				var quote = str[i] === "'" || str[i] === '"' ? str[i] : null;
+				var seg = "";
+				if (quote) {
+					i++;
+					while (i < str.length && str[i] !== quote) {
+						if (str[i] === "\\\\" && i + 1 < str.length) {
+							i++;
+						}
+						seg += str[i++];
+					}
+					if (str[i] === quote) i++;
+					while (i < str.length && str[i] !== "]") i++;
+					if (str[i] === "]") i++;
+				} else {
+					while (i < str.length && str[i] !== "]") {
+						seg += str[i++];
+					}
+					if (str[i] === "]") i++;
+					seg = seg.trim();
+				}
+				if (seg.length > 0) segments.push(seg);
+			} else {
+				var plainSeg = "";
+				while (i < str.length && str[i] !== "." && str[i] !== "[") {
+					plainSeg += str[i++];
+				}
+				if (plainSeg.length > 0) segments.push(plainSeg);
+			}
+		}
+		return segments;
+	}
+
+	function hasForbiddenSegment(segments) {
+		for (var i = 0; i < segments.length; i++) {
+			if (isForbiddenKey(segments[i])) return true;
+		}
+		return false;
+	}
+
 	function localGetMvuVariable(mvuData, path, defaultOrOpts) {
 		var hasOpts = defaultOrOpts && typeof defaultOrOpts === "object" && !Array.isArray(defaultOrOpts) &&
 			(Object.prototype.hasOwnProperty.call(defaultOrOpts, "default_value") || Object.prototype.hasOwnProperty.call(defaultOrOpts, "category"));
 		var defVal = hasOpts ? defaultOrOpts.default_value : defaultOrOpts;
 		var category = hasOpts && typeof defaultOrOpts.category === "string" ? defaultOrOpts.category : null;
 		if (!mvuData || typeof mvuData !== "object" || !window._) return defVal;
-		if (category && mvuData[category] && typeof mvuData[category] === "object") {
+		var segs = splitPath(path);
+		if ((category && isForbiddenKey(category)) || hasForbiddenSegment(segs)) return defVal;
+		if (category && Object.prototype.hasOwnProperty.call(mvuData, category) && mvuData[category] && typeof mvuData[category] === "object") {
 			return window._.get(mvuData[category], path, defVal);
 		}
 		if (window._.has(mvuData, path)) {
 			return window._.get(mvuData, path, defVal);
 		}
-		if (mvuData.stat_data && typeof mvuData.stat_data === "object" && window._.has(mvuData.stat_data, path)) {
+		var firstSeg = segs.length > 0 ? segs[0] : "";
+		if (firstSeg !== "stat_data" && Object.prototype.hasOwnProperty.call(mvuData, "stat_data") && mvuData.stat_data && typeof mvuData.stat_data === "object" && window._.has(mvuData.stat_data, path)) {
 			return window._.get(mvuData.stat_data, path, defVal);
 		}
 		return defVal;
@@ -1083,12 +1148,14 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	}
 
 	function localSetMvuVariableInPlace(mvuData, path, value, option) {
-		if (!mvuData || typeof mvuData !== "object" || !window._) return path;
 		var category = option && typeof option === "object" && typeof option.category === "string" ? option.category : null;
-		if (category && mvuData[category] && typeof mvuData[category] === "object") {
+		var segs = splitPath(path);
+		if ((category && isForbiddenKey(category)) || hasForbiddenSegment(segs)) return null;
+		if (!mvuData || typeof mvuData !== "object" || !window._) return path;
+		if (category && Object.prototype.hasOwnProperty.call(mvuData, category) && mvuData[category] && typeof mvuData[category] === "object") {
 			window._.set(mvuData[category], path, value);
 			return prefixMvuPath(category, path);
-		} else if (mvuData.stat_data && typeof mvuData.stat_data === "object" && !window._.has(mvuData, path)) {
+		} else if ((segs.length === 0 || segs[0] !== "stat_data") && Object.prototype.hasOwnProperty.call(mvuData, "stat_data") && mvuData.stat_data && typeof mvuData.stat_data === "object" && !window._.has(mvuData, path)) {
 			window._.set(mvuData.stat_data, path, value);
 			return prefixMvuPath("stat_data", path);
 		} else {
@@ -1115,7 +1182,10 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				return localGetMvuVariable(mvuData, path, defaultOrOpts);
 			};
 			target.setMvuVariable = function (mvuData, path, value, option) {
-				localSetMvuVariableInPlace(mvuData, path, value, option);
+				var resolvedPath = localSetMvuVariableInPlace(mvuData, path, value, option);
+				if (resolvedPath === null) {
+					return Promise.reject(new Error("Forbidden MVU category or path segment"));
+				}
 				return callRemoteGlobalMethod(globalName, "setMvuVariable", [mvuData, path, value, option]);
 			};
 		}
@@ -1342,13 +1412,6 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	// ==================== window._ (lodash-lite subset) ====================
 	if (!window._) {
-		var FORBIDDEN = { __proto__: 1, constructor: 1, prototype: 1 };
-		function splitPath(path) {
-			if (Array.isArray(path)) return path.map(String);
-			return String(path || "").replace(/\\[(\\d+|['"][^'"]+['"])\\]/g, function (_m, inner) {
-				return "." + inner.replace(/^['"]|['"]$/g, "");
-			}).split(".").filter(Boolean);
-		}
 		function isPlain(v) {
 			return v !== null && typeof v === "object" && !Array.isArray(v);
 		}
@@ -1358,7 +1421,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			var out = {};
 			var keys = Object.keys(v);
 			for (var k = 0; k < keys.length; k++) {
-				if (FORBIDDEN[keys[k]]) continue;
+				if (isForbiddenKey(keys[k])) continue;
 				out[keys[k]] = cloneDeep(v[keys[k]]);
 			}
 			return out;
@@ -1367,7 +1430,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			var segs = splitPath(path);
 			var cur = obj;
 			for (var s = 0; s < segs.length; s++) {
-				if (cur == null || typeof cur !== "object" || FORBIDDEN[segs[s]] || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return def;
+				if (cur == null || typeof cur !== "object" || isForbiddenKey(segs[s]) || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return def;
 				cur = cur[segs[s]];
 			}
 			return cur === undefined ? def : cur;
@@ -1377,7 +1440,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			if (segs.length === 0) return false;
 			var cur = obj;
 			for (var s = 0; s < segs.length; s++) {
-				if (cur == null || typeof cur !== "object" || FORBIDDEN[segs[s]] || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return false;
+				if (cur == null || typeof cur !== "object" || isForbiddenKey(segs[s]) || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return false;
 				cur = cur[segs[s]];
 			}
 			return true;
@@ -1385,17 +1448,17 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		function lodashSet(obj, path, val) {
 			if (obj == null || typeof obj !== "object") return obj;
 			var segs = splitPath(path);
+			if (segs.length === 0 || hasForbiddenSegment(segs)) return obj;
 			var cur = obj;
 			for (var s = 0; s < segs.length - 1; s++) {
 				var seg = segs[s];
-				if (FORBIDDEN[seg]) return obj;
-				if (cur[seg] == null || typeof cur[seg] !== "object") {
+				if (!Object.prototype.hasOwnProperty.call(cur, seg) || cur[seg] == null || typeof cur[seg] !== "object") {
 					cur[seg] = /^\\d+$/.test(segs[s + 1]) ? [] : {};
 				}
 				cur = cur[seg];
 			}
 			var last = segs[segs.length - 1];
-			if (last && !FORBIDDEN[last]) cur[last] = val;
+			if (last && !isForbiddenKey(last)) cur[last] = val;
 			return obj;
 		}
 		function lodashMerge(target) {
@@ -1405,8 +1468,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				var keys = Object.keys(src);
 				for (var k = 0; k < keys.length; k++) {
 					var key = keys[k];
-					if (FORBIDDEN[key] || src[key] === undefined) continue;
-					if (isPlain(src[key]) && isPlain(target[key])) {
+					if (isForbiddenKey(key) || src[key] === undefined) continue;
+					if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) {
 						lodashMerge(target[key], src[key]);
 					} else {
 						target[key] = cloneDeep(src[key]);
@@ -1459,9 +1522,10 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			if (obj == null || typeof obj !== "object") return true;
 			var segs = splitPath(path);
 			if (segs.length === 0) return true;
+			if (hasForbiddenSegment(segs)) return false;
 			var parent = segs.length === 1 ? obj : lodashGet(obj, segs.slice(0, -1));
 			var last = segs[segs.length - 1];
-			if (parent != null && typeof parent === "object" && !FORBIDDEN[last]) {
+			if (parent != null && typeof parent === "object" && !isForbiddenKey(last)) {
 				delete parent[last];
 			}
 			return true;
@@ -1472,7 +1536,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			var list = Array.isArray(keys) ? keys : Array.prototype.slice.call(arguments, 1);
 			for (var i = 0; i < list.length; i++) {
 				var k = String(list[i]);
-				if (!FORBIDDEN[k] && Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
+				if (!isForbiddenKey(k) && Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
 			}
 			return out;
 		}
@@ -1482,7 +1546,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			var drop = new Set(Array.isArray(keys) ? keys.map(String) : Array.prototype.slice.call(arguments, 1).map(String));
 			var all = Object.keys(obj);
 			for (var i = 0; i < all.length; i++) {
-				if (!FORBIDDEN[all[i]] && !drop.has(all[i])) out[all[i]] = obj[all[i]];
+				if (!isForbiddenKey(all[i]) && !drop.has(all[i])) out[all[i]] = obj[all[i]];
 			}
 			return out;
 		}
@@ -1527,7 +1591,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				var ks = Object.keys(src);
 				for (var k = 0; k < ks.length; k++) {
 					var key = ks[k];
-					if (!FORBIDDEN[key] && target[key] === undefined) target[key] = src[key];
+					if (!isForbiddenKey(key) && (!Object.prototype.hasOwnProperty.call(target, key) || target[key] === undefined)) target[key] = src[key];
 				}
 			}
 			return target;
@@ -1540,9 +1604,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				var ks = Object.keys(src);
 				for (var k = 0; k < ks.length; k++) {
 					var key = ks[k];
-					if (FORBIDDEN[key] || src[key] === undefined) continue;
-					if (isPlain(src[key]) && isPlain(target[key])) lodashDefaultsDeep(target[key], src[key]);
-					else if (target[key] === undefined) target[key] = cloneDeep(src[key]);
+					if (isForbiddenKey(key) || src[key] === undefined) continue;
+					if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) lodashDefaultsDeep(target[key], src[key]);
+					else if (!Object.prototype.hasOwnProperty.call(target, key) || target[key] === undefined) target[key] = cloneDeep(src[key]);
 				}
 			}
 			return target;
@@ -1729,6 +1793,12 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				if (colon > 0) {
 					var key = content.slice(0, colon).trim();
 					var rest = content.slice(colon + 1).trim();
+					if (isForbiddenKey(key)) {
+						if (rest === "") {
+							stack.push({ indent: ind, container: {} });
+						}
+						continue;
+					}
 					if (rest === "") {
 						var nextLine = lines[li + 1] || "";
 						var nextContainer = nextLine.trim().indexOf("- ") === 0 ? [] : {};
@@ -1766,6 +1836,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			for (var o = 0; o < ops.length; o++) {
 				var op = ops[o];
 				var segs = String(op.path || "").replace(/^\\//, "").split("/").filter(Boolean).map(function (p) { return p.replace(/~1/g, "/").replace(/~0/g, "~"); });
+				if (hasForbiddenSegment(segs)) throw new Error("Forbidden JSON Patch path segment");
 				if (op.op === "add" || op.op === "replace") {
 					if (segs.length === 0) doc = window._.cloneDeep(op.value);
 					else window._.set(doc, segs, window._.cloneDeep(op.value));
@@ -1773,15 +1844,17 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 					var parent = segs.length === 1 ? doc : window._.get(doc, segs.slice(0, -1));
 					var last = segs[segs.length - 1];
 					if (Array.isArray(parent)) parent.splice(Number(last), 1);
-					else if (parent && typeof parent === "object") delete parent[last];
+					else if (parent && typeof parent === "object" && !isForbiddenKey(last)) delete parent[last];
 				} else if (op.op === "copy" && typeof op.from === "string") {
-					var fromSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean);
+					var fromSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean).map(function (p) { return p.replace(/~1/g, "/").replace(/~0/g, "~"); });
+					if (hasForbiddenSegment(fromSegs)) throw new Error("Forbidden JSON Patch path segment");
 					window._.set(doc, segs, window._.cloneDeep(window._.get(doc, fromSegs)));
 				} else if (op.op === "move" && typeof op.from === "string") {
-					var fSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean);
+					var fSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean).map(function (p) { return p.replace(/~1/g, "/").replace(/~0/g, "~"); });
+					if (hasForbiddenSegment(fSegs)) throw new Error("Forbidden JSON Patch path segment");
 					var val = window._.get(doc, fSegs);
 					var fParent = fSegs.length === 1 ? doc : window._.get(doc, fSegs.slice(0, -1));
-					if (fParent && typeof fParent === "object") delete fParent[fSegs[fSegs.length - 1]];
+					if (fParent && typeof fParent === "object" && !isForbiddenKey(fSegs[fSegs.length - 1])) delete fParent[fSegs[fSegs.length - 1]];
 					window._.set(doc, segs, val);
 				} else if (op.op === "test") {
 					var actual = segs.length === 0 ? doc : window._.get(doc, segs);
@@ -1825,6 +1898,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			},
 			setMvuVariable: function (mvuData, path, value, option) {
 				var resolvedPath = localSetMvuVariableInPlace(mvuData, path, value, option);
+				if (resolvedPath === null) {
+					return Promise.reject(new Error("Forbidden MVU category or path segment"));
+				}
 				return callRpc("setVariable", [resolvedPath, value, option && option.type ? option : { type: "chat" }]);
 			}
 		};
