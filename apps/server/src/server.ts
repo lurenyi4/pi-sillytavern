@@ -426,7 +426,7 @@ async function testProviderConnection(
 		if (provider === "gemini") {
 			const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=1`;
 			const safeFetch = createSsrfSafeFetch();
-			const res = await safeFetch(url, { method: "GET", redirect: "error", signal: controller.signal });
+			const res = await safeFetch(url, { method: "GET", redirect: "manual", signal: controller.signal });
 			if (res.ok) {
 				const validation = await validateProviderTestJsonResponse(res, "models");
 				if (validation.ok) {
@@ -470,7 +470,7 @@ async function testProviderConnection(
 		const res = await safeFetch(`${baseURL}/models`, {
 			method: "GET",
 			headers: { Authorization: `Bearer ${apiKey}` },
-			redirect: "error",
+			redirect: "manual",
 			signal: controller.signal,
 		});
 		if (res.ok) {

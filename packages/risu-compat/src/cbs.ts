@@ -422,6 +422,9 @@ function stringifyCbsValue(val: unknown): string {
 
 // ==================== SAFE MATH EXPRESSION PARSER (NO eval / Function) ====================
 
+const MAX_MATH_DEPTH = 64;
+const MAX_MATH_TOKENS = 4096;
+
 type MathToken =
 	| { type: "num"; value: number }
 	| { type: "ident"; value: string }
@@ -429,10 +432,13 @@ type MathToken =
 	| { type: "lparen" }
 	| { type: "rparen" };
 
-function tokenizeMath(expr: string): MathToken[] {
+function tokenizeMath(expr: string): MathToken[] | null {
 	const tokens: MathToken[] = [];
 	let i = 0;
 	while (i < expr.length) {
+		if (tokens.length >= MAX_MATH_TOKENS) {
+			return null;
+		}
 		const ch = expr[i];
 		if (/\s/.test(ch)) {
 			i++;
@@ -494,11 +500,25 @@ function tokenizeMath(expr: string): MathToken[] {
 
 function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): number {
 	const tokens = tokenizeMath(expr);
-	if (tokens.length === 0) return 0;
+	if (!tokens || tokens.length === 0) return 0;
 	let pos = 0;
+	let depth = 0;
+	let depthExceeded = false;
 
 	const peek = (): MathToken | undefined => tokens[pos];
 	const consume = (): MathToken | undefined => tokens[pos++];
+	const withDepth = (fn: () => number): number => {
+		if (depthExceeded || depth >= MAX_MATH_DEPTH) {
+			depthExceeded = true;
+			return 0;
+		}
+		depth++;
+		try {
+			return fn();
+		} finally {
+			depth--;
+		}
+	};
 
 	const parseOr = (): number => {
 		let left = parseAnd();
@@ -583,7 +603,7 @@ function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): n
 		const base = parseUnary();
 		if (peek()?.type === "op" && (peek() as { value: string }).value === "^") {
 			consume();
-			const exp = parsePower(); // right-associative
+			const exp = withDepth(() => parsePower()); // right-associative
 			const res = base ** exp;
 			return Number.isFinite(res) ? res : 0;
 		}
@@ -595,15 +615,15 @@ function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): n
 		if (tok?.type === "op") {
 			if (tok.value === "+") {
 				consume();
-				return parseUnary();
+				return withDepth(() => parseUnary());
 			}
 			if (tok.value === "-") {
 				consume();
-				return -parseUnary();
+				return -withDepth(() => parseUnary());
 			}
 			if (tok.value === "!") {
 				consume();
-				return parseUnary() === 0 ? 1 : 0;
+				return withDepth(() => parseUnary()) === 0 ? 1 : 0;
 			}
 		}
 		return parsePrimary();
@@ -619,7 +639,7 @@ function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): n
 			return resolveVar(tok.value);
 		}
 		if (tok.type === "lparen") {
-			const val = parseOr();
+			const val = withDepth(() => parseOr());
 			if (peek()?.type === "rparen") consume();
 			return val;
 		}
@@ -627,7 +647,7 @@ function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): n
 	};
 
 	const result = parseOr();
-	return Number.isFinite(result) ? result : 0;
+	return !depthExceeded && Number.isFinite(result) ? result : 0;
 }
 
 function formatMathResult(n: number): string {

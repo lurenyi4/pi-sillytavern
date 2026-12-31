@@ -390,7 +390,7 @@ async function serializeRequestBody(
  * Creates a `fetch`-compatible function that resolves and validates DNS once,
  * pins the outbound TCP/TLS socket directly to the validated IP address(es)
  * (preventing TOCTOU DNS rebinding), preserves `Host` and TLS SNI `servername`,
- * and rejects HTTP redirects (`redirect: "error"`).
+ * and rejects HTTP redirects (`redirect: "manual"` with explicit 3xx rejection).
  */
 export function createSsrfSafeFetch(options?: ValidateProviderBaseUrlOptions): typeof fetch {
 	return (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
@@ -398,10 +398,18 @@ export function createSsrfSafeFetch(options?: ValidateProviderBaseUrlOptions): t
 		const validated = await resolveAndValidateProviderUrl(rawUrl, options);
 
 		if (isPrivateUrlsAllowed(options) && validated.addresses.length === 0) {
-			return globalThis.fetch(input, {
+			const res = await globalThis.fetch(input, {
 				...init,
-				redirect: "error",
+				redirect: "manual",
 			});
+			if (
+				REDIRECT_STATUS_CODES.has(res.status) ||
+				(res.status >= 300 && res.status < 400 && res.headers.has("location"))
+			) {
+				await res.body?.cancel().catch(() => {});
+				throw new TypeError(`SSRF-safe fetch rejected HTTP redirect (${res.status})`);
+			}
+			return res;
 		}
 
 		const { url, addresses } = validated;

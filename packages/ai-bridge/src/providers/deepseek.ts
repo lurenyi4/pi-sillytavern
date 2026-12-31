@@ -67,8 +67,12 @@ function createStrictProviderFetch(baseFetch: typeof fetch): typeof fetch {
 	return (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
 		const res = await baseFetch(input, {
 			...init,
-			redirect: "error",
+			redirect: "manual",
 		});
+		if (res.status >= 300 && res.status < 400) {
+			await res.body?.cancel().catch(() => {});
+			return createFailClosedErrorResponse(`Provider returned unexpected HTTP ${res.status} redirect`);
+		}
 		if (!res.ok) {
 			return res;
 		}

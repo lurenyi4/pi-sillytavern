@@ -143,7 +143,7 @@ describe("DeepSeekProvider", () => {
 		expect(result.usage.cacheHitRate).toBeCloseTo(0.8, 5);
 	});
 
-	it("wires custom fetch option into OpenAI SDK with redirect: 'error'", async () => {
+	it("wires custom fetch option into OpenAI SDK with redirect: 'manual'", async () => {
 		const seenRedirects: Array<RequestRedirect | undefined> = [];
 		const customFetch: typeof fetch = vi.fn(async (_input, init) => {
 			seenRedirects.push(init?.redirect);
@@ -171,7 +171,38 @@ describe("DeepSeekProvider", () => {
 		const result = await provider.complete({ compiledPrompt: compiled, model: "deepseek-chat" });
 		expect(result.content).toBe("Pinned response");
 		expect(customFetch).toHaveBeenCalledTimes(1);
-		expect(seenRedirects).toEqual(["error"]);
+		expect(seenRedirects).toEqual(["manual"]);
+	});
+
+	it("fails closed without retries on HTTP 3xx redirect responses", async () => {
+		const compiled = compiler.compile({
+			character: makeCharacter(),
+			history: [],
+			userInput: "Ping",
+		});
+
+		for (const status of [301, 302, 307, 308]) {
+			const seenRedirects: Array<RequestRedirect | undefined> = [];
+			const customFetch = vi.fn(async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+				seenRedirects.push(init?.redirect);
+				return new Response(null, {
+					status,
+					headers: { location: "http://169.254.169.254/latest/meta-data/" },
+				});
+			});
+			const provider = new DeepSeekProvider({
+				apiKey: "dummy-test-key",
+				baseURL: "https://api.example.com/v1",
+				fetch: customFetch as typeof fetch,
+			});
+
+			await expect(
+				provider.complete({ compiledPrompt: compiled, model: "deepseek-chat" }),
+				`HTTP ${status}`,
+			).rejects.toThrow(new RegExp(`unexpected HTTP ${status} redirect`, "i"));
+			expect(seenRedirects).toEqual(["manual"]);
+			expect(customFetch).toHaveBeenCalledTimes(1);
+		}
 	});
 
 	it("fails closed on HTTP 200 text/html, empty body, invalid JSON, and embedded { error } payloads", async () => {

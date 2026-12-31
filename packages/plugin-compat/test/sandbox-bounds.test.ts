@@ -406,4 +406,34 @@ describe("SafeInterpreter sandbox memory DoS bounds", () => {
 			json: JSON.stringify({ a: 1, b: [true, null, undefined, "hi"] }, null, 2),
 		});
 	});
+
+	it("enforces MAX_PARSER_DEPTH on deeply chained unary and exponentiation expressions", async () => {
+		const overflowCases = [
+			{ label: "chained !", code: `return ${"!".repeat(1000)}true;` },
+			{ label: "chained -", code: `return ${"-".repeat(1000)}1;` },
+			{ label: "chained +", code: `return ${"+".repeat(1000)}1;` },
+			{ label: "chained ~", code: `return ${"~".repeat(1000)}1;` },
+			{ label: "chained typeof", code: `return ${"typeof ".repeat(1000)}1;` },
+			{ label: "chained void", code: `return ${"void ".repeat(1000)}1;` },
+			{ label: "chained await", code: `return ${"await ".repeat(1000)}1;` },
+			{ label: "chained prefix ++", code: `let x = 0; return ${"++".repeat(300)}x;` },
+			{ label: "chained **", code: `return ${"2 ** ".repeat(1000)}2;` },
+		];
+
+		for (const tc of overflowCases) {
+			await expect(evaluateSafeProgram(tc.code, {}), tc.label).rejects.toThrow(
+				/Script nesting depth exceeds maximum sandbox limit \(256\)/,
+			);
+		}
+
+		// Normal chained unary and right-associative exponentiation remain functional
+		const ok = await evaluateSafeProgram(
+			`const a = !!true;
+			const b = -(-5);
+			const c = 2 ** 3 ** 2;
+			return { a, b, c };`,
+			{},
+		);
+		expect(ok).toEqual({ a: true, b: 5, c: 512 });
+	});
 });

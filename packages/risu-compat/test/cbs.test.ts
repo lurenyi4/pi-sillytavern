@@ -461,4 +461,32 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		const longSingle = evaluateCbs(`{{roll::1d${"9".repeat(1000)}}}`, { deterministicMode: true });
 		expect(longSingle.text).toBe("0");
 	});
+
+	it("bounds evaluateSafeMath recursion depth and token count without throwing RangeError", () => {
+		// Deeply nested parentheses (5000 levels) in both {{calc::...}} and {{?...}}
+		const nestedParens = `${"(".repeat(5000)}1${")".repeat(5000)}`;
+		expect(evaluateCbs(`{{calc::${nestedParens}}}`).text).toBe("0");
+		expect(evaluateCbs(`{{? ${nestedParens}}}`).text).toBe("0");
+
+		// Deeply chained unary operators (5000 levels)
+		expect(evaluateCbs(`{{calc::${"-".repeat(5000)}1}}`).text).toBe("0");
+		expect(evaluateCbs(`{{calc::${"+".repeat(5000)}1}}`).text).toBe("0");
+		expect(evaluateCbs(`{{calc::${"!".repeat(5000)}1}}`).text).toBe("0");
+
+		// Deeply chained right-associative power operators (5000 levels)
+		const powerChain = `${"2^".repeat(5000)}2`;
+		const doubleStarChain = `${"2**".repeat(5000)}2`;
+		expect(evaluateCbs(`{{calc::${powerChain}}}`).text).toBe("0");
+		expect(evaluateCbs(`{{calc::${doubleStarChain}}}`).text).toBe("0");
+
+		// Oversized token stream (> MAX_MATH_TOKENS) fails safely to "0"
+		const hugeSum = `${"1+".repeat(5000)}1`;
+		expect(evaluateCbs(`{{calc::${hugeSum}}}`).text).toBe("0");
+
+		// Normal nested expressions within limits still evaluate accurately
+		expect(evaluateCbs("{{calc::((2 + 3) * 4)}}").text).toBe("20");
+		expect(evaluateCbs("{{calc::-(-5)}}").text).toBe("5");
+		expect(evaluateCbs("{{calc::2^3^2}}").text).toBe("512");
+		expect(evaluateCbs("{{? 2 ** 3 ** 2}}").text).toBe("512");
+	});
 });

@@ -1249,7 +1249,12 @@ class Parser {
 		const left = this.parseUnary();
 		if (this.isPunc("**")) {
 			this.next();
-			return { type: "BinaryExpression", operator: "**", left, right: this.parseExponentiation() };
+			return {
+				type: "BinaryExpression",
+				operator: "**",
+				left,
+				right: this.withDepth(() => this.parseExponentiation()),
+			};
 		}
 		return left;
 	}
@@ -1257,7 +1262,7 @@ class Parser {
 	private parseUnary(): Expr {
 		if (this.isKw("await")) {
 			this.next();
-			return { type: "AwaitExpression", argument: this.parseUnary() };
+			return { type: "AwaitExpression", argument: this.withDepth(() => this.parseUnary()) };
 		}
 		if (
 			this.isPunc("!") ||
@@ -1269,11 +1274,16 @@ class Parser {
 			this.isKw("delete")
 		) {
 			const operator = this.next().value;
-			return { type: "UnaryExpression", operator, argument: this.parseUnary() };
+			return { type: "UnaryExpression", operator, argument: this.withDepth(() => this.parseUnary()) };
 		}
 		if (this.isPunc("++") || this.isPunc("--")) {
 			const operator = this.next().value as "++" | "--";
-			return { type: "UpdateExpression", operator, argument: this.parseUnary(), prefix: true };
+			return {
+				type: "UpdateExpression",
+				operator,
+				argument: this.withDepth(() => this.parseUnary()),
+				prefix: true,
+			};
 		}
 		return this.parsePostfix();
 	}
