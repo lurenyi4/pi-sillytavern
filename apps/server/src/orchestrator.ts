@@ -62,6 +62,7 @@ import {
 	type TriggerRunResult,
 	type TriggerRuntimeHost,
 } from "@pi-sillytavern/risu-compat";
+import { getBuiltInPreset, getBuiltInPresets } from "./builtin-presets.ts";
 import {
 	type CompatPromptSessionContext,
 	compileCompatPrompt,
@@ -381,6 +382,18 @@ export class ChatOrchestrator {
 		if (!this.aiClient.listProviders().includes("faux")) {
 			this.aiClient.register(this.fauxProvider);
 		}
+	}
+
+	private async resolvePreset(presetId?: string): Promise<Preset | null> {
+		if (!presetId) return null;
+		return (await this.store.getPreset(presetId)) ?? getBuiltInPreset(presetId);
+	}
+
+	private async listAllAvailablePresets(): Promise<Preset[]> {
+		const userPresets = await this.store.listPresets();
+		const userIds = new Set(userPresets.map((p) => p.id));
+		const builtIns = getBuiltInPresets().filter((p) => !userIds.has(p.id));
+		return [...builtIns, ...userPresets];
 	}
 
 	private resolveUserIdentity(settings: ServerSettings): { activeUserName: string; activeUserPersona: string } {
@@ -963,7 +976,7 @@ export class ChatOrchestrator {
 			runCommand: async (command: string): Promise<void> => {
 				if (readOnly || !command.trim()) return;
 				const allChars = await this.store.listCharacters();
-				const allPresets = await this.store.listPresets();
+				const allPresets = await this.listAllAvailablePresets();
 				const chatState = this.getChatState(session.id);
 				let activeHost: InMemoryTavernHost | undefined;
 				const triggerGenContext: CompatPromptSessionContext = {
@@ -1075,7 +1088,7 @@ export class ChatOrchestrator {
 			settings,
 		] = await Promise.all([
 			this.store.getCharacter(session.characterId),
-			activePresetId ? this.store.getPreset(activePresetId) : Promise.resolve(null),
+			this.resolvePreset(activePresetId),
 			this.store.listModules(),
 			this.store.listLorebooks(),
 			this.store.getGlobalVariables(),
@@ -1328,7 +1341,7 @@ export class ChatOrchestrator {
 		const [loadedCharacter, loadedPreset, modules, allStoredLorebooks, globalVars, initialPresetVars, settings] =
 			await Promise.all([
 				input.characterId ? this.store.getCharacter(input.characterId) : Promise.resolve(null),
-				input.presetId ? this.store.getPreset(input.presetId) : Promise.resolve(null),
+				this.resolvePreset(input.presetId),
 				this.store.listModules(),
 				this.store.listLorebooks(),
 				this.store.getGlobalVariables(),
@@ -1601,7 +1614,7 @@ export class ChatOrchestrator {
 		}
 		const ctx = await this.loadContextForSession(session);
 		const allChars = await this.store.listCharacters();
-		const allPresets = await this.store.listPresets();
+		const allPresets = await this.listAllAvailablePresets();
 
 		const runtimeLorebooks: Lorebook[] = [...ctx.lorebooks];
 		if (ctx.character.characterBook) {
@@ -2795,6 +2808,7 @@ export class ChatOrchestrator {
 			let rawContent = "";
 			let rawReasoning = "";
 			let providerUsageReported = false;
+			let sawDone = false;
 			let finalUsage: UsageMetrics = {
 				inputTokens: compiled.totalEstimatedTokens,
 				outputTokens: 0,
@@ -2835,6 +2849,7 @@ export class ChatOrchestrator {
 						finalUsage = evt.usage;
 						yield { event: "usage", data: evt.usage };
 					} else if (evt.type === "done") {
+						sawDone = true;
 						rawContent = evt.content || rawContent;
 						rawReasoning = evt.reasoning ?? rawReasoning;
 						if (evt.usage) {
@@ -2867,6 +2882,12 @@ export class ChatOrchestrator {
 			if (controller.signal.aborted) {
 				await rollbackAppendedUserMessage();
 				yield { event: "error", data: { message: "Generation aborted" } };
+				return;
+			}
+
+			if (!sawDone) {
+				await rollbackAppendedUserMessage();
+				yield { event: "error", data: { message: "Provider stream ended without a terminal done event" } };
 				return;
 			}
 

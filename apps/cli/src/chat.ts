@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { stdin as input, stdout as output } from "node:process";
+import { stderr as defaultStderr, stdin as defaultStdin, stdout as defaultStdout } from "node:process";
 import { createInterface } from "node:readline/promises";
 import { DeepSeekProvider, FauxProvider, GeminiProvider, type LLMProvider } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, ChatMessage, Lorebook, Preset } from "@pi-sillytavern/core";
@@ -13,6 +13,10 @@ export interface ReplChatOptions {
 	maxContextTokens?: number;
 	provider?: "faux" | "gemini" | "deepseek";
 	model?: string;
+	llmProvider?: LLMProvider;
+	input?: NodeJS.ReadableStream;
+	output?: NodeJS.WritableStream;
+	errorOutput?: NodeJS.WritableStream;
 }
 
 function resolvePresetMaxContext(preset?: Preset): number | undefined {
@@ -65,11 +69,18 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 		preset = parsed.preset;
 	}
 
+	const input = options.input ?? defaultStdin;
+	const output = options.output ?? defaultStdout;
+	const errorOutput = options.errorOutput ?? defaultStderr;
+
 	const providerName = options.provider ?? "faux";
 	let provider: LLMProvider;
 	let model: string;
 
-	if (providerName === "gemini") {
+	if (options.llmProvider) {
+		provider = options.llmProvider;
+		model = options.model ?? "custom-cli";
+	} else if (providerName === "gemini") {
 		if (!process.env.GEMINI_API_KEY) {
 			throw new Error("GEMINI_API_KEY environment variable is required for --provider gemini");
 		}
@@ -81,7 +92,7 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 		}
 		provider = new DeepSeekProvider({ apiKey: process.env.DEEPSEEK_API_KEY });
 		model = options.model ?? "deepseek-chat";
-	} else {
+	} else if (providerName === "faux") {
 		provider = new FauxProvider({
 			responses: [
 				(req, idx) => ({
@@ -90,6 +101,8 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 			],
 		});
 		model = options.model ?? "faux-cli";
+	} else {
+		throw new Error(`Unknown provider "${String(providerName)}". Expected one of: faux, gemini, deepseek`);
 	}
 
 	const maxContextTokens = options.maxContextTokens ?? resolvePresetMaxContext(preset);
@@ -107,7 +120,16 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 	const rl = createInterface({ input, output });
 	try {
 		while (true) {
-			const line = (await rl.question("You> ")).trim();
+			let rawLine: string;
+			try {
+				rawLine = await rl.question("You> ");
+			} catch (err) {
+				if ((err as NodeJS.ErrnoException)?.code === "ERR_USE_AFTER_CLOSE") {
+					break;
+				}
+				throw err;
+			}
+			const line = rawLine.trim();
 			if (!line) continue;
 			if (line === "/exit" || line === "/quit") break;
 
@@ -126,16 +148,46 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 			let cacheHitRate = 0;
 			let cacheReadTokens = 0;
 			let inputTokens = compiled.totalEstimatedTokens;
+			let sawDone = false;
+			let streamError: Error | undefined;
 
-			for await (const evt of provider.stream({ compiledPrompt: compiled, model })) {
-				if (evt.type === "text_delta") {
-					assistantText += evt.text;
-					output.write(evt.text);
-				} else if (evt.type === "usage") {
-					cacheHitRate = evt.usage.cacheHitRate;
-					cacheReadTokens = evt.usage.cacheReadTokens;
-					inputTokens = evt.usage.inputTokens;
+			try {
+				for await (const evt of provider.stream({ compiledPrompt: compiled, model })) {
+					if (evt.type === "text_delta") {
+						assistantText += evt.text;
+						output.write(evt.text);
+					} else if (evt.type === "usage") {
+						cacheHitRate = evt.usage.cacheHitRate;
+						cacheReadTokens = evt.usage.cacheReadTokens;
+						inputTokens = evt.usage.inputTokens;
+					} else if (evt.type === "done") {
+						sawDone = true;
+						if (!assistantText && evt.content) {
+							assistantText = evt.content;
+							output.write(evt.content);
+						}
+						if (evt.usage) {
+							cacheHitRate = evt.usage.cacheHitRate;
+							cacheReadTokens = evt.usage.cacheReadTokens;
+							inputTokens = evt.usage.inputTokens;
+						}
+					} else if (evt.type === "error") {
+						streamError = evt.error instanceof Error ? evt.error : new Error(String(evt.error));
+						break;
+					}
 				}
+			} catch (err) {
+				streamError = err instanceof Error ? err : new Error(String(err));
+			}
+
+			if (!streamError && !sawDone) {
+				streamError = new Error("Provider stream ended without a terminal done event");
+			}
+
+			if (streamError) {
+				output.write("\n");
+				errorOutput.write(`Error: ${streamError.message}\n\n`);
+				continue;
 			}
 
 			const expectedPct = report ? Math.round(report.expectedPrefixHitRatio * 100) : 0;

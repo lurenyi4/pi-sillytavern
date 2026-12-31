@@ -13,6 +13,7 @@ import {
 	type TriggerScript,
 	type VariableMap,
 } from "@pi-sillytavern/core";
+import { isReservedBuiltInPresetId } from "./builtin-presets.ts";
 
 export type ModuleScope = "global" | "character" | "chat";
 
@@ -72,6 +73,8 @@ export interface ServerSettings {
 	maxTokens?: number;
 	/** Persisted active preset ID (empty string means Default Preset). */
 	activePresetId?: string;
+	/** Persisted UI language preference. */
+	language?: "en" | "zh-CN";
 }
 
 export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
@@ -346,6 +349,7 @@ export class FileDataStore {
 				? { maxTokens: saved.maxTokens }
 				: {}),
 			activePresetId: typeof saved?.activePresetId === "string" ? saved.activePresetId : "",
+			...(saved?.language === "en" || saved?.language === "zh-CN" ? { language: saved.language } : {}),
 		};
 	}
 
@@ -449,6 +453,13 @@ export class FileDataStore {
 			...(nextTopP !== undefined ? { topP: nextTopP } : {}),
 			...(nextMaxTokens !== undefined ? { maxTokens: Math.floor(nextMaxTokens) } : {}),
 			activePresetId: typeof rest.activePresetId === "string" ? rest.activePresetId : (current.activePresetId ?? ""),
+			...(rest.language === "en" || rest.language === "zh-CN"
+				? { language: rest.language }
+				: rest.language === "" || rest.language === null
+					? {}
+					: current.language === "en" || current.language === "zh-CN"
+						? { language: current.language }
+						: {}),
 		};
 		await atomicWriteJson(this.settingsPath, next);
 		return next;
@@ -557,6 +568,9 @@ export class FileDataStore {
 
 	async savePreset(preset: Preset): Promise<Preset> {
 		const id = sanitizeId(preset.id || preset.name || "preset", "preset");
+		if ((typeof preset.id === "string" && isReservedBuiltInPresetId(preset.id)) || isReservedBuiltInPresetId(id)) {
+			throw new Error(`Preset ID "${preset.id || id}" is reserved for built-in presets`);
+		}
 		const normalized: Preset = { ...preset, id };
 		await atomicWriteJson(join(this.presetsDir, `${id}.json`), normalized);
 		return normalized;

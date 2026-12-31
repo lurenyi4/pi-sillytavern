@@ -9,6 +9,18 @@ const RISU_PRESET_SECRET = "risupreset";
 const ZERO_IV_12 = new Uint8Array(12);
 const textDecoder = new TextDecoder("utf-8");
 
+export const RESERVED_BUILT_IN_PRESET_ID_RE = /^builtin-/i;
+
+/**
+ * Ensures a parsed or user-imported preset ID never collides with the reserved `builtin-*` namespace.
+ * Deterministically remaps any ID starting with `builtin-` (case-insensitive) to `custom-<id>`.
+ */
+export function ensureNonBuiltInPresetId(id: string): string {
+	const trimmed = id.trim();
+	if (!trimmed) return "custom-preset";
+	return RESERVED_BUILT_IN_PRESET_ID_RE.test(trimmed) ? `custom-${trimmed}` : trimmed;
+}
+
 export type PresetSourceFormat = "risup" | "risupreset" | "sillytavern-openai" | "risu-json";
 
 export interface ParsedPreset {
@@ -248,26 +260,49 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 	}
 
 	const name = asString(raw.name, fallbackName);
-	const id =
+	const rawSlug =
 		name
 			.toLowerCase()
 			.replace(/[^a-z0-9]+/g, "-")
 			.replace(/^-|-$/g, "") || "sillytavern-preset";
+	const id = ensureNonBuiltInPresetId(rawSlug);
+
+	// Support Text Completion / Chat Completion single system prompt fields when `prompts` array is absent
+	if (promptBlocks.length === 0) {
+		const sysContent = asString(raw.sysprompt) || asString(raw.system_prompt);
+		if (sysContent.trim()) {
+			promptBlocks.push({
+				identifier: "main",
+				name: "System Prompt",
+				role: "system",
+				content: sysContent,
+				enabled: true,
+				tier: 0,
+			});
+		}
+	}
 
 	const providerSettings: Record<string, unknown> = {};
-	if (asNumber(raw.openai_max_context) !== undefined) providerSettings.maxContext = raw.openai_max_context;
+	const maxContext = asNumber(raw.openai_max_context) ?? asNumber(raw.max_context);
+	if (maxContext !== undefined) providerSettings.maxContext = maxContext;
 	if (typeof raw.stream_openai === "boolean") providerSettings.stream = raw.stream_openai;
+	if (typeof raw.chat_completion_source === "string") {
+		providerSettings.chatCompletionSource = raw.chat_completion_source;
+	}
 	if (asNumber(raw.top_a) !== undefined) providerSettings.topA = raw.top_a;
 	if (asNumber(raw.min_p) !== undefined) providerSettings.minP = raw.min_p;
 	if (asNumber(raw.repetition_penalty) !== undefined) providerSettings.repetitionPenalty = raw.repetition_penalty;
 
+	const temperature = asNumber(raw.temperature) ?? asNumber(raw.temp);
+	const maxTokens = asNumber(raw.openai_max_tokens) ?? asNumber(raw.max_tokens) ?? asNumber(raw.max_length);
+
 	const preset: Preset = {
 		id,
 		name,
-		...(asNumber(raw.temperature) !== undefined ? { temperature: asNumber(raw.temperature) } : {}),
+		...(temperature !== undefined ? { temperature } : {}),
 		...(asNumber(raw.top_p) !== undefined ? { topP: asNumber(raw.top_p) } : {}),
 		...(asNumber(raw.top_k) !== undefined ? { topK: asNumber(raw.top_k) } : {}),
-		...(asNumber(raw.openai_max_tokens) !== undefined ? { maxTokens: asNumber(raw.openai_max_tokens) } : {}),
+		...(maxTokens !== undefined ? { maxTokens } : {}),
 		...(asNumber(raw.presence_penalty) !== undefined ? { presencePenalty: asNumber(raw.presence_penalty) } : {}),
 		...(asNumber(raw.frequency_penalty) !== undefined ? { frequencyPenalty: asNumber(raw.frequency_penalty) } : {}),
 		promptBlocks,
@@ -284,11 +319,12 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 
 function mapRisuPreset(raw: Record<string, unknown>, format: PresetSourceFormat): ParsedPreset {
 	const name = asString(raw.name, "RisuAI Preset");
-	const id =
+	const rawSlug =
 		name
 			.toLowerCase()
 			.replace(/[^a-z0-9]+/g, "-")
 			.replace(/^-|-$/g, "") || "risu-preset";
+	const id = ensureNonBuiltInPresetId(rawSlug);
 
 	const promptBlocks: PromptBlock[] = [];
 	let chatHistoryIndex: number | undefined;
@@ -437,12 +473,75 @@ function decodePresetPayloadBytes(bytes: Uint8Array): Record<string, unknown> {
 	return rec;
 }
 
+function mapNativePreset(raw: Record<string, unknown>, fallbackName = "Imported Preset"): ParsedPreset {
+	const name = asString(raw.name, fallbackName);
+	const rawId = asString(raw.id);
+	const baseId =
+		rawId && !RESERVED_BUILT_IN_PRESET_ID_RE.test(rawId.trim())
+			? rawId
+			: name
+					.toLowerCase()
+					.replace(/[^a-z0-9]+/g, "-")
+					.replace(/^-|-$/g, "") || "imported-preset";
+	const id = ensureNonBuiltInPresetId(baseId);
+	const rawBlocks = Array.isArray(raw.promptBlocks) ? raw.promptBlocks : [];
+	const promptBlocks: PromptBlock[] = [];
+	for (let i = 0; i < rawBlocks.length; i++) {
+		const rec = asRecord(rawBlocks[i]);
+		if (!rec) continue;
+		const tierVal = rec.tier === 0 || rec.tier === 2 ? rec.tier : undefined;
+		promptBlocks.push({
+			identifier: asString(rec.identifier, `block-${i}`),
+			name: asString(rec.name, `Block ${i + 1}`),
+			role: normalizeRole(rec.role),
+			content: asString(rec.content),
+			enabled: typeof rec.enabled === "boolean" ? rec.enabled : true,
+			...(tierVal !== undefined ? { tier: tierVal } : {}),
+			...(asNumber(rec.injectionPosition) !== undefined ? { injectionPosition: asNumber(rec.injectionPosition) } : {}),
+			...(asNumber(rec.injectionDepth) !== undefined ? { injectionDepth: asNumber(rec.injectionDepth) } : {}),
+		});
+	}
+	const providerSettings = asRecord(raw.providerSettings);
+	const preset: Preset = {
+		id,
+		name,
+		...(asNumber(raw.temperature) !== undefined ? { temperature: asNumber(raw.temperature) } : {}),
+		...(asNumber(raw.topP) !== undefined ? { topP: asNumber(raw.topP) } : {}),
+		...(asNumber(raw.topK) !== undefined ? { topK: asNumber(raw.topK) } : {}),
+		...(asNumber(raw.maxTokens) !== undefined ? { maxTokens: asNumber(raw.maxTokens) } : {}),
+		...(asNumber(raw.presencePenalty) !== undefined ? { presencePenalty: asNumber(raw.presencePenalty) } : {}),
+		...(asNumber(raw.frequencyPenalty) !== undefined ? { frequencyPenalty: asNumber(raw.frequencyPenalty) } : {}),
+		...(Array.isArray(raw.stopSequences)
+			? { stopSequences: raw.stopSequences.filter((s): s is string => typeof s === "string") }
+			: {}),
+		...(typeof raw.systemPrompt === "string" ? { systemPrompt: raw.systemPrompt } : {}),
+		...(typeof raw.postHistoryInstructions === "string"
+			? { postHistoryInstructions: raw.postHistoryInstructions }
+			: {}),
+		promptBlocks,
+		...(providerSettings ? { providerSettings: { ...providerSettings, builtIn: undefined } } : {}),
+	};
+	return {
+		format: "risu-json",
+		preset,
+		raw,
+	};
+}
+
 function isSillyTavernPresetObject(raw: Record<string, unknown>): boolean {
 	return (
 		Array.isArray(raw.prompts) ||
 		Array.isArray(raw.prompt_order) ||
 		raw.openai_max_context !== undefined ||
-		raw.openai_max_tokens !== undefined
+		raw.openai_max_tokens !== undefined ||
+		typeof raw.chat_completion_source === "string" ||
+		typeof raw.sysprompt === "string" ||
+		typeof raw.temp === "number" ||
+		(typeof raw.temperature === "number" &&
+			(typeof raw.top_p === "number" ||
+				typeof raw.top_k === "number" ||
+				typeof raw.system_prompt === "string" ||
+				typeof raw.instruct === "object"))
 	);
 }
 
@@ -454,6 +553,9 @@ function tryParseJsonPreset(text: string, filename?: string): ParsedPreset | nul
 		const rec = asRecord(parsed);
 		if (!rec) return null;
 		const fallbackName = filename?.replace(/\.[^.]+$/, "") || undefined;
+		if (Array.isArray(rec.promptBlocks)) {
+			return mapNativePreset(rec, fallbackName);
+		}
 		if (isSillyTavernPresetObject(rec)) {
 			return mapSillyTavernPreset(rec, fallbackName);
 		}

@@ -45,9 +45,11 @@ export {
 	type EncodeRisupOptions,
 	encodeRisup,
 	encryptRisuBuffer,
+	ensureNonBuiltInPresetId,
 	type ParsedPreset,
 	type PresetSourceFormat,
 	parsePreset,
+	RESERVED_BUILT_IN_PRESET_ID_RE,
 } from "./preset-parser.ts";
 export {
 	type ApplyRegexOptions,

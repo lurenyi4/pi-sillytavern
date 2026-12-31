@@ -412,7 +412,9 @@ export class GeminiProvider implements LLMProvider {
 				explicitCacheUsed,
 			};
 
+			let chunkCount = 0;
 			for await (const chunk of responseStream) {
+				chunkCount++;
 				if (request.signal?.aborted) {
 					throw new Error("Generation aborted");
 				}
@@ -451,6 +453,13 @@ export class GeminiProvider implements LLMProvider {
 					});
 					yield { type: "usage", usage: latestUsage };
 				}
+			}
+
+			if (request.signal?.aborted) {
+				throw new Error("Generation aborted");
+			}
+			if (chunkCount === 0) {
+				throw new Error("Provider returned an empty stream response");
 			}
 
 			yield {

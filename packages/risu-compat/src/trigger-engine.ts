@@ -205,11 +205,18 @@ export class TriggerEngine {
 	private readonly maxRecursionDepth: number;
 	private readonly maxLoopIterations: number;
 	private readonly luaEngines = new Map<string, RisuLuaEngine>();
+	private readonly loadingLuaEngines = new Map<string, Promise<RisuLuaEngine>>();
+	private readonly inFlightLuaEngines = new Set<RisuLuaEngine>();
+	private disposed = false;
 
 	constructor(options: TriggerEngineOptions = {}) {
 		this.luaTimeoutMs = options.luaTimeoutMs ?? 5000;
 		this.maxRecursionDepth = options.maxRecursionDepth ?? 8;
 		this.maxLoopIterations = options.maxLoopIterations ?? 1000;
+	}
+
+	get isDisposed(): boolean {
+		return this.disposed;
 	}
 
 	/**
@@ -303,13 +310,19 @@ export class TriggerEngine {
 	}
 
 	/**
-	 * Disposes all cached `RisuLuaEngine` WASM instances cleanly.
+	 * Disposes all cached and in-flight `RisuLuaEngine` WASM instances cleanly.
 	 */
 	dispose(): void {
+		this.disposed = true;
 		for (const engine of this.luaEngines.values()) {
 			engine.dispose();
 		}
+		for (const engine of this.inFlightLuaEngines) {
+			engine.dispose();
+		}
 		this.luaEngines.clear();
+		this.inFlightLuaEngines.clear();
+		this.loadingLuaEngines.clear();
 	}
 
 	private async getOrLoadLuaEngine(
@@ -318,18 +331,44 @@ export class TriggerEngine {
 		triggerId: string,
 		host: TriggerRuntimeHost,
 	): Promise<RisuLuaEngine> {
+		if (this.disposed) {
+			throw new Error("TriggerEngine has been disposed");
+		}
 		const existing = this.luaEngines.get(key);
 		if (existing && !existing.isDisposed) {
-			existing.setHost(host);
 			return existing;
 		}
-		const engine = new RisuLuaEngine({
-			timeoutMs: this.luaTimeoutMs,
-			triggerId,
-		});
-		await engine.loadScript(code, host);
-		this.luaEngines.set(key, engine);
-		return engine;
+		const pending = this.loadingLuaEngines.get(key);
+		if (pending) {
+			return pending;
+		}
+		let loadPromise: Promise<RisuLuaEngine> | undefined;
+		loadPromise = (async () => {
+			const engine = new RisuLuaEngine({
+				timeoutMs: this.luaTimeoutMs,
+				triggerId,
+			});
+			this.inFlightLuaEngines.add(engine);
+			try {
+				await engine.loadScript(code, host);
+				if (this.disposed) {
+					engine.dispose();
+					throw new Error("TriggerEngine has been disposed");
+				}
+				this.luaEngines.set(key, engine);
+				return engine;
+			} catch (err) {
+				engine.dispose();
+				throw err;
+			} finally {
+				this.inFlightLuaEngines.delete(engine);
+				if (loadPromise && this.loadingLuaEngines.get(key) === loadPromise) {
+					this.loadingLuaEngines.delete(key);
+				}
+			}
+		})();
+		this.loadingLuaEngines.set(key, loadPromise);
+		return loadPromise;
 	}
 
 	private evaluateConditions(conditions: readonly TriggerCondition[], host: TriggerRuntimeHost): boolean {
@@ -490,20 +529,16 @@ export class TriggerEngine {
 			if (luaCode !== null) {
 				const key = hashScriptKey(scriptIndex * 1000 + j, luaCode);
 				const luaEngine = await this.getOrLoadLuaEngine(key, luaCode, script.comment || `trigger-${scriptIndex}`, host);
-				luaEngine.resetRunState();
 
 				const lifecycle = modeToLuaLifecycle(mode);
-				if (lifecycle) {
-					if (lifecycle === "onButtonClick") {
-						await luaEngine.callLifecycle(lifecycle, host, options.data ?? options.triggerName ?? "");
-					} else {
-						await luaEngine.callLifecycle(lifecycle, host);
-					}
-				}
+				const runOutcome =
+					lifecycle === "onButtonClick"
+						? await luaEngine.runLifecycleWithState(lifecycle, host, options.data ?? options.triggerName ?? "")
+						: await luaEngine.runLifecycleWithState(lifecycle ?? undefined, host);
 
-				result.logs.push(...luaEngine.getLogs());
-				result.alerts.push(...luaEngine.getAlerts());
-				if (luaEngine.wasStopped()) {
+				result.logs.push(...runOutcome.logs);
+				result.alerts.push(...runOutcome.alerts);
+				if (runOutcome.stopped) {
 					result.stopped = true;
 				}
 				continue;

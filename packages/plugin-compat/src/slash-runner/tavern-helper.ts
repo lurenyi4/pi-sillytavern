@@ -17,8 +17,18 @@ import {
 	type VariableScope,
 } from "@pi-sillytavern/core";
 import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern/risu-compat";
+import { resolveBuiltInExtensionType, TAVERN_HELPER_VERSION } from "../builtin-extensions.ts";
 import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
-import { cloneDeep, isPlainObject, merge, get as pathGet, unset } from "../prompt-template/lodash-lite.ts";
+import {
+	cloneDeep,
+	isPlainObject,
+	merge,
+	type PathInput,
+	parsePath,
+	get as pathGet,
+	set as pathSet,
+	unset,
+} from "../prompt-template/lodash-lite.ts";
 import { expandVariableMacros } from "../prompt-template/variable-macros.ts";
 import {
 	type AudioChannel,
@@ -928,6 +938,29 @@ export class TavernHelper {
 		return cloneDeep(next);
 	}
 
+	setVariable(path: PathInput, value: unknown, option: VariableOption = {}): VariableMap {
+		if (typeof path !== "string" && !Array.isArray(path)) {
+			throw new TypeError("Variable path must be a string or path segment array");
+		}
+		const { scope, bag, setBag } = this.resolveVariableBag(option);
+		const segments = parsePath(path);
+		if (segments.length === 0) {
+			return cloneDeep(bag);
+		}
+		const clonedValue = cloneDeep(value);
+		pathSet(bag, segments, clonedValue);
+		setBag(bag);
+		const patch: VariableMap = {};
+		pathSet(patch, segments, cloneDeep(clonedValue));
+		void this.host.eventBus.emit("VARIABLES_UPDATED", {
+			sessionId: this.host.getSession().id,
+			scope,
+			patch,
+			variables: this.host.getVariables(),
+		});
+		return cloneDeep(bag);
+	}
+
 	deleteVariable(path: string, option: VariableOption = {}): { variables: VariableMap; delete_occurred: boolean } {
 		const { scope, bag, setBag } = this.resolveVariableBag(option);
 		const deleted = unset(bag, path);
@@ -1323,12 +1356,10 @@ export class TavernHelper {
 	/** Evaluates an EJS template against the current TavernRuntimeHost state. */
 	async evalEjsTemplate(template: string, extraGlobals?: Record<string, unknown>): Promise<string> {
 		const hostVars = this.host.getVariables();
-		const scopedVars: ScopedVariables =
-			this.currentMessageIdOverride !== undefined
-				? Object.assign(Object.create(null) as ScopedVariables, hostVars, {
-						message: this.resolveVariableBag({ type: "message" }).bag,
-					})
-				: hostVars;
+		const messageBinding = this.resolveVariableBag({ type: "message" });
+		const scopedVars: ScopedVariables = Object.assign(Object.create(null) as ScopedVariables, hostVars, {
+			message: messageBinding.bag,
+		});
 		const res = await evaluateEjs(String(template ?? ""), {
 			variables: scopedVars,
 			character: this.host.getActiveCharacter(),
@@ -1338,6 +1369,19 @@ export class TavernHelper {
 			userName: this.host.userName,
 			globals: extraGlobals,
 		});
+		for (const scope of res.mutatedScopes) {
+			if (scope === "message") {
+				messageBinding.setBag(scopedVars.message);
+			} else {
+				this.resolveVariableBag({ type: scope }).setBag(scopedVars[scope]);
+			}
+			void this.host.eventBus.emit("VARIABLES_UPDATED", {
+				sessionId: this.host.getSession().id,
+				scope,
+				patch: cloneDeep(scopedVars[scope]),
+				variables: this.host.getVariables(),
+			});
+		}
 		return res.output;
 	}
 
@@ -1756,12 +1800,15 @@ export class TavernHelper {
 
 	// ==================== CROSS-PLUGIN ====================
 
+	getTavernHelperVersion(): string {
+		return TAVERN_HELPER_VERSION;
+	}
+
 	getExtensionType(name: string): ExtensionType | null {
 		if (this.host.getExtensionType) {
 			return this.host.getExtensionType(name);
 		}
-		const builtIn = new Set(["JS-Slash-Runner", "ST-Prompt-Template", "TavernHelper", "pi-sillytavern"]);
-		return builtIn.has(name) ? "system" : null;
+		return resolveBuiltInExtensionType(name);
 	}
 
 	isInstalledExtension(name: string): boolean {

@@ -58,17 +58,26 @@ export async function collectStreamCompletion(
 	let finishReason: string | undefined;
 	let cacheKey: string | undefined;
 	let explicitCacheUsed: boolean | undefined;
+	let sawDone = false;
 
 	for await (const event of events) {
+		if (event.type === "error") {
+			throw event.error instanceof Error ? event.error : new Error(String(event.error));
+		}
 		if (event.type === "start") {
 			cacheKey = event.cacheKey;
 			explicitCacheUsed = event.explicitCacheUsed;
 		} else if (event.type === "done") {
+			sawDone = true;
 			content = event.content;
 			reasoning = event.reasoning;
 			usage = event.usage;
 			finishReason = event.finishReason;
 		}
+	}
+
+	if (!sawDone) {
+		throw new Error(`Stream from provider "${provider}" ended without a terminal done event`);
 	}
 
 	return {

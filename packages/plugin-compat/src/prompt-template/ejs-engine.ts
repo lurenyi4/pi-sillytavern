@@ -15,6 +15,13 @@ import {
 } from "@pi-sillytavern/core";
 import type { PromptTier } from "@pi-sillytavern/prompt-engine";
 import {
+	BUILT_IN_EXTENSION_NAMES,
+	BUILT_IN_EXTENSION_SETTINGS,
+	isBuiltInExtensionInstalled,
+	resolveBuiltInExtensionType,
+	TAVERN_HELPER_VERSION,
+} from "../builtin-extensions.ts";
+import {
 	cloneDeep,
 	lodashLite,
 	merge,
@@ -1491,6 +1498,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		containsEjsTags,
 	});
 
+	const frozenExtensionNames = freezeReadOnlyDeep([...BUILT_IN_EXTENSION_NAMES]);
+	const frozenExtensionSettings = freezeReadOnlyDeep(cloneDeep(BUILT_IN_EXTENSION_SETTINGS));
+
 	const sillyTavernObject = freezeReadOnlyDeep({
 		getContext: () => {
 			frameStorage.getStore()?.accessedScopes.add("chat");
@@ -1508,6 +1518,8 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 				chat: chatArr,
 				characters: cachedCharacters,
 				chatMetadata,
+				extensionNames: frozenExtensionNames,
+				extensionSettings: frozenExtensionSettings,
 			});
 		},
 	});
@@ -1589,6 +1601,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		lastCharMessageId,
 		lastMessageId,
 		SillyTavern: sillyTavernObject,
+		isInstalledExtension: (name: unknown): boolean => isBuiltInExtensionInstalled(name),
+		getExtensionType: (name: unknown) => resolveBuiltInExtensionType(name),
+		getTavernHelperVersion: (): string => TAVERN_HELPER_VERSION,
 	});
 
 	if (context.globals) {

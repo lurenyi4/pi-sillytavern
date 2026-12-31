@@ -1,6 +1,9 @@
+import { type TranslationKey, t } from "./i18n.js";
+
 export interface SlashCommandSpec {
 	name: string;
 	syntax: string;
+	descriptionKey: TranslationKey;
 	description: string;
 	insertTemplate: string;
 }
@@ -12,72 +15,84 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
 	{
 		name: "/echo",
 		syntax: "/echo <text>",
+		descriptionKey: "slash.echo",
 		description: "Output text or pipe value as a system message",
 		insertTemplate: "/echo ",
 	},
 	{
 		name: "/setvar",
 		syntax: "/setvar key=<name> <value>",
+		descriptionKey: "slash.setvar",
 		description: "Set a chat/global variable",
 		insertTemplate: "/setvar key=",
 	},
 	{
 		name: "/getvar",
 		syntax: "/getvar key=<name>",
+		descriptionKey: "slash.getvar",
 		description: "Read a chat/global variable into the pipe",
 		insertTemplate: "/getvar key=",
 	},
 	{
 		name: "/addvar",
 		syntax: "/addvar key=<name> <delta>",
+		descriptionKey: "slash.addvar",
 		description: "Increment or append to a variable",
 		insertTemplate: "/addvar key=",
 	},
 	{
 		name: "/pass",
 		syntax: "/pass <value>",
+		descriptionKey: "slash.pass",
 		description: "Pass a literal value to the next piped command",
 		insertTemplate: "/pass ",
 	},
 	{
 		name: "/let",
 		syntax: "/let key=<name> <value>",
+		descriptionKey: "slash.let",
 		description: "Declare a local pipe-scoped variable",
 		insertTemplate: "/let key=",
 	},
 	{
 		name: "/var",
 		syntax: "/var <name> [value]",
+		descriptionKey: "slash.var",
 		description: "Read or update a local pipe-scoped variable",
 		insertTemplate: "/var ",
 	},
 	{
 		name: "/send",
 		syntax: "/send [role=user|assistant|system] <text>",
+		descriptionKey: "slash.send",
 		description: "Insert a message directly into the chat log",
 		insertTemplate: "/send ",
 	},
 	{
 		name: "/inject",
 		syntax: "/inject id=<id> [role=system] <text>",
+		descriptionKey: "slash.inject",
 		description: "Inject a dynamic Tier 2 prompt block",
 		insertTemplate: "/inject id=",
 	},
 	{
 		name: "/flushinject",
 		syntax: "/flushinject [id=<id>]",
+		descriptionKey: "slash.flushinject",
 		description: "Remove one or all dynamic prompt injections",
 		insertTemplate: "/flushinject ",
 	},
 	{
 		name: "/event-emit",
 		syntax: "/event-emit <eventName> [args...]",
+		descriptionKey: "slash.eventEmit",
 		description: "Emit a TavernHelper event to listeners",
 		insertTemplate: "/event-emit ",
 	},
 	{
 		name: "/ejs",
 		syntax: "/ejs <template>",
+		descriptionKey: "slash.ejs",
 		description: "Evaluate a sandboxed EJS template expression",
 		insertTemplate: "/ejs ",
 	},
@@ -179,7 +194,7 @@ export class SlashAutocompleteController {
 		const list = document.createElement("ul");
 		list.className = "slash-list";
 		list.setAttribute("role", "listbox");
-		list.setAttribute("aria-label", "Slash command suggestions");
+		list.setAttribute("aria-label", t("slash.listboxAria"));
 
 		this.matches.forEach((spec, idx) => {
 			const li = document.createElement("li");
@@ -204,7 +219,7 @@ export class SlashAutocompleteController {
 
 			const desc = document.createElement("span");
 			desc.className = "slash-desc";
-			desc.textContent = spec.description;
+			desc.textContent = t(spec.descriptionKey);
 
 			btn.append(top, desc);
 			li.appendChild(btn);
