@@ -488,4 +488,90 @@ describe("P1 Regression Suite: Shared Compat Prompt Pipeline & Historical Iframe
 		});
 		expect(turn1AfterStale.result).toEqual({ hp: 42, tag: "TURN_ONE" });
 	});
+
+	it("resets targetMsg.variables to {} in memory and persisted storage on regenerate when the new swipe has no message variables", async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "pi-st-regen-swipe-vars-"));
+		const faux = new RecordingFauxProvider({
+			responses: ["Regenerated response without message variables."],
+		});
+		server = createServer({
+			dataDir: tempDir,
+			port: 0,
+			host: "127.0.0.1",
+			fauxProvider: faux,
+		});
+		const { url: baseUrl } = await server.start();
+
+		const createRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "Regenerate Swipe Variables Reset" }),
+		});
+		expect(createRes.status).toBe(201);
+		const chat = (await createRes.json()) as { id: string };
+
+		const now = Date.now();
+		await server.store.chatStore.appendMessage(
+			chat.id,
+			{
+				id: "msg-user-0",
+				role: "user",
+				name: "User",
+				content: "Hello",
+				swipes: [{ id: "sw-u-0", content: "Hello", createdAt: now }],
+				swipeId: 0,
+				createdAt: now,
+			},
+			now,
+		);
+		await server.store.chatStore.appendMessage(
+			chat.id,
+			{
+				id: "msg-asst-0",
+				role: "assistant",
+				name: "Assistant",
+				content: "Original swipe with variables",
+				swipes: [
+					{
+						id: "sw-a-0",
+						content: "Original swipe with variables",
+						variables: { hp: 100, secret: "swipe0-only" },
+						createdAt: now + 1,
+					},
+				],
+				swipeId: 0,
+				variables: { hp: 100, secret: "swipe0-only" },
+				createdAt: now + 1,
+			},
+			now + 1,
+		);
+
+		// Regenerate the assistant message; the new swipe has no message-scoped variables
+		const regenRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ regenerate: true }),
+		});
+		expect(regenRes.status).toBe(200);
+		const sseBody = await regenRes.text();
+		expect(sseBody).toContain("event: done");
+
+		// Persisted message must have swipeId=1, variables={}, and preserve swipe 0's variables untouched
+		const persisted = await server.store.getChat(chat.id);
+		const regeneratedMsg = persisted?.messages.find((m) => m.id === "msg-asst-0");
+		expect(regeneratedMsg).toBeDefined();
+		expect(regeneratedMsg?.swipeId).toBe(1);
+		expect(regeneratedMsg?.swipes).toHaveLength(2);
+		expect(regeneratedMsg?.swipes[0].variables).toEqual({ hp: 100, secret: "swipe0-only" });
+		expect(regeneratedMsg?.swipes[1].variables).toBeUndefined();
+		expect(regeneratedMsg?.variables).toEqual({});
+
+		// Reading message variables via RPC on the regenerated message must NOT leak swipe 0's variables
+		const varsAfterRegen = await postRpc(baseUrl, chat.id, "getVariables", [{ type: "message" }], {
+			messageId: "msg-asst-0",
+			iframeName: "iframe-regen-0",
+		});
+		expect(varsAfterRegen.error).toBeUndefined();
+		expect(varsAfterRegen.result).toEqual({});
+	});
 });

@@ -2483,6 +2483,8 @@ export class ChatOrchestrator {
 						return;
 					}
 				}
+				// A regenerated swipe starts with clean message-scoped variables rather than inheriting the previous swipe's variables
+				ctx.variables.message = {};
 			}
 
 			// Validate and resolve AI provider BEFORE mutating chat history or persisting user messages
@@ -2970,7 +2972,7 @@ export class ChatOrchestrator {
 				const nextSwipeId = updatedSwipes.length - 1;
 				targetMsg.content = outputContent;
 				targetMsg.reasoning = rawReasoning || undefined;
-				targetMsg.variables = swipeVariables ? structuredClone(swipeVariables) : targetMsg.variables;
+				targetMsg.variables = swipeVariables ? structuredClone(swipeVariables) : {};
 				targetMsg.swipes = updatedSwipes;
 				targetMsg.swipeId = nextSwipeId;
 				targetMsg.updatedAt = now;
@@ -2981,7 +2983,7 @@ export class ChatOrchestrator {
 					{
 						content: outputContent,
 						...(rawReasoning ? { reasoning: rawReasoning } : { reasoning: undefined }),
-						...(swipeVariables ? { variables: structuredClone(swipeVariables) } : {}),
+						variables: swipeVariables ? structuredClone(swipeVariables) : {},
 						swipes: updatedSwipes,
 						swipeId: nextSwipeId,
 					},

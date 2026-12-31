@@ -460,13 +460,17 @@ export class TavernHelper {
 			}
 			if (patch.swipe_id !== undefined) {
 				target.swipeId = patch.swipe_id;
-				if (patch.data === undefined) {
-					const activeSwipe =
-						target.swipes.length > 0 && target.swipeId >= 0 && target.swipeId < target.swipes.length
-							? target.swipes[target.swipeId]
-							: undefined;
-					if (activeSwipe?.variables !== undefined) {
-						target.variables = cloneDeep(activeSwipe.variables);
+			}
+			target.swipeId = target.swipes.length > 0 ? Math.max(0, Math.min(target.swipeId, target.swipes.length - 1)) : 0;
+			if (patch.swipes !== undefined || patch.swipe_id !== undefined) {
+				const activeSwipe = target.swipes[target.swipeId];
+				if (activeSwipe) {
+					if (patch.message === undefined) {
+						target.content = activeSwipe.content;
+					}
+					target.reasoning = activeSwipe.reasoning;
+					if (patch.data === undefined) {
+						target.variables = activeSwipe.variables !== undefined ? cloneDeep(activeSwipe.variables) : {};
 					}
 				}
 			}
@@ -517,7 +521,14 @@ export class TavernHelper {
 				role: input.role,
 				name: defaultName,
 				content: input.message,
-				swipes: [{ id: `${id}-swipe-0`, content: input.message, createdAt: now }],
+				swipes: [
+					{
+						id: `${id}-swipe-0`,
+						content: input.message,
+						createdAt: now,
+						...(input.data ? { variables: cloneDeep(input.data) } : {}),
+					},
+				],
 				swipeId: 0,
 				createdAt: now,
 				...(input.data ? { variables: cloneDeep(input.data) } : {}),
