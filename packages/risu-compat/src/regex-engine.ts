@@ -40,10 +40,17 @@ export interface RegexSideEffects {
 	injections: string[];
 }
 
+export interface RegexExecutionDiagnostic {
+	scriptId: string;
+	scriptName: string;
+	reason: string;
+}
+
 export interface ApplyRegexWithMetadataResult {
 	text: string;
 	emotions: string[];
 	injections: string[];
+	diagnostics: RegexExecutionDiagnostic[];
 }
 
 export interface ApplyRegexOptions {
@@ -62,18 +69,31 @@ export interface ApplyRegexOptions {
 	cbsContext?: CbsContext;
 	/** Optional collector for RisuAI `@@emo <name>` and `@@inject <text>` side-effect directives. */
 	sideEffects?: RegexSideEffects;
+	/** Optional collector for skipped/invalid/timed-out regex script diagnostics. */
+	diagnostics?: RegexExecutionDiagnostic[];
 }
 
 function mapSillyTavernPlacementCode(value: number | string): RegexPlacement | null {
 	if (typeof value === "string") {
-		switch (value) {
+		const trimmed = value.trim();
+		switch (trimmed) {
 			case "user_input":
 			case "ai_output":
 			case "slash_command":
 			case "world_info":
 			case "prompt":
 			case "translation":
-				return value;
+				return trimmed;
+			case "1":
+				return "user_input";
+			case "2":
+				return "ai_output";
+			case "3":
+				return "slash_command";
+			case "5":
+				return "world_info";
+			case "6":
+				return "prompt";
 			default:
 				return null;
 		}
@@ -157,6 +177,17 @@ export function normalizeRisuScript(script: RisuCustomScript, index = 0): RegexS
 	};
 }
 
+function parseOptionalDepth(value: unknown): number | undefined {
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (!trimmed) return undefined;
+		const parsed = Number(trimmed);
+		if (Number.isFinite(parsed)) return parsed;
+	}
+	return undefined;
+}
+
 /**
  * Normalizes a SillyTavern Regex extension script into `@pi-sillytavern/core`'s `RegexScript`.
  */
@@ -165,10 +196,8 @@ export function normalizeSillyTavernRegexScript(script: RawSillyTavernRegexScrip
 		.map(mapSillyTavernPlacementCode)
 		.filter((p): p is RegexPlacement => p !== null);
 
-	const minDepth =
-		typeof script.minDepth === "number" && Number.isFinite(script.minDepth) ? script.minDepth : undefined;
-	const maxDepth =
-		typeof script.maxDepth === "number" && Number.isFinite(script.maxDepth) ? script.maxDepth : undefined;
+	const minDepth = parseOptionalDepth(script.minDepth);
+	const maxDepth = parseOptionalDepth(script.maxDepth);
 
 	return {
 		id: script.id || `st-regex-${index}`,
@@ -212,16 +241,44 @@ function escapeRegExp(literal: string): string {
 }
 
 const MAX_COMPILED_REGEX_CACHE = 2048;
-const COMPILED_REGEX_CACHE = new Map<string, RegExp | null>();
+const MAX_ST_REGEX_PATTERN_LENGTH = 8_192;
+const MAX_REGEX_PIPELINE_TEXT_LENGTH = Math.max(MAX_REGEX_INPUT_LENGTH, 512_000);
+const COMPILED_REGEX_CACHE = new Map<string, { regex: RegExp | null; reason?: string }>();
 
-function compileRegex(rawPattern: string): RegExp | null {
-	if (!rawPattern) return null;
+/**
+ * Detects adjacent or optional-only-separated overlapping quantifier chains like
+ * `(a+)(a+)`, `(?:a+)(?:a+)`, `(a+)b?(a+)`, `(.*)(.*)` while allowing real-world
+ * SillyTavern tag/delimiter-separated patterns like `\s*<KURO>([\s\S]*?)</KURO>\s*`.
+ */
+const ADJACENT_QUANTIFIER_HAZARD_RE =
+	/(?:[*+]|\{\d+,\d*\})\??\)?(?:\s*|\(\?:[^)]+\)\?|\\?.?\?)\(?(?:\?:)?(?:\\.|\[[^\]]+\]|[^()|*+?{}])(?:[*+]|\{\d+,\d*\})/;
+
+function isPermittedComplexSillyTavernRegex(body: string, reason: string): boolean {
+	if (body.length > MAX_ST_REGEX_PATTERN_LENGTH) return false;
+	if (
+		reason.startsWith("Lookaround assertions") ||
+		reason.startsWith("Backreferences") ||
+		reason.startsWith("Regex capturing group count") ||
+		reason.startsWith("Regex pattern length") ||
+		reason.startsWith("Regex exceeds maximum ambiguous branching complexity")
+	) {
+		return true;
+	}
+	if (reason.startsWith("Overlapping variable/unbounded quantifiers")) {
+		return !ADJACENT_QUANTIFIER_HAZARD_RE.test(body);
+	}
+	return false;
+}
+
+function compileRegex(rawPattern: string): { regex: RegExp | null; reason?: string } {
+	if (!rawPattern) return { regex: null, reason: "Empty regex pattern" };
 	const cached = COMPILED_REGEX_CACHE.get(rawPattern);
 	if (cached !== undefined) {
-		if (cached) cached.lastIndex = 0;
+		if (cached.regex) cached.regex.lastIndex = 0;
 		return cached;
 	}
 	let compiled: RegExp | null = null;
+	let reason: string | undefined;
 	try {
 		let body = rawPattern;
 		let flags = "g";
@@ -235,11 +292,15 @@ function compileRegex(rawPattern: string): RegExp | null {
 				}
 			}
 		}
-		if (validateSafeRegex(body, flags).safe) {
+		const safety = validateSafeRegex(body, flags);
+		if (safety.safe || isPermittedComplexSillyTavernRegex(body, safety.reason)) {
 			compiled = new RegExp(body, flags);
+		} else {
+			reason = safety.reason;
 		}
-	} catch {
+	} catch (err) {
 		compiled = null;
+		reason = err instanceof Error ? err.message : String(err);
 	}
 	if (COMPILED_REGEX_CACHE.size >= MAX_COMPILED_REGEX_CACHE) {
 		const oldestKey = COMPILED_REGEX_CACHE.keys().next().value;
@@ -247,8 +308,9 @@ function compileRegex(rawPattern: string): RegExp | null {
 			COMPILED_REGEX_CACHE.delete(oldestKey);
 		}
 	}
-	COMPILED_REGEX_CACHE.set(rawPattern, compiled);
-	return compiled;
+	const entry = { regex: compiled, reason };
+	COMPILED_REGEX_CACHE.set(rawPattern, entry);
+	return entry;
 }
 
 function resolveFilterContext(options: ApplyRegexOptions): {
@@ -414,12 +476,12 @@ export function applyRegexScripts(
 	scripts: readonly RegexScript[],
 	options: ApplyRegexOptions = {},
 ): string {
-	if (scripts.length === 0 || text.length > MAX_REGEX_INPUT_LENGTH) return text;
+	if (scripts.length === 0 || text.length > MAX_REGEX_PIPELINE_TEXT_LENGTH) return text;
 	const filter = resolveFilterContext(options);
 	let current = text;
 
 	for (const script of scripts) {
-		if (current.length > MAX_REGEX_INPUT_LENGTH) break;
+		if (current.length > MAX_REGEX_PIPELINE_TEXT_LENGTH) break;
 		if (!shouldRunScript(script, filter, options)) continue;
 
 		let patternSource = script.findRegex;
@@ -438,55 +500,67 @@ export function applyRegexScripts(
 			}
 		}
 
-		const regex = compileRegex(patternSource);
-		if (!regex) continue;
+		const compiled = compileRegex(patternSource);
+		if (!compiled.regex) {
+			options.diagnostics?.push({
+				scriptId: script.id,
+				scriptName: script.scriptName,
+				reason: compiled.reason ?? "Failed to compile regex pattern",
+			});
+			continue;
+		}
 
 		const directives = parseReplacementDirectives(script.replaceString);
 		const movedTopChunks: string[] = [];
 		const movedBottomChunks: string[] = [];
 
 		try {
-			current = replaceSafeRegExpWithTimeout(current, regex, (fullMatch, ...captureArgs: unknown[]) => {
-				// Last two args of String.prototype.replace callback are offset & input (and optional groups object)
-				const trimmedMatch = applyTrimStrings(fullMatch, script.trimStrings);
-				let replacement = directives.template.replace(/\{\{match\}\}/gi, trimmedMatch);
+			current = replaceSafeRegExpWithTimeout(
+				current,
+				compiled.regex,
+				(fullMatch, ...captureArgs: unknown[]) => {
+					// Last two args of String.prototype.replace callback are offset & input (and optional groups object)
+					const trimmedMatch = applyTrimStrings(fullMatch, script.trimStrings);
+					let replacement = directives.template.replace(/\{\{match\}\}/gi, trimmedMatch);
 
-				// Support standard $&, $1..$9 capture group references before CBS evaluation
-				const stringCaptures: string[] = [];
-				for (const arg of captureArgs) {
-					if (typeof arg === "number") break;
-					stringCaptures.push(typeof arg === "string" ? applyTrimStrings(arg, script.trimStrings) : "");
-				}
-				replacement = replacement.replace(/\$(&|\d+)/g, (token, ref: string) => {
-					if (ref === "&") return trimmedMatch;
-					const idx = Number.parseInt(ref, 10) - 1;
-					if (idx >= 0 && idx < stringCaptures.length) {
-						return stringCaptures[idx];
+					// Support standard $&, $1..$9 capture group references before CBS evaluation
+					const stringCaptures: string[] = [];
+					for (const arg of captureArgs) {
+						if (typeof arg === "number") break;
+						stringCaptures.push(typeof arg === "string" ? applyTrimStrings(arg, script.trimStrings) : "");
 					}
-					return token;
-				});
+					replacement = replacement.replace(/\$(&|\d+)/g, (token, ref: string) => {
+						if (ref === "&") return trimmedMatch;
+						const idx = Number.parseInt(ref, 10) - 1;
+						if (idx >= 0 && idx < stringCaptures.length) {
+							return stringCaptures[idx];
+						}
+						return token;
+					});
 
-				if ((directives.forceCbs || options.cbsContext) && replacement.includes("{{")) {
-					replacement = evaluateCbs(replacement, options.cbsContext ?? {}).text;
-				}
+					if ((directives.forceCbs || options.cbsContext) && replacement.includes("{{")) {
+						replacement = evaluateCbs(replacement, options.cbsContext ?? {}).text;
+					}
 
-				replacement = extractSideEffectDirectives(replacement, options.sideEffects);
+					replacement = extractSideEffectDirectives(replacement, options.sideEffects);
 
-				if (directives.noEndNl) {
-					replacement = replacement.replace(/\r?\n$/, "");
-				}
+					if (directives.noEndNl) {
+						replacement = replacement.replace(/\r?\n$/, "");
+					}
 
-				if (directives.moveTop) {
-					if (replacement) movedTopChunks.push(replacement);
-					return "";
-				}
-				if (directives.moveBottom) {
-					if (replacement) movedBottomChunks.push(replacement);
-					return "";
-				}
+					if (directives.moveTop) {
+						if (replacement) movedTopChunks.push(replacement);
+						return "";
+					}
+					if (directives.moveBottom) {
+						if (replacement) movedBottomChunks.push(replacement);
+						return "";
+					}
 
-				return replacement;
-			});
+					return replacement;
+				},
+				{ maxInputLength: MAX_REGEX_PIPELINE_TEXT_LENGTH },
+			);
 
 			if (movedTopChunks.length > 0) {
 				current = `${movedTopChunks.join("\n")}${current ? `\n${current}` : ""}`;
@@ -494,8 +568,13 @@ export function applyRegexScripts(
 			if (movedBottomChunks.length > 0) {
 				current = `${current}${current ? "\n" : ""}${movedBottomChunks.join("\n")}`;
 			}
-		} catch {
-			// Never fail the pipeline on runtime regex issues
+		} catch (err) {
+			// Never fail the pipeline on runtime regex issues, but record diagnostic
+			options.diagnostics?.push({
+				scriptId: script.id,
+				scriptName: script.scriptName,
+				reason: err instanceof Error ? err.message : String(err),
+			});
 		}
 	}
 
@@ -504,18 +583,20 @@ export function applyRegexScripts(
 
 /**
  * Applies `RegexScript`s and returns both the transformed text and collected RisuAI
- * side-effect directives (`@@emo`, `@@inject`).
+ * side-effect directives (`@@emo`, `@@inject`) plus any execution diagnostics.
  */
 export function applyRegexScriptsWithMetadata(
 	text: string,
 	scripts: readonly RegexScript[],
-	options: Omit<ApplyRegexOptions, "sideEffects"> = {},
+	options: Omit<ApplyRegexOptions, "sideEffects" | "diagnostics"> = {},
 ): ApplyRegexWithMetadataResult {
 	const sideEffects: RegexSideEffects = { emotions: [], injections: [] };
-	const resultText = applyRegexScripts(text, scripts, { ...options, sideEffects });
+	const diagnostics: RegexExecutionDiagnostic[] = [];
+	const resultText = applyRegexScripts(text, scripts, { ...options, sideEffects, diagnostics });
 	return {
 		text: resultText,
 		emotions: sideEffects.emotions,
 		injections: sideEffects.injections,
+		diagnostics,
 	};
 }

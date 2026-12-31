@@ -129,6 +129,41 @@ interface RenderedMessage {
 	iframeBlocks?: IframeBlockPayload[];
 }
 
+interface RenderedTavernScriptPayload {
+	id: string;
+	name: string;
+	scope: "global" | "character" | "preset";
+	enabled: boolean;
+	isEsModule: boolean;
+	wrappedHtml: string;
+}
+
+interface TavernScriptSummary {
+	id: string;
+	name: string;
+	scope: string;
+	enabled: boolean;
+	info?: string;
+	characterId?: string;
+	isEsModule?: boolean;
+}
+
+interface RegexScriptSummary {
+	id: string;
+	scriptName: string;
+	findRegex: string;
+	replaceString: string;
+	disabled: boolean;
+	scope: string;
+	placement: string[];
+}
+
+interface TavernScriptRuntimeStatus {
+	status: "loading" | "loaded" | "error";
+	error?: string;
+	isEsModule?: boolean;
+}
+
 interface ChatDetail {
 	id: string;
 	characterId: string;
@@ -138,6 +173,7 @@ interface ChatDetail {
 	suggestedOptions?: string[];
 	messages: RenderedMessage[];
 	backgroundHtml?: string;
+	tavernScripts?: RenderedTavernScriptPayload[];
 }
 
 interface CacheMetaPayload {
@@ -292,6 +328,9 @@ const state: {
 	presets: PresetSummary[];
 	builtInPresets: PresetSummary[];
 	extensions: BuiltInExtensionSummary[];
+	tavernScripts: TavernScriptSummary[];
+	regexScripts: RegexScriptSummary[];
+	tavernScriptStatuses: Record<string, TavernScriptRuntimeStatus>;
 	lorebooks: LorebookSummary[];
 	modules: ModuleSummary[];
 	chats: ChatSummary[];
@@ -323,6 +362,9 @@ const state: {
 	presets: [],
 	builtInPresets: [],
 	extensions: [],
+	tavernScripts: [],
+	regexScripts: [],
+	tavernScriptStatuses: {},
 	lorebooks: [],
 	modules: [],
 	chats: [],
@@ -751,6 +793,7 @@ const PLUGIN_IFRAME_ALLOWED_METHODS: ReadonlySet<string> = new Set([
 	"createLorebookEntries",
 	"deleteLorebookEntries",
 	"getCharWorldbookNames",
+	"getGlobalWorldbookNames",
 	// Character & Preset
 	"getCharacter",
 	"getPreset",
@@ -804,6 +847,7 @@ interface PluginIframeBinding {
 	ready: boolean;
 	readyPromise: Promise<void>;
 	resolveReady: () => void;
+	isScriptRunner?: boolean;
 }
 
 const iframeBindings = new Map<Window, PluginIframeBinding>();
@@ -873,13 +917,87 @@ const BROWSER_OWNED_RPC_METHODS = new Set([
 	"reloadIframe",
 ]);
 
-function revokeIframeBindings(): void {
-	for (const binding of iframeBindings.values()) {
+function revokeIframeBindings(options: { includeScriptRunners?: boolean } = {}): void {
+	const includeScriptRunners = options.includeScriptRunners === true;
+	for (const [win, binding] of Array.from(iframeBindings.entries())) {
+		if (!includeScriptRunners && binding.isScriptRunner) {
+			continue;
+		}
 		binding.ready = true;
 		binding.resolveReady();
+		iframeBindings.delete(win);
+		iframeEventSubscriptions.delete(win);
 	}
-	iframeBindings.clear();
-	iframeEventSubscriptions.clear();
+}
+
+let activeScriptRunnerSignature = "";
+
+function renderTavernScriptRunners(chat: ChatDetail | null): void {
+	const host = document.getElementById("tavern-script-runners");
+	if (!host) return;
+
+	const scripts = (chat?.tavernScripts ?? []).filter((s) => s.enabled);
+	const nextSignature = chat
+		? `${chat.id}::${scripts.map((s) => `${s.id}:${s.wrappedHtml.length}:${s.wrappedHtml}`).join("|")}`
+		: "";
+
+	if (nextSignature === activeScriptRunnerSignature) {
+		return;
+	}
+	activeScriptRunnerSignature = nextSignature;
+
+	// Tear down existing script runner bindings and iframes
+	for (const [win, binding] of Array.from(iframeBindings.entries())) {
+		if (!binding.isScriptRunner) continue;
+		binding.ready = true;
+		binding.resolveReady();
+		iframeBindings.delete(win);
+		iframeEventSubscriptions.delete(win);
+	}
+	host.innerHTML = "";
+	state.tavernScriptStatuses = {};
+
+	if (!chat || scripts.length === 0) {
+		renderTavernScriptsList();
+		return;
+	}
+
+	for (const script of scripts) {
+		state.tavernScriptStatuses[script.id] = {
+			status: "loading",
+			isEsModule: script.isEsModule,
+		};
+		const iframe = document.createElement("iframe");
+		iframe.className = "tavern-script-runner";
+		iframe.setAttribute("sandbox", "allow-scripts");
+		iframe.setAttribute("aria-hidden", "true");
+		iframe.dataset.scriptId = script.id;
+		iframe.dataset.scriptName = script.name;
+		iframe.title = `Tavern Helper Script: ${script.name}`;
+		host.appendChild(iframe);
+
+		const win = iframe.contentWindow;
+		if (win) {
+			let resolveReady!: () => void;
+			const readyPromise = new Promise<void>((resolve) => {
+				resolveReady = resolve;
+			});
+			iframeBindings.set(win, {
+				chatId: chat.id,
+				messageId: "",
+				blockId: `script:${script.id}`,
+				iframe,
+				allowedMethods: PLUGIN_IFRAME_ALLOWED_METHODS,
+				ready: false,
+				readyPromise,
+				resolveReady,
+				isScriptRunner: true,
+			});
+		}
+		iframe.srcdoc = script.wrappedHtml;
+	}
+
+	renderTavernScriptsList();
 }
 
 async function waitForConnectedIframesReady(timeoutMs = 1000): Promise<void> {
@@ -1336,6 +1454,250 @@ function renderBuiltInExtensions(): void {
 	}
 }
 
+async function refreshScriptsForCharacter(characterId?: string | null): Promise<void> {
+	const query = characterId ? `?characterId=${encodeURIComponent(characterId)}` : "";
+	try {
+		const [tavernRes, regexRes] = await Promise.all([
+			apiJson<{ scripts: TavernScriptSummary[] }>(`/api/tavern-scripts${query}`).catch(() => ({ scripts: [] })),
+			apiJson<{ scripts: RegexScriptSummary[] }>(`/api/regex-scripts${query}`).catch(() => ({ scripts: [] })),
+		]);
+		state.tavernScripts = tavernRes.scripts ?? [];
+		state.regexScripts = regexRes.scripts ?? [];
+		renderTavernScriptsList();
+		renderRegexScriptsList();
+	} catch {
+		// Non-fatal: keep previous script lists
+	}
+}
+
+function renderTavernScriptsList(): void {
+	const list = document.getElementById("tavern-script-list") as HTMLUListElement | null;
+	if (!list) return;
+	list.innerHTML = "";
+
+	const filtered = state.tavernScripts.filter((s) => matchesFilter(`${s.name} ${s.info ?? ""}`));
+	if (filtered.length === 0) {
+		const empty = document.createElement("li");
+		empty.className = "item-empty";
+		empty.textContent =
+			state.tavernScripts.length === 0 ? t("assets.noTavernScripts") : t("assets.noMatchingTavernScripts");
+		list.appendChild(empty);
+		return;
+	}
+
+	for (const script of filtered) {
+		const runtime = state.tavernScriptStatuses[script.id];
+		const li = document.createElement("li");
+		li.className = `item-row${script.enabled ? "" : " disabled-asset"}`;
+		li.setAttribute("data-testid", `tavern-script-item-${script.id}`);
+
+		const main = document.createElement("div");
+		main.className = "item-main";
+
+		const name = document.createElement("span");
+		name.className = "item-name";
+		name.textContent = script.name;
+
+		const badges = document.createElement("div");
+		badges.className = "item-badges";
+
+		const isCharScope = script.scope === "character" || script.scope.startsWith("character:");
+		const scopeBadge = document.createElement("span");
+		scopeBadge.className = `badge ${isCharScope ? "badge-scope-character" : "badge-scope-global"}`;
+		scopeBadge.textContent = isCharScope ? t("assets.scopeCharacter") : t("assets.scopeGlobal");
+		badges.appendChild(scopeBadge);
+
+		if (script.isEsModule || runtime?.isEsModule) {
+			const esmBadge = document.createElement("span");
+			esmBadge.className = "badge badge-builtin";
+			esmBadge.textContent = t("assets.scriptEsmBadge");
+			badges.appendChild(esmBadge);
+		}
+
+		if (script.enabled && runtime) {
+			const statusBadge = document.createElement("span");
+			statusBadge.setAttribute("data-testid", `tavern-script-status-${script.id}`);
+			if (runtime.status === "loaded") {
+				statusBadge.className = "badge badge-enabled";
+				statusBadge.textContent = t("assets.scriptLoadedBadge");
+			} else if (runtime.status === "error") {
+				statusBadge.className = "badge badge-error";
+				statusBadge.textContent = t("assets.scriptErrorBadge");
+			} else {
+				statusBadge.className = "badge";
+				statusBadge.textContent = t("assets.scriptLoadingBadge");
+			}
+			badges.appendChild(statusBadge);
+		}
+
+		main.append(name, badges);
+
+		if (runtime?.status === "error" && runtime.error) {
+			const errEl = document.createElement("span");
+			errEl.className = "script-error-detail";
+			errEl.textContent = runtime.error;
+			main.appendChild(errEl);
+		}
+
+		const controls = document.createElement("div");
+		controls.className = "item-actions";
+
+		const toggleBtn = document.createElement("button");
+		toggleBtn.type = "button";
+		toggleBtn.className = `btn btn-xs ${script.enabled ? "btn-primary" : "btn-ghost"}`;
+		toggleBtn.textContent = script.enabled ? t("assets.on") : t("assets.off");
+		toggleBtn.setAttribute("data-testid", `tavern-script-toggle-${script.id}`);
+		toggleBtn.addEventListener("click", async () => {
+			const nextEnabled = !script.enabled;
+			const charQuery =
+				script.scope === "character" && (script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId)
+					? `?characterId=${encodeURIComponent(script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId ?? "")}`
+					: "";
+			try {
+				await apiJson(
+					`/api/tavern-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
+					{
+						method: "PATCH",
+						body: JSON.stringify({ enabled: nextEnabled }),
+					},
+				);
+				showToast(
+					t("toast.scriptToggled", {
+						name: script.name,
+						state: nextEnabled ? t("toast.enabled") : t("toast.disabled"),
+					}),
+					"info",
+				);
+				await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
+				if (state.activeChat) {
+					await openChat(state.activeChat.id, { preserveScroll: true });
+				}
+			} catch (error) {
+				showToast(t("toast.scriptUpdateFailed", { error: (error as Error).message }), "error");
+			}
+		});
+		controls.appendChild(toggleBtn);
+
+		const delBtn = document.createElement("button");
+		delBtn.type = "button";
+		delBtn.className = "btn btn-xs btn-ghost danger-text";
+		delBtn.textContent = "×";
+		delBtn.setAttribute("aria-label", `Delete script ${script.name}`);
+		delBtn.addEventListener("click", async () => {
+			const charQuery =
+				script.scope === "character" && (script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId)
+					? `?characterId=${encodeURIComponent(script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId ?? "")}`
+					: "";
+			try {
+				await apiJson(
+					`/api/tavern-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
+					{ method: "DELETE" },
+				);
+				showToast(t("toast.scriptDeleted", { name: script.name }), "info");
+				await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
+				if (state.activeChat) {
+					await openChat(state.activeChat.id, { preserveScroll: true });
+				}
+			} catch (error) {
+				showToast(t("toast.scriptUpdateFailed", { error: (error as Error).message }), "error");
+			}
+		});
+		controls.appendChild(delBtn);
+
+		li.append(main, controls);
+		list.appendChild(li);
+	}
+}
+
+function renderRegexScriptsList(): void {
+	const list = document.getElementById("regex-script-list") as HTMLUListElement | null;
+	if (!list) return;
+	list.innerHTML = "";
+
+	const filtered = state.regexScripts.filter((s) => matchesFilter(`${s.scriptName} ${s.findRegex}`));
+	if (filtered.length === 0) {
+		const empty = document.createElement("li");
+		empty.className = "item-empty";
+		empty.textContent =
+			state.regexScripts.length === 0 ? t("assets.noRegexScripts") : t("assets.noMatchingRegexScripts");
+		list.appendChild(empty);
+		return;
+	}
+
+	for (const script of filtered) {
+		const enabled = !script.disabled;
+		const li = document.createElement("li");
+		li.className = `item-row${enabled ? "" : " disabled-asset"}`;
+		li.setAttribute("data-testid", `regex-script-item-${script.id}`);
+
+		const main = document.createElement("div");
+		main.className = "item-main";
+
+		const name = document.createElement("span");
+		name.className = "item-name";
+		name.textContent = script.scriptName || script.id;
+
+		const badges = document.createElement("div");
+		badges.className = "item-badges";
+
+		const isCharScope = script.scope === "character" || script.scope.startsWith("character:");
+		const isModuleScope = script.scope === "module" || script.scope.startsWith("module:");
+		const scopeBadge = document.createElement("span");
+		scopeBadge.className = `badge ${isCharScope ? "badge-scope-character" : "badge-scope-global"}`;
+		scopeBadge.textContent = isCharScope
+			? t("assets.scopeCharacter")
+			: isModuleScope
+				? t("assets.modules")
+				: t("assets.scopeGlobal");
+		badges.appendChild(scopeBadge);
+
+		main.append(name, badges);
+
+		const controls = document.createElement("div");
+		controls.className = "item-actions";
+
+		if (!isModuleScope) {
+			const toggleBtn = document.createElement("button");
+			toggleBtn.type = "button";
+			toggleBtn.className = `btn btn-xs ${enabled ? "btn-primary" : "btn-ghost"}`;
+			toggleBtn.textContent = enabled ? t("assets.on") : t("assets.off");
+			toggleBtn.setAttribute("data-testid", `regex-script-toggle-${script.id}`);
+			toggleBtn.addEventListener("click", async () => {
+				const nextDisabled = enabled;
+				const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? "";
+				const charQuery =
+					script.scope === "character" && activeCharId ? `?characterId=${encodeURIComponent(activeCharId)}` : "";
+				try {
+					await apiJson(
+						`/api/regex-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
+						{
+							method: "PATCH",
+							body: JSON.stringify({ disabled: nextDisabled }),
+						},
+					);
+					showToast(
+						t("toast.regexToggled", {
+							name: script.scriptName || script.id,
+							state: !nextDisabled ? t("toast.enabled") : t("toast.disabled"),
+						}),
+						"info",
+					);
+					await refreshScriptsForCharacter(activeCharId || null);
+					if (state.activeChat) {
+						await openChat(state.activeChat.id, { preserveScroll: true });
+					}
+				} catch (error) {
+					showToast(t("toast.regexUpdateFailed", { error: (error as Error).message }), "error");
+				}
+			});
+			controls.appendChild(toggleBtn);
+		}
+
+		li.append(main, controls);
+		list.appendChild(li);
+	}
+}
+
 function renderSidebar(): void {
 	el("tab-count-chats").textContent = String(state.chats.length);
 	el("tab-count-characters").textContent = String(state.characters.length);
@@ -1697,6 +2059,8 @@ function renderSidebar(): void {
 
 	// 3b. Assets: Built-in Extensions
 	renderBuiltInExtensions();
+	renderTavernScriptsList();
+	renderRegexScriptsList();
 
 	// 4. Assets: Lorebooks
 	const loreList = el<HTMLUListElement>("lorebook-list");
@@ -2403,7 +2767,8 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 
 	if (!state.activeChat) {
 		virtualList?.clear();
-		revokeIframeBindings();
+		revokeIframeBindings({ includeScriptRunners: true });
+		renderTavernScriptRunners(null);
 		titleEl.textContent = t("topbar.noActiveChat");
 		toolbar.classList.add("hidden");
 		guidePanel.classList.add("hidden");
@@ -2420,6 +2785,7 @@ function renderChat(options: { preserveScroll?: boolean } = {}): void {
 	toolbar.classList.remove("hidden");
 	el<HTMLTextAreaElement>("session-guide-input").value = state.activeChat.guide ?? "";
 	renderBackgroundHtmlLayer(state.activeChat.backgroundHtml);
+	renderTavernScriptRunners(state.activeChat);
 	titleEl.textContent = state.activeChat.title || `Chat ${state.activeChat.id.slice(0, 8)}`;
 	renderSuggestedOptions(state.activeChat.suggestedOptions);
 
@@ -2721,7 +3087,11 @@ async function openChat(
 			virtualList?.scrollToMessage(options.highlightMessageId);
 		}
 		broadcastIframeEvent("chat_id_changed", [chatId]);
-		await Promise.all([refreshDiagnostics(chatId), fetchSessionOptions(chatId)]);
+		await Promise.all([
+			refreshDiagnostics(chatId),
+			fetchSessionOptions(chatId),
+			refreshScriptsForCharacter(detail.characterId),
+		]);
 	} catch (error) {
 		if (navToken === state.navigationSeq) {
 			showErrorBanner({ message: t("toast.loadChatFailed", { error: (error as Error).message }) });
@@ -2771,6 +3141,7 @@ async function refreshAll(): Promise<void> {
 
 		syncProviderIndicators();
 		renderSidebar();
+		await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
 
 		if (state.activeChat) {
 			const exists = state.chats.some((c) => c.id === state.activeChat?.id);
@@ -4147,6 +4518,45 @@ function setupIframeRpcRelay(): void {
 			}
 			return;
 		}
+		if (data.kind === "script_status") {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					const scriptId =
+						typeof data.scriptId === "string" && data.scriptId.trim()
+							? data.scriptId.trim()
+							: binding.iframe.dataset.scriptId;
+					if (scriptId) {
+						const rawStatus = data.status === "error" ? "error" : data.status === "loaded" ? "loaded" : "loading";
+						state.tavernScriptStatuses[scriptId] = {
+							status: rawStatus,
+							error: typeof data.error === "string" ? data.error : undefined,
+							isEsModule:
+								typeof data.isEsModule === "boolean"
+									? data.isEsModule
+									: state.tavernScriptStatuses[scriptId]?.isEsModule,
+						};
+						renderTavernScriptsList();
+					}
+				}
+			}
+			return;
+		}
+		if (data.kind === "resize") {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source && !binding.isScriptRunner) {
+					const rawHeight = Number(data.height);
+					if (Number.isFinite(rawHeight) && rawHeight > 0) {
+						const clamped = Math.min(Math.max(Math.ceil(rawHeight) + 8, 48), 960);
+						binding.iframe.style.height = `${clamped}px`;
+					}
+				}
+			}
+			return;
+		}
 		if (data.kind !== undefined && data.kind !== "request") {
 			return;
 		}
@@ -4705,6 +5115,27 @@ function setupEvents(): void {
 			await refreshAll();
 		} catch (error) {
 			showToast(t("toast.charSaveFailed", { error: (error as Error).message }), "error");
+		}
+	});
+
+	// Add Global Tavern Helper Script
+	document.getElementById("add-tavern-script-btn")?.addEventListener("click", async () => {
+		const name = window.prompt(t("assets.scriptPromptName"), "My Script")?.trim();
+		if (!name) return;
+		const content = window.prompt(t("assets.scriptPromptCode"), "") ?? "";
+		if (!content.trim()) return;
+		try {
+			await apiJson("/api/tavern-scripts", {
+				method: "POST",
+				body: JSON.stringify({ name, content, enabled: true, scope: "global" }),
+			});
+			showToast(t("toast.scriptCreated", { name }), "success");
+			await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
+			if (state.activeChat) {
+				await openChat(state.activeChat.id, { preserveScroll: true });
+			}
+		} catch (error) {
+			showToast(t("toast.scriptUpdateFailed", { error: (error as Error).message }), "error");
 		}
 	});
 

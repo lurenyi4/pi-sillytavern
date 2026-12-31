@@ -60,6 +60,7 @@ export {
 	normalizeRisuScript,
 	normalizeSillyTavernRegexScript,
 	type RawSillyTavernRegexScript,
+	type RegexExecutionDiagnostic,
 	type RegexSideEffects,
 	type RegexStage,
 	type RisuCustomScript,
@@ -84,6 +85,12 @@ export {
 	type SafeRegexValidationResult,
 	validateSafeRegex,
 } from "./safe-regex.ts";
+export {
+	type ExtractedTavernHelperData,
+	extractTavernHelperData,
+	extractTavernHelperFromExtensions,
+	normalizeTavernHelperScripts,
+} from "./tavern-helper-parser.ts";
 export {
 	normalizeTriggerScripts,
 	TriggerEngine,

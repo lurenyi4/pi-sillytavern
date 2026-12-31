@@ -1,10 +1,12 @@
-import type { CharacterCard, Lorebook, Preset, RegexScript } from "@pi-sillytavern/core";
+import type { CharacterCard, Lorebook, Preset, RegexScript, TavernHelperScript } from "@pi-sillytavern/core";
 import {
 	ensureNonBuiltInPresetId,
+	extractTavernHelperFromExtensions,
 	hasZipEocd,
 	isPngBuffer,
 	isRisumBuffer,
 	isZipBuffer,
+	normalizeRegexScripts,
 	type ParsedPreset,
 	type ParsedRisumModule,
 	parseCharacterCard,
@@ -25,6 +27,7 @@ export interface ImportResult {
 	adoptedLorebook?: Lorebook;
 	module?: StoredModule;
 	regexScriptsCount: number;
+	tavernScriptsCount?: number;
 	triggerScriptsCount: number;
 	assetsCount: number;
 }
@@ -247,6 +250,13 @@ async function saveParsedCharacterBundle(
 	if (scopedCharRegex.length > 0) {
 		await store.saveRegexScripts(savedCard.id, scopedCharRegex);
 	}
+	const scopedTavernScripts: TavernHelperScript[] = (bundle.tavernHelperScripts ?? []).map((script) => ({
+		...script,
+		scope: `character:${savedCard.id}` as const,
+	}));
+	if (scopedTavernScripts.length > 0) {
+		await store.saveTavernScripts(savedCard.id, scopedTavernScripts);
+	}
 	if (bundle.triggerScripts.length > 0) {
 		await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
 	}
@@ -270,6 +280,7 @@ async function saveParsedCharacterBundle(
 		lorebooks: savedLorebooks,
 		...(adoptedLorebook ? { adoptedLorebook } : {}),
 		regexScriptsCount: allRegex.length,
+		tavernScriptsCount: scopedTavernScripts.length,
 		triggerScriptsCount: bundle.triggerScripts.length,
 		assetsCount,
 	};
@@ -281,13 +292,52 @@ async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): P
 		...parsed.preset,
 		id: safeId,
 	});
+	const rawExt = asRecord(parsed.raw.extensions);
+	const rawRegex = [
+		...(Array.isArray(rawExt?.regex_scripts) ? rawExt.regex_scripts : []),
+		...(Array.isArray(parsed.raw.regex_scripts) ? parsed.raw.regex_scripts : []),
+	];
+	let regexScriptsCount = 0;
+	if (rawRegex.length > 0) {
+		const incoming = normalizeRegexScripts(rawRegex).map((s) => ({ ...s, scope: "global" as const }));
+		const existing = await store.listRegexScripts("global");
+		const seen = new Set(existing.map((s) => `${s.id}\0${s.findRegex}`));
+		const merged = [...existing];
+		for (const script of incoming) {
+			const key = `${script.id}\0${script.findRegex}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			merged.push(script);
+			regexScriptsCount++;
+		}
+		if (regexScriptsCount > 0) {
+			await store.saveRegexScripts("global", merged);
+		}
+	}
+	const extractedTh = extractTavernHelperFromExtensions(rawExt);
+	let tavernScriptsCount = 0;
+	if (extractedTh.scripts.length > 0) {
+		const existingTh = await store.listTavernScripts("global");
+		const seenTh = new Set(existingTh.map((s) => s.id));
+		const mergedTh = [...existingTh];
+		for (const script of extractedTh.scripts) {
+			if (seenTh.has(script.id)) continue;
+			seenTh.add(script.id);
+			mergedTh.push({ ...script, scope: "global" as const });
+			tavernScriptsCount++;
+		}
+		if (tavernScriptsCount > 0) {
+			await store.saveTavernScripts("global", mergedTh);
+		}
+	}
 	return {
 		kind: "preset",
 		format: parsed.format,
 		id: saved.id,
 		name: saved.name,
 		preset: saved,
-		regexScriptsCount: 0,
+		regexScriptsCount,
+		tavernScriptsCount,
 		triggerScriptsCount: 0,
 		assetsCount: 0,
 	};

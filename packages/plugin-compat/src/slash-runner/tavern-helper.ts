@@ -987,6 +987,13 @@ export class TavernHelper {
 		return this.host.getLorebooks().map((book) => book.name);
 	}
 
+	getGlobalWorldbookNames(): string[] {
+		return this.host
+			.getLorebooks()
+			.filter((book) => book.scope !== "character")
+			.map((book) => book.name);
+	}
+
 	getWorldbook(name: string): LorebookEntry[] {
 		const book = this.host.getLorebook(name);
 		return book ? cloneDeep(book.entries) : [];

@@ -2584,4 +2584,28 @@ body {
 	flex-wrap: wrap;
 }
 
+.tavern-script-runner {
+	position: fixed;
+	width: 0;
+	height: 0;
+	border: 0;
+	visibility: hidden;
+	pointer-events: none;
+}
+
+.badge-error {
+	color: var(--danger);
+	border-color: rgba(248, 113, 113, 0.45);
+	background: var(--danger-bg);
+}
+
+.script-error-detail {
+	font-size: 11px;
+	line-height: 1.35;
+	color: var(--danger);
+	word-break: break-word;
+	white-space: normal;
+}
+
+
 

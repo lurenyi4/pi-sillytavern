@@ -1357,6 +1357,202 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			}
 		}
 
+		// ---- Regex Scripts ----
+		if (pathname === "/api/regex-scripts") {
+			if (method === "GET") {
+				const charId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const scripts = charId
+					? await store.listRegexScriptsForCharacter(charId)
+					: await store.listRegexScripts("global");
+				sendJson(res, 200, { scripts });
+				return;
+			}
+			if (method === "POST") {
+				const body = await readJsonBody<{
+					ownerId?: string;
+					scriptName?: string;
+					findRegex?: string;
+					replaceString?: string;
+					placement?: string[];
+					disabled?: boolean;
+					markdownOnly?: boolean;
+					promptOnly?: boolean;
+					runOnEdit?: boolean;
+					substituteRegex?: number;
+					minDepth?: number;
+					maxDepth?: number;
+				}>(req);
+				const ownerId = body.ownerId?.trim() || "global";
+				const existing = await store.listRegexScripts(ownerId);
+				const created = {
+					id: `regex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+					scriptName: body.scriptName?.trim() || "New Regex Script",
+					findRegex: typeof body.findRegex === "string" ? body.findRegex : "",
+					replaceString: typeof body.replaceString === "string" ? body.replaceString : "",
+					trimStrings: [],
+					placement:
+						Array.isArray(body.placement) && body.placement.length > 0
+							? (body.placement as Array<
+									"user_input" | "ai_output" | "slash_command" | "world_info" | "prompt" | "translation"
+								>)
+							: (["ai_output"] as const),
+					disabled: Boolean(body.disabled),
+					markdownOnly: body.markdownOnly ?? true,
+					promptOnly: Boolean(body.promptOnly),
+					runOnEdit: body.runOnEdit ?? true,
+					substituteRegex: typeof body.substituteRegex === "number" ? body.substituteRegex : 0,
+					...(typeof body.minDepth === "number" ? { minDepth: body.minDepth } : {}),
+					...(typeof body.maxDepth === "number" ? { maxDepth: body.maxDepth } : {}),
+					scope: ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const),
+				};
+				await store.saveRegexScripts(ownerId, [...existing, { ...created, placement: [...created.placement] }]);
+				sendJson(res, 201, { script: created });
+				return;
+			}
+		}
+		if (pathname.startsWith("/api/regex-scripts/")) {
+			const parts = pathname
+				.slice("/api/regex-scripts/".length)
+				.split("/")
+				.map((p) => decodeURIComponent(p));
+			if (parts.length === 2 && parts[0] && parts[1]) {
+				const [rawScope, scriptId] = parts;
+				const queryCharId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const ownerId =
+					rawScope === "character" && queryCharId
+						? queryCharId
+						: rawScope.startsWith("character:")
+							? rawScope.slice("character:".length)
+							: rawScope.startsWith("module:")
+								? rawScope.slice("module:".length)
+								: rawScope;
+				const existing = await store.listRegexScripts(ownerId);
+				const idx = existing.findIndex((s) => s.id === scriptId);
+				if (idx === -1) {
+					sendError(res, 404, `Regex script "${scriptId}" not found in scope "${ownerId}"`);
+					return;
+				}
+				if (method === "PATCH") {
+					const body = await readJsonBody<{
+						disabled?: boolean;
+						scriptName?: string;
+						findRegex?: string;
+						replaceString?: string;
+						markdownOnly?: boolean;
+						promptOnly?: boolean;
+					}>(req);
+					const next = {
+						...existing[idx],
+						...(typeof body.disabled === "boolean" ? { disabled: body.disabled } : {}),
+						...(typeof body.scriptName === "string" ? { scriptName: body.scriptName } : {}),
+						...(typeof body.findRegex === "string" ? { findRegex: body.findRegex } : {}),
+						...(typeof body.replaceString === "string" ? { replaceString: body.replaceString } : {}),
+						...(typeof body.markdownOnly === "boolean" ? { markdownOnly: body.markdownOnly } : {}),
+						...(typeof body.promptOnly === "boolean" ? { promptOnly: body.promptOnly } : {}),
+					};
+					const updatedList = existing.slice();
+					updatedList[idx] = next;
+					await store.saveRegexScripts(ownerId, updatedList);
+					sendJson(res, 200, { script: next });
+					return;
+				}
+				if (method === "DELETE") {
+					const filtered = existing.filter((s) => s.id !== scriptId);
+					await store.saveRegexScripts(ownerId, filtered);
+					sendJson(res, 200, { deleted: true, id: scriptId });
+					return;
+				}
+			}
+		}
+
+		// ---- Tavern Helper Scripts ----
+		if (pathname === "/api/tavern-scripts") {
+			if (method === "GET") {
+				const charId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const scripts = charId
+					? await store.listTavernScriptsForCharacter(charId)
+					: await store.listTavernScripts("global");
+				sendJson(res, 200, { scripts });
+				return;
+			}
+			if (method === "POST") {
+				const body = await readJsonBody<{
+					ownerId?: string;
+					id?: string;
+					name?: string;
+					content?: string;
+					info?: string;
+					enabled?: boolean;
+				}>(req);
+				const ownerId = body.ownerId?.trim() || "global";
+				const content = typeof body.content === "string" ? body.content : "";
+				if (!content.trim()) {
+					sendError(res, 400, "Script content is required");
+					return;
+				}
+				const existing = await store.listTavernScripts(ownerId);
+				const created = {
+					id: body.id?.trim() || `th-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+					name: body.name?.trim() || "Tavern Helper Script",
+					content,
+					...(typeof body.info === "string" && body.info.trim() ? { info: body.info.trim() } : {}),
+					enabled: body.enabled !== false,
+					scope: ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const),
+				};
+				await store.saveTavernScripts(ownerId, [...existing, created]);
+				sendJson(res, 201, { script: created });
+				return;
+			}
+		}
+		if (pathname.startsWith("/api/tavern-scripts/")) {
+			const parts = pathname
+				.slice("/api/tavern-scripts/".length)
+				.split("/")
+				.map((p) => decodeURIComponent(p));
+			if (parts.length === 2 && parts[0] && parts[1]) {
+				const [rawScope, scriptId] = parts;
+				const queryCharId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const ownerId =
+					rawScope === "character" && queryCharId
+						? queryCharId
+						: rawScope.startsWith("character:")
+							? rawScope.slice("character:".length)
+							: rawScope;
+				const existing = await store.listTavernScripts(ownerId);
+				const idx = existing.findIndex((s) => s.id === scriptId);
+				if (idx === -1) {
+					sendError(res, 404, `Tavern Helper script "${scriptId}" not found in scope "${ownerId}"`);
+					return;
+				}
+				if (method === "PATCH") {
+					const body = await readJsonBody<{
+						enabled?: boolean;
+						name?: string;
+						content?: string;
+						info?: string;
+					}>(req);
+					const next = {
+						...existing[idx],
+						...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+						...(typeof body.name === "string" ? { name: body.name } : {}),
+						...(typeof body.content === "string" ? { content: body.content } : {}),
+						...(typeof body.info === "string" ? { info: body.info } : {}),
+					};
+					const updatedList = existing.slice();
+					updatedList[idx] = next;
+					await store.saveTavernScripts(ownerId, updatedList);
+					sendJson(res, 200, { script: next });
+					return;
+				}
+				if (method === "DELETE") {
+					const filtered = existing.filter((s) => s.id !== scriptId);
+					await store.saveTavernScripts(ownerId, filtered);
+					sendJson(res, 200, { deleted: true, id: scriptId });
+					return;
+				}
+			}
+		}
+
 		// ---- Unified Import ----
 		if (method === "POST" && pathname === "/api/import") {
 			const filename = decodeFilenameHeader(req.headers["x-filename"]);

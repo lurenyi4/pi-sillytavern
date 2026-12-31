@@ -221,6 +221,28 @@ export interface RegexScript {
 	scope?: RegexScriptScope;
 }
 
+export type TavernHelperScriptScope = "global" | `character:${string}`;
+
+export interface TavernHelperScriptButton {
+	name: string;
+	visible: boolean;
+}
+
+export interface TavernHelperScript {
+	id: string;
+	name: string;
+	content: string;
+	info?: string;
+	enabled: boolean;
+	button?: {
+		enabled: boolean;
+		buttons: TavernHelperScriptButton[];
+	};
+	data?: Record<string, unknown>;
+	/** Owning scope tag (`global` or `character:<id>`) for partitioned persistence. */
+	scope?: TavernHelperScriptScope;
+}
+
 export type TriggerScriptType = "start" | "manual" | "after" | "output" | "input" | "display" | "request";
 
 export type TriggerConditionOperator = "=" | "!=" | ">" | "<" | ">=" | "<=" | "null" | "truthy";

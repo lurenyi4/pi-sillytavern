@@ -1,5 +1,6 @@
 import { BUILT_IN_EXTENSION_NAMES, BUILT_IN_EXTENSION_SETTINGS } from "../builtin-extensions.ts";
 import { parseDecorators } from "../prompt-template/decorators.ts";
+import { extractStyledHtmlFragments, generateJQueryLiteShim } from "./iframe-compat-helpers.ts";
 import { type TavernHelper, tavern_events } from "./tavern-helper.ts";
 
 export interface IframeRpcRequest {
@@ -96,6 +97,7 @@ export const IFRAME_RPC_ALLOWED_METHODS: readonly string[] = Object.freeze([
 	"deleteVariable",
 	// Worldbook / Lorebook
 	"getWorldbookNames",
+	"getGlobalWorldbookNames",
 	"getWorldbook",
 	"createWorldbook",
 	"deleteWorldbook",
@@ -543,11 +545,34 @@ export class IframeRpcHost {
 	}
 }
 
+export interface IframeContextSnapshot {
+	characterId?: string;
+	characterName?: string;
+	userName?: string;
+	chatMessages?: Array<{ name?: string; is_user?: boolean; mes?: string }>;
+}
+
 export interface IframeClientShimOptions {
 	/** Timeout in ms for pending RPC requests inside the iframe. Default: 10000. */
 	timeoutMs?: number;
 	/** Target origin used for `window.parent.postMessage`. Default: `"*"`. */
 	targetOrigin?: string;
+	/** Optional script ID for Tavern Helper script runner iframes. */
+	scriptId?: string;
+	/** Optional script name for Tavern Helper script runner iframes. */
+	scriptName?: string;
+	/** Optional iframe name for `getIframeName()`. */
+	iframeName?: string;
+	/** Optional initial context snapshot for `SillyTavern.getContext()`. */
+	contextSnapshot?: IframeContextSnapshot;
+}
+
+function safeJsonForInlineScript(value: unknown): string {
+	return JSON.stringify(value)
+		.replace(/</g, "\\u003c")
+		.replace(/>/g, "\\u003e")
+		.replace(/\u2028/g, "\\u2028")
+		.replace(/\u2029/g, "\\u2029");
 }
 
 /**
@@ -556,11 +581,16 @@ export interface IframeClientShimOptions {
  */
 export function generateIframeClientShim(options: IframeClientShimOptions = {}): string {
 	const timeoutMs = options.timeoutMs ?? 10000;
-	const targetOrigin = JSON.stringify(options.targetOrigin ?? "*");
-	const rpcMethods = JSON.stringify(DEFAULT_ALLOWED_RPC_METHODS.filter((m) => !m.startsWith("__")));
-	const eventsJson = JSON.stringify(tavern_events);
-	const extensionNamesJson = JSON.stringify(BUILT_IN_EXTENSION_NAMES);
-	const extensionSettingsJson = JSON.stringify(BUILT_IN_EXTENSION_SETTINGS);
+	const targetOrigin = safeJsonForInlineScript(options.targetOrigin ?? "*");
+	const rpcMethods = safeJsonForInlineScript(DEFAULT_ALLOWED_RPC_METHODS.filter((m) => !m.startsWith("__")));
+	const eventsJson = safeJsonForInlineScript(tavern_events);
+	const extensionNamesJson = safeJsonForInlineScript(BUILT_IN_EXTENSION_NAMES);
+	const extensionSettingsJson = safeJsonForInlineScript(BUILT_IN_EXTENSION_SETTINGS);
+	const scriptIdJson = safeJsonForInlineScript(options.scriptId ?? "");
+	const scriptNameJson = safeJsonForInlineScript(options.scriptName ?? "");
+	const iframeNameJson = safeJsonForInlineScript(options.iframeName ?? "");
+	const contextSnapshotJson = safeJsonForInlineScript(options.contextSnapshot ?? {});
+	const jqueryShim = generateJQueryLiteShim();
 
 	return `(function () {
 	if (window.__piStShimInstalled) return;
@@ -647,6 +677,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var helper = {
 		eventOn: function (event, fn) { return addListener(event, fn, false); },
 		eventOnce: function (event, fn) { return addListener(event, fn, true); },
+		eventOff: function (event, fn) { removeListener(event, fn); },
 		eventRemoveListener: function (event, fn) { removeListener(event, fn); },
 		eventClearEvent: function (event) {
 			listeners.delete(event);
@@ -670,6 +701,24 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				cancelled = true;
 				if (activeUnsub) activeUnsub();
 			};
+		},
+		errorCatched: function (fn) {
+			if (typeof fn !== "function") return fn;
+			return function () {
+				try {
+					var res = fn.apply(this, arguments);
+					if (res && typeof res.catch === "function") {
+						return res.catch(function (err) {
+							if (window.toastr && window.toastr.error) window.toastr.error(err && err.message ? err.message : String(err));
+							return undefined;
+						});
+					}
+					return res;
+				} catch (err) {
+					if (window.toastr && window.toastr.error) window.toastr.error(err && err.message ? err.message : String(err));
+					return undefined;
+				}
+			};
 		}
 	};
 
@@ -680,6 +729,34 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				return callRpc(methodName, Array.prototype.slice.call(arguments));
 			};
 		})(methods[i]);
+	}
+	helper.setChatMessage = function (messageOrField, messageId, options) {
+		if (typeof messageOrField === "object" && messageOrField !== null && !Array.isArray(messageOrField)) {
+			var entry = Object.assign({ message_id: messageId !== undefined ? messageId : messageOrField.message_id }, messageOrField);
+			return callRpc("setChatMessages", [[entry], options]);
+		}
+		return callRpc("setChatMessages", [[{ message_id: messageId, message: String(messageOrField == null ? "" : messageOrField) }], options]);
+	};
+	helper.updateVariablesWith = function (updater, option) {
+		var scopeOpt = option || { type: "chat" };
+		return callRpc("getVariables", [scopeOpt]).then(function (current) {
+			var draft = window._ ? window._.cloneDeep(current || {}) : Object.assign({}, current || {});
+			var next = typeof updater === "function" ? updater(draft) : draft;
+			var resolved = next === undefined ? draft : next;
+			return callRpc("replaceVariables", [resolved, scopeOpt]);
+		});
+	};
+	var LOCAL_SCRIPT_ID = ${scriptIdJson};
+	var LOCAL_SCRIPT_NAME = ${scriptNameJson};
+	var LOCAL_IFRAME_NAME = ${iframeNameJson};
+	if (LOCAL_SCRIPT_ID) {
+		helper.getScriptId = function () { return LOCAL_SCRIPT_ID; };
+	}
+	if (LOCAL_SCRIPT_NAME) {
+		helper.getScriptName = function () { return LOCAL_SCRIPT_NAME; };
+	}
+	if (LOCAL_IFRAME_NAME) {
+		helper.getIframeName = function () { return LOCAL_IFRAME_NAME; };
 	}
 
 	// ==================== initializeGlobal / waitGlobalInitialized ====================
@@ -1112,39 +1189,121 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		};
 	}
 
-	// ==================== window.SillyTavern (extension detection shim) ====================
+	${jqueryShim}
+
+	// ==================== window.SillyTavern (context & extension shim) ====================
 	if (!window.SillyTavern) {
 		var extensionNamesSnapshot = ${extensionNamesJson};
 		var extensionSettingsSnapshot = ${extensionSettingsJson};
+		var contextSnapshot = ${contextSnapshotJson};
+		var stChatMetadata = {};
+		var stEventTypes = Object.assign({
+			MESSAGE_RECEIVED: "message_received",
+			MESSAGE_SENT: "message_sent",
+			MESSAGE_EDITED: "message_edited",
+			MESSAGE_DELETED: "message_deleted",
+			MESSAGE_UPDATED: "message_updated",
+			MESSAGE_SWIPED: "message_swiped",
+			CHAT_CHANGED: "chat_changed",
+			GENERATION_STARTED: "generation_started",
+			GENERATION_ENDED: "generation_ended",
+			GENERATION_STOPPED: "generation_stopped",
+			CHARACTER_MESSAGE_RENDERED: "character_message_rendered",
+			USER_MESSAGE_RENDERED: "user_message_rendered"
+		}, window.tavern_events || {});
+		var stEventSource = {
+			on: function (ev, fn) { return helper.eventOn(ev, fn); },
+			once: function (ev, fn) { return helper.eventOnce(ev, fn); },
+			off: function (ev, fn) { return helper.eventRemoveListener(ev, fn); },
+			removeListener: function (ev, fn) { return helper.eventRemoveListener(ev, fn); },
+			makeLast: function (ev, fn) { return helper.eventOn(ev, fn); },
+			makeFirst: function (ev, fn) { return helper.eventOn(ev, fn); },
+			emit: function (ev) {
+				var args = Array.prototype.slice.call(arguments, 1);
+				return helper.eventEmit.apply(helper, [ev].concat(args));
+			}
+		};
+		var stCharacters = contextSnapshot.characterName
+			? [{ name: contextSnapshot.characterName, avatar: (contextSnapshot.characterId || "character") + ".png", data: { name: contextSnapshot.characterName } }]
+			: [];
+		var stContext = {
+			chat: Array.isArray(contextSnapshot.chatMessages) ? contextSnapshot.chatMessages.slice() : [],
+			characters: stCharacters,
+			characterId: stCharacters.length > 0 ? 0 : undefined,
+			name1: contextSnapshot.userName || "User",
+			name2: contextSnapshot.characterName || "Character",
+			chatMetadata: stChatMetadata,
+			eventSource: stEventSource,
+			event_types: stEventTypes,
+			extensionNames: extensionNamesSnapshot.slice(),
+			extensionSettings: {
+				prompt_template: { enabled: !!extensionSettingsSnapshot.prompt_template.enabled },
+				"ST-Prompt-Template": { enabled: !!extensionSettingsSnapshot["ST-Prompt-Template"].enabled },
+				"JS-Slash-Runner": { enabled: !!extensionSettingsSnapshot["JS-Slash-Runner"].enabled },
+				tavern_helper: { enabled: !!extensionSettingsSnapshot.tavern_helper.enabled }
+			},
+			saveChat: function () { return Promise.resolve(); },
+			saveSettingsDebounced: function () {},
+			reloadCurrentChat: function () { return helper.reloadIframe(); },
+			executeSlashCommandsWithOptions: function (cmd) { return helper.triggerSlashWithResult(cmd); },
+			registerMacro: function (name, val) {
+				return helper.registerMacroLike("{{" + name + "}}", typeof val === "function" ? val : String(val == null ? "" : val));
+			}
+		};
 		window.SillyTavern = {
 			getContext: function () {
-				return {
-					extensionNames: extensionNamesSnapshot.slice(),
-					extensionSettings: {
-						prompt_template: { enabled: !!extensionSettingsSnapshot.prompt_template.enabled },
-						"ST-Prompt-Template": { enabled: !!extensionSettingsSnapshot["ST-Prompt-Template"].enabled },
-						"JS-Slash-Runner": { enabled: !!extensionSettingsSnapshot["JS-Slash-Runner"].enabled },
-						tavern_helper: { enabled: !!extensionSettingsSnapshot.tavern_helper.enabled }
-					}
-				};
+				return stContext;
 			}
 		};
 	}
 
+	helper.builtin = {
+		toastr: window.toastr,
+		lodash: window._,
+		YAML: window.YAML,
+		jQuery: window.jQuery,
+		SillyTavern: window.SillyTavern
+	};
+
+	// Auto-resize height reporting for rendered HTML/iframe widgets
+	function reportIframeHeight() {
+		if (disposed || typeof document === "undefined") return;
+		try {
+			var body = document.body;
+			var docEl = document.documentElement;
+			var h = Math.max(body ? body.scrollHeight : 0, docEl ? docEl.scrollHeight : 0);
+			if (h > 0) {
+				window.parent.postMessage({ __piStRpc: true, kind: "resize", height: h }, TARGET_ORIGIN);
+			}
+		} catch (_e) {}
+	}
+	if (typeof window !== "undefined") {
+		window.addEventListener("load", function () {
+			reportIframeHeight();
+			setTimeout(reportIframeHeight, 120);
+			if (typeof ResizeObserver === "function" && document.body) {
+				try {
+					var ro = new ResizeObserver(reportIframeHeight);
+					ro.observe(document.body);
+				} catch (_e) {}
+			}
+		}, { once: true });
+	}
+
 	window.TavernHelper = helper;
 	var globalAliases = [
-		"getVariables", "getAllVariables", "getLastValidVariable", "replaceVariables", "insertOrAssignVariables", "insertVariables", "deleteVariable",
-		"eventOn", "eventOnce", "eventEmit", "eventRemoveListener", "eventClearEvent", "eventClearAll", "eventOnButton",
+		"getVariables", "getAllVariables", "getLastValidVariable", "replaceVariables", "insertOrAssignVariables", "insertVariables", "updateVariablesWith", "deleteVariable",
+		"eventOn", "eventOnce", "eventOff", "eventEmit", "eventRemoveListener", "eventClearEvent", "eventClearAll", "eventOnButton",
 		"triggerSlash", "triggerSlashWithResult", "substitudeMacros", "substituteMacros", "registerMacroLike", "unregisterMacroLike",
-		"getChatMessages", "setChatMessages", "createChatMessages", "deleteChatMessages", "rotateChatMessages", "getLastMessageId", "getCurrentMessageId",
+		"getChatMessages", "setChatMessages", "setChatMessage", "createChatMessages", "deleteChatMessages", "rotateChatMessages", "getLastMessageId", "getCurrentMessageId", "formatAsTavernRegexedString",
 		"getTavernRegexes", "replaceTavernRegexes", "isCharacterTavernRegexesEnabled",
 		"getScriptButtons", "replaceScriptButtons", "appendInexistentScriptButtons", "getScriptName", "getScriptId", "getIframeName", "getButtonEvent",
 		"injectPrompts", "uninjectPrompts", "getInjectedPrompts",
-		"getWorldbookNames", "getWorldbook", "createWorldbook", "deleteWorldbook", "replaceWorldbook", "createWorldbookEntries", "deleteWorldbookEntries", "getLorebookEntries",
+		"getWorldbookNames", "getGlobalWorldbookNames", "getCharWorldbookNames", "getWorldbook", "createWorldbook", "deleteWorldbook", "replaceWorldbook", "createWorldbookEntries", "deleteWorldbookEntries", "getLorebookEntries", "setLorebookEntries",
 		"getCharacter", "getPreset", "getPresetNames",
 		"playAudio", "pauseAudio", "stopAudio", "getAudioList", "insertAudioList", "replaceAudioList", "getAudioSettings", "setAudioSettings",
 		"createWorker", "postWorkerMessage", "terminateWorker",
-		"getExtensionType", "isInstalledExtension", "getTavernHelperVersion", "importRawCharacter", "reloadIframe",
+		"getExtensionType", "isInstalledExtension", "getTavernHelperVersion", "importRawCharacter", "reloadIframe", "errorCatched",
 		"generate", "generateRaw"
 	];
 	for (var j = 0; j < globalAliases.length; j++) {
@@ -1398,6 +1557,18 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 			id,
 			source: "raw_html",
 			html: fullMatch.trim(),
+		});
+		return `<!--PI_ST_IFRAME:${id}-->`;
+	});
+
+	// 4. Extract standalone styled/interactive HTML fragments (e.g. regex-generated `<style>...</style><div...>...</div>`)
+	working = extractStyledHtmlFragments(working, (fragmentHtml) => {
+		counter++;
+		const id = `iframe-block-${counter}`;
+		blocks.push({
+			id,
+			source: "raw_html",
+			html: fragmentHtml,
 		});
 		return `<!--PI_ST_IFRAME:${id}-->`;
 	});

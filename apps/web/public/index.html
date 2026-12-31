@@ -221,6 +221,29 @@
 
 						<div class="asset-group">
 							<div class="section-header">
+								<h3 data-i18n="assets.tavernScripts">Tavern Helper Scripts</h3>
+								<button
+									id="add-tavern-script-btn"
+									data-testid="add-tavern-script-btn"
+									class="btn btn-xs btn-secondary"
+									type="button"
+									title="Add a global Tavern Helper script (supports ES module imports)"
+									data-i18n-title="assets.addTavernScriptTitle"
+									data-i18n="assets.addTavernScript"
+								>+ Add Script</button>
+							</div>
+							<ul id="tavern-script-list" data-testid="tavern-script-list" class="item-list compact-list"></ul>
+						</div>
+
+						<div class="asset-group">
+							<div class="section-header">
+								<h3 data-i18n="assets.regexScripts">Regex Scripts</h3>
+							</div>
+							<ul id="regex-script-list" data-testid="regex-script-list" class="item-list compact-list"></ul>
+						</div>
+
+						<div class="asset-group">
+							<div class="section-header">
 								<h3 data-i18n="assets.lorebooks">Lorebooks</h3>
 								<button
 									id="new-lorebook-btn"
@@ -785,6 +808,9 @@
 			</form>
 		</div>
 	</div>
+
+	<!-- Hidden sandboxed Tavern Helper script runners -->
+	<div id="tavern-script-runners" data-testid="tavern-script-runners" aria-hidden="true"></div>
 
 	<!-- Toast Notifications -->
 	<div id="toast-region" data-testid="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>

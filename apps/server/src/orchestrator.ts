@@ -30,9 +30,11 @@ import {
 	extractIframeBlocks,
 	type GenerateConfig,
 	type GenerateRawConfig,
+	type IframeContextSnapshot,
 	IframeRpcHost,
 	type IframeRpcResponse,
 	InMemoryTavernHost,
+	isEsModuleScript,
 	type PreparedRenderContext,
 	PromptTemplatePlugin,
 	parseJSON,
@@ -41,6 +43,7 @@ import {
 	TavernHelper,
 	tavern_events,
 	wrapIframeHtml,
+	wrapTavernHelperScriptHtml,
 } from "@pi-sillytavern/plugin-compat";
 import {
 	type CacheComparisonReport,
@@ -55,6 +58,7 @@ import {
 import {
 	applyRegexScripts,
 	evaluateCbs,
+	extractTavernHelperFromExtensions,
 	type LuaAlertRecord,
 	normalizeTriggerScripts,
 	type TriggerChatMessage,
@@ -90,6 +94,16 @@ export interface RenderedIframeBlock extends ExtractedIframeBlock {
 	wrappedHtml: string;
 }
 
+export interface RenderedTavernScript {
+	id: string;
+	name: string;
+	scope: string;
+	enabled: boolean;
+	isEsModule: boolean;
+	info?: string;
+	wrappedHtml: string;
+}
+
 export interface RenderedChatMessage extends ChatMessage {
 	displayContent: string;
 	iframeBlocks: RenderedIframeBlock[];
@@ -98,6 +112,7 @@ export interface RenderedChatMessage extends ChatMessage {
 export interface RenderedChatView extends Omit<ChatSession, "messages"> {
 	messages: RenderedChatMessage[];
 	backgroundHtml?: string;
+	tavernScripts?: RenderedTavernScript[];
 }
 
 function extractMessageVariables(message: ChatMessage | undefined): VariableMap {
@@ -1217,6 +1232,8 @@ export class ChatOrchestrator {
 		};
 		displayRegexScripts: RegexScript[];
 		triggerScripts: TriggerScript[];
+		totalMessages: number;
+		contextSnapshot: IframeContextSnapshot;
 		chatState?: ChatRuntimeState;
 		readOnlyTriggerHost?: TriggerRuntimeHost;
 	} {
@@ -1251,9 +1268,17 @@ export class ChatOrchestrator {
 		};
 
 		// Pre-filter regex scripts applicable to editdisplay / markdown stage once per view
-		const displayRegexScripts = context.regexScripts.filter(
-			(script) => !script.disabled && !script.promptOnly && script.placement.includes("ai_output"),
-		);
+		const displayRegexScripts = context.regexScripts.filter((script) => !script.disabled && !script.promptOnly);
+		const contextSnapshot: IframeContextSnapshot = {
+			characterId: context.character.id,
+			characterName: context.character.name,
+			userName: context.activeUserName,
+			chatMessages: session.messages.map((m) => ({
+				name: m.name ?? (m.role === "user" ? context.activeUserName : context.character.name),
+				is_user: m.role === "user",
+				mes: m.content,
+			})),
+		};
 
 		const hasEditDisplayTriggers = context.triggerScripts.length > 0;
 		const canUseChatState =
@@ -1272,6 +1297,8 @@ export class ChatOrchestrator {
 			displayCbsContext,
 			displayRegexScripts,
 			triggerScripts: context.triggerScripts,
+			totalMessages: session.messages.length,
+			contextSnapshot,
 			chatState,
 			readOnlyTriggerHost,
 		};
@@ -1295,11 +1322,16 @@ export class ChatOrchestrator {
 			prepared.displayCbsContext.globalVariables = toCbsVariables(prepared.variables.global);
 		}
 
+		const depth = messageIndex !== undefined ? Math.max(0, prepared.totalMessages - 1 - messageIndex) : 0;
+		const placement = message.role === "user" ? "user_input" : "ai_output";
+
 		let displayText =
 			prepared.displayRegexScripts.length > 0
 				? applyRegexScripts(renderResult.content, prepared.displayRegexScripts, {
 						stage: "editdisplay",
+						placement,
 						isMarkdown: true,
+						depth,
 						cbsContext: prepared.displayCbsContext,
 					})
 				: renderResult.content;
@@ -1322,7 +1354,7 @@ export class ChatOrchestrator {
 		const extracted = extractIframeBlocks(displayText);
 		const iframeBlocks: RenderedIframeBlock[] = extracted.blocks.map((block) => ({
 			...block,
-			wrappedHtml: wrapIframeHtml(block.html),
+			wrappedHtml: wrapIframeHtml(block.html, { contextSnapshot: prepared.contextSnapshot }),
 		}));
 
 		return {
@@ -1382,10 +1414,25 @@ export class ChatOrchestrator {
 				: prepared;
 			renderedMessages[i] = await this.renderMessageWithPreparedContext(session.messages[i], i, perMessagePrepared);
 		}
+		const storedTavernScripts = await this.store.listTavernScriptsForCharacter(ctx.character.id);
+		const tavernScripts: RenderedTavernScript[] = storedTavernScripts
+			.filter((script) => script.enabled && script.content.trim().length > 0)
+			.map((script) => ({
+				id: script.id,
+				name: script.name,
+				scope: script.scope ?? `character:${ctx.character.id}`,
+				enabled: script.enabled,
+				isEsModule: isEsModuleScript(script.content),
+				...(script.info ? { info: script.info } : {}),
+				wrappedHtml: wrapTavernHelperScriptHtml(script, {
+					contextSnapshot: prepared.contextSnapshot,
+				}),
+			}));
 		return {
 			...session,
 			messages: renderedMessages,
 			...(ctx.backgroundHtml ? { backgroundHtml: ctx.backgroundHtml } : {}),
+			...(tavernScripts.length > 0 ? { tavernScripts } : {}),
 		};
 	}
 
@@ -1449,7 +1496,18 @@ export class ChatOrchestrator {
 		});
 		const seeded = seedInitialVariables({ lorebooks, promptBlocks: preset?.promptBlocks }, variables);
 		const seededRisuDefaults = seedRisuDefaultVariables(character, variables);
-		if ((seeded.changed || seededRisuDefaults) && !this.isChatDisposedSince(session.id, disposalEpoch)) {
+		let seededTavernVars = false;
+		const thExtracted = extractTavernHelperFromExtensions(character.extensions);
+		for (const [k, v] of Object.entries(thExtracted.variables)) {
+			if (k && variables.chat[k] === undefined && v !== undefined) {
+				variables.chat[k] = v;
+				seededTavernVars = true;
+			}
+		}
+		if (
+			(seeded.changed || seededRisuDefaults || seededTavernVars) &&
+			!this.isChatDisposedSince(session.id, disposalEpoch)
+		) {
 			const now = Date.now();
 			session.variables = { ...variables.chat };
 			await this.store.chatStore.replaceVariables(session.id, variables.chat, "chat", now);

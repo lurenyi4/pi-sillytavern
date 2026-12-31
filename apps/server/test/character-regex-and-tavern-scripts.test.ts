@@ -1,0 +1,209 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { importArtifact } from "../src/importer.js";
+import { ChatOrchestrator } from "../src/orchestrator.js";
+import { createServer } from "../src/server.js";
+import { FileDataStore } from "../src/store.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+	const dir = await mkdtemp(join(tmpdir(), "pi-st-regex-th-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(async () => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir) {
+			await rm(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+function buildKuroCharacterJson() {
+	return {
+		spec: "chara_card_v2",
+		spec_version: "2.0",
+		data: {
+			name: "《绯色库洛录》",
+			description: "复杂中文角色卡测试",
+			first_mes: "[[KURO_OPENING]]\n\n如果未能渲染，请检查正则脚本。",
+			alternate_greetings: ["第二开场白正文。\n<KURO>\n<title>绯色状态栏</title>\nHP: 100/100\n</KURO>"],
+			extensions: {
+				regex_scripts: [
+					{
+						id: "kuro-opening-regex",
+						scriptName: "开场白渲染",
+						findRegex: "/\\[\\[KURO_OPENING\\]\\][\\s\\S]*/g",
+						replaceString:
+							'<style>.kuro-card{padding:16px;background:#1a0b12;color:#fda4af}</style><div class="kuro-card"><h2>绯色库洛录 · 序章</h2><p>交互式开场界面已加载</p></div>',
+						placement: [2],
+						disabled: false,
+						markdownOnly: true,
+						promptOnly: false,
+						runOnEdit: true,
+					},
+					{
+						id: "kuro-tag-regex",
+						scriptName: "KURO 状态栏渲染",
+						findRegex: "/\\s*<KURO>([\\s\\S]*?)<\\/KURO>\\s*/gs",
+						replaceString:
+							'<style>.kuro-hud{padding:12px;background:#111827;color:#93c5fd}</style><div class="kuro-hud">$1</div>',
+						placement: [2],
+						disabled: false,
+						markdownOnly: true,
+						promptOnly: false,
+						runOnEdit: true,
+					},
+				],
+				tavern_helper: [
+					[
+						"scripts",
+						[
+							{
+								type: "script",
+								id: "kuro-th-script",
+								name: "库洛助手脚本",
+								content: "import 'https://example.com/kuro-helper.js';",
+								enabled: true,
+							},
+						],
+					],
+					["variables", { kuro_stage: "prologue" }],
+				],
+			},
+		},
+	};
+}
+
+describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", () => {
+	it("imports character regex_scripts & tavern_helper scripts, renders Greeting 1 & Greeting 2 swipes into iframeBlocks, and seeds variables", async () => {
+		const dataDir = await makeTempDir();
+		const store = new FileDataStore(dataDir);
+		await store.init();
+		const orchestrator = new ChatOrchestrator({ store });
+
+		const raw = Buffer.from(JSON.stringify(buildKuroCharacterJson()), "utf-8");
+		const imported = await importArtifact(store, raw, "kuro.json");
+		expect(imported.kind).toBe("character");
+		expect(imported.regexScriptsCount).toBe(2);
+		expect(imported.tavernScriptsCount).toBe(1);
+
+		const charId = imported.id;
+		const chat = await orchestrator.createChat({ characterId: charId });
+
+		// Greeting 1 should have [[KURO_OPENING]] replaced into an interactive iframe block
+		const msg0 = chat.messages[0];
+		expect(msg0.displayContent).not.toContain("[[KURO_OPENING]]");
+		expect(msg0.displayContent).not.toContain("如果未能渲染");
+		expect(msg0.iframeBlocks?.length).toBeGreaterThanOrEqual(1);
+		expect(msg0.iframeBlocks?.[0].html).toContain("绯色库洛录 · 序章");
+
+		// Tavern Helper script should be mounted on the rendered chat view
+		expect(chat.tavernScripts).toHaveLength(1);
+		expect(chat.tavernScripts?.[0].id).toBe("kuro-th-script");
+		expect(chat.tavernScripts?.[0].isEsModule).toBe(true);
+		expect(chat.tavernScripts?.[0].wrappedHtml).toContain('<script type="module"');
+
+		// Swipe to Greeting 2 -> <KURO>...</KURO> should render into iframeBlocks without raw tags
+		const swiped = await orchestrator.mutateMessage(chat.id, {
+			action: "swipe",
+			messageId: msg0.id,
+			swipeId: 1,
+		});
+		const msg0Swipe2 = swiped.chat.messages[0];
+		expect(msg0Swipe2.displayContent).not.toContain("<KURO>");
+		expect(msg0Swipe2.displayContent).not.toContain("</KURO>");
+		expect(msg0Swipe2.iframeBlocks?.length).toBeGreaterThanOrEqual(1);
+		expect(msg0Swipe2.iframeBlocks?.[0].html).toContain("绯色状态栏");
+	});
+
+	it("idempotently migrates already-imported characters on disk missing regex/<id>.json and tavern-scripts/<id>.json", async () => {
+		const dataDir = await makeTempDir();
+		const store = new FileDataStore(dataDir);
+		await store.init();
+
+		const card = buildKuroCharacterJson();
+		// Simulate a legacy character saved directly on disk without sidecar regex/tavern-scripts files
+		await store.saveCharacter({
+			id: "legacy-kuro",
+			spec: "chara_card_v2",
+			specVersion: "2.0",
+			name: card.data.name,
+			description: card.data.description,
+			personality: "",
+			scenario: "",
+			firstMes: card.data.first_mes,
+			mesExample: "",
+			systemPrompt: "",
+			postHistoryInstructions: "",
+			creatorNotes: "",
+			creator: "test",
+			characterVersion: "1.0",
+			alternateGreetings: card.data.alternate_greetings,
+			tags: [],
+			extensions: card.data.extensions as Record<string, unknown>,
+		});
+
+		// Re-initialize store (simulating server restart) -> migration runs idempotently
+		const restartedStore = new FileDataStore(dataDir);
+		await restartedStore.init();
+
+		const regexScripts = await restartedStore.listRegexScripts("legacy-kuro");
+		const tavernScripts = await restartedStore.listTavernScripts("legacy-kuro");
+		expect(regexScripts).toHaveLength(2);
+		expect(tavernScripts).toHaveLength(1);
+		expect(tavernScripts[0].id).toBe("kuro-th-script");
+	});
+
+	it("supports /api/regex-scripts and /api/tavern-scripts CRUD endpoints", async () => {
+		const dataDir = await makeTempDir();
+		const server = createServer({ dataDir, port: 0, host: "127.0.0.1" });
+		const info = await server.start();
+		try {
+			const baseUrl = info.url;
+
+			// Create a global Tavern Helper script
+			const createRes = await fetch(`${baseUrl}/api/tavern-scripts`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					name: "Global ESM Test",
+					content: "import 'https://example.com/mod.js';",
+					enabled: true,
+				}),
+			});
+			expect(createRes.status).toBe(201);
+			const createdData = (await createRes.json()) as { script: { id: string; enabled: boolean } };
+			const scriptId = createdData.script.id;
+
+			// List global scripts
+			const listRes = await fetch(`${baseUrl}/api/tavern-scripts`);
+			expect(listRes.status).toBe(200);
+			const listData = (await listRes.json()) as { scripts: Array<{ id: string }> };
+			expect(listData.scripts.some((s) => s.id === scriptId)).toBe(true);
+
+			// Toggle disabled via PATCH
+			const patchRes = await fetch(`${baseUrl}/api/tavern-scripts/global/${encodeURIComponent(scriptId)}`, {
+				method: "PATCH",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ enabled: false }),
+			});
+			expect(patchRes.status).toBe(200);
+			const patchedData = (await patchRes.json()) as { script: { enabled: boolean } };
+			expect(patchedData.script.enabled).toBe(false);
+
+			// Delete via DELETE
+			const delRes = await fetch(`${baseUrl}/api/tavern-scripts/global/${encodeURIComponent(scriptId)}`, {
+				method: "DELETE",
+			});
+			expect(delRes.status).toBe(200);
+		} finally {
+			await server.stop();
+		}
+	});
+});

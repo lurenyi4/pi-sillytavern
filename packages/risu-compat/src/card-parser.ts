@@ -1,10 +1,20 @@
+import { createHash } from "node:crypto";
 import { inflateSync } from "node:zlib";
-import type { CharacterAsset, CharacterCard, Lorebook, RegexScript, TriggerScript } from "@pi-sillytavern/core";
+import type {
+	CharacterAsset,
+	CharacterCard,
+	Lorebook,
+	RegexScript,
+	TavernHelperScript,
+	TriggerScript,
+	VariableMap,
+} from "@pi-sillytavern/core";
 import { crc32Parts } from "./binary/crc32.ts";
 import { findZipStartOffset, hasZipEocd, isZipBuffer, readZip } from "./binary/zip.ts";
 import { parseLorebook } from "./lorebook-parser.ts";
 import { normalizeRegexScripts } from "./regex-engine.ts";
 import { type ParsedRisumModule, parseRisum } from "./risum-parser.ts";
+import { extractTavernHelperFromExtensions } from "./tavern-helper-parser.ts";
 import { normalizeTriggerScripts } from "./trigger-engine.ts";
 
 const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -24,6 +34,8 @@ export interface ParsedCharacterBundle {
 	card: CharacterCard;
 	lorebooks: Lorebook[];
 	regexScripts: RegexScript[];
+	tavernHelperScripts: TavernHelperScript[];
+	tavernHelperVariables: VariableMap;
 	triggerScripts: TriggerScript[];
 	modules: ParsedRisumModule[];
 	assets: Map<string, Uint8Array>;
@@ -302,6 +314,8 @@ function normalizeCardObject(raw: unknown): {
 	detectedSpec: "v1" | "v2" | "v3";
 	lorebooks: Lorebook[];
 	regexScripts: RegexScript[];
+	tavernHelperScripts: TavernHelperScript[];
+	tavernHelperVariables: VariableMap;
 	triggerScripts: TriggerScript[];
 } {
 	const root = asRecord(raw);
@@ -333,14 +347,15 @@ function normalizeCardObject(raw: unknown): {
 		extensions.extraWorldbooks = extensions.extra_worldbooks.filter((v): v is string => typeof v === "string");
 	}
 	const name = asString(src.name, asString(root.name, "Unnamed Character"));
-	const id =
-		asString(src.id) ||
-		asString(root.id) ||
-		name
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, "-")
-			.replace(/^-|-$/g, "") ||
-		"character";
+	const asciiSlug = name
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, "-")
+		.replace(/^-|-$/g, "");
+	const fallbackHashedId =
+		name.trim().length > 0
+			? `char-${createHash("sha256").update(name.trim(), "utf8").digest("hex").slice(0, 10)}`
+			: "character";
+	const id = asString(src.id) || asString(root.id) || asciiSlug || fallbackHashedId;
 
 	const lorebooks: Lorebook[] = [];
 	let characterBook: Lorebook | undefined;
@@ -359,9 +374,28 @@ function normalizeCardObject(raw: unknown): {
 	if (risuai && Array.isArray(risuai.customScripts)) {
 		regexScripts.push(...normalizeRegexScripts(risuai.customScripts));
 	}
-	if (Array.isArray(extensions.regex_scripts)) {
-		regexScripts.push(...normalizeRegexScripts(extensions.regex_scripts));
+	const rawRegexSources: unknown[] = [];
+	if (src !== root && Array.isArray(rootExtensions.regex_scripts)) {
+		rawRegexSources.push(...rootExtensions.regex_scripts);
 	}
+	if (Array.isArray(srcExtensions.regex_scripts)) {
+		rawRegexSources.push(...srcExtensions.regex_scripts);
+	}
+	if (Array.isArray(src.regex_scripts)) {
+		rawRegexSources.push(...src.regex_scripts);
+	}
+	if (rawRegexSources.length > 0) {
+		const seenRegexKeys = new Set(regexScripts.map((r) => `${r.id}\0${r.findRegex}`));
+		for (const script of normalizeRegexScripts(rawRegexSources)) {
+			const key = `${script.id}\0${script.findRegex}`;
+			if (seenRegexKeys.has(key)) continue;
+			seenRegexKeys.add(key);
+			regexScripts.push(script);
+		}
+	}
+	const tavernHelperExtracted = extractTavernHelperFromExtensions(extensions);
+	const tavernHelperScripts = tavernHelperExtracted.scripts;
+	const tavernHelperVariables = tavernHelperExtracted.variables;
 	if (risuai && Array.isArray(risuai.triggerscript)) {
 		triggerScripts.push(...normalizeTriggerScripts(risuai.triggerscript));
 	}
@@ -419,7 +453,7 @@ function normalizeCardObject(raw: unknown): {
 		extensions,
 	};
 
-	return { card, detectedSpec, lorebooks, regexScripts, triggerScripts };
+	return { card, detectedSpec, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts };
 }
 
 function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
@@ -462,13 +496,16 @@ function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 
 	const decodedJson = Buffer.from(chosenPayload.trim(), "base64").toString("utf-8");
 	const raw = JSON.parse(decodedJson) as unknown;
-	const { card, lorebooks, regexScripts, triggerScripts } = normalizeCardObject(raw);
+	const { card, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
+		normalizeCardObject(raw);
 
 	return {
 		format: ccv3Text ? "png-v3" : "png-v2",
 		card,
 		lorebooks,
 		regexScripts,
+		tavernHelperScripts,
+		tavernHelperVariables,
 		triggerScripts,
 		modules: [],
 		assets,
@@ -484,7 +521,8 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 	}
 
 	const rawCard = JSON.parse(textDecoder.decode(cardJsonBytes)) as unknown;
-	const { card, lorebooks, regexScripts, triggerScripts } = normalizeCardObject(rawCard);
+	const { card, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
+		normalizeCardObject(rawCard);
 
 	const modules: ParsedRisumModule[] = [];
 	const assets = new Map<string, Uint8Array>();
@@ -543,6 +581,8 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 		card,
 		lorebooks,
 		regexScripts,
+		tavernHelperScripts,
+		tavernHelperVariables,
 		triggerScripts,
 		modules,
 		assets,
@@ -556,12 +596,15 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 export function parseCharacterCard(input: Uint8Array | string, filename?: string): ParsedCharacterBundle {
 	if (typeof input === "string") {
 		const raw = JSON.parse(input) as unknown;
-		const { card, detectedSpec, lorebooks, regexScripts, triggerScripts } = normalizeCardObject(raw);
+		const { card, detectedSpec, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
+			normalizeCardObject(raw);
 		return {
 			format: detectedSpec === "v3" ? "json-v3" : detectedSpec === "v2" ? "json-v2" : "json-v1",
 			card,
 			lorebooks,
 			regexScripts,
+			tavernHelperScripts,
+			tavernHelperVariables,
 			triggerScripts,
 			modules: [],
 			assets: new Map(),
@@ -579,12 +622,15 @@ export function parseCharacterCard(input: Uint8Array | string, filename?: string
 	// Fallback: UTF-8 JSON buffer
 	const jsonText = textDecoder.decode(input);
 	const raw = JSON.parse(jsonText) as unknown;
-	const { card, detectedSpec, lorebooks, regexScripts, triggerScripts } = normalizeCardObject(raw);
+	const { card, detectedSpec, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
+		normalizeCardObject(raw);
 	return {
 		format: detectedSpec === "v3" ? "json-v3" : detectedSpec === "v2" ? "json-v2" : "json-v1",
 		card,
 		lorebooks,
 		regexScripts,
+		tavernHelperScripts,
+		tavernHelperVariables,
 		triggerScripts,
 		modules: [],
 		assets: new Map(),
