@@ -573,4 +573,118 @@ describe("Sandboxed Iframe RPC Bridge & HTML Block Extractor", () => {
 		await new Promise((r) => setTimeout(r, 15));
 		expect(posted3.some((m) => (m as Record<string, unknown>)?.kind === "ready")).toBe(false);
 	});
+
+	it("persists Mvu.setMvuVariable to stat_data and option.category prefixes without leaking top-level keys", async () => {
+		const host = new InMemoryTavernHost({ userName: "Alice" });
+		const helper = new TavernHelper(host);
+		helper.insertOrAssignVariables(
+			{
+				stat_data: { hp: 100, party: [{ name: "Hero", hp: 50 }] },
+				inventory: { gold: 5, bag: [{ count: 1 }] },
+				"my.cat": { rank: 1 },
+			},
+			{ type: "chat" },
+		);
+
+		const rpcHost = new IframeRpcHost(helper);
+		const iframeMessageListeners: Array<(evt: { data: unknown }) => void> = [];
+		const iframeTarget: PostMessageTarget = {
+			postMessage(message: unknown) {
+				for (const listener of iframeMessageListeners) {
+					listener({ data: message });
+				}
+			},
+		};
+		rpcHost.registerTarget("iframe-mvu-persist", iframeTarget);
+
+		const fakeWindow: Record<string, unknown> = {
+			addEventListener(type: string, fn: (evt: { data: unknown }) => void) {
+				if (type === "message") iframeMessageListeners.push(fn);
+			},
+			parent: {
+				postMessage(msg: unknown) {
+					void rpcHost.handleMessage(msg, iframeTarget, { targetId: "iframe-mvu-persist" });
+				},
+			},
+		};
+
+		const iframeCtx = vm.createContext({
+			window: fakeWindow,
+			Map,
+			Array,
+			Object,
+			Promise,
+			Error,
+			Date,
+			Math,
+			JSON,
+			RegExp,
+			Number,
+			String,
+			Boolean,
+			setTimeout,
+			clearTimeout,
+			console,
+		});
+
+		vm.runInContext(generateIframeClientShim(), iframeCtx);
+
+		// Fetch initial chat variables as local mvuData
+		const mvuData = await vm.runInContext('window.Mvu.getMvuData({ type: "chat" })', iframeCtx);
+		(fakeWindow as Record<string, unknown>).__mvuData = mvuData;
+
+		// 1. Default stat_data prefix: Mvu.setMvuVariable(mvuData, "hp", 80) -> stat_data.hp (not top-level hp)
+		await vm.runInContext('window.Mvu.setMvuVariable(window.__mvuData, "hp", 80)', iframeCtx);
+		expect((mvuData.stat_data as Record<string, unknown>).hp).toBe(80);
+		expect(Object.hasOwn(mvuData, "hp")).toBe(false);
+		let hostChatVars = helper.getVariables({ type: "chat" });
+		expect((hostChatVars.stat_data as Record<string, unknown>).hp).toBe(80);
+		expect(Object.hasOwn(hostChatVars, "hp")).toBe(false);
+
+		// 2. Explicit category prefix: Mvu.setMvuVariable(mvuData, "gold", 20, { category: "inventory" }) -> inventory.gold (not top-level gold)
+		await vm.runInContext(
+			'window.Mvu.setMvuVariable(window.__mvuData, "gold", 20, { category: "inventory" })',
+			iframeCtx,
+		);
+		expect((mvuData.inventory as Record<string, unknown>).gold).toBe(20);
+		expect(Object.hasOwn(mvuData, "gold")).toBe(false);
+		hostChatVars = helper.getVariables({ type: "chat" });
+		expect((hostChatVars.inventory as Record<string, unknown>).gold).toBe(20);
+		expect(Object.hasOwn(hostChatVars, "gold")).toBe(false);
+
+		// 3. Nested bracket path under stat_data: "party[0].hp" -> stat_data.party[0].hp
+		await vm.runInContext('window.Mvu.setMvuVariable(window.__mvuData, "party[0].hp", 35)', iframeCtx);
+		hostChatVars = helper.getVariables({ type: "chat" });
+		expect(((hostChatVars.stat_data as Record<string, unknown>).party as Array<Record<string, unknown>>)[0].hp).toBe(
+			35,
+		);
+		expect(Object.hasOwn(hostChatVars, "party")).toBe(false);
+
+		// 4. Array path segments under category: ["bag", 0, "count"] -> inventory.bag[0].count
+		await vm.runInContext(
+			'window.Mvu.setMvuVariable(window.__mvuData, ["bag", 0, "count"], 7, { category: "inventory" })',
+			iframeCtx,
+		);
+		hostChatVars = helper.getVariables({ type: "chat" });
+		expect(((hostChatVars.inventory as Record<string, unknown>).bag as Array<Record<string, unknown>>)[0].count).toBe(
+			7,
+		);
+		expect(Object.hasOwn(hostChatVars, "bag")).toBe(false);
+
+		// 5. Explicit stat_data.hp path still writes directly without double-prefixing
+		await vm.runInContext('window.Mvu.setMvuVariable(window.__mvuData, "stat_data.hp", 65)', iframeCtx);
+		hostChatVars = helper.getVariables({ type: "chat" });
+		expect((hostChatVars.stat_data as Record<string, unknown>).hp).toBe(65);
+		expect(Object.hasOwn(hostChatVars.stat_data as Record<string, unknown>, "stat_data")).toBe(false);
+
+		// 6. Category containing dots uses bracket quoting so host parsePath preserves the exact category key
+		await vm.runInContext('window.Mvu.setMvuVariable(window.__mvuData, "rank", 9, { category: "my.cat" })', iframeCtx);
+		hostChatVars = helper.getVariables({ type: "chat" });
+		expect((hostChatVars["my.cat"] as Record<string, unknown>).rank).toBe(9);
+		expect(Object.hasOwn(hostChatVars, "my")).toBe(false);
+		expect(Object.hasOwn(hostChatVars, "rank")).toBe(false);
+
+		rpcHost.dispose();
+		helper.dispose();
+	});
 });

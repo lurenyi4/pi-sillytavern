@@ -1069,15 +1069,31 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		return defVal;
 	}
 
+	function prefixMvuPath(prefix, path) {
+		if (Array.isArray(path)) {
+			return path.length === 0 ? path : [prefix].concat(path);
+		}
+		if (typeof path === "string") {
+			var trimmed = path.trim();
+			if (!trimmed) return path;
+			var encodedPrefix = /[.\\[\\]'"\\\\]/.test(prefix) ? "[" + JSON.stringify(prefix) + "]" : prefix;
+			return trimmed.charAt(0) === "[" ? encodedPrefix + trimmed : encodedPrefix + "." + trimmed;
+		}
+		return path;
+	}
+
 	function localSetMvuVariableInPlace(mvuData, path, value, option) {
-		if (!mvuData || typeof mvuData !== "object" || !window._) return;
+		if (!mvuData || typeof mvuData !== "object" || !window._) return path;
 		var category = option && typeof option === "object" && typeof option.category === "string" ? option.category : null;
 		if (category && mvuData[category] && typeof mvuData[category] === "object") {
 			window._.set(mvuData[category], path, value);
+			return prefixMvuPath(category, path);
 		} else if (mvuData.stat_data && typeof mvuData.stat_data === "object" && !window._.has(mvuData, path)) {
 			window._.set(mvuData.stat_data, path, value);
+			return prefixMvuPath("stat_data", path);
 		} else {
 			window._.set(mvuData, path, value);
+			return path;
 		}
 	}
 
@@ -1808,8 +1824,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				return localGetMvuVariable(mvuData, path, defaultOrOpts);
 			},
 			setMvuVariable: function (mvuData, path, value, option) {
-				localSetMvuVariableInPlace(mvuData, path, value, option);
-				return callRpc("setVariable", [path, value, option && option.type ? option : { type: "chat" }]);
+				var resolvedPath = localSetMvuVariableInPlace(mvuData, path, value, option);
+				return callRpc("setVariable", [resolvedPath, value, option && option.type ? option : { type: "chat" }]);
 			}
 		};
 		fallbackGlobals.set("Mvu", mvuShim);
