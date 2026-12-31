@@ -726,7 +726,7 @@ export class ChatOrchestrator {
 		const prevVarsJson = JSON.stringify(context.variables.chat);
 		const prevGlobalJson = JSON.stringify(context.variables.global);
 		const prevMsgs = snapshotMessages(session.messages);
-		const host = this.createTriggerHost(session, context);
+		const host = this.createTriggerHost(session, context, { disposalEpoch: effectiveEpoch });
 		const result = await chatState.triggerEngine.runTriggers(triggerType, context.triggerScripts, host, options);
 		if (this.isChatDisposedSince(session.id, effectiveEpoch)) {
 			return result;
@@ -771,9 +771,10 @@ export class ChatOrchestrator {
 			activeUserName: string;
 			activeUserPersona: string;
 		},
-		options: { readOnly?: boolean } = {},
+		options: { readOnly?: boolean; disposalEpoch?: number } = {},
 	): TriggerRuntimeHost {
 		const readOnly = options.readOnly ?? false;
+		const hostDisposalEpoch = options.disposalEpoch ?? this.getChatDisposalEpoch(session.id);
 		const chatVars: VariableMap = readOnly ? structuredClone(context.variables.chat) : context.variables.chat;
 		const messages: ChatMessage[] = readOnly ? session.messages.map((m) => ({ ...m })) : session.messages;
 		const globalVars: VariableMap = readOnly ? structuredClone(context.variables.global) : context.variables.global;
@@ -995,10 +996,12 @@ export class ChatOrchestrator {
 			}),
 			runCommand: async (command: string): Promise<void> => {
 				if (readOnly || !command.trim()) return;
-				const disposalEpoch = this.getChatDisposalEpoch(session.id);
+				if (this.isChatDisposedSince(session.id, hostDisposalEpoch)) {
+					return;
+				}
 				const allChars = await this.store.listCharacters();
 				const allPresets = await this.store.listPresets();
-				if (this.isChatDisposedSince(session.id, disposalEpoch)) {
+				if (this.isChatDisposedSince(session.id, hostDisposalEpoch)) {
 					return;
 				}
 				const chatState = this.getChatState(session.id);
@@ -1051,7 +1054,7 @@ export class ChatOrchestrator {
 				const snapshot = captureRuntimeSnapshot(session, host, context.character, context.lorebooks);
 				await helper.triggerSlash(command);
 				if (
-					this.isChatDisposedSince(session.id, disposalEpoch) ||
+					this.isChatDisposedSince(session.id, hostDisposalEpoch) ||
 					this.chatStates.get(session.id)?.tavernRuntime?.host !== host
 				) {
 					return;
@@ -1186,6 +1189,7 @@ export class ChatOrchestrator {
 			activeUserName: string;
 			activeUserPersona: string;
 		},
+		disposalEpoch?: number,
 	): {
 		plugin: PromptTemplatePlugin;
 		preparedRender: PreparedRenderContext;
@@ -1239,9 +1243,13 @@ export class ChatOrchestrator {
 		);
 
 		const hasEditDisplayTriggers = context.triggerScripts.length > 0;
-		const chatState = hasEditDisplayTriggers && !this.disposed ? this.getChatState(session.id) : undefined;
+		const canUseChatState =
+			disposalEpoch !== undefined ? !this.isChatDisposedSince(session.id, disposalEpoch) : !this.disposed;
+		const chatState = hasEditDisplayTriggers && canUseChatState ? this.getChatState(session.id) : undefined;
 		const readOnlyTriggerHost =
-			hasEditDisplayTriggers && chatState ? this.createTriggerHost(session, context, { readOnly: true }) : undefined;
+			hasEditDisplayTriggers && chatState
+				? this.createTriggerHost(session, context, { readOnly: true, disposalEpoch })
+				: undefined;
 
 		return {
 			plugin,
@@ -1324,8 +1332,9 @@ export class ChatOrchestrator {
 			activeUserName: string;
 			activeUserPersona: string;
 		},
+		disposalEpoch?: number,
 	): Promise<RenderedChatMessage> {
-		const prepared = this.prepareDisplayContext(session, context);
+		const prepared = this.prepareDisplayContext(session, context, disposalEpoch);
 		const messageIndex = session.messages.findIndex((m) => m.id === message.id);
 		return this.renderMessageWithPreparedContext(message, messageIndex >= 0 ? messageIndex : undefined, prepared);
 	}
@@ -1343,15 +1352,20 @@ export class ChatOrchestrator {
 			activeUserName: string;
 			activeUserPersona: string;
 		},
+		disposalEpoch?: number,
 	): Promise<RenderedChatView> {
-		const prepared = this.prepareDisplayContext(session, ctx);
+		const prepared = this.prepareDisplayContext(session, ctx, disposalEpoch);
 		const renderedMessages: RenderedChatMessage[] = new Array(session.messages.length);
 		for (let i = 0; i < session.messages.length; i++) {
 			const perMessagePrepared = prepared.hasRenderHooks
-				? this.prepareDisplayContext(session, {
-						...ctx,
-						variables: createScopedVariables(structuredClone(ctx.variables)),
-					})
+				? this.prepareDisplayContext(
+						session,
+						{
+							...ctx,
+							variables: createScopedVariables(structuredClone(ctx.variables)),
+						},
+						disposalEpoch,
+					)
 				: prepared;
 			renderedMessages[i] = await this.renderMessageWithPreparedContext(session.messages[i], i, perMessagePrepared);
 		}
@@ -1475,24 +1489,30 @@ export class ChatOrchestrator {
 			}
 		}
 
-		return this.renderSessionView(session, {
-			character,
-			preset,
-			lorebooks,
-			regexScripts,
-			triggerScripts,
-			variables,
-			backgroundHtml,
-			activeUserName,
-			activeUserPersona,
-		});
+		return this.renderSessionView(
+			session,
+			{
+				character,
+				preset,
+				lorebooks,
+				regexScripts,
+				triggerScripts,
+				variables,
+				backgroundHtml,
+				activeUserName,
+				activeUserPersona,
+			},
+			disposalEpoch,
+		);
 	}
 
 	async getChatView(chatId: string): Promise<RenderedChatView | null> {
+		const disposalEpoch = this.getChatDisposalEpoch(chatId);
 		const session = await this.store.getChat(chatId);
-		if (!session) return null;
+		if (!session || this.isChatDisposedSince(chatId, disposalEpoch)) return null;
 		const ctx = await this.loadContextForSession(session);
-		return this.renderSessionView(session, ctx);
+		if (this.isChatDisposedSince(chatId, disposalEpoch)) return null;
+		return this.renderSessionView(session, ctx, disposalEpoch);
 	}
 
 	async updateChatMeta(chatId: string, patch: { title?: string; presetId?: string }): Promise<RenderedChatView | null> {
@@ -1637,6 +1657,9 @@ export class ChatOrchestrator {
 			}
 
 			const chat = await this.getChatView(chatId);
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			if (!chat) {
 				throw new Error(`Chat "${chatId}" not found`);
 			}
@@ -1789,7 +1812,8 @@ export class ChatOrchestrator {
 				variables: liveVariables,
 			};
 			const skipEditRequestHooks = Boolean(options?.inTriggerContext || chatState.activeEditRequestDepth > 0);
-			const createReadOnlyTriggerHost = () => this.createTriggerHost(session, liveContext, { readOnly: true });
+			const createReadOnlyTriggerHost = () =>
+				this.createTriggerHost(session, liveContext, { readOnly: true, disposalEpoch });
 
 			let compiled: CompiledPrompt;
 			if (mode === "raw") {
@@ -1983,6 +2007,9 @@ export class ChatOrchestrator {
 			}
 
 			const chat = await this.getChatView(chatId);
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			if (!chat) {
 				throw new Error(`Chat "${chatId}" not found`);
 			}
@@ -2655,7 +2682,7 @@ export class ChatOrchestrator {
 						return;
 					}
 				} else {
-					const startHost = this.createTriggerHost(session, ctx);
+					const startHost = this.createTriggerHost(session, ctx, { disposalEpoch });
 					await chatState.triggerEngine.ensureLuaScriptsLoaded(ctx.triggerScripts, startHost);
 					if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 						yield { event: "error", data: { message: "Generation aborted" } };
@@ -2681,7 +2708,7 @@ export class ChatOrchestrator {
 				});
 
 				if (ctx.triggerScripts.length > 0) {
-					const editInputHost = this.createTriggerHost(session, ctx);
+					const editInputHost = this.createTriggerHost(session, ctx, { disposalEpoch });
 					const editInputRes = await chatState.triggerEngine.runEditHooks(
 						"editInput",
 						processedUserInput,
@@ -2881,7 +2908,7 @@ export class ChatOrchestrator {
 				previousCheckpointIndex: chatState.checkpointIndex,
 				maxContextTokens: configuredMaxContextTokens,
 				triggerEngine: chatState.triggerEngine,
-				createReadOnlyTriggerHost: () => this.createTriggerHost(session, ctx, { readOnly: true }),
+				createReadOnlyTriggerHost: () => this.createTriggerHost(session, ctx, { readOnly: true, disposalEpoch }),
 				skipEditRequestHooks: chatState.activeEditRequestDepth > 0,
 				onEnterEditRequest: () => {
 					chatState.activeEditRequestDepth++;
@@ -3028,7 +3055,7 @@ export class ChatOrchestrator {
 			});
 
 			if (ctx.triggerScripts.length > 0) {
-				const editOutHost = this.createTriggerHost(session, ctx);
+				const editOutHost = this.createTriggerHost(session, ctx, { disposalEpoch });
 				const editOutRes = await chatState.triggerEngine.runEditHooks(
 					"editOutput",
 					outputContent,
@@ -3191,10 +3218,15 @@ export class ChatOrchestrator {
 			});
 
 			// 9. Render message for UI (hooks + editdisplay + Lua editDisplay + iframe extraction)
-			const rendered = await this.renderMessageForDisplay(session, assistantMsg, {
-				...ctx,
-				character: cbsCharacter,
-			});
+			const rendered = await this.renderMessageForDisplay(
+				session,
+				assistantMsg,
+				{
+					...ctx,
+					character: cbsCharacter,
+				},
+				disposalEpoch,
+			);
 
 			// 10. Optional decoupled background MVU settlement & suggested option generation
 			let settlement: TurnSettlement | undefined;

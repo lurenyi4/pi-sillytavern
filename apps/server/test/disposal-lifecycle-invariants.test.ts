@@ -231,9 +231,157 @@ describe("ChatOrchestrator disposal & lifecycle invariants (Round 5)", () => {
 		}
 		expect(internal.chatStates.size).toBe(0);
 
-		// Calling getChatView (which invokes prepareDisplayContext) after dispose() must NOT resurrect chatStates
+		// Calling getChatView after dispose() must return null and NOT resurrect chatStates
 		const view = await orchestrator.getChatView(chat.id);
-		expect(view).not.toBeNull();
+		expect(view).toBeNull();
 		expect(internal.chatStates.size).toBe(0);
+	});
+
+	it("pins disposalEpoch in createTriggerHost so effect 2 runCommand cannot resurrect chatStates or persist vars after disposeChat during effect 1", async () => {
+		const { store, orchestrator } = await createTempOrchestrator();
+		try {
+			const multiEffectTrigger: TriggerScript = {
+				comment: "Multi-effect command trigger",
+				type: "manual",
+				conditions: [],
+				effect: [
+					{ type: "command", value: "/setvar key=effect1_var one" },
+					{ type: "command", value: "/setvar key=effect2_var two" },
+				],
+			};
+			const char = createCharacterWithTrigger(multiEffectTrigger);
+			await store.saveCharacter(char);
+			const chat = await orchestrator.createChat({ characterId: char.id });
+
+			const chatStatesMap = (
+				orchestrator as unknown as {
+					chatStates: Map<string, unknown>;
+				}
+			).chatStates;
+
+			const origListPresets = store.listPresets.bind(store);
+			let listPresetsCalls = 0;
+			let markEntered!: () => void;
+			const entered = new Promise<void>((resolve) => {
+				markEntered = resolve;
+			});
+			let release!: () => void;
+			const gate = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			store.listPresets = async () => {
+				listPresetsCalls += 1;
+				if (listPresetsCalls === 1) {
+					markEntered();
+					await gate;
+				}
+				return origListPresets();
+			};
+
+			try {
+				const triggerPromise = orchestrator.runManualTrigger(chat.id, {
+					triggerName: "Multi-effect command trigger",
+				});
+				await entered;
+				orchestrator.disposeChat(chat.id);
+				release();
+
+				await expect(triggerPromise).rejects.toMatchObject({ code: "HOST_DISPOSED" });
+				expect(listPresetsCalls).toBe(1);
+				expect(chatStatesMap.has(chat.id)).toBe(false);
+
+				const persisted = await store.getChat(chat.id);
+				expect(persisted?.variables?.effect1_var).toBeUndefined();
+				expect(persisted?.variables?.effect2_var).toBeUndefined();
+			} finally {
+				store.listPresets = origListPresets;
+			}
+		} finally {
+			orchestrator.dispose();
+		}
+	});
+
+	it("getChatView and createChat racing with disposeChat on a character with triggerScripts never resurrect chatStates", async () => {
+		const { store, orchestrator } = await createTempOrchestrator();
+		try {
+			const startCommandTrigger: TriggerScript = {
+				comment: "Start command trigger",
+				type: "start",
+				conditions: [],
+				effect: [{ type: "command", value: "/setvar key=start_var started" }],
+			};
+			const char = createCharacterWithTrigger(startCommandTrigger);
+			await store.saveCharacter(char);
+
+			const chatStatesMap = (
+				orchestrator as unknown as {
+					chatStates: Map<string, unknown>;
+				}
+			).chatStates;
+
+			// 1. Race createChat's start trigger with disposeChat(session.id)
+			const origListPresets = store.listPresets.bind(store);
+			let markStartEntered!: () => void;
+			const startEntered = new Promise<void>((resolve) => {
+				markStartEntered = resolve;
+			});
+			let releaseStart!: () => void;
+			const startGate = new Promise<void>((resolve) => {
+				releaseStart = resolve;
+			});
+			store.listPresets = async () => {
+				markStartEntered();
+				await startGate;
+				return origListPresets();
+			};
+
+			let createdId = "";
+			try {
+				const createPromise = orchestrator.createChat({ characterId: char.id });
+				await startEntered;
+				const activeIds = [...chatStatesMap.keys()];
+				expect(activeIds.length).toBe(1);
+				createdId = activeIds[0];
+				orchestrator.disposeChat(createdId);
+				releaseStart();
+
+				const createdView = await createPromise;
+				expect(createdView.id).toBe(createdId);
+				expect(chatStatesMap.has(createdId)).toBe(false);
+			} finally {
+				store.listPresets = origListPresets;
+			}
+
+			// 2. Race getChatView's async loadContextForSession with disposeChat(chatId)
+			const origListModules = store.listModules.bind(store);
+			let markViewEntered!: () => void;
+			const viewEntered = new Promise<void>((resolve) => {
+				markViewEntered = resolve;
+			});
+			let releaseView!: () => void;
+			const viewGate = new Promise<void>((resolve) => {
+				releaseView = resolve;
+			});
+			store.listModules = async () => {
+				markViewEntered();
+				await viewGate;
+				return origListModules();
+			};
+
+			try {
+				const viewPromise = orchestrator.getChatView(createdId);
+				await viewEntered;
+				orchestrator.disposeChat(createdId);
+				releaseView();
+
+				const view = await viewPromise;
+				expect(view).toBeNull();
+				expect(chatStatesMap.has(createdId)).toBe(false);
+			} finally {
+				store.listModules = origListModules;
+			}
+		} finally {
+			orchestrator.dispose();
+		}
 	});
 });
