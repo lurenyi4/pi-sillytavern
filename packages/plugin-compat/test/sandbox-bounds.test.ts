@@ -436,4 +436,66 @@ describe("SafeInterpreter sandbox memory DoS bounds", () => {
 		);
 		expect(ok).toEqual({ a: true, b: 5, c: 512 });
 	});
+
+	it("bounds left-associative chains (12,000 ops) in Parser and Evaluator without V8 stack overflow", async () => {
+		const chainCases = [
+			{ label: "async additive +", code: `return ${"1+".repeat(12000)}1;` },
+			{ label: "sync additive + in map", code: `return [1].map(() => ${"1+".repeat(12000)}1);` },
+			{ label: "member .a chain", code: `const o = {}; o.a = o; return o${".a".repeat(12000)};` },
+			{ label: "optional member ?.a chain", code: `const o = {}; o.a = o; return o${"?.a".repeat(12000)};` },
+			{ label: "computed member [0] chain", code: `const o = []; o[0] = o; return o${"[0]".repeat(12000)};` },
+			{ label: "logical || chain", code: `return ${"0||".repeat(12000)}1;` },
+			{ label: "logical && chain", code: `return ${"1&&".repeat(12000)}1;` },
+			{ label: "nullish ?? chain", code: `return ${"null??".repeat(12000)}1;` },
+			{ label: "call () chain", code: `const f = () => f; return f${"()".repeat(12000)};` },
+			{ label: "new member chain", code: `const o = {}; o.a = o; return new o${".a".repeat(12000)}();` },
+			{ label: "multiplicative * chain", code: `return ${"1*".repeat(1000)}1;` },
+			{ label: "bitwise | chain", code: `return ${"1|".repeat(1000)}1;` },
+			{ label: "bitwise ^ chain", code: `return ${"1^".repeat(1000)}1;` },
+			{ label: "bitwise & chain", code: `return ${"1&".repeat(1000)}1;` },
+			{ label: "equality === chain", code: `return ${"1===".repeat(1000)}1;` },
+			{ label: "relational < chain", code: `return ${"1<".repeat(1000)}2;` },
+			{ label: "shift << chain", code: `return ${"1<<".repeat(1000)}0;` },
+		];
+
+		for (const tc of chainCases) {
+			await expect(evaluateSafeProgram(tc.code, {}), tc.label).rejects.toThrow(
+				/Script nesting depth exceeds maximum sandbox limit \(256\)/,
+			);
+		}
+
+		// Evaluator enforces explicit maxEvalDepth independently of Parser in both async and sync paths
+		await expect(
+			evaluateSafeProgram(`return ${"1+".repeat(40)}1;`, {}, { maxEvalDepth: 20 }),
+			"async Evaluator maxEvalDepth",
+		).rejects.toThrow(/Maximum evaluation depth exceeded \(20\)/);
+
+		await expect(
+			evaluateSafeProgram(`return [1].map(() => ${"1+".repeat(40)}1);`, {}, { maxEvalDepth: 20 }),
+			"sync Evaluator maxEvalDepth",
+		).rejects.toThrow(/Maximum evaluation depth exceeded \(20\)/);
+
+		// Deep _.cloneDeep / _.merge nesting is bounded without V8 stack overflow
+		const { cloneDeep, merge } = await import("../src/prompt-template/lodash-lite.ts");
+		let deepObj: Record<string, unknown> = { leaf: 1 };
+		for (let i = 0; i < 600; i++) {
+			deepObj = { next: deepObj };
+		}
+		expect(() => cloneDeep(deepObj)).toThrow(/_\.cloneDeep nesting depth exceeds maximum sandbox limit \(512\)/);
+		expect(() => merge({}, deepObj)).toThrow(/_\.cloneDeep nesting depth exceeds maximum sandbox limit \(512\)/);
+
+		// Legitimate moderate chains (e.g. 50 ops) remain fully functional
+		const moderate = await evaluateSafeProgram(
+			`const sum = ${"1+".repeat(50)}1;
+			const o = {}; o.a = o;
+			const mem = o${".a".repeat(50)} === o;
+			const logic = ${"0||".repeat(50)}42;
+			const f = () => f;
+			const calls = f${"()".repeat(50)} === f;
+			const syncSum = [1].map(() => ${"1+".repeat(50)}1)[0];
+			return { sum, mem, logic, calls, syncSum };`,
+			{},
+		);
+		expect(moderate).toEqual({ sum: 51, mem: true, logic: 42, calls: true, syncSum: 51 });
+	});
 });

@@ -74,11 +74,16 @@ export const FORBIDDEN_IDENTIFIERS: ReadonlySet<string> = new Set([
 	"WebAssembly",
 ]);
 
+export const MAX_PARSER_DEPTH = 256;
+export const MAX_EVAL_DEPTH = 512;
+
 export interface ExecutionBudget {
 	steps: number;
 	maxSteps: number;
 	callDepth: number;
 	maxCallDepth: number;
+	evalDepth: number;
+	maxEvalDepth: number;
 	deadlineMs: number;
 	timeoutMs: number;
 }
@@ -87,6 +92,7 @@ export function createExecutionBudget(options?: {
 	timeoutMs?: number;
 	maxSteps?: number;
 	maxCallDepth?: number;
+	maxEvalDepth?: number;
 }): ExecutionBudget {
 	const timeoutMs = options?.timeoutMs ?? 2000;
 	return {
@@ -94,6 +100,8 @@ export function createExecutionBudget(options?: {
 		maxSteps: options?.maxSteps ?? 50_000,
 		callDepth: 0,
 		maxCallDepth: options?.maxCallDepth ?? 64,
+		evalDepth: 0,
+		maxEvalDepth: options?.maxEvalDepth ?? MAX_EVAL_DEPTH,
 		deadlineMs: Date.now() + timeoutMs,
 		timeoutMs,
 	};
@@ -116,6 +124,8 @@ export interface SafeInterpreterOptions {
 	maxSteps?: number;
 	/** Maximum nested function call depth. Default: 64. */
 	maxCallDepth?: number;
+	/** Maximum AST evaluation recursion depth. Default: 512. */
+	maxEvalDepth?: number;
 	/** Shared execution budget across nested template evaluations. */
 	budget?: ExecutionBudget;
 	/** Read-only object references whose properties cannot be mutated by interpreted code. */
@@ -608,7 +618,6 @@ type Expr =
 // ==================== PARSER ====================
 
 const ASSIGN_OPS = new Set(["=", "+=", "-=", "*=", "/=", "%=", "**=", "&&=", "||=", "??="]);
-const MAX_PARSER_DEPTH = 256;
 
 class Parser {
 	private readonly tokens: Token[];
@@ -633,13 +642,17 @@ class Parser {
 		return this.tokens[this.idx++];
 	}
 
-	private withDepth<T>(fn: () => T): T {
+	private enterDepth(): void {
 		if (++this.depth > MAX_PARSER_DEPTH) {
 			this.depth--;
 			throw sanitizeSandboxError(
 				new RangeError(`Script nesting depth exceeds maximum sandbox limit (${MAX_PARSER_DEPTH})`),
 			);
 		}
+	}
+
+	private withDepth<T>(fn: () => T): T {
+		this.enterDepth();
 		try {
 			return fn();
 		} finally {
@@ -1147,102 +1160,162 @@ class Parser {
 	}
 
 	private parseNullishOr(): Expr {
-		let left = this.parseLogicalAnd();
-		while (this.isPunc("||") || this.isPunc("??")) {
-			const operator = this.next().value as "||" | "??";
-			const right = this.parseLogicalAnd();
-			left = { type: "LogicalExpression", operator, left, right };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseLogicalAnd();
+			while (this.isPunc("||") || this.isPunc("??")) {
+				this.enterDepth();
+				const operator = this.next().value as "||" | "??";
+				const right = this.parseLogicalAnd();
+				left = { type: "LogicalExpression", operator, left, right };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseLogicalAnd(): Expr {
-		let left = this.parseBitwiseOr();
-		while (this.isPunc("&&")) {
-			this.next();
-			const right = this.parseBitwiseOr();
-			left = { type: "LogicalExpression", operator: "&&", left, right };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseBitwiseOr();
+			while (this.isPunc("&&")) {
+				this.enterDepth();
+				this.next();
+				const right = this.parseBitwiseOr();
+				left = { type: "LogicalExpression", operator: "&&", left, right };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseBitwiseOr(): Expr {
-		let left = this.parseBitwiseXor();
-		while (this.isPunc("|")) {
-			const operator = this.next().value;
-			left = { type: "BinaryExpression", operator, left, right: this.parseBitwiseXor() };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseBitwiseXor();
+			while (this.isPunc("|")) {
+				this.enterDepth();
+				const operator = this.next().value;
+				left = { type: "BinaryExpression", operator, left, right: this.parseBitwiseXor() };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseBitwiseXor(): Expr {
-		let left = this.parseBitwiseAnd();
-		while (this.isPunc("^")) {
-			const operator = this.next().value;
-			left = { type: "BinaryExpression", operator, left, right: this.parseBitwiseAnd() };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseBitwiseAnd();
+			while (this.isPunc("^")) {
+				this.enterDepth();
+				const operator = this.next().value;
+				left = { type: "BinaryExpression", operator, left, right: this.parseBitwiseAnd() };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseBitwiseAnd(): Expr {
-		let left = this.parseEquality();
-		while (this.isPunc("&")) {
-			const operator = this.next().value;
-			left = { type: "BinaryExpression", operator, left, right: this.parseEquality() };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseEquality();
+			while (this.isPunc("&")) {
+				this.enterDepth();
+				const operator = this.next().value;
+				left = { type: "BinaryExpression", operator, left, right: this.parseEquality() };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseEquality(): Expr {
-		let left = this.parseRelational();
-		while (this.isPunc("===") || this.isPunc("!==") || this.isPunc("==") || this.isPunc("!=")) {
-			const operator = this.next().value;
-			left = { type: "BinaryExpression", operator, left, right: this.parseRelational() };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseRelational();
+			while (this.isPunc("===") || this.isPunc("!==") || this.isPunc("==") || this.isPunc("!=")) {
+				this.enterDepth();
+				const operator = this.next().value;
+				left = { type: "BinaryExpression", operator, left, right: this.parseRelational() };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseRelational(): Expr {
-		let left = this.parseShift();
-		while (
-			this.isPunc("<") ||
-			this.isPunc("<=") ||
-			this.isPunc(">") ||
-			this.isPunc(">=") ||
-			this.isKw("in") ||
-			this.isKw("instanceof")
-		) {
-			const operator = this.next().value;
-			left = { type: "BinaryExpression", operator, left, right: this.parseShift() };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseShift();
+			while (
+				this.isPunc("<") ||
+				this.isPunc("<=") ||
+				this.isPunc(">") ||
+				this.isPunc(">=") ||
+				this.isKw("in") ||
+				this.isKw("instanceof")
+			) {
+				this.enterDepth();
+				const operator = this.next().value;
+				left = { type: "BinaryExpression", operator, left, right: this.parseShift() };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseShift(): Expr {
-		let left = this.parseAdditive();
-		while (this.isPunc("<<") || this.isPunc(">>") || this.isPunc(">>>")) {
-			const operator = this.next().value;
-			left = { type: "BinaryExpression", operator, left, right: this.parseAdditive() };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseAdditive();
+			while (this.isPunc("<<") || this.isPunc(">>") || this.isPunc(">>>")) {
+				this.enterDepth();
+				const operator = this.next().value;
+				left = { type: "BinaryExpression", operator, left, right: this.parseAdditive() };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseAdditive(): Expr {
-		let left = this.parseMultiplicative();
-		while (this.isPunc("+") || this.isPunc("-")) {
-			const operator = this.next().value;
-			left = { type: "BinaryExpression", operator, left, right: this.parseMultiplicative() };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseMultiplicative();
+			while (this.isPunc("+") || this.isPunc("-")) {
+				this.enterDepth();
+				const operator = this.next().value;
+				left = { type: "BinaryExpression", operator, left, right: this.parseMultiplicative() };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseMultiplicative(): Expr {
-		let left = this.parseExponentiation();
-		while (this.isPunc("*") || this.isPunc("/") || this.isPunc("%")) {
-			const operator = this.next().value;
-			left = { type: "BinaryExpression", operator, left, right: this.parseExponentiation() };
+		const baseDepth = this.depth;
+		try {
+			let left = this.parseExponentiation();
+			while (this.isPunc("*") || this.isPunc("/") || this.isPunc("%")) {
+				this.enterDepth();
+				const operator = this.next().value;
+				left = { type: "BinaryExpression", operator, left, right: this.parseExponentiation() };
+			}
+			return left;
+		} finally {
+			this.depth = baseDepth;
 		}
-		return left;
 	}
 
 	private parseExponentiation(): Expr {
@@ -1314,77 +1387,87 @@ class Parser {
 	}
 
 	private parseCallAndMember(): Expr {
-		let expr: Expr;
-		if (this.isKw("new")) {
-			this.next();
-			let callee = this.parsePrimary();
-			while (this.isPunc(".") || this.isPunc("[")) {
-				if (this.isPunc(".")) {
-					this.next();
-					const prop = this.next();
-					callee = {
-						type: "MemberExpression",
-						object: callee,
-						property: { type: "Literal", value: prop.value },
-						computed: false,
-						optional: false,
-					};
-				} else {
-					this.next();
-					const prop = this.parseExpression();
-					this.expectPunc("]");
-					callee = { type: "MemberExpression", object: callee, property: prop, computed: true, optional: false };
+		const baseDepth = this.depth;
+		try {
+			let expr: Expr;
+			if (this.isKw("new")) {
+				this.next();
+				let callee = this.parsePrimary();
+				while (this.isPunc(".") || this.isPunc("[")) {
+					this.enterDepth();
+					if (this.isPunc(".")) {
+						this.next();
+						const prop = this.next();
+						callee = {
+							type: "MemberExpression",
+							object: callee,
+							property: { type: "Literal", value: prop.value },
+							computed: false,
+							optional: false,
+						};
+					} else {
+						this.next();
+						const prop = this.parseExpression();
+						this.expectPunc("]");
+						callee = { type: "MemberExpression", object: callee, property: prop, computed: true, optional: false };
+					}
 				}
+				const args = this.isPunc("(") ? this.parseCallArguments() : [];
+				expr = { type: "NewExpression", callee, arguments: args };
+			} else {
+				expr = this.parsePrimary();
 			}
-			const args = this.isPunc("(") ? this.parseCallArguments() : [];
-			expr = { type: "NewExpression", callee, arguments: args };
-		} else {
-			expr = this.parsePrimary();
-		}
 
-		while (true) {
-			if (this.isPunc(".")) {
-				this.next();
-				const prop = this.next();
-				expr = {
-					type: "MemberExpression",
-					object: expr,
-					property: { type: "Literal", value: prop.value },
-					computed: false,
-					optional: false,
-				};
-			} else if (this.isPunc("?.")) {
-				this.next();
-				if (this.isPunc("[")) {
+			while (true) {
+				if (this.isPunc(".")) {
+					this.enterDepth();
 					this.next();
-					const prop = this.parseExpression();
-					this.expectPunc("]");
-					expr = { type: "MemberExpression", object: expr, property: prop, computed: true, optional: true };
-				} else if (this.isPunc("(")) {
-					expr = { type: "CallExpression", callee: expr, arguments: this.parseCallArguments(), optional: true };
-				} else {
 					const prop = this.next();
 					expr = {
 						type: "MemberExpression",
 						object: expr,
 						property: { type: "Literal", value: prop.value },
 						computed: false,
-						optional: true,
+						optional: false,
 					};
+				} else if (this.isPunc("?.")) {
+					this.enterDepth();
+					this.next();
+					if (this.isPunc("[")) {
+						this.next();
+						const prop = this.parseExpression();
+						this.expectPunc("]");
+						expr = { type: "MemberExpression", object: expr, property: prop, computed: true, optional: true };
+					} else if (this.isPunc("(")) {
+						expr = { type: "CallExpression", callee: expr, arguments: this.parseCallArguments(), optional: true };
+					} else {
+						const prop = this.next();
+						expr = {
+							type: "MemberExpression",
+							object: expr,
+							property: { type: "Literal", value: prop.value },
+							computed: false,
+							optional: true,
+						};
+					}
+				} else if (this.isPunc("[")) {
+					this.enterDepth();
+					this.next();
+					const prop = this.parseExpression();
+					this.expectPunc("]");
+					expr = { type: "MemberExpression", object: expr, property: prop, computed: true, optional: false };
+				} else if (this.isPunc("(")) {
+					this.enterDepth();
+					expr = { type: "CallExpression", callee: expr, arguments: this.parseCallArguments(), optional: false };
+				} else {
+					break;
 				}
-			} else if (this.isPunc("[")) {
-				this.next();
-				const prop = this.parseExpression();
-				this.expectPunc("]");
-				expr = { type: "MemberExpression", object: expr, property: prop, computed: true, optional: false };
-			} else if (this.isPunc("(")) {
-				expr = { type: "CallExpression", callee: expr, arguments: this.parseCallArguments(), optional: false };
-			} else {
-				break;
 			}
-		}
 
-		return expr;
+			return expr;
+		} finally {
+			this.depth = baseDepth;
+		}
 	}
 
 	private parsePrimary(): Expr {
@@ -2036,6 +2119,17 @@ class Evaluator {
 		tickExecutionBudget(this.budget, false);
 	}
 
+	private enterEvalDepth(): void {
+		if (++this.budget.evalDepth > this.budget.maxEvalDepth) {
+			this.budget.evalDepth--;
+			throw sanitizeSandboxError(new RangeError(`Maximum evaluation depth exceeded (${this.budget.maxEvalDepth})`));
+		}
+	}
+
+	private exitEvalDepth(): void {
+		this.budget.evalDepth--;
+	}
+
 	private toSafePropertyKey(prop: unknown): string | number | symbol {
 		return typeof prop === "number" || typeof prop === "symbol" ? prop : safeToString(prop, "Property key");
 	}
@@ -2097,6 +2191,15 @@ class Evaluator {
 	}
 
 	private async bindPattern(pattern: Pattern, value: unknown, scope: Scope, isConst: boolean): Promise<void> {
+		this.enterEvalDepth();
+		try {
+			await this.bindPatternInner(pattern, value, scope, isConst);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private async bindPatternInner(pattern: Pattern, value: unknown, scope: Scope, isConst: boolean): Promise<void> {
 		switch (pattern.type) {
 			case "Identifier":
 				scope.define(pattern.name, value, isConst);
@@ -2154,6 +2257,15 @@ class Evaluator {
 	}
 
 	private async assignPattern(pattern: Pattern, value: unknown, scope: Scope): Promise<void> {
+		this.enterEvalDepth();
+		try {
+			await this.assignPatternInner(pattern, value, scope);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private async assignPatternInner(pattern: Pattern, value: unknown, scope: Scope): Promise<void> {
 		switch (pattern.type) {
 			case "Identifier":
 				scope.set(pattern.name, value);
@@ -2299,6 +2411,15 @@ class Evaluator {
 	}
 
 	async evalStmt(stmt: Stmt, scope: Scope, thisVal: unknown): Promise<Signal | undefined> {
+		this.enterEvalDepth();
+		try {
+			return await this.evalStmtInner(stmt, scope, thisVal);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private async evalStmtInner(stmt: Stmt, scope: Scope, thisVal: unknown): Promise<Signal | undefined> {
 		this.tick();
 		switch (stmt.type) {
 			case "EmptyStatement":
@@ -2485,6 +2606,15 @@ class Evaluator {
 	}
 
 	async evalExpr(expr: Expr, scope: Scope, thisVal: unknown): Promise<unknown> {
+		this.enterEvalDepth();
+		try {
+			return await this.evalExprInner(expr, scope, thisVal);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private async evalExprInner(expr: Expr, scope: Scope, thisVal: unknown): Promise<unknown> {
 		this.tick();
 		switch (expr.type) {
 			case "Literal":
@@ -2763,6 +2893,15 @@ class Evaluator {
 	// ---- Synchronous fast-path for non-async callbacks (e.g. arr.map(x => x * 2)) ----
 
 	private bindPatternSync(pattern: Pattern, value: unknown, scope: Scope, isConst: boolean): void {
+		this.enterEvalDepth();
+		try {
+			this.bindPatternSyncInner(pattern, value, scope, isConst);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private bindPatternSyncInner(pattern: Pattern, value: unknown, scope: Scope, isConst: boolean): void {
 		switch (pattern.type) {
 			case "Identifier":
 				scope.define(pattern.name, value, isConst);
@@ -2814,6 +2953,15 @@ class Evaluator {
 	}
 
 	private assignPatternSync(pattern: Pattern, value: unknown, scope: Scope): void {
+		this.enterEvalDepth();
+		try {
+			this.assignPatternSyncInner(pattern, value, scope);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private assignPatternSyncInner(pattern: Pattern, value: unknown, scope: Scope): void {
 		switch (pattern.type) {
 			case "Identifier":
 				scope.set(pattern.name, value);
@@ -2869,6 +3017,15 @@ class Evaluator {
 	}
 
 	private invokeGuardedCall(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): unknown {
+		this.enterEvalDepth();
+		try {
+			return this.invokeGuardedCallInner(calleeFn, callThis, evalArgs);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private invokeGuardedCallInner(calleeFn: unknown, callThis: unknown, evalArgs: unknown[]): unknown {
 		return withExecutionTick(
 			this.nativeTick,
 			() => {
@@ -2950,6 +3107,15 @@ class Evaluator {
 	}
 
 	private evalStmtSync(stmt: Stmt, scope: Scope, thisVal: unknown): Signal | undefined {
+		this.enterEvalDepth();
+		try {
+			return this.evalStmtSyncInner(stmt, scope, thisVal);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private evalStmtSyncInner(stmt: Stmt, scope: Scope, thisVal: unknown): Signal | undefined {
 		this.tick();
 		switch (stmt.type) {
 			case "EmptyStatement":
@@ -3120,6 +3286,15 @@ class Evaluator {
 	}
 
 	private evalExprSync(expr: Expr, scope: Scope, thisVal: unknown): unknown {
+		this.enterEvalDepth();
+		try {
+			return this.evalExprSyncInner(expr, scope, thisVal);
+		} finally {
+			this.exitEvalDepth();
+		}
+	}
+
+	private evalExprSyncInner(expr: Expr, scope: Scope, thisVal: unknown): unknown {
 		this.tick();
 		switch (expr.type) {
 			case "Literal":

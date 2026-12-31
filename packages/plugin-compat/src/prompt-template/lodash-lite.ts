@@ -18,6 +18,7 @@ import {
 
 const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_CLONE_NODES = MAX_SANDBOX_ARRAY_LENGTH;
+const MAX_CLONE_DEPTH = 512;
 
 interface CloneBudget {
 	nodes: number;
@@ -207,8 +208,13 @@ export function unset(obj: unknown, path: PathInput): boolean {
 	return true;
 }
 
-function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBudget): T {
+function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBudget, depth = 0): T {
 	if (value === null || typeof value !== "object") return value;
+	if (depth > MAX_CLONE_DEPTH) {
+		throw sanitizeSandboxError(
+			new RangeError(`_.cloneDeep nesting depth exceeds maximum sandbox limit (${MAX_CLONE_DEPTH})`),
+		);
+	}
 	const obj = value as object;
 	if (active.has(obj)) {
 		throw sanitizeSandboxError(new RangeError("Circular reference detected in _.cloneDeep"));
@@ -224,7 +230,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 			consumeCloneBudget(budget, value.length, "_.cloneDeep");
 			const out: unknown[] = new Array(value.length);
 			for (let i = 0; i < value.length; i++) {
-				out[i] = cloneDeepInternal(value[i], active, budget);
+				out[i] = cloneDeepInternal(value[i], active, budget, depth + 1);
 			}
 			return out as unknown as T;
 		}
@@ -233,7 +239,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 			consumeCloneBudget(budget, value.size, "_.cloneDeep");
 			const copy = new Map();
 			for (const [k, v] of value.entries()) {
-				copy.set(cloneDeepInternal(k, active, budget), cloneDeepInternal(v, active, budget));
+				copy.set(cloneDeepInternal(k, active, budget, depth + 1), cloneDeepInternal(v, active, budget, depth + 1));
 			}
 			return copy as unknown as T;
 		}
@@ -242,7 +248,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 			consumeCloneBudget(budget, value.size, "_.cloneDeep");
 			const copy = new Set();
 			for (const item of value.values()) {
-				copy.add(cloneDeepInternal(item, active, budget));
+				copy.add(cloneDeepInternal(item, active, budget, depth + 1));
 			}
 			return copy as unknown as T;
 		}
@@ -251,7 +257,7 @@ function cloneDeepInternal<T>(value: T, active: WeakSet<object>, budget: CloneBu
 		const result: Record<string, unknown> = {};
 		for (const key of keys) {
 			if (FORBIDDEN_PATH_SEGMENTS.has(key)) continue;
-			result[key] = cloneDeepInternal((value as Record<string, unknown>)[key], active, budget);
+			result[key] = cloneDeepInternal((value as Record<string, unknown>)[key], active, budget, depth + 1);
 		}
 		return result as T;
 	} finally {
@@ -268,9 +274,15 @@ function mergeInternal<T extends Record<string, unknown>>(
 	sources: readonly unknown[],
 	active: WeakSet<object>,
 	budget: CloneBudget,
+	depth = 0,
 ): T {
 	if (target === null || target === undefined || typeof target !== "object") {
 		return target;
+	}
+	if (depth > MAX_CLONE_DEPTH) {
+		throw sanitizeSandboxError(
+			new RangeError(`_.merge nesting depth exceeds maximum sandbox limit (${MAX_CLONE_DEPTH})`),
+		);
 	}
 	if (Object.isFrozen(target)) {
 		throw new TypeError("Cannot mutate read-only object");
@@ -296,9 +308,9 @@ function mergeInternal<T extends Record<string, unknown>>(
 					if (srcVal === undefined) continue;
 					const dstVal = Object.hasOwn(target, key) ? target[key] : undefined;
 					if (isPlainObject(srcVal) && isPlainObject(dstVal)) {
-						mergeInternal(dstVal, [srcVal], active, budget);
+						mergeInternal(dstVal, [srcVal], active, budget, depth + 1);
 					} else {
-						const clonedVal = cloneDeepInternal(srcVal, active, budget);
+						const clonedVal = cloneDeepInternal(srcVal, active, budget, depth + 1);
 						assertSafeArrayIndexAssignment(target, key, clonedVal, "_.merge");
 						(target as Record<string, unknown>)[key] = clonedVal;
 					}
