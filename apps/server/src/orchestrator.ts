@@ -1233,6 +1233,7 @@ export class ChatOrchestrator {
 		};
 		displayRegexScripts: RegexScript[];
 		triggerScripts: TriggerScript[];
+		messages: ChatMessage[];
 		totalMessages: number;
 		contextSnapshot: IframeContextSnapshot;
 		chatState?: ChatRuntimeState;
@@ -1269,7 +1270,8 @@ export class ChatOrchestrator {
 		};
 
 		// Pre-filter regex scripts applicable to editdisplay / markdown stage once per view
-		const displayRegexScripts = context.regexScripts.filter((script) => !script.disabled && !script.promptOnly);
+		// Upstream SillyTavern: any script with `markdownOnly: true` runs on markdown display (even if `promptOnly` is also true).
+		const displayRegexScripts = context.regexScripts.filter((script) => !script.disabled && script.markdownOnly);
 		const contextSnapshot: IframeContextSnapshot = {
 			characterId: context.character.id,
 			characterName: context.character.name,
@@ -1298,6 +1300,7 @@ export class ChatOrchestrator {
 			displayCbsContext,
 			displayRegexScripts,
 			triggerScripts: context.triggerScripts,
+			messages: session.messages,
 			totalMessages: session.messages.length,
 			contextSnapshot,
 			chatState,
@@ -1323,14 +1326,20 @@ export class ChatOrchestrator {
 			prepared.displayCbsContext.globalVariables = toCbsVariables(prepared.variables.global);
 		}
 
-		const depth = messageIndex !== undefined ? Math.max(0, prepared.totalMessages - 1 - messageIndex) : 0;
+		// Upstream SillyTavern `messageFormatting` (`script.js:1947`):
+		// hidden/system messages don't count toward depth, and system messages skip display regexes.
+		const depth =
+			messageIndex !== undefined
+				? prepared.messages.slice(messageIndex + 1).filter((m) => !m.isHidden && m.role !== "system").length
+				: undefined;
 		const placement = message.role === "user" ? "user_input" : "ai_output";
 
 		let displayText =
-			prepared.displayRegexScripts.length > 0
+			message.role !== "system" && prepared.displayRegexScripts.length > 0
 				? applyRegexScripts(renderResult.content, prepared.displayRegexScripts, {
 						stage: "editdisplay",
 						placement,
+						characterOverride: message.name ?? prepared.displayCbsContext.char,
 						isMarkdown: true,
 						depth,
 						cbsContext: prepared.displayCbsContext,
@@ -2053,9 +2062,29 @@ export class ChatOrchestrator {
 				}
 				const existing = session.messages.find((m) => m.id === body.messageId);
 				if (!existing) throw new Error(`Message "${body.messageId}" not found`);
-				const swipes = existing.swipes.map((s, i) => (i === existing.swipeId ? { ...s, content: body.content! } : s));
+				let nextContent = body.content;
+				if (existing.role !== "system") {
+					const ctx = await this.loadContextForSession(session);
+					if (ctx.regexScripts.length > 0) {
+						const editPlacement = existing.role === "user" ? "user_input" : "ai_output";
+						nextContent = applyRegexScripts(nextContent, ctx.regexScripts, {
+							placement: editPlacement,
+							characterOverride: existing.name ?? ctx.character.name,
+							isMarkdown: false,
+							isPrompt: false,
+							isEdit: true,
+							cbsContext: {
+								char: ctx.character.name,
+								user: ctx.activeUserName,
+								variables: toCbsVariables(ctx.variables.chat),
+								globalVariables: toCbsVariables(ctx.variables.global),
+							},
+						});
+					}
+				}
+				const swipes = existing.swipes.map((s, i) => (i === existing.swipeId ? { ...s, content: nextContent } : s));
 				await this.store.chatStore.updateMessage(chatId, body.messageId, {
-					content: body.content,
+					content: nextContent,
 					swipes,
 				});
 			} else if (body.action === "delete") {

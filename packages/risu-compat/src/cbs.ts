@@ -37,6 +37,11 @@ export interface CbsContext {
 	/** Optional asset resolver for {{asset::<name>}}, {{img::<name>}}, {{raw::<name>}}. */
 	resolveAsset?: (name: string) => string | undefined;
 	/**
+	 * Optional post-processor applied to each top-level substituted macro value (e.g. SillyTavern
+	 * `sanitizeRegexMacro` for `substitute_find_regex.ESCAPED`), leaving surrounding text untouched.
+	 */
+	macroValueTransform?: (value: string) => string;
+	/**
 	 * Cache-safety mode for Tier 0 / Tier 1 prompt compilation.
 	 * When true:
 	 * - Volatile macros ({{time}}, {{date}}, {{isotime}}, {{isodate}}, {{random}}, {{roll}}, mutable vars)
@@ -800,7 +805,12 @@ class CbsEvaluator {
 					}
 				}
 
-				out = this.appendBounded(out, this.evalMacro(inner));
+				const macroResult = this.evalMacro(inner);
+				const transformedMacro =
+					this.evalDepth === 1 && this.ctx.macroValueTransform && macroResult !== `{{${inner}}}`
+						? this.ctx.macroValueTransform(macroResult)
+						: macroResult;
+				out = this.appendBounded(out, transformedMacro);
 				i = closeIdx + 2;
 			}
 

@@ -295,11 +295,43 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 		compileOptions.transformLorebookContent = transformLorebookContent;
 	}
 
+	const promptHistoryRegexScripts = context.regexScripts.filter(
+		(script) =>
+			!script.disabled &&
+			script.promptOnly &&
+			(script.placement.includes("user_input") || script.placement.includes("ai_output")),
+	);
+	const promptHistoryCbsContext = {
+		char: cbsCharacter.name,
+		user: activeUserName,
+		variables: toCbsVariables(variables.chat),
+		globalVariables: toCbsVariables(variables.global),
+	};
+	const visibleHistory = input.history.filter((m) => !m.isHidden);
+	const promptHistory =
+		promptHistoryRegexScripts.length > 0
+			? input.history.map((msg) => {
+					if (msg.isHidden || msg.role === "system") return msg;
+					const visibleIdx = visibleHistory.indexOf(msg);
+					const depth = visibleIdx >= 0 ? Math.max(0, visibleHistory.length - 1 - visibleIdx) : undefined;
+					const placement = msg.role === "user" ? "user_input" : "ai_output";
+					const regexedContent = applyRegexScripts(msg.content, promptHistoryRegexScripts, {
+						placement,
+						characterOverride: msg.name ?? cbsCharacter.name,
+						isPrompt: true,
+						isMarkdown: false,
+						depth,
+						cbsContext: promptHistoryCbsContext,
+					});
+					return regexedContent === msg.content ? msg : { ...msg, content: regexedContent };
+				})
+			: input.history;
+
 	const compiled = await templatePlugin.compileWithTemplates({
 		character: cbsCharacter,
 		preset,
 		lorebooks: allLorebooks,
-		history: input.history,
+		history: promptHistory,
 		userInput: input.userInput,
 		variables,
 		chatId: session.id,

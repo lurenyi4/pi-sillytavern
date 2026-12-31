@@ -199,9 +199,10 @@ export interface ChatSession {
 	metadata?: Record<string, unknown>;
 }
 
-export type RegexPlacement = "user_input" | "ai_output" | "slash_command" | "world_info" | "prompt" | "translation";
+export type RegexPlacement =
+	"md_display" | "user_input" | "ai_output" | "slash_command" | "world_info" | "reasoning" | "prompt" | "translation";
 
-export type RegexScriptScope = "global" | `module:${string}` | `character:${string}`;
+export type RegexScriptScope = "global" | `preset:${string}` | `module:${string}` | `character:${string}`;
 
 export interface RegexScript {
 	id: string;

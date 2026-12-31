@@ -305,4 +305,132 @@ describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", 
 			await server.stop();
 		}
 	});
+
+	it("executes global regexes before character-scoped regexes regardless of ID order, honors runOnEdit on edit, and applies promptOnly history regexes", async () => {
+		const tempDir = await mkdtemp(join(tmpdir(), "pi-st-regex-order-edit-"));
+		tempDirs.push(tempDir);
+
+		const server = createServer({ dataDir: tempDir, port: 0, host: "127.0.0.1" });
+		const { url: baseUrl } = await server.start();
+		try {
+			// Character ID starts with 'aaa-' (alphabetically BEFORE 'global'), yet global MUST run BEFORE scoped!
+			await server.store.saveCharacter({
+				id: "aaa-order-char",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "OrderChar",
+				description: "Test character",
+				personality: "",
+				scenario: "",
+				firstMes: "SEED_TOKEN",
+				mesExample: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				creatorNotes: "",
+				creator: "test",
+				characterVersion: "1.0",
+				tags: [],
+				extensions: {},
+			});
+
+			await server.store.saveRegexScripts("global", [
+				{
+					id: "rx-global-first",
+					scriptName: "Global Step 1",
+					findRegex: "/SEED_TOKEN/g",
+					replaceString: "GLOBAL_DONE",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: true,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+					scope: "global",
+				},
+			]);
+
+			await server.store.saveRegexScripts("aaa-order-char", [
+				{
+					id: "rx-scoped-second",
+					scriptName: "Scoped Step 2",
+					findRegex: "/GLOBAL_DONE/g",
+					replaceString: "GLOBAL_THEN_SCOPED",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: true,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+					scope: "character:aaa-order-char",
+				},
+				{
+					id: "rx-edit-yes",
+					scriptName: "Runs On Edit",
+					findRegex: "/EDIT_YES/g",
+					replaceString: "EDITED_OK",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: false,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+					scope: "character:aaa-order-char",
+				},
+				{
+					id: "rx-edit-no",
+					scriptName: "Skips On Edit",
+					findRegex: "/EDIT_NO/g",
+					replaceString: "SHOULD_NOT_RUN",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: false,
+					promptOnly: false,
+					runOnEdit: false,
+					substituteRegex: 0,
+					scope: "character:aaa-order-char",
+				},
+			]);
+
+			// Verify store ordering directly: global precedes character:aaa-order-char
+			const ordered = await server.store.listRegexScriptsForCharacter("aaa-order-char");
+			expect(ordered[0]?.id).toBe("rx-global-first");
+			expect(ordered[1]?.id).toBe("rx-scoped-second");
+
+			// Create chat -> Greeting displayContent proves Global ran BEFORE Scoped!
+			const chatRes = await fetch(`${baseUrl}/api/chats`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ characterId: "aaa-order-char" }),
+			});
+			expect(chatRes.status).toBe(201);
+			const chat = (await chatRes.json()) as {
+				id: string;
+				messages: Array<{ id: string; content: string; displayContent: string }>;
+			};
+			expect(chat.messages[0].displayContent).toBe("GLOBAL_THEN_SCOPED");
+
+			// Edit message -> runOnEdit: true runs, runOnEdit: false is skipped!
+			const editRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					action: "edit",
+					messageId: chat.messages[0].id,
+					content: "EDIT_YES and EDIT_NO",
+				}),
+			});
+			expect(editRes.status).toBe(200);
+			const edited = (await editRes.json()) as {
+				messages: Array<{ content: string }>;
+			};
+			expect(edited.messages[0].content).toBe("EDITED_OK and EDIT_NO");
+		} finally {
+			await server.stop();
+		}
+	});
 });

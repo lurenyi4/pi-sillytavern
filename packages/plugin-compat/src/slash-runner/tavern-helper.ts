@@ -708,11 +708,13 @@ export class TavernHelper {
 		options: FormatRegexOptions = {},
 	): string {
 		const placementMap: Record<number, RegexPlacement> = {
+			0: "md_display",
 			1: "user_input",
 			2: "ai_output",
 			3: "slash_command",
+			4: "slash_command",
 			5: "world_info",
-			6: "prompt",
+			6: "reasoning",
 		};
 		const resolvedPlacement: RegexPlacement =
 			typeof placement === "number" ? (placementMap[placement] ?? "ai_output") : placement;

@@ -50,6 +50,7 @@ describe("Character-Bound Lorebook & SillyTavern Parity", () => {
 							findRegex: "SECRET_MOONSTONE_LORE_RAW",
 							replaceString: "SECRET_MOONSTONE_LORE_TRANSFORMED",
 							placement: [5], // world_info
+							promptOnly: true,
 							disabled: false,
 						},
 					],

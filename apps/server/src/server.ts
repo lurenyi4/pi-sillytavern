@@ -1407,7 +1407,14 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					placement:
 						Array.isArray(body.placement) && body.placement.length > 0
 							? (body.placement as Array<
-									"user_input" | "ai_output" | "slash_command" | "world_info" | "prompt" | "translation"
+									| "md_display"
+									| "user_input"
+									| "ai_output"
+									| "slash_command"
+									| "world_info"
+									| "reasoning"
+									| "prompt"
+									| "translation"
 								>)
 							: (["ai_output"] as const),
 					disabled: Boolean(body.disabled),
@@ -1452,7 +1459,16 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 						scriptName?: string;
 						findRegex?: string;
 						replaceString?: string;
-						placement?: Array<"user_input" | "ai_output" | "slash_command" | "world_info" | "prompt" | "translation">;
+						placement?: Array<
+							| "md_display"
+							| "user_input"
+							| "ai_output"
+							| "slash_command"
+							| "world_info"
+							| "reasoning"
+							| "prompt"
+							| "translation"
+						>;
 						markdownOnly?: boolean;
 						promptOnly?: boolean;
 						runOnEdit?: boolean;

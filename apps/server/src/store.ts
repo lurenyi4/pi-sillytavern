@@ -1095,13 +1095,20 @@ export class FileDataStore {
 			const lists = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, async (name) => {
 				const fileOwnerId = name.slice(0, -".json".length);
 				const parsed = await readJsonFile<RegexScript[]>(join(this.regexDir, name));
-				if (!parsed) return [];
+				if (!parsed) return { priority: 99, fileOwnerId, scripts: [] as RegexScript[] };
 				const scope = await this.resolveRegexOwnerScope(fileOwnerId, knownOwners?.characterIds, knownOwners?.moduleIds);
-				return parsed.map((script) => ({ ...script, scope }));
+				// Upstream SillyTavern `SCRIPT_TYPES` order (`engine.js:11-16`): GLOBAL -> PRESET -> SCOPED (character)
+				const priority = scope === "global" ? 0 : scope.startsWith("preset:") ? 1 : scope.startsWith("module:") ? 2 : 3;
+				return {
+					priority,
+					fileOwnerId,
+					scripts: parsed.map((script) => ({ ...script, scope })),
+				};
 			});
+			lists.sort((a, b) => a.priority - b.priority || a.fileOwnerId.localeCompare(b.fileOwnerId));
 			const results: RegexScript[] = [];
-			for (const parsed of lists) {
-				results.push(...parsed);
+			for (const entry of lists) {
+				results.push(...entry.scripts);
 			}
 			return results;
 		} catch (error) {
