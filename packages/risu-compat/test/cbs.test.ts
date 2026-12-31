@@ -394,4 +394,52 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		);
 		expect(performance.now() - start2).toBeLessThan(200);
 	});
+
+	it("bounds {{roll::1000d6}} in deterministicMode and charges variable reads in {{#when}}, math, and {{addvar}}", () => {
+		const items = Array.from({ length: 1_000 }, () => "1").join(",");
+		const bigVal = "x".repeat(200_000);
+
+		// 6. {{roll::1000d6}} inside {{#each}} in deterministicMode must trip work budget fast
+		const rollBomb = `{{#each ${items}}}{{settempvar::r::{{roll::1000d6}}}}{{/each}}`;
+		const startRoll = performance.now();
+		expect(() => evaluateCbs(rollBomb, { deterministicMode: true, seed: "s" })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startRoll).toBeLessThan(200);
+
+		// 7a. {{#when::var::big::is::nope}} zero-output loop reading 200KB variable
+		const whenVarBomb = `{{#each ${items}}}{{#when::var::big::is::nope}}y{{/when}}{{/each}}`;
+		const startWhenVar = performance.now();
+		expect(() => evaluateCbs(whenVarBomb, { variables: { big: bigVal } })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startWhenVar).toBeLessThan(200);
+
+		// 7b. {{#when::tvar::big::is::nope}} zero-output loop reading 200KB temp variable
+		const whenTvarBomb = `{{#each ${items}}}{{#when::tvar::big::is::nope}}y{{/when}}{{/each}}`;
+		const startWhenTvar = performance.now();
+		expect(() => evaluateCbs(whenTvarBomb, { tempVariables: { big: bigVal } })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startWhenTvar).toBeLessThan(200);
+
+		// 7c. {{? big + 1}} / {{calc::big + 1}} resolveMathVar reading 200KB variable
+		const mathVarBomb = `{{#each ${items}}}{{settempvar::m::{{? big + 1}}}}{{/each}}`;
+		const startMathVar = performance.now();
+		expect(() => evaluateCbs(mathVarBomb, { variables: { big: bigVal } })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startMathVar).toBeLessThan(200);
+
+		// 7d. Sibling: {{addvar::...}} charges read length of target variable
+		const manyVars: Record<string, string> = {};
+		const addvarExprs: string[] = [];
+		for (let i = 0; i < 30; i++) {
+			manyVars[`v${i}`] = bigVal;
+			addvarExprs.push(`{{addvar::v${i}::1}}`);
+		}
+		const startAddvar = performance.now();
+		expect(() => evaluateCbs(addvarExprs.join(""), { variables: manyVars })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startAddvar).toBeLessThan(200);
+
+		// Verify normal {{roll}}, {{#when}}, and math still work accurately
+		const ok = evaluateCbs("{{roll::3d6}}|{{#when::var::hp::>::5}}ok{{/when}}|{{? hp + 2}}", {
+			deterministicMode: true,
+			seed: "test-seed",
+			variables: { hp: "10" },
+		});
+		expect(ok.text).toMatch(/^\d+\|ok\|12$/);
+	});
 });

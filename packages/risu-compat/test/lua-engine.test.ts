@@ -517,4 +517,157 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			engine.dispose();
 		}
 	});
+
+	it("blocks CR R6 Lua ReDoS, gsub table/string-n/capture-ref, table.concat TOCTOU, string.format, string.pack, and stdlib sibling DoS", async () => {
+		const engine = new RisuLuaEngine({ timeoutMs: 100 });
+		const host = new InMemoryTriggerHost();
+		try {
+			const r6Vectors: Array<{ label: string; code: string }> = [
+				// 1. O(N^(k+1)) ReDoS in _validate_pattern (consecutive, separated, 2-quantifier, gmatch ^ non-anchor, %b)
+				{
+					label: "ReDoS consecutive 3 quantifiers N=300",
+					code: `return string.find(("a"):rep(300), ".*.*.*x")`,
+				},
+				{
+					label: "ReDoS consecutive 3 quantifiers N=1000",
+					code: `return string.find(("a"):rep(1000), ".*.*.*x")`,
+				},
+				{
+					label: "ReDoS separated 3 quantifiers N=300",
+					code: `return string.find(("a"):rep(300), ".*a.*b.*x")`,
+				},
+				{
+					label: "ReDoS 2 quantifiers N=1000",
+					code: `return string.match(("a"):rep(1000), ".*.*x")`,
+				},
+				{
+					label: "ReDoS gmatch ^ is not an anchor",
+					code: `for m in string.gmatch(("a"):rep(50000), "^.*x") do end`,
+				},
+				{
+					label: "ReDoS unanchored %b()",
+					code: `return string.find(("("):rep(50000), "%b()")`,
+				},
+				// 2. string.gsub table repl, string-coerced n, and capture-ref expansion bypass
+				{
+					label: "string.gsub table repl OOM",
+					code: `local big = ("x"):rep(100000); return ("a"):rep(20):gsub("a", { a = big })`,
+				},
+				{
+					label: "string.gsub string-coerced n bypass",
+					code: `return ("a"):rep(5000):gsub("a", ("b"):rep(10000), "200")`,
+				},
+				{
+					label: "string.gsub capture-ref expansion bypass",
+					code: `return ("a"):rep(100000):gsub("^(.*)$", ("%0"):rep(16))`,
+				},
+				// 4. string.format C OOM + %q expansion
+				{
+					label: "string.format %s OOM",
+					code: `local s = ("a"):rep(100000); return string.format(("%s"):rep(20), s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)`,
+				},
+				{
+					label: "string.format %q 4x expansion OOM",
+					code: `return string.format("%q", ("\\0"):rep(300000))`,
+				},
+				// 5. string.pack variadic string OOM + stdlib siblings
+				{
+					label: "string.pack variadic string OOM",
+					code: `local s = ("a"):rep(100000); return string.pack(("s"):rep(20), s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s,s)`,
+				},
+				{
+					label: "table.move huge C loop DoS",
+					code: `return table.move({}, 1, 1000000000, 1, {})`,
+				},
+				{
+					label: "table.unpack huge range DoS",
+					code: `return table.unpack({}, 1, 500000)`,
+				},
+				{
+					label: "os.date huge format expansion",
+					code: `return os.date(("%c"):rep(2000))`,
+				},
+				{
+					label: "load reader output OOM",
+					code: `local chunk = ("a=1\\n"):rep(50000); return assert(load(function() return chunk end))`,
+				},
+			];
+
+			for (const vector of r6Vectors) {
+				const start = performance.now();
+				await expect(engine.eval(vector.code, host), vector.label).rejects.toThrow();
+				const elapsed = performance.now() - start;
+				expect(elapsed, `${vector.label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(200);
+			}
+
+			// 3 & 4b. Verify single-pass snapshot prevents __index TOCTOU in table.concat and __tostring TOCTOU in string.format
+			const toctouRes = (await engine.eval(
+				`
+				local concatCalls = 0
+				local big = ("x"):rep(200000)
+				local t = setmetatable({}, {
+					__len = function() return 10 end,
+					__index = function(_, k)
+						concatCalls = concatCalls + 1
+						if concatCalls <= 10 then return "" end
+						return big
+					end,
+				})
+				local concatOut = table.concat(t)
+
+				local tostringCalls = 0
+				local obj = setmetatable({}, {
+					__tostring = function()
+						tostringCalls = tostringCalls + 1
+						if tostringCalls == 1 then return "ok" end
+						return big
+					end,
+				})
+				local fmtOut = string.format("%s", obj)
+				return {
+					concatLen = #concatOut,
+					concatCalls = concatCalls,
+					fmtOut = fmtOut,
+					tostringCalls = tostringCalls,
+				}
+				`,
+				host,
+			)) as Record<string, unknown>;
+
+			expect(toctouRes.concatLen).toBe(0);
+			expect(toctouRes.concatCalls).toBe(10);
+			expect(toctouRes.fmtOut).toBe("ok");
+			expect(toctouRes.tostringCalls).toBe(1);
+
+			// Verify legitimate table gsub, string.format, string.pack, table.move, and os.date still work
+			const legit = (await engine.eval(
+				`
+				local tblGsub = ("hello world keep"):gsub("%w+", { hello = "HI", world = 42, keep = false })
+				local capTblGsub = ("a=1 b=2"):gsub("(%w+)=(%d+)", { a = "ALPHA" })
+				local fmtStr = string.format("%s:%04d:%q", "val", 7, "hi")
+				local packed = string.pack("s1I2", "abc", 513)
+				local dst = table.move({ 10, 20, 30 }, 1, 3, 1, {})
+				local dt = os.date("%Y", 0)
+				return {
+					tblGsub = tblGsub,
+					capTblGsub = capTblGsub,
+					fmtStr = fmtStr,
+					packedLen = #packed,
+					dstSum = dst[1] + dst[2] + dst[3],
+					dtLen = #dt,
+				}
+				`,
+				host,
+			)) as Record<string, unknown>;
+
+			expect(legit.tblGsub).toBe("HI 42 keep");
+			expect(legit.capTblGsub).toBe("ALPHA b=2");
+			expect(legit.fmtStr).toBe('val:0007:"hi"');
+			expect(legit.packedLen).toBe(6);
+			expect(legit.dstSum).toBe(60);
+			expect(legit.dtLen).toBe(4);
+		} finally {
+			engine.dispose();
+		}
+	});
 });

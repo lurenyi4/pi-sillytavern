@@ -158,20 +158,37 @@ do
 	local _raw_table_pack = table.pack
 	local _raw_table_unpack = table.unpack
 	local _raw_table_concat = table.concat
+	local _raw_table_move = table.move
+	local _raw_table_sort = table.sort
 	local _raw_math_tointeger = math.tointeger
 	local _raw_math_floor = math.floor
+	local _raw_math_max = math.max
 
 	local MAX_STRING_OUTPUT_BYTES = 1000000
 	local MAX_PATTERN_SUBJECT_BYTES = 200000
 	local MAX_PATTERN_BYTES = 512
 	local MAX_PATTERN_QUANTIFIERS = 8
 	local MAX_CONSECUTIVE_QUANTIFIERS = 3
+	local MAX_PATTERN_WORK_BUDGET = 2000000
 	local MAX_GSUB_CAPTURE_REFS = 16
+	local MAX_TABLE_OPS_COUNT = 200000
+	local MAX_UNPACK_COUNT = 65536
 
 	local function _check_timeout()
 		if _is_timed_out() then
 			_raw_error("Lua script execution timeout", 0)
 		end
+	end
+
+	local function _to_int_arg(val)
+		if val == nil then
+			return nil
+		end
+		local num = _raw_tonumber(val)
+		if num == nil then
+			return nil
+		end
+		return _raw_math_tointeger(num)
 	end
 
 	-- Wrap pcall so LuaTimeoutError / expired execution deadlines cannot be swallowed
@@ -233,18 +250,56 @@ do
 		end
 	end
 
-	-- Force text-only mode "t" on load() to prevent arbitrary Lua bytecode loading into WASM
+	-- Force text-only mode "t" on load() and bound chunk size / reader output
 	if _raw_load then
 		load = function(chunk, chunkname, _mode, ...)
 			_check_timeout()
-			if _raw_select("#", ...) >= 1 then
-				return _raw_load(chunk, chunkname, "t", (...))
+			local chunkArg = chunk
+			local ct = _raw_type(chunk)
+			if ct == "string" then
+				if #chunk > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("load chunk exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+			elseif ct == "function" then
+				local totalRead = 0
+				chunkArg = function()
+					_check_timeout()
+					local piece = chunk()
+					if _raw_type(piece) == "string" then
+						totalRead = totalRead + #piece
+						if totalRead > MAX_STRING_OUTPUT_BYTES then
+							_raw_error("load reader output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+						end
+					end
+					return piece
+				end
 			end
-			return _raw_load(chunk, chunkname, "t")
+			if _raw_select("#", ...) >= 1 then
+				return _raw_load(chunkArg, chunkname, "t", (...))
+			end
+			return _raw_load(chunkArg, chunkname, "t")
 		end
 	end
 
-	-- Bound table.concat output size to prevent C-level OOM
+	-- Bound os.date format string length to prevent C-level expansion OOM
+	if os and os.date then
+		local _raw_os_date = os.date
+		os.date = function(fmt, time)
+			_check_timeout()
+			if _raw_type(fmt) == "string" and #fmt > 1024 then
+				_raw_error("os.date format exceeds maximum allowed length (1024 bytes)", 2)
+			end
+			if time ~= nil then
+				return _raw_os_date(fmt, time)
+			end
+			if fmt ~= nil then
+				return _raw_os_date(fmt)
+			end
+			return _raw_os_date()
+		end
+	end
+
+	-- Bound table.concat output size and snapshot elements in a single pass to prevent __index TOCTOU
 	if _raw_table_concat then
 		table.concat = function(list, sep, i, j)
 			_check_timeout()
@@ -260,33 +315,111 @@ do
 					return _raw_table_concat(list, sep, i, j)
 				end
 			end
-			local startIdx = i ~= nil and _raw_math_tointeger(i) or 1
-			local endIdx = j ~= nil and _raw_math_tointeger(j) or #list
+			local startIdx = i ~= nil and _to_int_arg(i) or 1
+			local endIdx = j ~= nil and _to_int_arg(j) or #list
 			if not startIdx or not endIdx then
 				return _raw_table_concat(list, sep, i, j)
 			end
-			if startIdx <= endIdx then
-				local totalBytes = 0
-				local sepLen = #s
-				for idx = startIdx, endIdx do
-					local v = list[idx]
-					local vt = _raw_type(v)
-					if vt == "string" then
-						totalBytes = totalBytes + #v
-					elseif vt == "number" then
-						totalBytes = totalBytes + #_raw_tostring(v)
-					else
-						return _raw_table_concat(list, sep, i, j)
-					end
-					if idx > startIdx then
-						totalBytes = totalBytes + sepLen
-					end
-					if totalBytes > MAX_STRING_OUTPUT_BYTES then
-						_raw_error("table.concat output exceeds maximum allowed length (1000000 bytes)", 2)
-					end
+			if startIdx > endIdx then
+				return ""
+			end
+			local buf = {}
+			local bufLen = 0
+			local totalBytes = 0
+			local sepLen = #s
+			for idx = startIdx, endIdx do
+				if (idx - startIdx) % 1024 == 0 then
+					_check_timeout()
+				end
+				local v = list[idx]
+				local vt = _raw_type(v)
+				if vt == "string" then
+					totalBytes = totalBytes + #v
+				elseif vt == "number" then
+					v = _raw_tostring(v)
+					totalBytes = totalBytes + #v
+				else
+					_raw_error("invalid value (" .. vt .. ") at index " .. _raw_tostring(idx) .. " in table for 'concat'", 2)
+				end
+				if idx > startIdx then
+					totalBytes = totalBytes + sepLen
+				end
+				if totalBytes > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("table.concat output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				bufLen = bufLen + 1
+				if bufLen > MAX_TABLE_OPS_COUNT then
+					_raw_error("table.concat element count exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
+				end
+				buf[bufLen] = v
+			end
+			return _raw_table_concat(buf, s, 1, bufLen)
+		end
+	end
+
+	-- Sibling sweep: bound table.move, table.unpack, and table.sort against huge C loops
+	if _raw_table_move then
+		table.move = function(a1, f, e, t, a2)
+			_check_timeout()
+			local fInt = _to_int_arg(f)
+			local eInt = _to_int_arg(e)
+			if fInt and eInt and eInt >= fInt and (eInt - fInt + 1) > MAX_TABLE_OPS_COUNT then
+				_raw_error("table.move count exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
+			end
+			if a2 ~= nil then
+				return _raw_table_move(a1, f, e, t, a2)
+			end
+			return _raw_table_move(a1, f, e, t)
+		end
+	end
+
+	if _raw_table_unpack then
+		table.unpack = function(list, i, j)
+			_check_timeout()
+			if _raw_type(list) == "table" then
+				local startIdx = i ~= nil and _to_int_arg(i) or 1
+				local endIdx = j ~= nil and _to_int_arg(j) or #list
+				if startIdx and endIdx and endIdx >= startIdx and (endIdx - startIdx + 1) > MAX_UNPACK_COUNT then
+					_raw_error("table.unpack range exceeds maximum allowed limit (" .. _raw_tostring(MAX_UNPACK_COUNT) .. ")", 2)
 				end
 			end
-			return _raw_table_concat(list, sep, i, j)
+			if j ~= nil then
+				return _raw_table_unpack(list, i, j)
+			elseif i ~= nil then
+				return _raw_table_unpack(list, i)
+			end
+			return _raw_table_unpack(list)
+		end
+	end
+
+	if _raw_table_sort then
+		table.sort = function(list, comp)
+			_check_timeout()
+			if _raw_type(list) == "table" and #list > MAX_TABLE_OPS_COUNT then
+				_raw_error("table.sort length exceeds maximum allowed limit (" .. _raw_tostring(MAX_TABLE_OPS_COUNT) .. ")", 2)
+			end
+			if comp ~= nil then
+				if _raw_type(comp) == "function" then
+					return _raw_table_sort(list, function(a, b)
+						_check_timeout()
+						return comp(a, b)
+					end)
+				end
+				return _raw_table_sort(list, comp)
+			end
+			return _raw_table_sort(list)
+		end
+	end
+
+	-- Sibling sweep: bound utf8.char argument count
+	if utf8 and utf8.char then
+		local _raw_utf8_char = utf8.char
+		utf8.char = function(...)
+			_check_timeout()
+			if _raw_select("#", ...) * 4 > MAX_STRING_OUTPUT_BYTES then
+				_raw_error("utf8.char output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+			end
+			return _raw_utf8_char(...)
 		end
 	end
 
@@ -295,11 +428,13 @@ do
 		string.dump = nil
 
 		local _raw_string_byte = string.byte
+		local _raw_string_char = string.char
 		local _raw_string_rep = string.rep
 		local _raw_string_find = string.find
 		local _raw_string_match = string.match
 		local _raw_string_gsub = string.gsub
 		local _raw_string_gmatch = string.gmatch
+		local _raw_string_format = string.format
 		local _raw_string_pack = string.pack
 
 		local function _coerce_string(val, argIdx, fnName)
@@ -312,16 +447,18 @@ do
 			_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (string expected, got " .. t .. ")", 3)
 		end
 
-		local function _validate_pattern(subject, pattern, fnName)
-			if #subject > MAX_PATTERN_SUBJECT_BYTES then
+		local function _validate_pattern(subject, pattern, fnName, allowAnchor)
+			local subjLen = #subject
+			if subjLen > MAX_PATTERN_SUBJECT_BYTES then
 				_raw_error(fnName .. " subject exceeds maximum allowed length (" .. _raw_tostring(MAX_PATTERN_SUBJECT_BYTES) .. " bytes)", 3)
 			end
-			if #pattern > MAX_PATTERN_BYTES then
+			local len = #pattern
+			if len > MAX_PATTERN_BYTES then
 				_raw_error(fnName .. " pattern exceeds maximum allowed length (" .. _raw_tostring(MAX_PATTERN_BYTES) .. " bytes)", 3)
 			end
 
-			local len = #pattern
-			local idx = 1
+			local anchored = (allowAnchor ~= false) and (_raw_string_byte(pattern, 1) == 94)
+			local idx = anchored and 2 or 1
 			local quantifiers = 0
 			local consecutive = 0
 			local maxConsecutive = 0
@@ -332,12 +469,14 @@ do
 					-- '(' or ')': capture boundary, does not reset adjacent quantified atoms
 					idx = idx + 1
 				else
+					local isBalanced = false
 					-- Parse one pattern atom
 					if b == 37 then
 						-- '%' escape / class / balanced / frontier
 						local nextB = _raw_string_byte(pattern, idx + 1)
 						if nextB == 98 then
-							-- %bxy balanced match
+							-- %bxy balanced match scans O(N) linearly
+							isBalanced = true
 							idx = idx + 4
 						elseif nextB == 102 and _raw_string_byte(pattern, idx + 2) == 91 then
 							-- %f[...] frontier
@@ -378,17 +517,25 @@ do
 						idx = idx + 1
 					end
 
-					-- Check if this atom is followed by a quantifier (*, +, -, ?)
-					local q = _raw_string_byte(pattern, idx)
-					if q == 42 or q == 43 or q == 45 or q == 63 then
+					if isBalanced then
 						quantifiers = quantifiers + 1
 						consecutive = consecutive + 1
 						if consecutive > maxConsecutive then
 							maxConsecutive = consecutive
 						end
-						idx = idx + 1
 					else
-						consecutive = 0
+						-- Check if this atom is followed by a quantifier (*, +, -, ?)
+						local q = _raw_string_byte(pattern, idx)
+						if q == 42 or q == 43 or q == 45 or q == 63 then
+							quantifiers = quantifiers + 1
+							consecutive = consecutive + 1
+							if consecutive > maxConsecutive then
+								maxConsecutive = consecutive
+							end
+							idx = idx + 1
+						else
+							consecutive = 0
+						end
 					end
 				end
 			end
@@ -399,16 +546,39 @@ do
 			if maxConsecutive > MAX_CONSECUTIVE_QUANTIFIERS then
 				_raw_error(fnName .. " pattern has excessive consecutive quantifiers (" .. _raw_tostring(maxConsecutive) .. ")", 3)
 			end
-			if (quantifiers >= 4 and #subject > 4096) or (quantifiers >= 6 and #subject > 512) then
+			if (quantifiers >= 3 or maxConsecutive >= 3) and subjLen > 64 then
 				_raw_error(fnName .. " pattern complexity exceeds limit for subject length", 3)
+			end
+			if (quantifiers >= 2 or maxConsecutive >= 2) and subjLen > 512 then
+				_raw_error(fnName .. " pattern complexity exceeds limit for subject length", 3)
+			end
+			-- Exact combinatorial upper bound C(subjLen + exp, exp) on Lua lstrlib.c backtracking states
+			if quantifiers >= 1 and subjLen > 0 then
+				local exponent = anchored and quantifiers or (quantifiers + 1)
+				local work = 1
+				for step = 1, exponent do
+					work = (work * (subjLen + step)) / step
+					if work > MAX_PATTERN_WORK_BUDGET then
+						_raw_error(fnName .. " pattern complexity exceeds work budget for subject length", 3)
+					end
+				end
+			end
+		end
+
+		if _raw_string_char then
+			string.char = function(...)
+				_check_timeout()
+				if _raw_select("#", ...) > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("string.char output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				return _raw_string_char(...)
 			end
 		end
 
 		string.rep = function(s, n, sep)
 			_check_timeout()
 			local str = _coerce_string(s, 1, "rep")
-			local num = _raw_tonumber(n)
-			local intN = num and _raw_math_tointeger(num)
+			local intN = _to_int_arg(n)
 			if not intN then
 				_raw_error("bad argument #2 to 'rep' (number has no integer representation)", 2)
 			end
@@ -441,7 +611,7 @@ do
 				end
 				return _raw_string_find(str, pat, init, true)
 			end
-			_validate_pattern(str, pat, "string.find")
+			_validate_pattern(str, pat, "string.find", true)
 			return _raw_string_find(str, pat, init, false)
 		end
 
@@ -449,7 +619,7 @@ do
 			_check_timeout()
 			local str = _coerce_string(s, 1, "match")
 			local pat = _coerce_string(pattern, 2, "match")
-			_validate_pattern(str, pat, "string.match")
+			_validate_pattern(str, pat, "string.match", true)
 			return _raw_string_match(str, pat, init)
 		end
 
@@ -457,11 +627,22 @@ do
 			_check_timeout()
 			local str = _coerce_string(s, 1, "gsub")
 			local pat = _coerce_string(pattern, 2, "gsub")
-			_validate_pattern(str, pat, "string.gsub")
+			_validate_pattern(str, pat, "string.gsub", true)
+
+			local limitN = nil
+			if n ~= nil then
+				limitN = _to_int_arg(n)
+				if not limitN then
+					_raw_error("bad argument #4 to 'gsub' (number has no integer representation)", 2)
+				end
+			end
 
 			local replType = _raw_type(repl)
 			if replType == "string" or replType == "number" then
 				local replStr = _raw_tostring(repl)
+				if limitN ~= nil and limitN <= 0 then
+					return str, 0
+				end
 				if #replStr > MAX_STRING_OUTPUT_BYTES then
 					_raw_error("string.gsub replacement exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
 				end
@@ -482,21 +663,57 @@ do
 						rIdx = rIdx + 1
 					end
 				end
-				if #replStr > 0 and (#str + 1) * #replStr > MAX_STRING_OUTPUT_BYTES then
-					local maxSafe = _raw_math_floor(MAX_STRING_OUTPUT_BYTES / #replStr)
-					if n == nil or (_raw_type(n) == "number" and n > maxSafe) then
-						-- Probe replacement count safely if large repl could OOM on many matches
-						local _, matchCount = _raw_string_gsub(str, pat, "", maxSafe + 1)
-						if matchCount > maxSafe then
-							_raw_error("string.gsub output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
-						end
+				-- Non-overlapping matches imply total captured bytes <= captureRefs * #str (+ 16/match for position captures)
+				local budgetForMatches = MAX_STRING_OUTPUT_BYTES - (#str * (captureRefs + 1))
+				if budgetForMatches < 0 then
+					_raw_error("string.gsub output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				local perMatchBytes = #replStr + captureRefs * 16
+				local maxMatches = (limitN ~= nil and limitN < (#str + 1)) and limitN or (#str + 1)
+				if perMatchBytes > 0 and maxMatches * perMatchBytes > budgetForMatches then
+					local maxSafe = _raw_math_floor(budgetForMatches / perMatchBytes)
+					-- Probe replacement count safely if large repl could OOM on many matches
+					local _, matchCount = _raw_string_gsub(str, pat, "", maxSafe + 1)
+					if matchCount > maxSafe then
+						_raw_error("string.gsub output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
 					end
 				end
-				if n ~= nil then
-					return _raw_string_gsub(str, pat, replStr, n)
+				if limitN ~= nil then
+					return _raw_string_gsub(str, pat, replStr, limitN)
 				end
 				return _raw_string_gsub(str, pat, replStr)
+			elseif replType == "table" then
+				if limitN ~= nil and limitN <= 0 then
+					return str, 0
+				end
+				local totalReplBytes = #str
+				local wrappedRepl = function(...)
+					_check_timeout()
+					local key = _raw_select(1, ...)
+					local r = repl[key]
+					if r == nil or r == false then
+						return r
+					end
+					local rt = _raw_type(r)
+					if rt == "string" then
+						totalReplBytes = totalReplBytes + #r
+					elseif rt == "number" then
+						r = _raw_tostring(r)
+						totalReplBytes = totalReplBytes + #r
+					end
+					if totalReplBytes > MAX_STRING_OUTPUT_BYTES then
+						_raw_error("string.gsub output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+					end
+					return r
+				end
+				if limitN ~= nil then
+					return _raw_string_gsub(str, pat, wrappedRepl, limitN)
+				end
+				return _raw_string_gsub(str, pat, wrappedRepl)
 			elseif replType == "function" then
+				if limitN ~= nil and limitN <= 0 then
+					return str, 0
+				end
 				local totalReplBytes = #str
 				local wrappedRepl = function(...)
 					_check_timeout()
@@ -505,21 +722,22 @@ do
 					if rt == "string" then
 						totalReplBytes = totalReplBytes + #r
 					elseif rt == "number" then
-						totalReplBytes = totalReplBytes + #_raw_tostring(r)
+						r = _raw_tostring(r)
+						totalReplBytes = totalReplBytes + #r
 					end
 					if totalReplBytes > MAX_STRING_OUTPUT_BYTES then
 						_raw_error("string.gsub output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
 					end
 					return r
 				end
-				if n ~= nil then
-					return _raw_string_gsub(str, pat, wrappedRepl, n)
+				if limitN ~= nil then
+					return _raw_string_gsub(str, pat, wrappedRepl, limitN)
 				end
 				return _raw_string_gsub(str, pat, wrappedRepl)
 			end
 
-			if n ~= nil then
-				return _raw_string_gsub(str, pat, repl, n)
+			if limitN ~= nil then
+				return _raw_string_gsub(str, pat, repl, limitN)
 			end
 			return _raw_string_gsub(str, pat, repl)
 		end
@@ -528,11 +746,109 @@ do
 			_check_timeout()
 			local str = _coerce_string(s, 1, "gmatch")
 			local pat = _coerce_string(pattern, 2, "gmatch")
-			_validate_pattern(str, pat, "string.gmatch")
+			-- In Lua 5.4 lstrlib.c, '^' is literal in gmatch (not an anchor)
+			_validate_pattern(str, pat, "string.gmatch", false)
 			local iter = init ~= nil and _raw_string_gmatch(str, pat, init) or _raw_string_gmatch(str, pat)
 			return function(...)
 				_check_timeout()
 				return iter(...)
+			end
+		end
+
+		if _raw_string_format then
+			string.format = function(fmt, ...)
+				_check_timeout()
+				local fmtStr = _coerce_string(fmt, 1, "format")
+				local fmtLen = #fmtStr
+				if fmtLen > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("string.format output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				local numArgs = _raw_select("#", ...)
+				local safeArgs = _raw_table_pack(...)
+				local estimatedBytes = 0
+				local argIdx = 1
+				local idx = 1
+
+				while idx <= fmtLen do
+					local b = _raw_string_byte(fmtStr, idx)
+					if b ~= 37 then
+						estimatedBytes = estimatedBytes + 1
+						idx = idx + 1
+					else
+						local nextB = _raw_string_byte(fmtStr, idx + 1)
+						if nextB == 37 then
+							estimatedBytes = estimatedBytes + 1
+							idx = idx + 2
+						else
+							idx = idx + 1
+							-- Skip flags: '-', '+', ' ', '#', '0'
+							while idx <= fmtLen do
+								local fb = _raw_string_byte(fmtStr, idx)
+								if fb == 45 or fb == 43 or fb == 32 or fb == 35 or fb == 48 then
+									idx = idx + 1
+								else
+									break
+								end
+							end
+							-- Parse optional width
+							local width = 0
+							while idx <= fmtLen do
+								local wb = _raw_string_byte(fmtStr, idx)
+								if wb >= 48 and wb <= 57 then
+									width = width * 10 + (wb - 48)
+									if width > 65536 then
+										_raw_error("string.format width exceeds maximum allowed size (65536)", 2)
+									end
+									idx = idx + 1
+								else
+									break
+								end
+							end
+							-- Parse optional precision
+							local prec = 0
+							if idx <= fmtLen and _raw_string_byte(fmtStr, idx) == 46 then
+								idx = idx + 1
+								while idx <= fmtLen do
+									local pb = _raw_string_byte(fmtStr, idx)
+									if pb >= 48 and pb <= 57 then
+										prec = prec * 10 + (pb - 48)
+										if prec > 65536 then
+											_raw_error("string.format precision exceeds maximum allowed size (65536)", 2)
+										end
+										idx = idx + 1
+									else
+										break
+									end
+								end
+							end
+							local spec = _raw_string_byte(fmtStr, idx)
+							if spec then
+								idx = idx + 1
+								if argIdx <= numArgs then
+									local val = safeArgs[argIdx]
+									if spec == 115 then
+										-- %s: convert once into safeArgs to prevent __tostring TOCTOU
+										local strVal = _raw_tostring(val)
+										safeArgs[argIdx] = strVal
+										estimatedBytes = estimatedBytes + _raw_math_max(#strVal, width)
+									elseif spec == 113 then
+										-- %q: escaping can expand strings up to 4x plus quotes
+										local qEst = _raw_type(val) == "string" and (#val * 4 + 2) or 64
+										estimatedBytes = estimatedBytes + _raw_math_max(qEst, width)
+									else
+										estimatedBytes = estimatedBytes + _raw_math_max(512, width + prec + 64)
+									end
+								end
+								argIdx = argIdx + 1
+							end
+						end
+					end
+					if estimatedBytes > MAX_STRING_OUTPUT_BYTES then
+						_raw_error("string.format output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+					end
+				end
+
+				return _raw_string_format(fmtStr, _raw_table_unpack(safeArgs, 1, numArgs))
 			end
 		end
 
@@ -543,7 +859,8 @@ do
 				if #fmtStr > 256 then
 					_raw_error("string.pack format exceeds maximum allowed length (256 bytes)", 2)
 				end
-				-- Reject huge fixed-width specifiers like "c500000000"
+				-- Bound both fixed-width specifiers and cumulative variadic string argument lengths
+				local estimatedBytes = #fmtStr * 16
 				local numVal = 0
 				for idx = 1, #fmtStr do
 					local b = _raw_string_byte(fmtStr, idx)
@@ -553,14 +870,36 @@ do
 							_raw_error("string.pack format width exceeds maximum allowed size (65536 bytes)", 2)
 						end
 					else
-						numVal = 0
+						if numVal > 0 then
+							estimatedBytes = estimatedBytes + numVal
+							numVal = 0
+						end
 					end
+				end
+				if numVal > 0 then
+					estimatedBytes = estimatedBytes + numVal
+				end
+				local numArgs = _raw_select("#", ...)
+				for argIdx = 1, numArgs do
+					local v = _raw_select(argIdx, ...)
+					local vt = _raw_type(v)
+					if vt == "string" then
+						estimatedBytes = estimatedBytes + #v
+					elseif vt == "number" then
+						estimatedBytes = estimatedBytes + 16
+					end
+					if estimatedBytes > MAX_STRING_OUTPUT_BYTES then
+						_raw_error("string.pack output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+					end
+				end
+				if estimatedBytes > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("string.pack output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
 				end
 				return _raw_string_pack(fmtStr, ...)
 			end
 		end
 
-		-- Ensure string method syntax (s:rep, s:find, s:match, s:gsub, s:gmatch, s:dump)
+		-- Ensure string method syntax (s:rep, s:find, s:match, s:gsub, s:gmatch, s:format, s:dump)
 		-- uses the exact hardened string table instead of a separate metatable copy.
 		local strMt = getmetatable("")
 		if _raw_type(strMt) == "table" then

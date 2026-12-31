@@ -680,15 +680,21 @@ class CbsEvaluator {
 
 	private resolveMathVar(name: string): number {
 		if (Object.hasOwn(this.tempVariables, name)) {
-			return toNumber(this.tempVariables[name]);
+			const val = this.tempVariables[name];
+			this.chargeScannedChars(val.length);
+			return toNumber(val);
 		}
 		if (Object.hasOwn(this.variables, name)) {
 			this.markVolatile("getvar");
-			return toNumber(this.variables[name]);
+			const val = this.variables[name];
+			this.chargeScannedChars(val.length);
+			return toNumber(val);
 		}
 		if (Object.hasOwn(this.globalVariables, name)) {
 			this.markVolatile("getglobalvar");
-			return toNumber(this.globalVariables[name]);
+			const val = this.globalVariables[name];
+			this.chargeScannedChars(val.length);
+			return toNumber(val);
 		}
 		return 0;
 	}
@@ -718,9 +724,15 @@ class CbsEvaluator {
 			toNumber,
 			getVariable: (name) => {
 				this.markVolatile("getvar");
-				return Object.hasOwn(this.variables, name) ? this.variables[name] : "";
+				const val = Object.hasOwn(this.variables, name) ? this.variables[name] : "";
+				this.chargeScannedChars(val.length);
+				return val;
 			},
-			getTempVariable: (name) => (Object.hasOwn(this.tempVariables, name) ? this.tempVariables[name] : ""),
+			getTempVariable: (name) => {
+				const val = Object.hasOwn(this.tempVariables, name) ? this.tempVariables[name] : "";
+				this.chargeScannedChars(val.length);
+				return val;
+			},
 		});
 	}
 
@@ -1012,7 +1024,12 @@ class CbsEvaluator {
 			case "split": {
 				const str = args[0] ?? "";
 				const sep = args[1] ?? ",";
-				return JSON.stringify(str.split(sep));
+				const parts = str.split(sep);
+				const serialized = JSON.stringify(parts);
+				if (serialized.length > MAX_CBS_OUTPUT_LENGTH) {
+					throw new RangeError(`CBS split exceeded maximum output length (${MAX_CBS_OUTPUT_LENGTH} chars)`);
+				}
+				return serialized;
 			}
 			case "join": {
 				const arr = parseCbsArray(args[0] ?? "");
@@ -1081,7 +1098,9 @@ class CbsEvaluator {
 				const key = (args[0] ?? "").trim();
 				const delta = toNumber(args[1] ?? "0");
 				if (key) {
-					const current = toNumber(Object.hasOwn(this.variables, key) ? this.variables[key] : "0");
+					const rawCurrent = Object.hasOwn(this.variables, key) ? this.variables[key] : "0";
+					this.chargeScannedChars(rawCurrent.length);
+					const current = toNumber(rawCurrent);
 					this.variables[key] = String(current + delta);
 				}
 				return "";
@@ -1130,14 +1149,18 @@ class CbsEvaluator {
 				this.markVolatile("random");
 				if (args.length === 0) return "";
 				if (this.ctx.deterministicMode) {
-					const idx = deterministicIndex(this.seed, `random:${args.join("|")}`, args.length);
+					const salt = `random:${args.join("|")}`;
+					this.chargeScannedChars(500 + salt.length);
+					const idx = deterministicIndex(this.seed, salt, args.length);
 					return args[idx];
 				}
 				return args[Math.floor(Math.random() * args.length)];
 			}
 			case "pick": {
 				if (args.length === 0) return "";
-				const idx = deterministicIndex(this.seed, `pick:${args.join("|")}`, args.length);
+				const salt = `pick:${args.join("|")}`;
+				this.chargeScannedChars(500 + salt.length);
+				const idx = deterministicIndex(this.seed, salt, args.length);
 				return args[idx];
 			}
 			case "roll": {
@@ -1195,6 +1218,8 @@ class CbsEvaluator {
 				return "0";
 			}
 		}
+
+		this.chargeScannedChars(count * (this.ctx.deterministicMode ? 500 : 10));
 
 		let total = modifier;
 		for (let i = 0; i < count; i++) {
