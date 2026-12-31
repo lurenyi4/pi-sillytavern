@@ -530,4 +530,75 @@ describe("JS-Slash-Runner TavernHelper Runtime API", () => {
 		expect(helper.getVariables({ type: "message" })).toEqual({ hp: 25, floor: 2 });
 		helper.dispose();
 	});
+
+	it("keeps activeSwipe.variables synchronized across insertVariables, insertOrAssignVariables, deleteVariable, and all swipe-aware readers", () => {
+		const session = {
+			id: "chat-swipe-vars",
+			characterId: "char-1",
+			createdAt: 1,
+			updatedAt: 1,
+			messages: [
+				{
+					id: "m0",
+					role: "assistant" as const,
+					content: "Turn 0 swipe 1",
+					swipes: [
+						{ id: "s0-0", content: "Turn 0 swipe 0", createdAt: 1, variables: { hp: 100, branch: "A" } },
+						{ id: "s0-1", content: "Turn 0 swipe 1", createdAt: 2, variables: { hp: 60, branch: "B" } },
+					],
+					swipeId: 1,
+					// Deliberately stale msg.variables from swipe 0 to prove activeSwipe.variables is authoritative
+					variables: { hp: 100, branch: "A" },
+					createdAt: 1,
+				},
+			],
+			variables: { gold: 10 },
+		};
+		const host = new InMemoryTavernHost({ session });
+		const helper = new TavernHelper(host);
+
+		// Readers must observe activeSwipe.variables (swipe 1), not stale msg.variables
+		expect(helper.getVariables({ type: "message" })).toEqual({ hp: 60, branch: "B" });
+		expect(helper.getAllVariables()).toMatchObject({ gold: 10, hp: 60, branch: "B" });
+		expect(helper.substitudeMacros("HP={{get_message_variable::hp}} BRANCH={{get_message_variable::branch}}")).toBe(
+			"HP=60 BRANCH=B",
+		);
+		expect(helper.getLastValidVariable("hp")).toBe(60);
+		expect(helper.getLastValidVariable("branch")).toBe("B");
+
+		// insertVariables must sync activeSwipe.variables (and not overwrite existing keys)
+		helper.insertVariables({ hp: 999, shield: 15 }, { type: "message" });
+		expect(session.messages[0].swipes[1].variables).toEqual({ hp: 60, branch: "B", shield: 15 });
+		expect(session.messages[0].variables).toEqual({ hp: 60, branch: "B", shield: 15 });
+		expect(session.messages[0].swipes[0].variables).toEqual({ hp: 100, branch: "A" });
+
+		// insertOrAssignVariables must sync activeSwipe.variables
+		helper.insertOrAssignVariables({ hp: 45, status: "poisoned" }, { type: "message" });
+		expect(session.messages[0].swipes[1].variables).toEqual({ hp: 45, branch: "B", shield: 15, status: "poisoned" });
+		expect(session.messages[0].variables).toEqual({ hp: 45, branch: "B", shield: 15, status: "poisoned" });
+		expect(helper.getAllVariables()).toMatchObject({ hp: 45, branch: "B", shield: 15, status: "poisoned" });
+		expect(helper.substitudeMacros("{{get_message_variable::hp}}/{{get_message_variable::status}}")).toBe(
+			"45/poisoned",
+		);
+		expect(helper.getLastValidVariable("status")).toBe("poisoned");
+
+		// deleteVariable must sync activeSwipe.variables
+		const delRes = helper.deleteVariable("status", { type: "message" });
+		expect(delRes.delete_occurred).toBe(true);
+		expect(session.messages[0].swipes[1].variables).toEqual({ hp: 45, branch: "B", shield: 15 });
+		expect(session.messages[0].variables).toEqual({ hp: 45, branch: "B", shield: 15 });
+		expect(helper.getLastValidVariable("status")).toBeUndefined();
+
+		// Switching back to swipe 0 immediately reads swipe 0's variables everywhere
+		session.messages[0].swipeId = 0;
+		expect(helper.getVariables({ type: "message" })).toEqual({ hp: 100, branch: "A" });
+		expect(helper.getAllVariables()).toMatchObject({ gold: 10, hp: 100, branch: "A" });
+		expect(helper.substitudeMacros("HP={{get_message_variable::hp}} BRANCH={{get_message_variable::branch}}")).toBe(
+			"HP=100 BRANCH=A",
+		);
+		expect(helper.getLastValidVariable("hp")).toBe(100);
+		expect(helper.getLastValidVariable("shield")).toBeUndefined();
+
+		helper.dispose();
+	});
 });

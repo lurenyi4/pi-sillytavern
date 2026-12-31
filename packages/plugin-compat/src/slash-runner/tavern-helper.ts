@@ -12,6 +12,7 @@ import {
 	type RegexPlacement,
 	type RegexScript,
 	replaceSafeRegExpWithTimeout,
+	type ScopedVariables,
 	type VariableMap,
 	type VariableScope,
 } from "@pi-sillytavern/core";
@@ -423,7 +424,7 @@ export class TavernHelper {
 				role: msg.role,
 				is_hidden: isHidden,
 				message: activeSwipe ? activeSwipe.content : msg.content,
-				data: cloneDeep(msg.variables ?? {}),
+				data: cloneDeep(this.getEffectiveMessageVariables(msg) ?? {}),
 				extra: cloneDeep(msg.metadata ?? {}),
 			};
 
@@ -454,7 +455,15 @@ export class TavernHelper {
 			if (patch.name !== undefined) target.name = patch.name;
 			if (patch.role !== undefined) target.role = patch.role;
 			if (patch.is_hidden !== undefined) target.isHidden = patch.is_hidden;
-			if (patch.data !== undefined) target.variables = cloneDeep(patch.data);
+			if (patch.data !== undefined) {
+				target.variables = cloneDeep(patch.data);
+				if (target.swipes.length > 0 && target.swipeId >= 0 && target.swipeId < target.swipes.length) {
+					target.swipes[target.swipeId] = {
+						...target.swipes[target.swipeId],
+						variables: cloneDeep(patch.data),
+					};
+				}
+			}
 			if (patch.extra !== undefined) target.metadata = cloneDeep(patch.extra);
 			if (patch.swipe_id !== undefined) target.swipeId = patch.swipe_id;
 			if (patch.swipes !== undefined) {
@@ -682,6 +691,21 @@ export class TavernHelper {
 
 	// ==================== VARIABLES ====================
 
+	private getEffectiveMessageVariables(msg: ChatMessage | undefined): VariableMap | undefined {
+		if (!msg) return undefined;
+		const activeSwipe =
+			msg.swipes.length > 0 && msg.swipeId >= 0 && msg.swipeId < msg.swipes.length
+				? msg.swipes[msg.swipeId]
+				: undefined;
+		if (activeSwipe?.variables && isPlainObject(activeSwipe.variables)) {
+			return activeSwipe.variables;
+		}
+		if (msg.variables && isPlainObject(msg.variables)) {
+			return msg.variables;
+		}
+		return undefined;
+	}
+
 	private resolveVariableBag(option: VariableOption = {}): {
 		scope: VariableScope;
 		bag: VariableMap;
@@ -702,12 +726,18 @@ export class TavernHelper {
 					msg.swipes.length > 0 && msg.swipeId >= 0 && msg.swipeId < msg.swipes.length
 						? msg.swipes[msg.swipeId]
 						: undefined;
-				if (!msg.variables) {
-					msg.variables = activeSwipe?.variables ? cloneDeep(activeSwipe.variables) : {};
+				let bag: VariableMap;
+				if (activeSwipe?.variables && isPlainObject(activeSwipe.variables)) {
+					bag = activeSwipe.variables;
+				} else {
+					if (!msg.variables || !isPlainObject(msg.variables)) {
+						msg.variables = {};
+					}
+					bag = msg.variables;
 				}
 				return {
 					scope: "message",
-					bag: msg.variables,
+					bag,
 					setBag: (next) => {
 						msg.variables = next;
 						if (activeSwipe) {
@@ -762,8 +792,8 @@ export class TavernHelper {
 						? messages.length - 1
 						: Math.min(normalizeMessageIndex(option.message_id, messages.length), messages.length - 1);
 			for (let i = 0; i <= endIdx; i++) {
-				const msgVars = messages[i]?.variables;
-				if (msgVars && isPlainObject(msgVars)) {
+				const msgVars = this.getEffectiveMessageVariables(messages[i]);
+				if (msgVars) {
 					merge(merged, msgVars);
 				}
 			}
@@ -787,8 +817,8 @@ export class TavernHelper {
 					: Math.min(normalizeMessageIndex(messageId, messages.length), messages.length - 1);
 		const cumulative: VariableMap = {};
 		for (let i = 0; i <= endIdx; i++) {
-			const msgVars = messages[i]?.variables;
-			if (msgVars && isPlainObject(msgVars)) {
+			const msgVars = this.getEffectiveMessageVariables(messages[i]);
+			if (msgVars) {
 				merge(cumulative, msgVars);
 			}
 		}
@@ -799,7 +829,7 @@ export class TavernHelper {
 	 * Inserts only missing keys into the target scope without overwriting existing values.
 	 */
 	insertVariables(vars: VariableMap, option: VariableOption = {}): VariableMap {
-		const { scope, bag } = this.resolveVariableBag(option);
+		const { scope, bag, setBag } = this.resolveVariableBag(option);
 		const insertMissing = (target: VariableMap, source: VariableMap): boolean => {
 			let changed = false;
 			for (const [k, v] of Object.entries(source)) {
@@ -817,6 +847,7 @@ export class TavernHelper {
 		};
 
 		if (insertMissing(bag, vars)) {
+			setBag(bag);
 			void this.host.eventBus.emit("VARIABLES_UPDATED", {
 				sessionId: this.host.getSession().id,
 				scope,
@@ -841,8 +872,9 @@ export class TavernHelper {
 	}
 
 	insertOrAssignVariables(vars: VariableMap, option: VariableOption = {}): VariableMap {
-		const { scope, bag } = this.resolveVariableBag(option);
+		const { scope, bag, setBag } = this.resolveVariableBag(option);
 		merge(bag, vars);
+		setBag(bag);
 		void this.host.eventBus.emit("VARIABLES_UPDATED", {
 			sessionId: this.host.getSession().id,
 			scope,
@@ -871,9 +903,10 @@ export class TavernHelper {
 	}
 
 	deleteVariable(path: string, option: VariableOption = {}): { variables: VariableMap; delete_occurred: boolean } {
-		const { scope, bag } = this.resolveVariableBag(option);
+		const { scope, bag, setBag } = this.resolveVariableBag(option);
 		const deleted = unset(bag, path);
 		if (deleted) {
+			setBag(bag);
 			void this.host.eventBus.emit("VARIABLES_UPDATED", {
 				sessionId: this.host.getSession().id,
 				scope,
@@ -1264,9 +1297,11 @@ export class TavernHelper {
 	/** Evaluates an EJS template against the current TavernRuntimeHost state. */
 	async evalEjsTemplate(template: string, extraGlobals?: Record<string, unknown>): Promise<string> {
 		const hostVars = this.host.getVariables();
-		const scopedVars =
+		const scopedVars: ScopedVariables =
 			this.currentMessageIdOverride !== undefined
-				? { ...hostVars, message: this.resolveVariableBag({ type: "message" }).bag }
+				? Object.assign(Object.create(null) as ScopedVariables, hostVars, {
+						message: this.resolveVariableBag({ type: "message" }).bag,
+					})
 				: hostVars;
 		const res = await evaluateEjs(String(template ?? ""), {
 			variables: scopedVars,
@@ -1682,7 +1717,7 @@ export class TavernHelper {
 					? messages.length - 1
 					: Math.min(this.getCurrentMessageId(), messages.length - 1);
 		for (let i = startIdx; i >= 0; i--) {
-			const vars = messages[i]?.variables;
+			const vars = this.getEffectiveMessageVariables(messages[i]);
 			if (!vars) continue;
 			const val = pathGet(vars, keyPath);
 			if (val !== undefined) {

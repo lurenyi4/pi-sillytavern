@@ -1922,6 +1922,27 @@ export class ChatOrchestrator {
 				}
 			}
 
+			let resolvedContextMessageIndex: number | undefined;
+			if (rpcContextMessageId) {
+				const resolvedIndex = session.messages.findIndex((m) => m.id === rpcContextMessageId);
+				if (resolvedIndex < 0) {
+					const reqId =
+						rpcPayload && typeof rpcPayload === "object" && "id" in rpcPayload && typeof rpcPayload.id === "string"
+							? rpcPayload.id
+							: "unknown";
+					return {
+						__piStRpc: true,
+						kind: "response",
+						id: reqId,
+						error: {
+							code: "STALE_MESSAGE_CONTEXT",
+							message: `Message "${rpcContextMessageId}" no longer exists`,
+						},
+					};
+				}
+				resolvedContextMessageIndex = resolvedIndex;
+			}
+
 			// Capture server-originated mutation events to propagate cleanly back to the browser frontend
 			const propagatedEvents: Array<{ event: string; args: unknown[] }> = [];
 			const unsubVars = helper.eventOn(tavern_events.VARIABLES_UPDATED, (...args: unknown[]) => {
@@ -1934,11 +1955,8 @@ export class ChatOrchestrator {
 			let captured: IframeRpcResponse | null = null;
 			let response: IframeRpcResponse | null = null;
 			try {
-				if (rpcContextMessageId) {
-					const resolvedIndex = session.messages.findIndex((m) => m.id === rpcContextMessageId);
-					if (resolvedIndex >= 0) {
-						helper.setCurrentMessageId(resolvedIndex);
-					}
+				if (resolvedContextMessageIndex !== undefined) {
+					helper.setCurrentMessageId(resolvedContextMessageIndex);
 				}
 				if (rpcContextIframeName) {
 					host.iframeName = rpcContextIframeName;

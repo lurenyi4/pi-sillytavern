@@ -427,9 +427,50 @@ describe("P1 Regression Suite: Shared Compat Prompt Pipeline & Historical Iframe
 		expect((await postRpc(baseUrl, chat.id, "getCurrentMessageId", [])).result).toBe(1);
 		expect((await postRpc(baseUrl, chat.id, "getIframeName", [])).result).toBe("TH-message--0--0");
 
-		// 4. Unknown messageId in context safely falls back to latest turn
-		expect(
-			(await postRpc(baseUrl, chat.id, "getCurrentMessageId", [], { messageId: "non-existent-msg-id" })).result,
-		).toBe(1);
+		// 4. Stale or deleted messageId in context MUST fail closed with STALE_MESSAGE_CONTEXT
+		// without falling back to the latest turn or mutating another message's variables
+		const staleReadRes = await postRpc(baseUrl, chat.id, "getCurrentMessageId", [], {
+			messageId: "non-existent-msg-id",
+		});
+		expect(staleReadRes.result).toBeUndefined();
+		expect(staleReadRes.error).toEqual({
+			code: "STALE_MESSAGE_CONTEXT",
+			message: 'Message "non-existent-msg-id" no longer exists',
+		});
+
+		const staleMutateRes = await postRpc(
+			baseUrl,
+			chat.id,
+			"replaceVariables",
+			[{ hp: 999, tag: "CORRUPTED" }, { type: "message" }],
+			{ messageId: "non-existent-msg-id", iframeName: "stale-iframe" },
+		);
+		expect(staleMutateRes.result).toBeUndefined();
+		expect(staleMutateRes.error).toEqual({
+			code: "STALE_MESSAGE_CONTEXT",
+			message: 'Message "non-existent-msg-id" no longer exists',
+		});
+
+		// Delete Turn 0 and verify its stale iframe context also fails closed without touching Turn 1
+		await server.store.chatStore.deleteMessage(chat.id, msg0Id);
+		const deletedMutateRes = await postRpc(
+			baseUrl,
+			chat.id,
+			"insertOrAssignVariables",
+			[{ hp: 1, tag: "OVERWRITTEN_BY_DELETED" }, { type: "message" }],
+			turn0Ctx,
+		);
+		expect(deletedMutateRes.result).toBeUndefined();
+		expect(deletedMutateRes.error).toEqual({
+			code: "STALE_MESSAGE_CONTEXT",
+			message: `Message "${msg0Id}" no longer exists`,
+		});
+
+		// Turn 1's variables MUST remain completely untouched
+		const turn1AfterStale = await postRpc(baseUrl, chat.id, "getVariables", [{ type: "message" }], {
+			messageId: msg1Id,
+			iframeName: "iframe-turn-1-block-0",
+		});
+		expect(turn1AfterStale.result).toEqual({ hp: 42, tag: "TURN_ONE" });
 	});
 });
