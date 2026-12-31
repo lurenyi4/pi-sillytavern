@@ -601,4 +601,80 @@ describe("JS-Slash-Runner TavernHelper Runtime API", () => {
 
 		helper.dispose();
 	});
+
+	it("setChatMessages applies swipes and swipe_id before message/data, preserves swipe variables/reasoning, and syncs target.variables on swipe switch", async () => {
+		const session = {
+			id: "chat-set-messages-swipes",
+			characterId: "char-1",
+			createdAt: 1,
+			updatedAt: 1,
+			messages: [
+				{
+					id: "m0",
+					role: "assistant" as const,
+					content: "Swipe 0 text",
+					swipes: [
+						{
+							id: "s0-0",
+							content: "Swipe 0 text",
+							createdAt: 1,
+							variables: { hp: 100, branch: "A" },
+							reasoning: "think-0",
+						},
+						{
+							id: "s0-1",
+							content: "Swipe 1 text",
+							createdAt: 2,
+							variables: { hp: 60, branch: "B" },
+							reasoning: "think-1",
+						},
+					],
+					swipeId: 0,
+					variables: { hp: 100, branch: "A" },
+					createdAt: 1,
+				},
+			],
+			variables: {},
+		};
+		const host = new InMemoryTavernHost({ session });
+		const helper = new TavernHelper(host);
+
+		// (a) setChatMessages([{ message_id, swipe_id: 1, data: { ... } }]) writes to swipe 1 without mutating swipe 0
+		await helper.setChatMessages([
+			{
+				message_id: 0,
+				swipe_id: 1,
+				message: "Swipe 1 updated",
+				data: { hp: 45, branch: "B-edited" },
+			},
+		]);
+		expect(session.messages[0].swipeId).toBe(1);
+		expect(session.messages[0].content).toBe("Swipe 1 updated");
+		expect(session.messages[0].variables).toEqual({ hp: 45, branch: "B-edited" });
+		expect(session.messages[0].swipes[1].content).toBe("Swipe 1 updated");
+		expect(session.messages[0].swipes[1].variables).toEqual({ hp: 45, branch: "B-edited" });
+		expect(session.messages[0].swipes[0].content).toBe("Swipe 0 text");
+		expect(session.messages[0].swipes[0].variables).toEqual({ hp: 100, branch: "A" });
+
+		// (b) getChatMessages(0, { include_swipes: true }) -> mutate data -> setChatMessages([msg])
+		// preserves swipe variables & reasoning across all swipes
+		const [msgWithSwipes] = helper.getChatMessages(0, { include_swipes: true });
+		msgWithSwipes.data = { ...msgWithSwipes.data, hp: 30, shield: 10 };
+		await helper.setChatMessages([msgWithSwipes]);
+		expect(session.messages[0].swipes[0].variables).toEqual({ hp: 100, branch: "A" });
+		expect(session.messages[0].swipes[0].reasoning).toBe("think-0");
+		expect(session.messages[0].swipes[1].variables).toEqual({ hp: 30, branch: "B-edited", shield: 10 });
+		expect(session.messages[0].swipes[1].reasoning).toBe("think-1");
+		expect(session.messages[0].variables).toEqual({ hp: 30, branch: "B-edited", shield: 10 });
+
+		// (c) switching swipe_id without data syncs target.variables to the newly active swipe
+		await helper.setChatMessages([{ message_id: 0, swipe_id: 0 }]);
+		expect(session.messages[0].swipeId).toBe(0);
+		expect(session.messages[0].variables).toEqual({ hp: 100, branch: "A" });
+		// Mutating target.variables must not alias swipe 0's variables object
+		expect(session.messages[0].variables).not.toBe(session.messages[0].swipes[0].variables);
+		expect(session.messages[0].swipes[1].variables).toEqual({ hp: 30, branch: "B-edited", shield: 10 });
+
+		helper.dispose();
+	});
 });

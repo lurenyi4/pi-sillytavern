@@ -1311,7 +1311,7 @@ export class ChatOrchestrator {
 			const perMessagePrepared = prepared.hasRenderHooks
 				? this.prepareDisplayContext(session, {
 						...ctx,
-						variables: structuredClone(ctx.variables),
+						variables: createScopedVariables(structuredClone(ctx.variables)),
 					})
 				: prepared;
 			renderedMessages[i] = await this.renderMessageWithPreparedContext(session.messages[i], i, perMessagePrepared);

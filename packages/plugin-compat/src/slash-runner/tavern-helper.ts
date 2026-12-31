@@ -446,15 +446,40 @@ export class TavernHelper {
 			if (idx < 0 || idx >= session.messages.length) continue;
 			const target = session.messages[idx];
 
+			if (patch.swipes !== undefined) {
+				const now = Date.now();
+				target.swipes = patch.swipes.map((content, sIdx) => {
+					const existing = target.swipes[sIdx];
+					return {
+						...(existing ?? {}),
+						id: existing?.id ?? `${target.id}-swipe-${sIdx}`,
+						content,
+						createdAt: existing?.createdAt ?? now,
+					};
+				});
+			}
+			if (patch.swipe_id !== undefined) {
+				target.swipeId = patch.swipe_id;
+				if (patch.data === undefined) {
+					const activeSwipe =
+						target.swipes.length > 0 && target.swipeId >= 0 && target.swipeId < target.swipes.length
+							? target.swipes[target.swipeId]
+							: undefined;
+					if (activeSwipe?.variables !== undefined) {
+						target.variables = cloneDeep(activeSwipe.variables);
+					}
+				}
+			}
+			if (patch.name !== undefined) target.name = patch.name;
+			if (patch.role !== undefined) target.role = patch.role;
+			if (patch.is_hidden !== undefined) target.isHidden = patch.is_hidden;
+			if (patch.extra !== undefined) target.metadata = cloneDeep(patch.extra);
 			if (patch.message !== undefined) {
 				target.content = patch.message;
 				if (target.swipes.length > 0 && target.swipeId >= 0 && target.swipeId < target.swipes.length) {
 					target.swipes[target.swipeId] = { ...target.swipes[target.swipeId], content: patch.message };
 				}
 			}
-			if (patch.name !== undefined) target.name = patch.name;
-			if (patch.role !== undefined) target.role = patch.role;
-			if (patch.is_hidden !== undefined) target.isHidden = patch.is_hidden;
 			if (patch.data !== undefined) {
 				target.variables = cloneDeep(patch.data);
 				if (target.swipes.length > 0 && target.swipeId >= 0 && target.swipeId < target.swipes.length) {
@@ -463,16 +488,6 @@ export class TavernHelper {
 						variables: cloneDeep(patch.data),
 					};
 				}
-			}
-			if (patch.extra !== undefined) target.metadata = cloneDeep(patch.extra);
-			if (patch.swipe_id !== undefined) target.swipeId = patch.swipe_id;
-			if (patch.swipes !== undefined) {
-				const now = Date.now();
-				target.swipes = patch.swipes.map((content, sIdx) => ({
-					id: target.swipes[sIdx]?.id ?? `${target.id}-swipe-${sIdx}`,
-					content,
-					createdAt: target.swipes[sIdx]?.createdAt ?? now,
-				}));
 			}
 			target.updatedAt = Date.now();
 			await this.eventEmit(tavern_events.MESSAGE_EDITED, idx);

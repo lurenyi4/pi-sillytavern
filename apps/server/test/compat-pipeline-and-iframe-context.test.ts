@@ -3,8 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FauxProvider, type GenerateRequest, type GenerateResult } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Lorebook, RegexScript, TriggerScript } from "@pi-sillytavern/core";
+import { PromptTemplatePlugin } from "@pi-sillytavern/plugin-compat";
 import type { CompiledPrompt } from "@pi-sillytavern/prompt-engine";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createServer, type PiSillyTavernServer } from "../src/index.ts";
 
 class RecordingFauxProvider extends FauxProvider {
@@ -371,7 +372,21 @@ describe("P1 Regression Suite: Shared Compat Prompt Pipeline & Historical Iframe
 		);
 
 		// 1. renderSessionView must render each turn's own message variables (NO cross-turn bleed!)
-		const viewRes = await fetch(`${baseUrl}/api/chats/${chat.id}`);
+		// and preserve null-prototype ScopedVariables across per-message render-hook clones
+		const prepareSpy = vi.spyOn(PromptTemplatePlugin.prototype, "prepareRenderContext");
+		let viewRes: Response;
+		try {
+			viewRes = await fetch(`${baseUrl}/api/chats/${chat.id}`);
+		} finally {
+			const calls = [...prepareSpy.mock.calls];
+			prepareSpy.mockRestore();
+			// 1 initial prepareDisplayContext + 1 per message (2 messages) because [RENDER:AFTER] sets hasRenderHooks=true
+			expect(calls.length).toBeGreaterThanOrEqual(3);
+			for (const [renderCtx] of calls) {
+				expect(renderCtx?.variables).toBeDefined();
+				expect(Object.getPrototypeOf(renderCtx?.variables)).toBeNull();
+			}
+		}
 		const view = (await viewRes.json()) as {
 			messages: Array<{ id: string; displayContent: string; variables?: Record<string, unknown> }>;
 		};
