@@ -688,4 +688,64 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 		expect(dynamicInjections.some((d) => d.content === "MutatedBefore=4|afterHook")).toBe(true);
 		expect(dynamicInjections.some((d) => d.content === "MutatedAfter=6|afterHook")).toBe(true);
 	});
+
+	it("isolates per-message variables in renderPreparedMessage without mutating persisted message or swipe variables", async () => {
+		const lorebook: Lorebook = {
+			id: "lb-render-per-msg",
+			name: "RenderPerMsgBook",
+			entries: [
+				{
+					uid: "ra-1",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[RENDER:AFTER]",
+					content: "[HP=<%= getvar('hp', { scope: 'message' }) %>]",
+					constant: false,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+			],
+		};
+		const char = createTestCharacter(lorebook);
+		const msg0Vars = { hp: 100 };
+		const msg1Vars = { hp: 35 };
+		const messages = [
+			{
+				id: "m0",
+				role: "assistant" as const,
+				content: "Turn 0",
+				swipes: [{ id: "s0", content: "Turn 0", createdAt: 1, variables: msg0Vars }],
+				swipeId: 0,
+				variables: msg0Vars,
+				createdAt: 1,
+			},
+			{
+				id: "m1",
+				role: "assistant" as const,
+				content: "Turn 1",
+				swipes: [{ id: "s1", content: "Turn 1", createdAt: 2, variables: msg1Vars }],
+				swipeId: 0,
+				variables: msg1Vars,
+				createdAt: 2,
+			},
+		];
+
+		const plugin = new PromptTemplatePlugin();
+		const prepared = plugin.prepareRenderContext({
+			character: char,
+			messages,
+			variables: createScopedVariables({ message: { hp: 999 } }),
+		});
+
+		const r0 = await plugin.renderPreparedMessage(prepared, messages[0].content, { messageIndex: 0 });
+		const r1 = await plugin.renderPreparedMessage(prepared, messages[1].content, { messageIndex: 1 });
+
+		expect(r0.content).toContain("[HP=100]");
+		expect(r1.content).toContain("[HP=35]");
+		// Original prepared.variables.message and persisted message vars remain untouched
+		expect(prepared.variables.message).toEqual({ hp: 999 });
+		expect(msg0Vars).toEqual({ hp: 100 });
+		expect(msg1Vars).toEqual({ hp: 35 });
+	});
 });

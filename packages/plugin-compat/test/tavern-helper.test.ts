@@ -475,4 +475,59 @@ describe("JS-Slash-Runner TavernHelper Runtime API", () => {
 		await expect(pendingGlobal).rejects.toThrow(/TavernHelper disposed/i);
 		helperB.dispose();
 	});
+
+	it("binds omitted message_id variable lookups, macros, and EJS to currentMessageId while preserving explicit 'latest'", async () => {
+		const host = new InMemoryTavernHost({
+			session: {
+				id: "chat-hist-1",
+				characterId: "char-1",
+				createdAt: 1,
+				updatedAt: 1,
+				messages: [
+					{
+						id: "m0",
+						role: "assistant",
+						content: "Turn 0",
+						swipes: [{ id: "s0", content: "Turn 0", createdAt: 1, variables: { hp: 100, floor: 1 } }],
+						swipeId: 0,
+						variables: { hp: 100, floor: 1 },
+						createdAt: 1,
+					},
+					{
+						id: "m1",
+						role: "assistant",
+						content: "Turn 1",
+						swipes: [{ id: "s1", content: "Turn 1", createdAt: 2, variables: { hp: 25, floor: 2 } }],
+						swipeId: 0,
+						variables: { hp: 25, floor: 2 },
+						createdAt: 2,
+					},
+				],
+				variables: { gold: 50 },
+			},
+		});
+		const helper = new TavernHelper(host);
+
+		// Bind to historical turn 0
+		helper.setCurrentMessageId(0);
+		host.iframeName = "TH-message--0--0";
+
+		expect(helper.getCurrentMessageId()).toBe(0);
+		expect(helper.getIframeName()).toBe("TH-message--0--0");
+		expect(helper.getVariables({ type: "message" })).toEqual({ hp: 100, floor: 1 });
+		expect(helper.getVariables({ type: "message", message_id: "latest" })).toEqual({ hp: 25, floor: 2 });
+		expect(helper.getAllVariables()).toMatchObject({ gold: 50, hp: 100, floor: 1 });
+		expect(helper.getAllVariables({ message_id: "latest" })).toMatchObject({ gold: 50, hp: 25, floor: 2 });
+		expect(helper.getLastValidVariable("hp")).toBe(100);
+		expect(helper.getLastValidVariable("hp", { message_id: "latest" })).toBe(25);
+		expect(helper.substitudeMacros("HP={{get_message_variable::hp}}")).toBe("HP=100");
+		expect(await helper.evalEjsTemplate("EJS_HP=<%= getvar('hp', { scope: 'message' }) %>")).toBe("EJS_HP=100");
+
+		// Resetting override restores latest-turn fallback
+		helper.setCurrentMessageId(undefined);
+		host.iframeName = undefined;
+		expect(helper.getCurrentMessageId()).toBe(1);
+		expect(helper.getVariables({ type: "message" })).toEqual({ hp: 25, floor: 2 });
+		helper.dispose();
+	});
 });
