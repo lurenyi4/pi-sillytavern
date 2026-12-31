@@ -6,6 +6,7 @@ import {
 	LuaReturn,
 	type LuaThread,
 	LuaTimeoutError,
+	LuaType,
 } from "wasmoon";
 import { type CbsContext, evaluateCbs } from "./cbs.ts";
 
@@ -100,6 +101,8 @@ const MAX_JSON_OUTPUT_BYTES = 1_000_000;
 const MAX_JSON_VISITED_NODES = 100_000;
 const MAX_JSON_DEPTH = 128;
 const MAX_SANITIZE_ENTRIES = 100_000;
+const MAX_HOST_VALUE_DEPTH = 32;
+const MAX_HOST_VALUE_NODES = 100_000;
 const sharedLuaFactory = new LuaFactory();
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
@@ -110,15 +113,19 @@ function isForbiddenProtoKey(key: string): boolean {
 /**
  * Recursively clones plain JS arrays and objects crossing the Lua <-> JS boundary
  * while stripping prototype-pollution keys (`__proto__`, `constructor`, `prototype`),
- * discarding any prototype-hijacked chains, and bounding total visited entries.
+ * discarding any prototype-hijacked chains, and bounding nesting depth and total entries.
  */
 function sanitizeLuaValue(
 	value: unknown,
 	seen = new WeakMap<object, unknown>(),
 	budget: { entries: number } = { entries: 0 },
+	depth = 0,
 ): unknown {
 	if (value === null || typeof value !== "object") {
 		return value;
+	}
+	if (depth >= MAX_HOST_VALUE_DEPTH) {
+		throw new Error(`Lua value exceeds maximum nesting depth (${MAX_HOST_VALUE_DEPTH})`);
 	}
 	const cached = seen.get(value);
 	if (cached !== undefined) {
@@ -136,7 +143,7 @@ function sanitizeLuaValue(
 			if (budget.entries > MAX_SANITIZE_ENTRIES) {
 				throw new Error(`Lua value exceeds maximum allowed complexity (${MAX_SANITIZE_ENTRIES} entries)`);
 			}
-			out.push(sanitizeLuaValue(value[i], seen, budget));
+			out.push(sanitizeLuaValue(value[i], seen, budget, depth + 1));
 		}
 		return out;
 	}
@@ -148,9 +155,66 @@ function sanitizeLuaValue(
 		if (budget.entries > MAX_SANITIZE_ENTRIES) {
 			throw new Error(`Lua value exceeds maximum allowed complexity (${MAX_SANITIZE_ENTRIES} entries)`);
 		}
-		out[key] = sanitizeLuaValue((value as Record<string, unknown>)[key], seen, budget);
+		out[key] = sanitizeLuaValue((value as Record<string, unknown>)[key], seen, budget, depth + 1);
 	}
 	return out;
+}
+
+/**
+ * Validates a Lua stack slot using raw Lua C API calls before passing it to
+ * `wasmoon`'s recursive `TableTypeExtension.getValue()`, preventing WASM C-stack
+ * overflows on deeply nested tables, cycles, and exponential shared-reference DAGs.
+ */
+function validateLuaStackValue(thread: LuaThread, index: number): void {
+	const lua = thread.lua;
+	const L = thread.address;
+	const rootIdx = lua.lua_absindex(L, index);
+	if (lua.lua_type(L, rootIdx) !== LuaType.Table) {
+		return;
+	}
+
+	const savedTop = lua.lua_gettop(L);
+	const activePointers = new Set<number>();
+	let visitedNodes = 0;
+
+	const walk = (absIdx: number, depth: number): void => {
+		visitedNodes += 1;
+		if (visitedNodes > MAX_HOST_VALUE_NODES) {
+			throw new Error(`Lua return value exceeds maximum node budget (${MAX_HOST_VALUE_NODES} nodes)`);
+		}
+		if (lua.lua_type(L, absIdx) !== LuaType.Table) {
+			return;
+		}
+		if (depth >= MAX_HOST_VALUE_DEPTH) {
+			throw new Error(`Lua return value exceeds maximum nesting depth (${MAX_HOST_VALUE_DEPTH})`);
+		}
+		const ptr = lua.lua_topointer(L, absIdx);
+		if (activePointers.has(ptr)) {
+			throw new Error("Lua return value cannot contain circular table reference");
+		}
+		if (!lua.lua_checkstack(L, 4)) {
+			throw new Error("Lua stack exhausted while validating return value");
+		}
+		activePointers.add(ptr);
+		try {
+			lua.lua_pushnil(L);
+			while (lua.lua_next(L, absIdx) !== 0) {
+				const keyIdx = lua.lua_gettop(L) - 1;
+				const valIdx = keyIdx + 1;
+				walk(keyIdx, depth + 1);
+				walk(valIdx, depth + 1);
+				lua.lua_pop(L, 1);
+			}
+		} finally {
+			activePointers.delete(ptr);
+		}
+	};
+
+	try {
+		walk(rootIdx, 0);
+	} finally {
+		lua.lua_settop(L, savedTop);
+	}
 }
 
 /**
@@ -331,12 +395,12 @@ do
 	-- Validate Lua values before crossing into JS host bindings to prevent exponential DAG blowups
 	-- and wasmoon TableTypeExtension C-stack overflows on deeply nested tables.
 	local _raw_next = next
-	local function _validate_host_value(root, fnName)
+	local function _validate_host_value(root, fnName, state)
 		if _raw_type(root) ~= "table" then
 			return
 		end
 		local active = {}
-		local visited = 0
+		local visited = state and state.visited or 0
 		local function walk(val, depth)
 			visited = visited + 1
 			if visited % 1024 == 0 then
@@ -362,128 +426,88 @@ do
 			active[val] = nil
 		end
 		walk(root, 0)
-	end
-
-	if json and json.encode then
-		local _raw_json_encode = json.encode
-		json.encode = function(val)
-			_check_timeout()
-			_validate_host_value(val, "json.encode")
-			return _raw_json_encode(val)
+		if state then
+			state.visited = visited
 		end
 	end
 
-	if setState then
-		local _raw_setState = setState
-		setState = function(triggerId, key, val)
-			_check_timeout()
-			_validate_host_value(val, "setState")
-			return _raw_setState(triggerId, key, val)
-		end
-	end
-
-	if setChatVar then
-		local _raw_setChatVar = setChatVar
-		setChatVar = function(triggerId, key, val)
-			_check_timeout()
-			_validate_host_value(val, "setChatVar")
-			return _raw_setChatVar(triggerId, key, val)
-		end
-	end
-
-	if setGlobalVar then
-		local _raw_setGlobalVar = setGlobalVar
-		setGlobalVar = function(triggerId, key, val)
-			_check_timeout()
-			_validate_host_value(val, "setGlobalVar")
-			return _raw_setGlobalVar(triggerId, key, val)
-		end
-	end
-
-	if setChat then
-		local _raw_setChat = setChat
-		setChat = function(triggerId, idx, val)
-			_check_timeout()
-			_validate_host_value(val, "setChat")
-			return _raw_setChat(triggerId, idx, val)
-		end
-	end
-
-	if addChat then
-		local _raw_addChat = addChat
-		addChat = function(triggerId, role, val)
-			_check_timeout()
-			_validate_host_value(val, "addChat")
-			return _raw_addChat(triggerId, role, val)
-		end
-	end
-
-	if insertChat then
-		local _raw_insertChat = insertChat
-		insertChat = function(triggerId, idx, role, val)
-			_check_timeout()
-			_validate_host_value(val, "insertChat")
-			return _raw_insertChat(triggerId, idx, role, val)
-		end
-	end
-
-	if setFullChat then
-		local _raw_setFullChat = setFullChat
-		setFullChat = function(triggerId, chatTable)
-			_check_timeout()
-			_validate_host_value(chatTable, "setFullChat")
-			return _raw_setFullChat(triggerId, chatTable)
-		end
-	end
-
-	if log then
-		local _raw_log = log
-		log = function(...)
+	local function _wrap_host_fn(fn, fnName)
+		return function(...)
 			_check_timeout()
 			local n = _raw_select("#", ...)
+			local state = { visited = 0 }
 			for i = 1, n do
-				_validate_host_value(_raw_select(i, ...), "log")
+				if i % 1024 == 0 then
+					_check_timeout()
+				end
+				_validate_host_value(_raw_select(i, ...), fnName, state)
 			end
-			return _raw_log(...)
+			return fn(...)
 		end
 	end
 
-	if print then
-		local _raw_print = print
-		print = function(...)
+	-- Guard __risu_is_promise so non-userdata values (e.g. deeply nested tables) never cross Lua -> JS
+	if __risu_is_promise then
+		local _raw_is_promise = __risu_is_promise
+		__risu_is_promise = function(val)
 			_check_timeout()
-			local n = _raw_select("#", ...)
-			for i = 1, n do
-				_validate_host_value(_raw_select(i, ...), "print")
+			if _raw_type(val) ~= "userdata" then
+				return false
 			end
-			return _raw_print(...)
+			return _raw_is_promise(val)
 		end
 	end
 
-	if alertNormal then
-		local _raw_alertNormal = alertNormal
-		alertNormal = function(triggerId, msg)
-			_check_timeout()
-			_validate_host_value(msg, "alertNormal")
-			return _raw_alertNormal(triggerId, msg)
+	-- Wrap every JS-bound host global so ALL arguments are validated before entering wasmoon's marshaling
+	local _host_fn_names = {
+		"getChatVar",
+		"setChatVar",
+		"getState",
+		"setState",
+		"getGlobalVar",
+		"setGlobalVar",
+		"getChat",
+		"setChat",
+		"setChatRole",
+		"addChat",
+		"insertChat",
+		"removeChat",
+		"cutChat",
+		"getChatLength",
+		"getFullChat",
+		"setFullChat",
+		"getCharacterLastMessage",
+		"getUserLastMessage",
+		"getName",
+		"setName",
+		"getDescription",
+		"getPersonaName",
+		"getPersonaDescription",
+		"getLoreBooks",
+		"loadLoreBooks",
+		"upsertLocalLoreBook",
+		"cbs",
+		"log",
+		"print",
+		"alertNormal",
+		"alertError",
+		"alertInput",
+		"stopChat",
+	}
+	for i = 1, #_host_fn_names do
+		local name = _host_fn_names[i]
+		local rawFn = _G[name]
+		if _raw_type(rawFn) == "function" then
+			_G[name] = _wrap_host_fn(rawFn, name)
 		end
 	end
 
-	if alertError then
-		local _raw_alertError = alertError
-		alertError = function(triggerId, msg)
-			_check_timeout()
-			_validate_host_value(msg, "alertError")
-			return _raw_alertError(triggerId, msg)
+	if json then
+		if _raw_type(json.encode) == "function" then
+			json.encode = _wrap_host_fn(json.encode, "json.encode")
 		end
-	end
-
-	if alertInput then
-		local _raw_alertInput = alertInput
-		alertInput = function(triggerId, msg)
-			_check_timeout()
-			_validate_host_value(msg, "alertInput")
-			return _raw_alertInput(triggerId, msg)
+		if _raw_type(json.decode) == "function" then
+			json.decode = _wrap_host_fn(json.decode, "json.decode")
 		end
 	end
 
@@ -1999,7 +2023,7 @@ export class RisuLuaEngine {
 		await this.initUnlocked(host);
 		const engine = this.engine!;
 		engine.global.set("__risu_call_fn", fnName);
-		engine.global.set("__risu_call_args", [this.triggerId, ...extraArgs]);
+		engine.global.set("__risu_call_args", [this.triggerId, ...extraArgs.map((arg) => sanitizeLuaValue(arg))]);
 		try {
 			return await this.executeInThread("return __risu_invoke_global(__risu_call_fn, table.unpack(__risu_call_args))");
 		} finally {
@@ -2017,7 +2041,7 @@ export class RisuLuaEngine {
 			const engine = this.engine!;
 			engine.global.set("__risu_edit_type", editType);
 			engine.global.set("__risu_edit_id", this.triggerId);
-			engine.global.set("__risu_edit_data", data);
+			engine.global.set("__risu_edit_data", sanitizeLuaValue(data));
 			try {
 				const res = await this.executeInThread(
 					"return __risu_run_edit_hooks(__risu_edit_type, __risu_edit_id, __risu_edit_data)",
@@ -2090,6 +2114,55 @@ export class RisuLuaEngine {
 		});
 	}
 
+	private assertThreadOk(thread: LuaThread, result: LuaReturn): void {
+		if (result === LuaReturn.Ok || result === LuaReturn.Yield) {
+			return;
+		}
+		const lua = thread.lua;
+		const resultString = LuaReturn[result] ?? String(result);
+		const error = new Error(`Lua Error(${resultString}/${result})`);
+
+		if (thread.getTop() > 0) {
+			const topType = lua.lua_type(thread.address, -1);
+			if (topType === LuaType.String) {
+				error.message = lua.lua_tolstring(thread.address, -1, null) || error.message;
+			} else if (topType === LuaType.Number) {
+				error.message = String(lua.lua_tonumberx(thread.address, -1, null));
+			} else if (topType === LuaType.Boolean) {
+				error.message = lua.lua_toboolean(thread.address, -1) ? "true" : "false";
+			} else if (topType === LuaType.Nil) {
+				error.message = "nil";
+			} else if (topType === LuaType.Userdata) {
+				const luaError = thread.getValue(-1, topType);
+				if (luaError instanceof Error) {
+					error.message = luaError.message;
+					error.stack = luaError.stack;
+				} else {
+					error.message = `Lua error: <${lua.lua_typename(thread.address, topType)}>`;
+				}
+			} else {
+				const typeName = lua.lua_typename(thread.address, topType);
+				error.message = `Lua error: <${typeName}>`;
+			}
+			thread.pop(1);
+		}
+
+		if (result !== LuaReturn.ErrorMem) {
+			try {
+				lua.luaL_traceback(thread.address, thread.address, null, 1);
+				const traceback = lua.lua_tolstring(thread.address, -1, null);
+				if (traceback && traceback.trim() !== "stack traceback:") {
+					error.message = `${error.message}\n${traceback}`;
+				}
+				thread.pop(1);
+			} catch {
+				// Ignore traceback formatting errors
+			}
+		}
+
+		throw error;
+	}
+
 	private async runThreadWithDeadline(thread: LuaThread, deadlineMs: number): Promise<unknown[]> {
 		let resumeResult = thread.resume(0);
 		while (resumeResult.result === LuaReturn.Yield) {
@@ -2101,10 +2174,19 @@ export class RisuLuaEngine {
 				throw new LuaTimeoutError("thread timeout exceeded");
 			}
 			if (resumeResult.resultCount > 0) {
-				const lastValue = thread.getValue(-1);
+				// Only JS Promise userdata can ever be awaited; never call thread.getValue(-1) on
+				// arbitrary yielded Lua tables (which would recurse in TableTypeExtension.readTableValues).
+				const topType = thread.lua.lua_type(thread.address, -1);
+				let yieldedPromise: Promise<unknown> | null = null;
+				if (topType === LuaType.Userdata) {
+					const lastValue = thread.getValue(-1, topType);
+					if (lastValue === Promise.resolve(lastValue)) {
+						yieldedPromise = lastValue as Promise<unknown>;
+					}
+				}
 				thread.pop(resumeResult.resultCount);
-				if (lastValue === Promise.resolve(lastValue)) {
-					await this.awaitWithDeadline(lastValue as Promise<unknown>, remainingMs);
+				if (yieldedPromise) {
+					await this.awaitWithDeadline(yieldedPromise, remainingMs);
 				} else {
 					await new Promise<void>((resolve) => setImmediate(resolve));
 				}
@@ -2116,9 +2198,13 @@ export class RisuLuaEngine {
 			}
 			resumeResult = thread.resume(0);
 		}
-		thread.assertOk(resumeResult.result);
+		this.assertThreadOk(thread, resumeResult.result);
+		if (thread.getTop() <= 0) {
+			return [];
+		}
+		validateLuaStackValue(thread, 1);
 		thread.lua.lua_checkstack(thread.address, 512);
-		return thread.getStackValues();
+		return [thread.getValue(1)];
 	}
 
 	private async executeInThreadOn(engine: LuaEngine, code: string): Promise<unknown> {
@@ -2215,12 +2301,13 @@ export class RisuLuaEngine {
 			}
 			const raw = host.getChatVar(key);
 			if (!raw) return undefined;
+			let parsed: unknown;
 			try {
-				const parsed = JSON.parse(raw) as unknown;
-				return parsed === null ? undefined : sanitizeLuaValue(parsed);
+				parsed = JSON.parse(raw) as unknown;
 			} catch {
 				return raw;
 			}
+			return parsed === null ? undefined : sanitizeLuaValue(parsed);
 		});
 
 		g.set("setState", (_triggerId: string, key: string, value: unknown): void => {

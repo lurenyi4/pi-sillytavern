@@ -1091,4 +1091,145 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			engine.dispose();
 		}
 	});
+
+	it("blocks CR R9 deep-table Lua -> JS marshaling across all host bindings, return, error, and yield paths without WASM OOB or dispose hangs", async () => {
+		const deepPrefix = `local t = {}; for i = 1, 2000 do t = { t } end; `;
+		const deep500Prefix = `local t = {}; for i = 1, 500 do t = { t } end; `;
+
+		// 1. All host binding argument positions & previously unwrapped bindings reject deep tables cleanly
+		const hostBindingVectors = [
+			{ label: "setState(deep, k, v)", code: `${deepPrefix}setState(t, "k", "v")` },
+			{ label: "setChatVar(deep, k, v)", code: `${deepPrefix}setChatVar(t, "k", "v")` },
+			{ label: "getChatVar(deep, k)", code: `${deepPrefix}return getChatVar(t, "k")` },
+			{ label: "cbs(deep)", code: `${deepPrefix}return cbs(t)` },
+			{ label: "json.decode(deep)", code: `${deepPrefix}return json.decode(t)` },
+			{ label: "stopChat(deep)", code: `${deepPrefix}stopChat(t)` },
+			{
+				label: "upsertLocalLoreBook(id, name, content, deep)",
+				code: `${deepPrefix}upsertLocalLoreBook("id", "n", "c", t)`,
+			},
+		];
+
+		for (const vector of hostBindingVectors) {
+			const host = new InMemoryTriggerHost();
+			const engine = new RisuLuaEngine({ timeoutMs: 200 });
+			try {
+				await expect(engine.eval(vector.code, host), vector.label).rejects.toThrow(/maximum nesting depth/i);
+			} finally {
+				const disposeStart = performance.now();
+				engine.dispose();
+				expect(performance.now() - disposeStart, `${vector.label} dispose`).toBeLessThan(300);
+			}
+		}
+
+		// __risu_is_promise / await on a deep table never crosses into JS table marshaling
+		{
+			const host = new InMemoryTriggerHost();
+			const engine = new RisuLuaEngine({ timeoutMs: 200 });
+			try {
+				const isProm = await engine.eval(`${deepPrefix}return __risu_is_promise(t)`, host);
+				expect(isProm).toBe(false);
+				const awaitedType = await engine.eval(`${deepPrefix}local r = await(t); return type(r)`, host);
+				expect(awaitedType).toBe("table");
+			} finally {
+				const disposeStart = performance.now();
+				engine.dispose();
+				expect(performance.now() - disposeStart).toBeLessThan(300);
+			}
+		}
+
+		// 2. Direct return of deep table (depth 2000), circular table, and exponential DAG
+		const returnVectors = [
+			{ label: "return deep (depth 2000)", code: `${deepPrefix}return t`, pattern: /maximum nesting depth/i },
+			{ label: "return circular table", code: `local a = {}; a.self = a; return a`, pattern: /circular/i },
+			{
+				label: "return 30-level DAG",
+				code: `local t = {"x"}; for i = 1, 30 do t = { t, t } end; return t`,
+				pattern: /maximum node budget/i,
+			},
+		];
+
+		for (const vector of returnVectors) {
+			const host = new InMemoryTriggerHost();
+			const engine = new RisuLuaEngine({ timeoutMs: 200 });
+			try {
+				await expect(engine.eval(vector.code, host), vector.label).rejects.toThrow(vector.pattern);
+			} finally {
+				const disposeStart = performance.now();
+				engine.dispose();
+				expect(performance.now() - disposeStart, `${vector.label} dispose`).toBeLessThan(300);
+			}
+		}
+
+		// 3. error(deep) at depth 500 & 2000 (and table with hostile __tostring)
+		const errorVectors = [
+			{ label: "error(deep 500)", code: `${deep500Prefix}error(t)` },
+			{ label: "error(deep 2000)", code: `${deepPrefix}error(t)` },
+			{
+				label: "error(table with infinite __tostring)",
+				code: `local t = setmetatable({}, { __tostring = function() while true do end end }); error(t)`,
+			},
+		];
+
+		for (const vector of errorVectors) {
+			const host = new InMemoryTriggerHost();
+			const engine = new RisuLuaEngine({ timeoutMs: 200 });
+			try {
+				await expect(engine.eval(vector.code, host), vector.label).rejects.toThrow(/Lua error: <table>/i);
+			} finally {
+				const disposeStart = performance.now();
+				engine.dispose();
+				expect(performance.now() - disposeStart, `${vector.label} dispose`).toBeLessThan(300);
+			}
+		}
+
+		// 4. coroutine.yield(deep) at depth 500 & 2000
+		const yieldVectors = [
+			{ label: "coroutine.yield(deep 500)", code: `${deep500Prefix}coroutine.yield(t); return "ok"` },
+			{ label: "coroutine.yield(deep 2000)", code: `${deepPrefix}coroutine.yield(t); return "ok"` },
+		];
+
+		for (const vector of yieldVectors) {
+			const host = new InMemoryTriggerHost();
+			const engine = new RisuLuaEngine({ timeoutMs: 200 });
+			try {
+				const res = await engine.eval(vector.code, host);
+				expect(res, vector.label).toBe("ok");
+			} finally {
+				const disposeStart = performance.now();
+				engine.dispose();
+				expect(performance.now() - disposeStart, `${vector.label} dispose`).toBeLessThan(300);
+			}
+		}
+	});
+
+	it("enforces CR R9 nesting depth cap in sanitizeLuaValue for json.decode and getState (JS -> Lua push)", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 200 });
+		try {
+			// Deeply nested JSON array (depth 500) via json.decode must reject cleanly without WASM OOB
+			await expect(
+				engine.eval(`local s = string.rep("[", 500) .. string.rep("]", 500); return json.decode(s)`, host),
+			).rejects.toThrow(/maximum nesting depth/i);
+
+			// Deeply nested host state via getState must also reject cleanly before JS -> Lua push
+			let deepObj: unknown = "leaf";
+			for (let i = 0; i < 500; i++) {
+				deepObj = [deepObj];
+			}
+			host.state.deepKey = deepObj;
+			await expect(engine.eval(`return getState("id", "deepKey")`, host)).rejects.toThrow(/maximum nesting depth/i);
+
+			// Legitimate moderate nesting (depth 10) still decodes and round-trips cleanly
+			const ok = await engine.eval(
+				`local s = string.rep("[", 10) .. "42" .. string.rep("]", 10); local v = json.decode(s); return v[1][1][1][1][1][1][1][1][1][1]`,
+				host,
+			);
+			expect(ok).toBe(42);
+		} finally {
+			const disposeStart = performance.now();
+			engine.dispose();
+			expect(performance.now() - disposeStart).toBeLessThan(300);
+		}
+	});
 });
