@@ -750,6 +750,17 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	helper.dispose = disposeBridge;
 	window.__piStDispose = disposeBridge;
 	window.addEventListener("pagehide", disposeBridge);
+	window.addEventListener(
+		"load",
+		function () {
+			try {
+				window.parent.postMessage({ __piStRpc: true, kind: "ready" }, "*");
+			} catch (_e) {
+				// Ignore detached parent postMessage errors
+			}
+		},
+		{ once: true },
+	);
 	window.initializeGlobal = initializeGlobal;
 	window.waitGlobalInitialized = waitGlobalInitialized;
 

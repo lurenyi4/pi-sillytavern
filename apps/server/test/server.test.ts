@@ -2025,7 +2025,56 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		expect(rpcHostInternal.targets.size).toBe(0);
 		expect(rpcHostInternal.targetSubscriptions.size).toBe(0);
 
-		// 2. disposeChat() during an in-flight waitGlobalInitialized RPC settles cleanly and does NOT resurrect chatStates
+		// 2a. disposeChat() during createTavernRuntime async store I/O aborts with HOST_DISPOSED / TavernHelper disposed,
+		// does NOT resurrect chatStates, and does NOT persist mutations to disk
+		server.orchestrator.disposeChat(chat.id);
+		expect(chatStatesMap.has(chat.id)).toBe(false);
+		const origListPresets = server.orchestrator.store.listPresets.bind(server.orchestrator.store);
+		let markReachedStoreIo!: () => void;
+		const reachedStoreIo = new Promise<void>((resolve) => {
+			markReachedStoreIo = resolve;
+		});
+		let releaseStoreIo!: () => void;
+		const storeIoGate = new Promise<void>((resolve) => {
+			releaseStoreIo = resolve;
+		});
+		server.orchestrator.store.listPresets = async () => {
+			markReachedStoreIo();
+			await storeIoGate;
+			return origListPresets();
+		};
+		try {
+			const raceRpcPromise = server.orchestrator.executeRpc(chat.id, {
+				__piStRpc: true,
+				id: "rpc-dispose-during-io-1",
+				method: "insertOrAssignVariables",
+				args: [{ disposed_should_not_persist: "stale_value" }, { type: "chat" }],
+			});
+			await reachedStoreIo;
+			server.orchestrator.disposeChat(chat.id);
+			releaseStoreIo();
+			const raceResult = await raceRpcPromise;
+			expect(raceResult.error?.code).toBe("HOST_DISPOSED");
+			expect(raceResult.error?.message).toMatch(/TavernHelper disposed/i);
+			expect(chatStatesMap.has(chat.id)).toBe(false);
+			const persistedSession = await server.orchestrator.store.getChat(chat.id);
+			expect(persistedSession?.variables?.disposed_should_not_persist).toBeUndefined();
+		} finally {
+			server.orchestrator.store.listPresets = origListPresets;
+		}
+
+		// 2b. disposeChat() during an in-flight waitGlobalInitialized RPC settles cleanly and does NOT resurrect chatStates
+		// Re-initialize tavernRuntime via a clean RPC so we can observe pendingRequestCount deterministically
+		const initRes = await server.orchestrator.executeRpc(chat.id, {
+			__piStRpc: true,
+			id: "rpc-reinit-1",
+			method: "getVariables",
+			args: [{ type: "chat" }],
+		});
+		expect(initRes.error).toBeUndefined();
+		const activeRpcHostInternal = chatStatesMap.get(chat.id)?.tavernRuntime?.rpcHost as {
+			pendingRequestCount: number;
+		};
 		const inFlightPromise = server.orchestrator.executeRpc(chat.id, {
 			__piStRpc: true,
 			id: "rpc-wait-1",
@@ -2034,10 +2083,10 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		});
 		// Wait deterministically until executeRpc has entered waitGlobalInitialized (avoids racing createTavernRuntime I/O under parallel load)
 		const waitDeadline = Date.now() + 5_000;
-		while (rpcHostInternal.pendingRequestCount === 0 && Date.now() < waitDeadline) {
+		while (activeRpcHostInternal.pendingRequestCount === 0 && Date.now() < waitDeadline) {
 			await new Promise((r) => setTimeout(r, 5));
 		}
-		expect(rpcHostInternal.pendingRequestCount).toBeGreaterThan(0);
+		expect(activeRpcHostInternal.pendingRequestCount).toBeGreaterThan(0);
 		server.orchestrator.disposeChat(chat.id);
 		const inFlightResult = await inFlightPromise;
 		expect(inFlightResult.error?.message).toMatch(/TavernHelper disposed/i);

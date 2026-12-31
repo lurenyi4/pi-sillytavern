@@ -654,6 +654,9 @@ interface PluginIframeBinding {
 	blockId: string;
 	iframe: HTMLIFrameElement;
 	allowedMethods: ReadonlySet<string>;
+	ready: boolean;
+	readyPromise: Promise<void>;
+	resolveReady: () => void;
 }
 
 const iframeBindings = new Map<Window, PluginIframeBinding>();
@@ -726,6 +729,17 @@ const BROWSER_OWNED_RPC_METHODS = new Set([
 function revokeIframeBindings(): void {
 	iframeBindings.clear();
 	iframeEventSubscriptions.clear();
+}
+
+async function waitForConnectedIframesReady(timeoutMs = 1000): Promise<void> {
+	const pending: Promise<void>[] = [];
+	for (const binding of iframeBindings.values()) {
+		if (!binding.iframe.isConnected || binding.ready) continue;
+		pending.push(binding.readyPromise);
+	}
+	if (pending.length > 0) {
+		await Promise.race([Promise.all(pending), new Promise<void>((resolve) => setTimeout(resolve, timeoutMs))]);
+	}
 }
 
 function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSource?: Window | null): void {
@@ -945,12 +959,19 @@ function registerMessageIframes(card: HTMLElement, chatId: string, messageId: st
 		const win = iframe.contentWindow;
 		if (!win) continue;
 		const blockId = iframe.dataset.blockId ?? iframe.title;
+		let resolveReady!: () => void;
+		const readyPromise = new Promise<void>((resolve) => {
+			resolveReady = resolve;
+		});
 		iframeBindings.set(win, {
 			chatId,
 			messageId,
 			blockId,
 			iframe,
 			allowedMethods: PLUGIN_IFRAME_ALLOWED_METHODS,
+			ready: false,
+			readyPromise,
+			resolveReady,
 		});
 	}
 }
@@ -2736,6 +2757,9 @@ async function streamGeneration(
 			await openChat(chatId, { preserveScroll: !followBottom || state.autoScrollPaused });
 		}
 		await refreshChatsList();
+		if (stillOnOriginChat) {
+			await waitForConnectedIframesReady();
+		}
 		if (completedSuccessfully && !wasAbortedByNav) {
 			broadcastIframeEvent("js_stream_token_received_fully", [streamedText]);
 			broadcastIframeEvent("message_received", [chatId]);
@@ -3353,7 +3377,21 @@ async function openLorebookEditor(bookId: string): Promise<void> {
 function setupIframeRpcRelay(): void {
 	window.addEventListener("message", async (event: MessageEvent) => {
 		const data = event.data as Record<string, unknown> | null;
-		if (data?.__piStRpc !== true || (data.kind !== undefined && data.kind !== "request")) {
+		if (data?.__piStRpc !== true) {
+			return;
+		}
+		if (data.kind === "ready") {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					binding.ready = true;
+					binding.resolveReady();
+				}
+			}
+			return;
+		}
+		if (data.kind !== undefined && data.kind !== "request") {
 			return;
 		}
 		const source = event.source as Window | null;

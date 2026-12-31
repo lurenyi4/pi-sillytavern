@@ -23,6 +23,7 @@ test.describe("Web UI streamGeneration premature SSE EOF & Stop truthfulness", (
 			"window.TavernHelper.eventOn('generation_ended', function () {",
 			"  ended++; document.getElementById('gen-ended-count').textContent = String(ended);",
 			"});",
+			"document.getElementById('gen-ended-count').setAttribute('data-ready', '1');",
 			"</script></body></html>",
 		].join("\n");
 
@@ -58,6 +59,7 @@ test.describe("Web UI streamGeneration premature SSE EOF & Stop truthfulness", (
 		await page.locator("#chat-list .item-row .item-name-btn", { hasText: "Premature SSE EOF Test" }).click();
 
 		const frame = page.frameLocator("iframe.iframe-widget").first();
+		await expect(frame.locator("#gen-ended-count")).toHaveAttribute("data-ready", "1");
 		await expect(frame.locator("#gen-ended-count")).toHaveText("0");
 
 		// Intercept /generate and close the SSE stream after a single token WITHOUT an `event: done` frame
@@ -108,6 +110,7 @@ test.describe("Web UI streamGeneration premature SSE EOF & Stop truthfulness", (
 			"window.TavernHelper.eventOn('generation_ended', function () {",
 			"  ended++; document.getElementById('gen-ended-count').textContent = String(ended);",
 			"});",
+			"document.getElementById('gen-ended-count').setAttribute('data-ready', '1');",
 			"</script></body></html>",
 		].join("\n");
 
@@ -143,6 +146,7 @@ test.describe("Web UI streamGeneration premature SSE EOF & Stop truthfulness", (
 		await page.locator("#chat-list .item-row .item-name-btn", { hasText: "User Stop Truthfulness Test" }).click();
 
 		const frame = page.frameLocator("iframe.iframe-widget").first();
+		await expect(frame.locator("#gen-ended-count")).toHaveAttribute("data-ready", "1");
 		await expect(frame.locator("#gen-ended-count")).toHaveText("0");
 
 		// Delay the /generate request so the user can click Stop while in-flight

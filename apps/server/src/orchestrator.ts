@@ -338,6 +338,8 @@ export class ChatOrchestrator {
 	private readonly fauxProvider: FauxProvider;
 	private readonly chatStates = new Map<string, ChatRuntimeState>();
 	private readonly chatLocks = new Map<string, Promise<void>>();
+	private readonly chatDisposalEpochs = new Map<string, number>();
+	private disposed = false;
 	private readonly activeControllers = new Map<string, Set<AbortController>>();
 	private readonly injectedProviders: ReadonlySet<string>;
 	private readonly providerCache = new Map<string, { cacheKey: string; provider: LLMProvider }>();
@@ -427,6 +429,20 @@ export class ChatOrchestrator {
 		}
 	}
 
+	private getChatDisposalEpoch(chatId: string): number {
+		return this.chatDisposalEpochs.get(chatId) ?? 0;
+	}
+
+	private isChatDisposedSince(chatId: string, epoch: number): boolean {
+		return this.disposed || this.getChatDisposalEpoch(chatId) !== epoch;
+	}
+
+	private createHostDisposedError(): Error & { code: string } {
+		const err = new Error("TavernHelper disposed") as Error & { code: string };
+		err.code = "HOST_DISPOSED";
+		return err;
+	}
+
 	private getChatState(chatId: string): ChatRuntimeState {
 		let state = this.chatStates.get(chatId);
 		if (!state) {
@@ -498,6 +514,7 @@ export class ChatOrchestrator {
 	 * Disposes any cached Lua VM instances, aborts active operations, and clears runtime state for a specific chat session.
 	 */
 	disposeChat(chatId: string): void {
+		this.chatDisposalEpochs.set(chatId, this.getChatDisposalEpoch(chatId) + 1);
 		this.abortChat(chatId);
 		const cleanupNow = () => {
 			const state = this.chatStates.get(chatId);
@@ -533,6 +550,14 @@ export class ChatOrchestrator {
 	 * Disposes all cached Lua VM instances and aborts all active operations across all chats (call on server shutdown).
 	 */
 	dispose(): void {
+		this.disposed = true;
+		for (const chatId of new Set([
+			...this.activeControllers.keys(),
+			...this.chatStates.keys(),
+			...this.chatLocks.keys(),
+		])) {
+			this.chatDisposalEpochs.set(chatId, this.getChatDisposalEpoch(chatId) + 1);
+		}
 		for (const chatId of Array.from(this.activeControllers.keys())) {
 			this.abortChat(chatId);
 		}
@@ -692,12 +717,16 @@ export class ChatOrchestrator {
 		triggerType: "start" | "input" | "output" | "manual",
 		options?: { triggerName?: string; data?: string; persistVariables?: boolean },
 	): Promise<TriggerRunResult> {
+		const disposalEpoch = this.getChatDisposalEpoch(session.id);
 		const chatState = this.getChatState(session.id);
 		const prevVarsJson = JSON.stringify(context.variables.chat);
 		const prevGlobalJson = JSON.stringify(context.variables.global);
 		const prevMsgs = snapshotMessages(session.messages);
 		const host = this.createTriggerHost(session, context);
 		const result = await chatState.triggerEngine.runTriggers(triggerType, context.triggerScripts, host, options);
+		if (this.isChatDisposedSince(session.id, disposalEpoch)) {
+			return result;
+		}
 		if (options?.persistVariables === false) {
 			// Stage variable mutations in memory; only sync message mutations if any
 			session.variables = { ...context.variables.chat };
@@ -962,8 +991,12 @@ export class ChatOrchestrator {
 			}),
 			runCommand: async (command: string): Promise<void> => {
 				if (readOnly || !command.trim()) return;
+				const disposalEpoch = this.getChatDisposalEpoch(session.id);
 				const allChars = await this.store.listCharacters();
 				const allPresets = await this.store.listPresets();
+				if (this.isChatDisposedSince(session.id, disposalEpoch)) {
+					return;
+				}
 				const chatState = this.getChatState(session.id);
 				let activeHost: InMemoryTavernHost | undefined;
 				const triggerGenContext: CompatPromptSessionContext = {
@@ -1013,7 +1046,10 @@ export class ChatOrchestrator {
 				}
 				const snapshot = captureRuntimeSnapshot(session, host, context.character, context.lorebooks);
 				await helper.triggerSlash(command);
-				if (this.chatStates.get(session.id)?.tavernRuntime?.host !== host) {
+				if (
+					this.isChatDisposedSince(session.id, disposalEpoch) ||
+					this.chatStates.get(session.id)?.tavernRuntime?.host !== host
+				) {
 					return;
 				}
 				chatState.dynamicInjections = host.getPromptInjections();
@@ -1573,12 +1609,19 @@ export class ChatOrchestrator {
 		chatId: string,
 		options: { triggerName?: string; data?: string } = {},
 	): Promise<{ chat: RenderedChatView; result: TriggerRunResult }> {
+		const disposalEpoch = this.getChatDisposalEpoch(chatId);
 		return this.withChatLock(chatId, async () => {
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			const session = await this.store.getChat(chatId);
 			if (!session) {
 				throw new Error(`Chat "${chatId}" not found`);
 			}
 			const ctx = await this.loadContextForSession(session);
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			const result = await this.runTriggersWithSync(session, ctx, "manual", options);
 
 			const chat = (await this.getChatView(chatId))!;
@@ -1586,7 +1629,10 @@ export class ChatOrchestrator {
 		});
 	}
 
-	private async createTavernRuntime(chatId: string): Promise<{
+	private async createTavernRuntime(
+		chatId: string,
+		disposalEpoch?: number,
+	): Promise<{
 		session: ChatSession;
 		character: CharacterCard;
 		preset?: Preset;
@@ -1595,6 +1641,10 @@ export class ChatOrchestrator {
 		helper: TavernHelper;
 		rpcHost: IframeRpcHost;
 	}> {
+		const effectiveEpoch = disposalEpoch ?? this.getChatDisposalEpoch(chatId);
+		if (this.isChatDisposedSince(chatId, effectiveEpoch)) {
+			throw this.createHostDisposedError();
+		}
 		const session = await this.store.getChat(chatId);
 		if (!session) {
 			throw new Error(`Chat "${chatId}" not found`);
@@ -1602,6 +1652,10 @@ export class ChatOrchestrator {
 		const ctx = await this.loadContextForSession(session);
 		const allChars = await this.store.listCharacters();
 		const allPresets = await this.store.listPresets();
+
+		if (this.isChatDisposedSince(chatId, effectiveEpoch)) {
+			throw this.createHostDisposedError();
+		}
 
 		const runtimeLorebooks: Lorebook[] = [...ctx.lorebooks];
 		if (ctx.character.characterBook) {
@@ -1687,9 +1741,13 @@ export class ChatOrchestrator {
 		},
 	): (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw") => Promise<string> {
 		return async (config: GenerateConfig | GenerateRawConfig, mode: "normal" | "raw"): Promise<string> => {
+			const disposalEpoch = this.getChatDisposalEpoch(session.id);
 			const settings = await this.store.getSettings();
 			if (settings.provider === "deepseek" && settings.baseURL?.trim()) {
 				await validateProviderBaseUrl(settings.baseURL);
+			}
+			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
+				throw this.createHostDisposedError();
 			}
 			const provider = this.resolveProvider(settings.provider, settings);
 			const model =
@@ -1805,10 +1863,17 @@ export class ChatOrchestrator {
 			command?: string;
 		},
 	): Promise<{ chat: RenderedChatView; slashResult?: string }> {
+		const disposalEpoch = this.getChatDisposalEpoch(chatId);
 		return this.withChatLock(chatId, async () => {
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 			const session = await this.store.getChat(chatId);
 			if (!session) {
 				throw new Error(`Chat "${chatId}" not found`);
+			}
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				throw this.createHostDisposedError();
 			}
 
 			let slashResult: string | undefined;
@@ -1827,10 +1892,12 @@ export class ChatOrchestrator {
 			} else if (body.action === "delete") {
 				if (!body.messageId) throw new Error("delete action requires messageId");
 				await this.store.chatStore.deleteMessage(chatId, body.messageId);
-				const chatState = this.getChatState(chatId);
-				const remainingCount = session.messages.filter((m) => m.id !== body.messageId && !m.isHidden).length;
-				if (remainingCount < chatState.checkpointIndex) {
-					chatState.checkpointIndex = 0;
+				const chatState = this.chatStates.get(chatId);
+				if (chatState) {
+					const remainingCount = session.messages.filter((m) => m.id !== body.messageId && !m.isHidden).length;
+					if (remainingCount < chatState.checkpointIndex) {
+						chatState.checkpointIndex = 0;
+					}
 				}
 			} else if (body.action === "swipe") {
 				if (!body.messageId) throw new Error("swipe action requires messageId");
@@ -1858,11 +1925,14 @@ export class ChatOrchestrator {
 					lorebooks,
 					helper,
 					host,
-				} = await this.createTavernRuntime(chatId);
+				} = await this.createTavernRuntime(chatId, disposalEpoch);
 				const snapshot = captureRuntimeSnapshot(runtimeSession, host, character, lorebooks);
 				slashResult = await helper.triggerSlash(body.command);
 
-				if (this.chatStates.get(chatId)?.tavernRuntime?.host !== host) {
+				if (
+					this.isChatDisposedSince(chatId, disposalEpoch) ||
+					this.chatStates.get(chatId)?.tavernRuntime?.host !== host
+				) {
 					const disposedView = await this.getChatView(chatId);
 					if (!disposedView) {
 						throw new Error(`Chat "${chatId}" not found`);
@@ -1879,7 +1949,7 @@ export class ChatOrchestrator {
 					chatState.checkpointIndex = 0;
 				}
 
-				if (slashResult.trim()) {
+				if (slashResult.trim() && !this.isChatDisposedSince(chatId, disposalEpoch)) {
 					const now = Date.now();
 					await this.store.chatStore.appendMessage(
 						chatId,
@@ -1903,8 +1973,35 @@ export class ChatOrchestrator {
 	}
 
 	async executeRpc(chatId: string, rpcPayload: unknown): Promise<IframeRpcResponse> {
+		const disposalEpoch = this.getChatDisposalEpoch(chatId);
+		const reqId =
+			rpcPayload && typeof rpcPayload === "object" && "id" in rpcPayload && typeof rpcPayload.id === "string"
+				? rpcPayload.id
+				: "unknown";
 		return this.withChatLock(chatId, async () => {
-			const { session, character, preset, lorebooks, host, helper, rpcHost } = await this.createTavernRuntime(chatId);
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				return {
+					__piStRpc: true,
+					kind: "response",
+					id: reqId,
+					error: { message: "TavernHelper disposed", code: "HOST_DISPOSED" },
+				};
+			}
+			let runtime: Awaited<ReturnType<ChatOrchestrator["createTavernRuntime"]>>;
+			try {
+				runtime = await this.createTavernRuntime(chatId, disposalEpoch);
+			} catch (err) {
+				if (err && typeof err === "object" && "code" in err && (err as { code?: unknown }).code === "HOST_DISPOSED") {
+					return {
+						__piStRpc: true,
+						kind: "response",
+						id: reqId,
+						error: { message: "TavernHelper disposed", code: "HOST_DISPOSED" },
+					};
+				}
+				throw err;
+			}
+			const { session, character, preset, lorebooks, host, helper, rpcHost } = runtime;
 			const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks);
 
 			let rpcContextMessageId: string | undefined;
@@ -2004,8 +2101,11 @@ export class ChatOrchestrator {
 				};
 			}
 
-			// Guard against disposeChat() racing during an in-flight RPC call
-			if (this.chatStates.get(chatId)?.tavernRuntime?.host !== host) {
+			// Guard against disposeChat() or dispose() racing during an in-flight RPC call
+			if (
+				this.isChatDisposedSince(chatId, disposalEpoch) ||
+				this.chatStates.get(chatId)?.tavernRuntime?.host !== host
+			) {
 				return finalResponse;
 			}
 
@@ -2031,11 +2131,11 @@ export class ChatOrchestrator {
 		turns: CacheTurnDiagnostic[];
 		latest?: CacheTurnDiagnostic;
 	} {
-		const state = this.getChatState(chatId);
+		const state = this.chatStates.get(chatId);
 		return {
 			chatId,
-			turns: [...state.diagnostics],
-			latest: state.diagnostics[state.diagnostics.length - 1],
+			turns: state ? [...state.diagnostics] : [],
+			latest: state ? state.diagnostics[state.diagnostics.length - 1] : undefined,
 		};
 	}
 
@@ -2392,11 +2492,12 @@ export class ChatOrchestrator {
 		options: GenerateOptions = {},
 	): AsyncGenerator<GenerateSseEvent, void, unknown> {
 		const { controller, cleanup } = this.registerChatAbortController(chatId, options.signal);
+		const disposalEpoch = this.getChatDisposalEpoch(chatId);
 		const releaseLock = await this.acquireChatLock(chatId);
 		let committed = false;
 		let rollbackPending: (() => Promise<void>) | undefined;
 		try {
-			if (controller.signal.aborted) {
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 				yield { event: "error", data: { message: "Generation aborted" } };
 				return;
 			}
@@ -2407,6 +2508,10 @@ export class ChatOrchestrator {
 			}
 
 			const ctx = await this.loadContextForSession(session, options.presetId);
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
+				yield { event: "error", data: { message: "Generation aborted" } };
+				return;
+			}
 			const { settings, activeUserName } = ctx;
 			const providerName = options.provider ?? settings.provider;
 			const model = resolveEffectiveModel(providerName, options.model, settings);
