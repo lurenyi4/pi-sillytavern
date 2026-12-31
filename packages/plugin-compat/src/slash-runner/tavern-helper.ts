@@ -1,4 +1,5 @@
 import {
+	assertValidVariableScope,
 	type CharacterCard,
 	type ChatMessage,
 	type CoreEventName,
@@ -686,7 +687,7 @@ export class TavernHelper {
 		bag: VariableMap;
 		setBag: (next: VariableMap) => void;
 	} {
-		const scope: VariableScope = option.type ?? "chat";
+		const scope = assertValidVariableScope(option?.type ?? "chat");
 		if (scope === "message") {
 			const messages = this.host.getSession().messages;
 			const targetIdx =
@@ -1266,7 +1267,7 @@ export class TavernHelper {
 	async triggerSlash(command: string): Promise<string> {
 		const segments = splitPipes(command);
 		let pipeValue = "";
-		const localVars: Record<string, string> = {};
+		const localVars: Record<string, string> = Object.create(null);
 
 		const expandMacrosWithPipe = (raw: string): string => {
 			let text = raw.replace(/\{\{\s*pipe\s*\}\}/gi, pipeValue);
@@ -1289,7 +1290,7 @@ export class TavernHelper {
 
 			const cmdName = cmdMatch[1].toLowerCase();
 			const rawArgs = cmdMatch[2] ?? "";
-			const allowedNamedMap: Record<string, ReadonlySet<string>> = {
+			const allowedNamedMap: Record<string, ReadonlySet<string>> = Object.assign(Object.create(null), {
 				echo: new Set(["severity", "title", "timeout"]),
 				pass: new Set(),
 				setvar: new Set(["key", "scope", "index"]),
@@ -1302,7 +1303,7 @@ export class TavernHelper {
 				flushinject: new Set(["id"]),
 				"event-emit": new Set(),
 				ejs: new Set(),
-			};
+			});
 			const { named, positional } = parseSlashCommandArgs(rawArgs, allowedNamedMap[cmdName]);
 			const expandedPositional = positional ? expandMacrosWithPipe(positional) : "";
 			const effectiveValue = expandedPositional || pipeValue;
@@ -1314,28 +1315,28 @@ export class TavernHelper {
 					break;
 				}
 				case "setvar": {
+					const scope = assertValidVariableScope(named.scope ?? "chat");
 					const key = named.key ? expandMacrosWithPipe(named.key) : "";
 					if (key) {
-						const scope = (named.scope as VariableScope | undefined) ?? "chat";
 						this.insertOrAssignVariables({ [key]: effectiveValue }, { type: scope });
 						pipeValue = effectiveValue;
 					}
 					break;
 				}
 				case "getvar": {
+					const scope = assertValidVariableScope(named.scope ?? "chat");
 					const key = (named.key ? expandMacrosWithPipe(named.key) : expandedPositional).trim();
-					const scope = (named.scope as VariableScope | undefined) ?? "chat";
 					const vars = this.getVariables({ type: scope });
 					const val = Object.hasOwn(vars, key) ? vars[key] : "";
 					pipeValue = val === undefined || val === null ? "" : String(val);
 					break;
 				}
 				case "addvar": {
+					const scope = assertValidVariableScope(named.scope ?? "chat");
 					const key = named.key ? expandMacrosWithPipe(named.key) : "";
 					if (key) {
-						const scope = (named.scope as VariableScope | undefined) ?? "chat";
 						const vars = this.getVariables({ type: scope });
-						const current = vars[key];
+						const current = Object.hasOwn(vars, key) ? vars[key] : undefined;
 						const currNum = Number(current ?? 0);
 						const deltaNum = Number(effectiveValue);
 						const nextVal =
@@ -1643,11 +1644,15 @@ export class TavernHelper {
 
 	getLastValidVariable(path: string, option?: VariableOption): unknown {
 		const keyPath = String(path ?? "").trim();
-		if (!keyPath) return undefined;
-		if (option?.type && option.type !== "message") {
-			const vars = this.getVariables(option);
-			return cloneDeep(pathGet(vars, keyPath));
+		if (option?.type !== undefined) {
+			const scope = assertValidVariableScope(option.type);
+			if (!keyPath) return undefined;
+			if (scope !== "message") {
+				const vars = this.getVariables({ ...option, type: scope });
+				return cloneDeep(pathGet(vars, keyPath));
+			}
 		}
+		if (!keyPath) return undefined;
 		const messages = this.host.getSession().messages;
 		const startIdx =
 			typeof option?.message_id === "number"

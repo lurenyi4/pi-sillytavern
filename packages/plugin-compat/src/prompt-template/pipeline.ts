@@ -1,4 +1,5 @@
 import {
+	assertValidVariableScope,
 	type CharacterCard,
 	type ChatMessage,
 	createScopedVariables,
@@ -156,7 +157,7 @@ export function seedInitialVariables(
 	variables: ScopedVariables,
 	options: SeedInitialVariablesOptions = {},
 ): { seededKeys: string[]; changed: boolean } {
-	const scope: VariableScope = options.scope ?? "chat";
+	const scope = assertValidVariableScope(options.scope ?? "chat");
 	const overwrite = options.overwrite ?? false;
 	const targetBag = variables[scope];
 	const seededKeys: string[] = [];

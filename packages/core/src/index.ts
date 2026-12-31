@@ -109,8 +109,10 @@ export type {
 	VariableScope,
 } from "./types.ts";
 export {
+	assertValidVariableScope,
 	createScopedVariables,
 	flattenScopedVariables,
+	isVariableScope,
 	patchScopedVariables,
 	resolveVariable,
 	VARIABLE_SCOPE_ORDER,

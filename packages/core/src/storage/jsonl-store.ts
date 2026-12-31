@@ -4,6 +4,7 @@ import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 
 import { join } from "node:path";
 import { mapWithConcurrency } from "../async-utils.ts";
 import type { ChatMessage, ChatSession, TurnSettlement, VariableMap, VariableScope } from "../types.ts";
+import { assertValidVariableScope } from "../variables.ts";
 
 export interface ChatSessionSummary {
 	id: string;
@@ -505,9 +506,10 @@ export class JsonlChatStore {
 		timestamp = Date.now(),
 		deletedKeys?: string[],
 	): Promise<void> {
+		const validScope = assertValidVariableScope(scope);
 		await this.appendRecord(sessionId, {
 			type: "variables_patch",
-			scope,
+			scope: validScope,
 			patch,
 			...(deletedKeys && deletedKeys.length > 0 ? { deletedKeys } : {}),
 			timestamp,
@@ -520,9 +522,10 @@ export class JsonlChatStore {
 		scope: VariableScope = "chat",
 		timestamp = Date.now(),
 	): Promise<void> {
+		const validScope = assertValidVariableScope(scope);
 		await this.appendRecord(sessionId, {
 			type: "variables_replace",
-			scope,
+			scope: validScope,
 			variables: structuredClone(variables),
 			timestamp,
 		});
