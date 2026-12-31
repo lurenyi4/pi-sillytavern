@@ -727,6 +727,10 @@ const BROWSER_OWNED_RPC_METHODS = new Set([
 ]);
 
 function revokeIframeBindings(): void {
+	for (const binding of iframeBindings.values()) {
+		binding.ready = true;
+		binding.resolveReady();
+	}
 	iframeBindings.clear();
 	iframeEventSubscriptions.clear();
 }
@@ -746,6 +750,8 @@ function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSo
 	for (const [win, binding] of iframeBindings.entries()) {
 		if (excludeSource && win === excludeSource) continue;
 		if (!binding.iframe.isConnected || binding.iframe.contentWindow !== win) {
+			binding.ready = true;
+			binding.resolveReady();
 			iframeBindings.delete(win);
 			iframeEventSubscriptions.delete(win);
 			continue;
@@ -3400,6 +3406,8 @@ function setupIframeRpcRelay(): void {
 		const binding = iframeBindings.get(source);
 		if (!binding?.iframe.isConnected || binding.iframe.contentWindow !== source) {
 			if (binding) {
+				binding.ready = true;
+				binding.resolveReady();
 				iframeBindings.delete(source);
 			}
 			source.postMessage(

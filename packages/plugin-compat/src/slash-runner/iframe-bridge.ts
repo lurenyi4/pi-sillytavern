@@ -726,12 +726,31 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	helper.initializeGlobal = initializeGlobal;
 	helper.waitGlobalInitialized = waitGlobalInitialized;
+	var readyTimer = null;
+	function emitReady() {
+		readyTimer = null;
+		if (disposed) return;
+		try {
+			window.parent.postMessage({ __piStRpc: true, kind: "ready" }, TARGET_ORIGIN);
+		} catch (_e) {
+			// Ignore detached parent postMessage errors
+		}
+	}
+	function scheduleReady() {
+		if (disposed || readyTimer !== null) return;
+		readyTimer = setTimeout(emitReady, 0);
+	}
 	function disposeBridge() {
 		if (disposed) return;
 		disposed = true;
+		if (readyTimer !== null) {
+			clearTimeout(readyTimer);
+			readyTimer = null;
+		}
 		if (typeof window.removeEventListener === "function") {
 			window.removeEventListener("message", onBridgeMessage);
 			window.removeEventListener("pagehide", disposeBridge);
+			window.removeEventListener("load", scheduleReady);
 		}
 		pending.forEach(function (entry) {
 			clearTimeout(entry.timer);
@@ -750,17 +769,11 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	helper.dispose = disposeBridge;
 	window.__piStDispose = disposeBridge;
 	window.addEventListener("pagehide", disposeBridge);
-	window.addEventListener(
-		"load",
-		function () {
-			try {
-				window.parent.postMessage({ __piStRpc: true, kind: "ready" }, "*");
-			} catch (_e) {
-				// Ignore detached parent postMessage errors
-			}
-		},
-		{ once: true },
-	);
+	if (typeof document !== "undefined" && document.readyState === "complete") {
+		scheduleReady();
+	} else {
+		window.addEventListener("load", scheduleReady, { once: true });
+	}
 	window.initializeGlobal = initializeGlobal;
 	window.waitGlobalInitialized = waitGlobalInitialized;
 

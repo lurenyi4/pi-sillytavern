@@ -551,15 +551,9 @@ export class ChatOrchestrator {
 	 */
 	dispose(): void {
 		this.disposed = true;
-		for (const chatId of new Set([
-			...this.activeControllers.keys(),
-			...this.chatStates.keys(),
-			...this.chatLocks.keys(),
-		])) {
-			this.chatDisposalEpochs.set(chatId, this.getChatDisposalEpoch(chatId) + 1);
-		}
-		for (const chatId of Array.from(this.activeControllers.keys())) {
-			this.abortChat(chatId);
+		const allChatIds = new Set([...this.activeControllers.keys(), ...this.chatStates.keys(), ...this.chatLocks.keys()]);
+		for (const chatId of allChatIds) {
+			this.disposeChat(chatId);
 		}
 		for (const state of this.chatStates.values()) {
 			state.triggerEngine.dispose();
@@ -715,16 +709,26 @@ export class ChatOrchestrator {
 			activeUserPersona: string;
 		},
 		triggerType: "start" | "input" | "output" | "manual",
-		options?: { triggerName?: string; data?: string; persistVariables?: boolean },
+		options?: { triggerName?: string; data?: string; persistVariables?: boolean; disposalEpoch?: number },
 	): Promise<TriggerRunResult> {
-		const disposalEpoch = this.getChatDisposalEpoch(session.id);
+		const effectiveEpoch = options?.disposalEpoch ?? this.getChatDisposalEpoch(session.id);
+		if (this.isChatDisposedSince(session.id, effectiveEpoch)) {
+			return {
+				stopped: false,
+				promptInjections: [],
+				alerts: [],
+				logs: [],
+				commands: [],
+				warnings: [],
+			};
+		}
 		const chatState = this.getChatState(session.id);
 		const prevVarsJson = JSON.stringify(context.variables.chat);
 		const prevGlobalJson = JSON.stringify(context.variables.global);
 		const prevMsgs = snapshotMessages(session.messages);
 		const host = this.createTriggerHost(session, context);
 		const result = await chatState.triggerEngine.runTriggers(triggerType, context.triggerScripts, host, options);
-		if (this.isChatDisposedSince(session.id, disposalEpoch)) {
+		if (this.isChatDisposedSince(session.id, effectiveEpoch)) {
 			return result;
 		}
 		if (options?.persistVariables === false) {
@@ -1235,10 +1239,9 @@ export class ChatOrchestrator {
 		);
 
 		const hasEditDisplayTriggers = context.triggerScripts.length > 0;
-		const chatState = hasEditDisplayTriggers ? this.getChatState(session.id) : undefined;
-		const readOnlyTriggerHost = hasEditDisplayTriggers
-			? this.createTriggerHost(session, context, { readOnly: true })
-			: undefined;
+		const chatState = hasEditDisplayTriggers && !this.disposed ? this.getChatState(session.id) : undefined;
+		const readOnlyTriggerHost =
+			hasEditDisplayTriggers && chatState ? this.createTriggerHost(session, context, { readOnly: true }) : undefined;
 
 		return {
 			plugin,
@@ -1447,24 +1450,30 @@ export class ChatOrchestrator {
 		}
 
 		// Execute RisuAI `start` triggers on new chat creation
-		const chatState = this.getChatState(session.id);
-		if (triggerScripts.length > 0) {
-			await this.runTriggersWithSync(
-				session,
-				{
-					character,
-					preset,
-					lorebooks,
-					regexScripts,
-					triggerScripts,
-					variables,
-					activeUserName,
-					activeUserPersona,
-				},
-				"start",
-			);
+		const disposalEpoch = this.getChatDisposalEpoch(session.id);
+		if (!this.isChatDisposedSince(session.id, disposalEpoch)) {
+			const chatState = this.getChatState(session.id);
+			if (triggerScripts.length > 0) {
+				await this.runTriggersWithSync(
+					session,
+					{
+						character,
+						preset,
+						lorebooks,
+						regexScripts,
+						triggerScripts,
+						variables,
+						activeUserName,
+						activeUserPersona,
+					},
+					"start",
+					{ disposalEpoch },
+				);
+			}
+			if (!this.isChatDisposedSince(session.id, disposalEpoch)) {
+				chatState.startTriggered = true;
+			}
 		}
-		chatState.startTriggered = true;
 
 		return this.renderSessionView(session, {
 			character,
@@ -1622,9 +1631,15 @@ export class ChatOrchestrator {
 			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
 				throw this.createHostDisposedError();
 			}
-			const result = await this.runTriggersWithSync(session, ctx, "manual", options);
+			const result = await this.runTriggersWithSync(session, ctx, "manual", { ...options, disposalEpoch });
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
 
-			const chat = (await this.getChatView(chatId))!;
+			const chat = await this.getChatView(chatId);
+			if (!chat) {
+				throw new Error(`Chat "${chatId}" not found`);
+			}
 			return { chat, result };
 		});
 	}
@@ -1933,11 +1948,7 @@ export class ChatOrchestrator {
 					this.isChatDisposedSince(chatId, disposalEpoch) ||
 					this.chatStates.get(chatId)?.tavernRuntime?.host !== host
 				) {
-					const disposedView = await this.getChatView(chatId);
-					if (!disposedView) {
-						throw new Error(`Chat "${chatId}" not found`);
-					}
-					return { chat: disposedView, slashResult };
+					throw this.createHostDisposedError();
 				}
 
 				const chatState = this.getChatState(chatId);
@@ -1967,7 +1978,14 @@ export class ChatOrchestrator {
 				}
 			}
 
-			const chat = (await this.getChatView(chatId))!;
+			if (this.isChatDisposedSince(chatId, disposalEpoch)) {
+				throw this.createHostDisposedError();
+			}
+
+			const chat = await this.getChatView(chatId);
+			if (!chat) {
+				throw new Error(`Chat "${chatId}" not found`);
+			}
 			return { chat, ...(slashResult !== undefined ? { slashResult } : {}) };
 		});
 	}
@@ -2604,7 +2622,7 @@ export class ChatOrchestrator {
 				return;
 			}
 
-			if (controller.signal.aborted) {
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 				yield { event: "error", data: { message: "Generation aborted" } };
 				return;
 			}
@@ -2612,7 +2630,11 @@ export class ChatOrchestrator {
 			// 0. Ensure start triggers / Lua scripts are initialized for this chat session
 			if (ctx.triggerScripts.length > 0 && !chatState.startTriggered) {
 				if (session.messages.length <= 1) {
-					const startRes = await this.runTriggersWithSync(session, ctx, "start");
+					const startRes = await this.runTriggersWithSync(session, ctx, "start", { disposalEpoch });
+					if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
+						yield { event: "error", data: { message: "Generation aborted" } };
+						return;
+					}
 					triggerWarnings.push(...startRes.warnings);
 					for (const inj of startRes.promptInjections) {
 						triggerDynamicInjections.push({ role: inj.role, content: inj.content, source: inj.source });
@@ -2635,6 +2657,10 @@ export class ChatOrchestrator {
 				} else {
 					const startHost = this.createTriggerHost(session, ctx);
 					await chatState.triggerEngine.ensureLuaScriptsLoaded(ctx.triggerScripts, startHost);
+					if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
+						yield { event: "error", data: { message: "Generation aborted" } };
+						return;
+					}
 					chatState.startTriggered = true;
 				}
 			}
@@ -2666,7 +2692,7 @@ export class ChatOrchestrator {
 					triggerWarnings.push(...editInputRes.warnings);
 				}
 
-				if (controller.signal.aborted) {
+				if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 					yield { event: "error", data: { message: "Generation aborted" } };
 					return;
 				}
@@ -2764,7 +2790,15 @@ export class ChatOrchestrator {
 
 			// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput), staging variable mutations until turn commit
 			if (ctx.triggerScripts.length > 0 && !isRegenerate && !isContinue) {
-				const inputRes = await this.runTriggersWithSync(session, ctx, "input", { persistVariables: false });
+				const inputRes = await this.runTriggersWithSync(session, ctx, "input", {
+					persistVariables: false,
+					disposalEpoch,
+				});
+				if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
+					await rollbackAppendedUserMessage();
+					yield { event: "error", data: { message: "Generation aborted" } };
+					return;
+				}
 				triggerWarnings.push(...inputRes.warnings);
 				for (const inj of inputRes.promptInjections) {
 					triggerDynamicInjections.push({
@@ -2857,7 +2891,7 @@ export class ChatOrchestrator {
 				},
 			});
 
-			if (controller.signal.aborted) {
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 				await rollbackAppendedUserMessage();
 				yield { event: "error", data: { message: "Generation aborted" } };
 				return;
@@ -2925,7 +2959,7 @@ export class ChatOrchestrator {
 						sessionId: session.id,
 					},
 				})) {
-					if (controller.signal.aborted) {
+					if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 						await rollbackAppendedUserMessage();
 						yield { event: "error", data: { message: "Generation aborted" } };
 						return;
@@ -2971,7 +3005,7 @@ export class ChatOrchestrator {
 				return;
 			}
 
-			if (controller.signal.aborted) {
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 				await rollbackAppendedUserMessage();
 				yield { event: "error", data: { message: "Generation aborted" } };
 				return;
@@ -3004,7 +3038,7 @@ export class ChatOrchestrator {
 				outputContent = editOutRes.text;
 			}
 
-			if (controller.signal.aborted) {
+			if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
 				await rollbackAppendedUserMessage();
 				yield { event: "error", data: { message: "Generation aborted" } };
 				return;
@@ -3125,8 +3159,12 @@ export class ChatOrchestrator {
 			committed = true;
 
 			// Run RisuAI `output` triggers (V1 + V2/Lua onOutput) and persist variable/state/chat mutations
-			if (ctx.triggerScripts.length > 0 && !controller.signal.aborted) {
-				await this.runTriggersWithSync(session, ctx, "output");
+			if (
+				ctx.triggerScripts.length > 0 &&
+				!controller.signal.aborted &&
+				!this.isChatDisposedSince(chatId, disposalEpoch)
+			) {
+				await this.runTriggersWithSync(session, ctx, "output", { disposalEpoch });
 			}
 
 			// 8. Record cache diagnostics for this turn (never overwrite real provider readback with theoretical estimate)
@@ -3161,7 +3199,7 @@ export class ChatOrchestrator {
 			// 10. Optional decoupled background MVU settlement & suggested option generation
 			let settlement: TurnSettlement | undefined;
 			const runBackgroundSettlement = options.backgroundSettlement ?? settings.backgroundSettlement ?? false;
-			if (runBackgroundSettlement && !controller.signal.aborted) {
+			if (runBackgroundSettlement && !controller.signal.aborted && !this.isChatDisposedSince(chatId, disposalEpoch)) {
 				try {
 					const settlementProvider = options.settlementProvider ?? providerName;
 					const settlementModel = options.settlementModel ?? (settlementProvider === providerName ? model : undefined);
