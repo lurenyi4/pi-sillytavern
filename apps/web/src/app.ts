@@ -1,3 +1,4 @@
+import { wrapBackgroundHtmlWithCsp } from "./background-csp.js";
 import { escapeHtml, renderRichMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
@@ -909,21 +910,6 @@ async function handleBrowserOwnedIframeRpc(
 	}
 
 	return { error: { message: `Unsupported browser RPC method "${method}"`, code: "NOT_SUPPORTED" } };
-}
-
-const BACKGROUND_HTML_CSP_META =
-	"<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob: https: http:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none';\">";
-
-function wrapBackgroundHtmlWithCsp(rawHtml: string): string {
-	const tokenRe = /<!--[\s\S]*?-->|<head\b[^>]*>/gi;
-	for (let match = tokenRe.exec(rawHtml); match !== null; match = tokenRe.exec(rawHtml)) {
-		if (match[0].startsWith("<!--")) {
-			continue;
-		}
-		const insertAt = match.index + match[0].length;
-		return `${rawHtml.slice(0, insertAt)}${BACKGROUND_HTML_CSP_META}${rawHtml.slice(insertAt)}`;
-	}
-	return `<!doctype html><html><head><meta charset="utf-8">${BACKGROUND_HTML_CSP_META}</head><body>${rawHtml}</body></html>`;
 }
 
 function renderBackgroundHtmlLayer(backgroundHtml?: string): void {

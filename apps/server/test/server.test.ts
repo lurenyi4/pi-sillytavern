@@ -2020,6 +2020,7 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		const rpcHostInternal = chatStatesMap.get(chat.id)?.tavernRuntime?.rpcHost as {
 			targets: Map<string, unknown>;
 			targetSubscriptions: Map<string, Map<string, () => void>>;
+			pendingRequestCount: number;
 		};
 		expect(rpcHostInternal.targets.size).toBe(0);
 		expect(rpcHostInternal.targetSubscriptions.size).toBe(0);
@@ -2031,8 +2032,12 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 			method: "waitGlobalInitialized",
 			args: ["SlowGlobal", 30_000],
 		});
-		// Yield a microtask so executeRpc enters waitGlobalInitialized before disposing
-		await new Promise((r) => setTimeout(r, 15));
+		// Wait deterministically until executeRpc has entered waitGlobalInitialized (avoids racing createTavernRuntime I/O under parallel load)
+		const waitDeadline = Date.now() + 5_000;
+		while (rpcHostInternal.pendingRequestCount === 0 && Date.now() < waitDeadline) {
+			await new Promise((r) => setTimeout(r, 5));
+		}
+		expect(rpcHostInternal.pendingRequestCount).toBeGreaterThan(0);
 		server.orchestrator.disposeChat(chat.id);
 		const inFlightResult = await inFlightPromise;
 		expect(inFlightResult.error?.message).toMatch(/TavernHelper disposed/i);
@@ -2055,5 +2060,5 @@ describe("@pi-sillytavern/server end-to-end HTTP + SSE lifecycle", () => {
 		} finally {
 			offPrepare();
 		}
-	});
+	}, 15_000);
 });
