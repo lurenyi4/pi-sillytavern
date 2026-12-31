@@ -51,6 +51,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Verify clean-artifact cold-start
+        run: npm run verify:coldstart
+
   e2e:
     name: Playwright E2E (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

@@ -18,20 +18,67 @@ const PUBLISHABLE_PACKAGES = [
 	"apps/cli",
 ];
 
-const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+let cachedWinNpmCmd = null;
 
-function runNpm(args, cwd) {
-	const result = spawnSync(npmCmd, args, {
-		cwd,
+function resolveWindowsNpmCmd() {
+	if (cachedWinNpmCmd) return cachedWinNpmCmd;
+	const res = spawnSync("where", ["npm.cmd"], {
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
 	});
+	if (!res.error && res.status === 0 && res.stdout) {
+		const match = res.stdout
+			.split(/\r?\n/)
+			.map((line) => line.trim())
+			.find((line) => line.length > 0 && /\.(cmd|bat)$/i.test(line));
+		if (match) {
+			cachedWinNpmCmd = match;
+			return cachedWinNpmCmd;
+		}
+	}
+	cachedWinNpmCmd = "npm.cmd";
+	return cachedWinNpmCmd;
+}
+
+function quoteWindowsArg(arg) {
+	if (arg.length === 0) return '""';
+	if (!/[\s"&|<>^()%!]/.test(arg)) return arg;
+	return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function quoteWindowsCmd(cmd) {
+	if (!/[\\/\s"&|<>^()%!]/.test(cmd)) return cmd;
+	return `"${cmd.replace(/"/g, '""')}"`;
+}
+
+function runNpm(args, cwd) {
+	let result;
+	let displayCmd;
+	if (process.platform === "win32") {
+		const winNpm = resolveWindowsNpmCmd();
+		const comSpec = process.env.ComSpec || "cmd.exe";
+		const commandLine = [quoteWindowsCmd(winNpm), ...args.map(quoteWindowsArg)].join(" ");
+		displayCmd = `${winNpm} ${args.join(" ")}`;
+		result = spawnSync(comSpec, ["/d", "/s", "/c", `"${commandLine}"`], {
+			cwd,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsVerbatimArguments: true,
+		});
+	} else {
+		displayCmd = `npm ${args.join(" ")}`;
+		result = spawnSync("npm", args, {
+			cwd,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+	}
 	if (result.error) {
 		throw result.error;
 	}
 	if (result.status !== 0) {
 		throw new Error(
-			`Command failed: ${npmCmd} ${args.join(" ")} (cwd=${cwd}, exit=${result.status})\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`,
+			`Command failed: ${displayCmd} (cwd=${cwd}, exit=${result.status})\nSTDOUT:\n${result.stdout}\nSTDERR:\n${result.stderr}`,
 		);
 	}
 	return result.stdout.trim();
@@ -80,20 +127,27 @@ async function waitForHealth(baseUrl, child, getLogs, timeoutMs = 15000) {
 	);
 }
 
+function terminateChild(child, force = false) {
+	if (!child || child.exitCode !== null) return;
+	if (process.platform === "win32") {
+		child.kill();
+	} else {
+		child.kill(force ? "SIGKILL" : "SIGTERM");
+	}
+}
+
 async function stopChild(child) {
 	if (!child || child.exitCode !== null) return;
 	await new Promise((resolveStop) => {
 		const timer = setTimeout(() => {
-			if (child.exitCode === null) {
-				child.kill("SIGKILL");
-			}
+			terminateChild(child, true);
 			resolveStop();
 		}, 4000);
 		child.once("exit", () => {
 			clearTimeout(timer);
 			resolveStop();
 		});
-		child.kill("SIGTERM");
+		terminateChild(child, false);
 	});
 }
 
@@ -116,11 +170,9 @@ async function main() {
 
 	let serverChild = null;
 	const onSignal = () => {
-		if (serverChild && serverChild.exitCode === null) {
-			serverChild.kill("SIGTERM");
-		}
+		terminateChild(serverChild, false);
 		if (cleanupWorkDir) {
-			rmSync(workDir, { recursive: true, force: true });
+			rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 		}
 		process.exit(1);
 	};
@@ -239,7 +291,7 @@ async function main() {
 		process.off("SIGTERM", onSignal);
 		await stopChild(serverChild);
 		if (cleanupWorkDir) {
-			rmSync(workDir, { recursive: true, force: true });
+			rmSync(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 		}
 	}
 }
