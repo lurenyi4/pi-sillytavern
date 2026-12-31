@@ -33,6 +33,8 @@ export interface SafeRegexReplaceOptions {
 	timeoutMs?: number;
 	maxOutputLength?: number;
 	maxInputLength?: number;
+	/** Always execute inside the timeout-guarded `node:vm` sandbox even for short inputs (< 128 chars). */
+	forceVm?: boolean;
 }
 
 export type SafeRegexReplacer = string | ((match: string, ...args: unknown[]) => string);
@@ -219,9 +221,10 @@ export function testSafeRegExpWithTimeout(
 	rx: RegExp,
 	input: string,
 	timeoutMs = DEFAULT_SAFE_REGEX_TIMEOUT_MS,
+	forceVm = false,
 ): boolean {
 	const resolvedTimeout = normalizeTimeoutMs(timeoutMs);
-	if (input.length < VM_FAST_PATH_LENGTH || isTrivialLinearRegex(rx.source)) {
+	if (!forceVm && (input.length < VM_FAST_PATH_LENGTH || isTrivialLinearRegex(rx.source))) {
 		return RegExp.prototype.test.call(rx, input);
 	}
 	const stateful = rx.global || rx.sticky;
@@ -257,9 +260,10 @@ export function execSafeRegExpWithTimeout(
 	rx: RegExp,
 	input: string,
 	timeoutMs = DEFAULT_SAFE_REGEX_TIMEOUT_MS,
+	forceVm = false,
 ): RegExpExecArray | null {
 	const resolvedTimeout = normalizeTimeoutMs(timeoutMs);
-	if (input.length < VM_FAST_PATH_LENGTH || isTrivialLinearRegex(rx.source)) {
+	if (!forceVm && (input.length < VM_FAST_PATH_LENGTH || isTrivialLinearRegex(rx.source))) {
 		return RegExp.prototype.exec.call(rx, input);
 	}
 	const stateful = rx.global || rx.sticky;
@@ -447,8 +451,10 @@ export function replaceSafeRegExpWithTimeout(
 		}
 	};
 
+	const forceVm = Boolean(options.forceVm);
+
 	if (!global) {
-		const match = execSafeRegExpWithTimeout(rx, str, timeoutMs);
+		const match = execSafeRegExpWithTimeout(rx, str, timeoutMs, forceVm);
 		if (!match) return str;
 		pushBoundedSlice(chunks, str, 0, match.index, budget);
 		appendReplacement(match);
@@ -463,7 +469,7 @@ export function replaceSafeRegExpWithTimeout(
 		if (remaining <= 0) {
 			throw new SafeRegexTimeoutError("Regex execution timed out");
 		}
-		const match = execSafeRegExpWithTimeout(rx, str, remaining);
+		const match = execSafeRegExpWithTimeout(rx, str, remaining, forceVm);
 		if (!match) break;
 		pushBoundedSlice(chunks, str, lastAppendPos, match.index, budget);
 		appendReplacement(match);

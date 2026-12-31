@@ -89,12 +89,15 @@ export {
 	generateIframeClientShim,
 	IFRAME_RPC_ALLOWED_METHODS,
 	type IframeClientShimOptions,
+	type IframeContextSnapshot,
 	type IframeRpcEventPush,
 	IframeRpcHost,
 	type IframeRpcHostOptions,
 	type IframeRpcMessage,
 	type IframeRpcRequest,
 	type IframeRpcResponse,
+	type InitialIframeStorageSnapshot,
+	injectInitialIframeStorage,
 	type PostMessageTarget,
 	wrapIframeHtml,
 } from "./slash-runner/iframe-bridge.ts";
@@ -116,6 +119,12 @@ export {
 	type TavernWorkerHost,
 	type WorkerHandle,
 } from "./slash-runner/runtime.ts";
+export {
+	escapeInlineScriptBody,
+	isEsModuleScript,
+	type WrapTavernHelperScriptOptions,
+	wrapTavernHelperScriptHtml,
+} from "./slash-runner/script-runner.ts";
 export {
 	type CreateChatMessageInput,
 	type CreateChatMessagesOptions,

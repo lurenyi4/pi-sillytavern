@@ -56,13 +56,19 @@ export {
 	type ApplyRegexWithMetadataResult,
 	applyRegexScripts,
 	applyRegexScriptsWithMetadata,
+	getRegexedString,
 	normalizeRegexScripts,
 	normalizeRisuScript,
 	normalizeSillyTavernRegexScript,
+	parseRegexFromString,
 	type RawSillyTavernRegexScript,
+	REGEX_PLACEMENT,
+	type RegexExecutionDiagnostic,
 	type RegexSideEffects,
 	type RegexStage,
 	type RisuCustomScript,
+	SUBSTITUTE_FIND_REGEX,
+	sanitizeRegexMacro,
 } from "./regex-engine.ts";
 export {
 	encodeRisum,
@@ -84,6 +90,12 @@ export {
 	type SafeRegexValidationResult,
 	validateSafeRegex,
 } from "./safe-regex.ts";
+export {
+	type ExtractedTavernHelperData,
+	extractTavernHelperData,
+	extractTavernHelperFromExtensions,
+	normalizeTavernHelperScripts,
+} from "./tavern-helper-parser.ts";
 export {
 	normalizeTriggerScripts,
 	TriggerEngine,

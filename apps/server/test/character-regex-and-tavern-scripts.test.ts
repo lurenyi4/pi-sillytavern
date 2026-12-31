@@ -1,0 +1,490 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { importArtifact } from "../src/importer.js";
+import { ChatOrchestrator } from "../src/orchestrator.js";
+import { createServer } from "../src/server.js";
+import { FileDataStore } from "../src/store.js";
+
+const tempDirs: string[] = [];
+
+async function makeTempDir(): Promise<string> {
+	const dir = await mkdtemp(join(tmpdir(), "pi-st-regex-th-"));
+	tempDirs.push(dir);
+	return dir;
+}
+
+afterEach(async () => {
+	while (tempDirs.length > 0) {
+		const dir = tempDirs.pop();
+		if (dir) {
+			await rm(dir, { recursive: true, force: true });
+		}
+	}
+});
+
+function buildKuroCharacterJson() {
+	return {
+		spec: "chara_card_v2",
+		spec_version: "2.0",
+		data: {
+			name: "《绯色库洛录》",
+			description: "复杂中文角色卡测试",
+			first_mes: "[[KURO_OPENING]]\n\n如果未能渲染，请检查正则脚本。",
+			alternate_greetings: ["第二开场白正文。\n<KURO>\n<title>绯色状态栏</title>\nHP: 100/100\n</KURO>"],
+			extensions: {
+				regex_scripts: [
+					{
+						id: "kuro-opening-regex",
+						scriptName: "开场白渲染",
+						findRegex: "/\\[\\[KURO_OPENING\\]\\][\\s\\S]*/g",
+						replaceString:
+							'<style>.kuro-card{padding:16px;background:#1a0b12;color:#fda4af}</style><div class="kuro-card"><h2>绯色库洛录 · 序章</h2><p>交互式开场界面已加载</p></div>',
+						placement: [2],
+						disabled: false,
+						markdownOnly: true,
+						promptOnly: false,
+						runOnEdit: true,
+					},
+					{
+						id: "kuro-tag-regex",
+						scriptName: "KURO 状态栏渲染",
+						findRegex: "/\\s*<KURO>([\\s\\S]*?)<\\/KURO>\\s*/gs",
+						replaceString:
+							'<style>.kuro-hud{padding:12px;background:#111827;color:#93c5fd}</style><div class="kuro-hud">$1</div>',
+						placement: [2],
+						disabled: false,
+						markdownOnly: true,
+						promptOnly: false,
+						runOnEdit: true,
+					},
+				],
+				tavern_helper: [
+					[
+						"scripts",
+						[
+							{
+								type: "script",
+								id: "kuro-th-script",
+								name: "库洛助手脚本",
+								content: "import 'https://example.com/kuro-helper.js';",
+								enabled: true,
+							},
+						],
+					],
+					["variables", { kuro_stage: "prologue" }],
+				],
+			},
+		},
+	};
+}
+
+describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", () => {
+	it("imports character regex_scripts & tavern_helper scripts, renders Greeting 1 & Greeting 2 swipes into iframeBlocks, and seeds variables", async () => {
+		const dataDir = await makeTempDir();
+		const store = new FileDataStore(dataDir);
+		await store.init();
+		const orchestrator = new ChatOrchestrator({ store });
+
+		const raw = Buffer.from(JSON.stringify(buildKuroCharacterJson()), "utf-8");
+		const imported = await importArtifact(store, raw, "kuro.json");
+		expect(imported.kind).toBe("character");
+		expect(imported.regexScriptsCount).toBe(2);
+		expect(imported.tavernScriptsCount).toBe(1);
+
+		const charId = imported.id;
+		const chat = await orchestrator.createChat({ characterId: charId });
+
+		// Greeting 1 should have [[KURO_OPENING]] replaced into an interactive iframe block
+		const msg0 = chat.messages[0];
+		expect(msg0.displayContent).not.toContain("[[KURO_OPENING]]");
+		expect(msg0.displayContent).not.toContain("如果未能渲染");
+		expect(msg0.iframeBlocks?.length).toBeGreaterThanOrEqual(1);
+		expect(msg0.iframeBlocks?.[0].html).toContain("绯色库洛录 · 序章");
+
+		// Tavern Helper script should be mounted on the rendered chat view
+		expect(chat.tavernScripts).toHaveLength(1);
+		expect(chat.tavernScripts?.[0].id).toBe("kuro-th-script");
+		expect(chat.tavernScripts?.[0].isEsModule).toBe(true);
+		expect(chat.tavernScripts?.[0].wrappedHtml).toContain('<script type="module"');
+
+		// Swipe to Greeting 2 -> <KURO>...</KURO> should render into iframeBlocks without raw tags
+		const swiped = await orchestrator.mutateMessage(chat.id, {
+			action: "swipe",
+			messageId: msg0.id,
+			swipeId: 1,
+		});
+		const msg0Swipe2 = swiped.chat.messages[0];
+		expect(msg0Swipe2.displayContent).not.toContain("<KURO>");
+		expect(msg0Swipe2.displayContent).not.toContain("</KURO>");
+		expect(msg0Swipe2.iframeBlocks?.length).toBeGreaterThanOrEqual(1);
+		expect(msg0Swipe2.iframeBlocks?.[0].html).toContain("绯色状态栏");
+	});
+
+	it("idempotently migrates already-imported characters on disk missing regex/<id>.json and tavern-scripts/<id>.json", async () => {
+		const dataDir = await makeTempDir();
+		const store = new FileDataStore(dataDir);
+		await store.init();
+
+		const card = buildKuroCharacterJson();
+		// Simulate a legacy character saved directly on disk without sidecar regex/tavern-scripts files
+		await store.saveCharacter({
+			id: "legacy-kuro",
+			spec: "chara_card_v2",
+			specVersion: "2.0",
+			name: card.data.name,
+			description: card.data.description,
+			personality: "",
+			scenario: "",
+			firstMes: card.data.first_mes,
+			mesExample: "",
+			systemPrompt: "",
+			postHistoryInstructions: "",
+			creatorNotes: "",
+			creator: "test",
+			characterVersion: "1.0",
+			alternateGreetings: card.data.alternate_greetings,
+			tags: [],
+			extensions: card.data.extensions as Record<string, unknown>,
+		});
+
+		// Re-initialize store (simulating server restart) -> migration runs idempotently
+		const restartedStore = new FileDataStore(dataDir);
+		await restartedStore.init();
+
+		const regexScripts = await restartedStore.listRegexScripts("legacy-kuro");
+		const tavernScripts = await restartedStore.listTavernScripts("legacy-kuro");
+		expect(regexScripts).toHaveLength(2);
+		expect(tavernScripts).toHaveLength(1);
+		expect(tavernScripts[0].id).toBe("kuro-th-script");
+	});
+
+	it("supports /api/regex-scripts and /api/tavern-scripts CRUD endpoints", async () => {
+		const dataDir = await makeTempDir();
+		const server = createServer({ dataDir, port: 0, host: "127.0.0.1" });
+		const info = await server.start();
+		try {
+			const baseUrl = info.url;
+
+			// Create a global Tavern Helper script
+			const createRes = await fetch(`${baseUrl}/api/tavern-scripts`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					name: "Global ESM Test",
+					content: "import 'https://example.com/mod.js';",
+					enabled: true,
+				}),
+			});
+			expect(createRes.status).toBe(201);
+			const createdData = (await createRes.json()) as { script: { id: string; enabled: boolean } };
+			const scriptId = createdData.script.id;
+
+			// List global scripts
+			const listRes = await fetch(`${baseUrl}/api/tavern-scripts`);
+			expect(listRes.status).toBe(200);
+			const listData = (await listRes.json()) as { scripts: Array<{ id: string }> };
+			expect(listData.scripts.some((s) => s.id === scriptId)).toBe(true);
+
+			// Toggle disabled via PATCH
+			const patchRes = await fetch(`${baseUrl}/api/tavern-scripts/global/${encodeURIComponent(scriptId)}`, {
+				method: "PATCH",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ enabled: false }),
+			});
+			expect(patchRes.status).toBe(200);
+			const patchedData = (await patchRes.json()) as { script: { enabled: boolean } };
+			expect(patchedData.script.enabled).toBe(false);
+
+			// Delete via DELETE
+			const delRes = await fetch(`${baseUrl}/api/tavern-scripts/global/${encodeURIComponent(scriptId)}`, {
+				method: "DELETE",
+			});
+			expect(delRes.status).toBe(200);
+		} finally {
+			await server.stop();
+		}
+	});
+
+	it("applies markdownOnly:false, promptOnly:false, placement:[2] regex scripts to Greeting 1 & Greeting 2 without double-applying, and returns isEsModule & scope on /api/tavern-scripts", async () => {
+		const dataDir = await makeTempDir();
+		const server = createServer({ dataDir, port: 0, host: "127.0.0.1" });
+		const info = await server.start();
+		try {
+			const baseUrl = info.url;
+			const card = {
+				spec: "chara_card_v2",
+				spec_version: "2.0",
+				data: {
+					name: "NonMarkdownRegexCard",
+					first_mes: "Greeting 1: <RAW_TAG>Alpha</RAW_TAG>",
+					alternate_greetings: ["Greeting 2: <RAW_TAG>Beta</RAW_TAG>"],
+					extensions: {
+						regex_scripts: [
+							{
+								id: "non-md-rx",
+								scriptName: "Unscoped Output Replacement",
+								findRegex: "/<RAW_TAG>([\\s\\S]*?)<\\/RAW_TAG>/g",
+								replaceString: "[TRANSFORMED:$1]",
+								placement: [2],
+								disabled: false,
+								markdownOnly: false,
+								promptOnly: false,
+								runOnEdit: true,
+							},
+						],
+					},
+				},
+			};
+
+			const importRes = await fetch(`${baseUrl}/api/import`, {
+				method: "POST",
+				headers: { "content-type": "application/json", "x-filename": "non-md.json" },
+				body: JSON.stringify(card),
+			});
+			expect(importRes.status).toBe(201);
+			const imported = (await importRes.json()) as { id: string };
+
+			const chatRes = await fetch(`${baseUrl}/api/chats`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ characterId: imported.id }),
+			});
+			expect(chatRes.status).toBe(201);
+			const chat = (await chatRes.json()) as {
+				id: string;
+				messages: Array<{ id: string; content: string; displayContent: string }>;
+			};
+			expect(chat.messages[0].content).toBe("Greeting 1: [TRANSFORMED:Alpha]");
+			expect(chat.messages[0].displayContent).toBe("Greeting 1: [TRANSFORMED:Alpha]");
+
+			// Swipe to Greeting 2
+			const swipeRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ action: "swipe", messageId: chat.messages[0].id, swipeId: 1 }),
+			});
+			expect(swipeRes.status).toBe(200);
+			const swiped = (await swipeRes.json()) as {
+				messages: Array<{ content: string; displayContent: string }>;
+			};
+			expect(swiped.messages[0].content).toBe("Greeting 2: [TRANSFORMED:Beta]");
+			expect(swiped.messages[0].displayContent).toBe("Greeting 2: [TRANSFORMED:Beta]");
+
+			// POST /api/tavern-scripts honors scope="character:<id>" and GET includes isEsModule
+			const postCharScript = await fetch(`${baseUrl}/api/tavern-scripts`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					name: "Char Scoped ESM",
+					scope: `character:${imported.id}`,
+					content: "import 'https://example.com/scoped.js';",
+					enabled: true,
+				}),
+			});
+			expect(postCharScript.status).toBe(201);
+			const createdCharScript = (await postCharScript.json()) as {
+				script: { id: string; scope: string; isEsModule: boolean };
+			};
+			expect(createdCharScript.script.scope).toBe(`character:${imported.id}`);
+			expect(createdCharScript.script.isEsModule).toBe(true);
+
+			const listCharScripts = await fetch(
+				`${baseUrl}/api/tavern-scripts?characterId=${encodeURIComponent(imported.id)}`,
+			);
+			expect(listCharScripts.status).toBe(200);
+			const listed = (await listCharScripts.json()) as {
+				scripts: Array<{ id: string; scope: string; isEsModule?: boolean }>;
+			};
+			const found = listed.scripts.find((s) => s.id === createdCharScript.script.id);
+			expect(found).toBeDefined();
+			expect(found?.scope).toBe(`character:${imported.id}`);
+			expect(found?.isEsModule).toBe(true);
+		} finally {
+			await server.stop();
+		}
+	});
+
+	it("executes global regexes before character-scoped regexes regardless of ID order, honors runOnEdit on edit, and applies promptOnly history regexes", async () => {
+		const tempDir = await mkdtemp(join(tmpdir(), "pi-st-regex-order-edit-"));
+		tempDirs.push(tempDir);
+
+		const server = createServer({ dataDir: tempDir, port: 0, host: "127.0.0.1" });
+		const { url: baseUrl } = await server.start();
+		try {
+			// Character ID starts with 'aaa-' (alphabetically BEFORE 'global'), yet global MUST run BEFORE scoped!
+			await server.store.saveCharacter({
+				id: "aaa-order-char",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "OrderChar",
+				description: "Test character",
+				personality: "",
+				scenario: "",
+				firstMes: "SEED_TOKEN",
+				mesExample: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				creatorNotes: "",
+				creator: "test",
+				characterVersion: "1.0",
+				tags: [],
+				extensions: {},
+			});
+
+			await server.store.saveRegexScripts("global", [
+				{
+					id: "rx-global-first",
+					scriptName: "Global Step 1",
+					findRegex: "/SEED_TOKEN/g",
+					replaceString: "GLOBAL_DONE",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: true,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+					scope: "global",
+				},
+			]);
+
+			await server.store.saveRegexScripts("aaa-order-char", [
+				{
+					id: "rx-scoped-second",
+					scriptName: "Scoped Step 2",
+					findRegex: "/GLOBAL_DONE/g",
+					replaceString: "GLOBAL_THEN_SCOPED",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: true,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+					scope: "character:aaa-order-char",
+				},
+				{
+					id: "rx-edit-yes",
+					scriptName: "Runs On Edit",
+					findRegex: "/EDIT_YES/g",
+					replaceString: "EDITED_OK",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: false,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+					scope: "character:aaa-order-char",
+				},
+				{
+					id: "rx-edit-no",
+					scriptName: "Skips On Edit",
+					findRegex: "/EDIT_NO/g",
+					replaceString: "SHOULD_NOT_RUN",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: false,
+					promptOnly: false,
+					runOnEdit: false,
+					substituteRegex: 0,
+					scope: "character:aaa-order-char",
+				},
+			]);
+
+			// Verify store ordering directly: global precedes character:aaa-order-char
+			const ordered = await server.store.listRegexScriptsForCharacter("aaa-order-char");
+			expect(ordered[0]?.id).toBe("rx-global-first");
+			expect(ordered[1]?.id).toBe("rx-scoped-second");
+
+			// Create chat -> Greeting displayContent proves Global ran BEFORE Scoped!
+			const chatRes = await fetch(`${baseUrl}/api/chats`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ characterId: "aaa-order-char" }),
+			});
+			expect(chatRes.status).toBe(201);
+			const chat = (await chatRes.json()) as {
+				id: string;
+				messages: Array<{ id: string; content: string; displayContent: string }>;
+			};
+			expect(chat.messages[0].displayContent).toBe("GLOBAL_THEN_SCOPED");
+
+			// Edit message -> runOnEdit: true runs, runOnEdit: false is skipped!
+			const editRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					action: "edit",
+					messageId: chat.messages[0].id,
+					content: "EDIT_YES and EDIT_NO",
+				}),
+			});
+			expect(editRes.status).toBe(200);
+			const edited = (await editRes.json()) as {
+				messages: Array<{ content: string }>;
+			};
+			expect(edited.messages[0].content).toBe("EDITED_OK and EDIT_NO");
+
+			// Add a maxDepth: 0 edit script and verify editing an older message (depth 1) respects depth
+			await server.store.saveRegexScripts("global", [
+				{
+					id: "global-order-test",
+					scriptName: "Global Step 1",
+					findRegex: "/ORDER_TOKEN/g",
+					replaceString: "GLOBAL_FIRST",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: true,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+				},
+				{
+					id: "edit-depth-0-only",
+					scriptName: "Edit Depth 0 Only",
+					findRegex: "/DEPTH_TAG/g",
+					replaceString: "DEPTH_MATCHED",
+					trimStrings: [],
+					placement: ["ai_output"],
+					disabled: false,
+					markdownOnly: false,
+					promptOnly: false,
+					runOnEdit: true,
+					substituteRegex: 0,
+					minDepth: 0,
+					maxDepth: 0,
+				},
+			]);
+			await server.store.chatStore.appendMessage(chat.id, {
+				id: "msg-newer",
+				role: "user",
+				name: "User",
+				content: "newer message so index 0 is depth 1",
+				createdAt: Date.now(),
+				swipes: [{ id: "swipe-newer-0", content: "newer message so index 0 is depth 1", createdAt: Date.now() }],
+				swipeId: 0,
+			});
+			const editOlderRes = await fetch(`${baseUrl}/api/chats/${chat.id}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					action: "edit",
+					messageId: chat.messages[0].id,
+					content: "DEPTH_TAG",
+				}),
+			});
+			expect(editOlderRes.status).toBe(200);
+			const editedOlder = (await editOlderRes.json()) as { messages: Array<{ content: string }> };
+			// Message at index 0 is now depth 1 (> maxDepth: 0), so DEPTH_TAG must remain unchanged
+			expect(editedOlder.messages[0].content).toBe("DEPTH_TAG");
+		} finally {
+			await server.stop();
+		}
+	});
+});

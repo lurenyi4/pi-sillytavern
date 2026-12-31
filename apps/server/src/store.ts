@@ -11,9 +11,11 @@ import {
 	mapWithConcurrency,
 	type Preset,
 	type RegexScript,
+	type TavernHelperScript,
 	type TriggerScript,
 	type VariableMap,
 } from "@pi-sillytavern/core";
+import { extractTavernHelperFromExtensions, normalizeRegexScripts } from "@pi-sillytavern/risu-compat";
 import { isReservedBuiltInPresetId } from "./builtin-presets.ts";
 
 export type ModuleScope = "global" | "character" | "chat";
@@ -270,11 +272,13 @@ export class FileDataStore {
 	private readonly lorebooksDir: string;
 	private readonly modulesDir: string;
 	private readonly regexDir: string;
+	private readonly tavernScriptsDir: string;
 	private readonly triggersDir: string;
 	private readonly assetsDir: string;
 	private readonly variablesDir: string;
 	private readonly settingsPath: string;
 	private legacyAdoptPromise: Promise<void> | null = null;
+	private legacyExtAdoptPromise: Promise<void> | null = null;
 
 	constructor(dataDir = "./data") {
 		this.dataDir = resolve(dataDir);
@@ -283,6 +287,7 @@ export class FileDataStore {
 		this.lorebooksDir = join(this.dataDir, "lorebooks");
 		this.modulesDir = join(this.dataDir, "modules");
 		this.regexDir = join(this.dataDir, "regex");
+		this.tavernScriptsDir = join(this.dataDir, "tavern-scripts");
 		this.triggersDir = join(this.dataDir, "triggers");
 		this.assetsDir = join(this.dataDir, "assets");
 		this.variablesDir = join(this.dataDir, "variables");
@@ -297,12 +302,13 @@ export class FileDataStore {
 			mkdir(this.lorebooksDir, { recursive: true }),
 			mkdir(this.modulesDir, { recursive: true }),
 			mkdir(this.regexDir, { recursive: true }),
+			mkdir(this.tavernScriptsDir, { recursive: true }),
 			mkdir(this.triggersDir, { recursive: true }),
 			mkdir(this.assetsDir, { recursive: true }),
 			mkdir(this.variablesDir, { recursive: true }),
 			mkdir(this.chatStore.directory, { recursive: true }),
 		]);
-		await this.adoptLegacyCharacterBooks();
+		await Promise.all([this.adoptLegacyCharacterBooks(), this.adoptLegacyCharacterExtensions()]);
 	}
 
 	/**
@@ -411,6 +417,86 @@ export class FileDataStore {
 		} finally {
 			if (this.legacyAdoptPromise === run) {
 				this.legacyAdoptPromise = null;
+			}
+		}
+	}
+
+	/**
+	 * Idempotently backfills embedded `extensions.regex_scripts` / `extensions.risuai.customScripts`
+	 * and `extensions.tavern_helper` scripts for already-imported characters on disk whose
+	 * `regex/<charId>.json` or `tavern-scripts/<charId>.json` files have not been persisted yet.
+	 */
+	async adoptLegacyCharacterExtensions(targetCharacterId?: string): Promise<void> {
+		if (!targetCharacterId && this.legacyExtAdoptPromise) {
+			return this.legacyExtAdoptPromise;
+		}
+		const run = (async () => {
+			const characters = targetCharacterId
+				? (() => {
+						assertSafeId(targetCharacterId);
+						return readJsonFile<CharacterCard>(join(this.charactersDir, `${targetCharacterId}.json`)).then((c) =>
+							c ? [c] : [],
+						);
+					})()
+				: listJsonCollection<CharacterCard>(this.charactersDir);
+
+			for (const char of await characters) {
+				const ext =
+					char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
+						? (char.extensions as Record<string, unknown>)
+						: undefined;
+				if (!ext) continue;
+
+				// 1. Backfill embedded regex_scripts / risuai.customScripts if regex/<char.id>.json does not exist
+				const existingRegex = await readJsonFile<RegexScript[]>(join(this.regexDir, `${char.id}.json`));
+				if (existingRegex === null) {
+					const rawRegex: unknown[] = [];
+					const risuai =
+						ext.risuai && typeof ext.risuai === "object" && !Array.isArray(ext.risuai)
+							? (ext.risuai as Record<string, unknown>)
+							: undefined;
+					if (risuai && Array.isArray(risuai.customScripts)) {
+						rawRegex.push(...risuai.customScripts);
+					}
+					if (Array.isArray(ext.regex_scripts)) {
+						rawRegex.push(...ext.regex_scripts);
+					}
+					if (rawRegex.length > 0) {
+						const normalized = normalizeRegexScripts(rawRegex).map((script) => ({
+							...script,
+							scope: `character:${char.id}` as const,
+						}));
+						if (normalized.length > 0) {
+							await atomicWriteJson(join(this.regexDir, `${char.id}.json`), normalized);
+						}
+					}
+				}
+
+				// 2. Backfill embedded tavern_helper scripts if tavern-scripts/<char.id>.json does not exist
+				const existingTavernScripts = await readJsonFile<TavernHelperScript[]>(
+					join(this.tavernScriptsDir, `${char.id}.json`),
+				);
+				if (existingTavernScripts === null) {
+					const extracted = extractTavernHelperFromExtensions(ext);
+					if (extracted.scripts.length > 0) {
+						const scoped = extracted.scripts.map((script) => ({
+							...script,
+							scope: `character:${char.id}` as const,
+						}));
+						await atomicWriteJson(join(this.tavernScriptsDir, `${char.id}.json`), scoped);
+					}
+				}
+			}
+		})();
+
+		if (!targetCharacterId) {
+			this.legacyExtAdoptPromise = run;
+		}
+		try {
+			await run;
+		} finally {
+			if (!targetCharacterId && this.legacyExtAdoptPromise === run) {
+				this.legacyExtAdoptPromise = null;
 			}
 		}
 	}
@@ -592,13 +678,16 @@ export class FileDataStore {
 	// ---- Characters ----
 
 	async listCharacters(): Promise<CharacterCard[]> {
-		await this.adoptLegacyCharacterBooks();
+		await Promise.all([this.adoptLegacyCharacterBooks(), this.adoptLegacyCharacterExtensions()]);
 		return listJsonCollection<CharacterCard>(this.charactersDir);
 	}
 
 	async getCharacter(id: string): Promise<CharacterCard | null> {
 		assertSafeId(id);
 		const char = await readJsonFile<CharacterCard>(join(this.charactersDir, `${id}.json`));
+		if (char) {
+			await this.adoptLegacyCharacterExtensions(id);
+		}
 		if (char?.characterBook && typeof char.characterBook === "object") {
 			const ext =
 				char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
@@ -679,6 +768,7 @@ export class FileDataStore {
 		if (deleted) {
 			await Promise.all([
 				this.deleteRegexScripts(id),
+				this.deleteTavernScripts(id),
 				this.deleteTriggerScripts(id),
 				this.deleteScopedVariables("character", id),
 				this.deleteAssets(id),
@@ -954,6 +1044,7 @@ export class FileDataStore {
 		disabledModuleIds?: ReadonlySet<string>,
 	): Promise<RegexScript[]> {
 		assertSafeId(characterId);
+		await this.adoptLegacyCharacterExtensions(characterId);
 		const excludeOwnerIds = new Set<string>(disabledModuleIds ?? []);
 		const characterIds = new Set<string>([characterId]);
 		try {
@@ -1004,13 +1095,20 @@ export class FileDataStore {
 			const lists = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, async (name) => {
 				const fileOwnerId = name.slice(0, -".json".length);
 				const parsed = await readJsonFile<RegexScript[]>(join(this.regexDir, name));
-				if (!parsed) return [];
+				if (!parsed) return { priority: 99, fileOwnerId, scripts: [] as RegexScript[] };
 				const scope = await this.resolveRegexOwnerScope(fileOwnerId, knownOwners?.characterIds, knownOwners?.moduleIds);
-				return parsed.map((script) => ({ ...script, scope }));
+				// Upstream SillyTavern `SCRIPT_TYPES` order (`engine.js:11-16`): GLOBAL -> PRESET -> SCOPED (character)
+				const priority = scope === "global" ? 0 : scope.startsWith("preset:") ? 1 : scope.startsWith("module:") ? 2 : 3;
+				return {
+					priority,
+					fileOwnerId,
+					scripts: parsed.map((script) => ({ ...script, scope })),
+				};
 			});
+			lists.sort((a, b) => a.priority - b.priority || a.fileOwnerId.localeCompare(b.fileOwnerId));
 			const results: RegexScript[] = [];
-			for (const parsed of lists) {
-				results.push(...parsed);
+			for (const entry of lists) {
+				results.push(...entry.scripts);
 			}
 			return results;
 		} catch (error) {
@@ -1028,6 +1126,61 @@ export class FileDataStore {
 		assertSafeId(ownerId);
 		try {
 			await unlink(join(this.regexDir, `${ownerId}.json`));
+			return true;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+			throw error;
+		}
+	}
+
+	// ---- Tavern Helper Scripts ----
+
+	async listTavernScriptsForCharacter(characterId: string): Promise<TavernHelperScript[]> {
+		assertSafeId(characterId);
+		await this.adoptLegacyCharacterExtensions(characterId);
+		const [globalScripts, charScripts] = await Promise.all([
+			this.listTavernScripts("global"),
+			this.listTavernScripts(characterId),
+		]);
+		return [...globalScripts, ...charScripts];
+	}
+
+	async listTavernScripts(ownerId?: string): Promise<TavernHelperScript[]> {
+		if (ownerId) {
+			assertSafeId(ownerId);
+			const saved = await readJsonFile<TavernHelperScript[]>(join(this.tavernScriptsDir, `${ownerId}.json`));
+			if (!saved) return [];
+			const scope = ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const);
+			return saved.map((script) => ({ ...script, scope }));
+		}
+		try {
+			const entries = (await readdir(this.tavernScriptsDir)).filter((name) => name.endsWith(".json")).sort();
+			if (entries.length === 0) return [];
+			const lists = await mapWithConcurrency(entries, MAX_FS_CONCURRENCY, async (name) => {
+				const fileOwnerId = name.slice(0, -".json".length);
+				const parsed = await readJsonFile<TavernHelperScript[]>(join(this.tavernScriptsDir, name));
+				if (!parsed) return [];
+				const scope = fileOwnerId === "global" ? ("global" as const) : (`character:${fileOwnerId}` as const);
+				return parsed.map((script) => ({ ...script, scope }));
+			});
+			return lists.flat();
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+			throw error;
+		}
+	}
+
+	async saveTavernScripts(ownerId: string, scripts: TavernHelperScript[]): Promise<void> {
+		const safeOwner = sanitizeId(ownerId, "tavern");
+		const scope = safeOwner === "global" ? ("global" as const) : (`character:${safeOwner}` as const);
+		const tagged = scripts.map((script) => ({ ...script, scope }));
+		await atomicWriteJson(join(this.tavernScriptsDir, `${safeOwner}.json`), tagged);
+	}
+
+	async deleteTavernScripts(ownerId: string): Promise<boolean> {
+		assertSafeId(ownerId);
+		try {
+			await unlink(join(this.tavernScriptsDir, `${ownerId}.json`));
 			return true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;

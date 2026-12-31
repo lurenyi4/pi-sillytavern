@@ -221,6 +221,39 @@
 
 						<div class="asset-group">
 							<div class="section-header">
+								<h3 data-i18n="assets.tavernScripts">Tavern Helper Scripts</h3>
+								<button
+									id="add-tavern-script-btn"
+									data-testid="add-tavern-script-btn"
+									class="btn btn-xs btn-secondary"
+									type="button"
+									title="Add a Tavern Helper script (supports ES module imports)"
+									data-i18n-title="assets.addTavernScriptTitle"
+									data-i18n="assets.addTavernScript"
+								>+ Add Script</button>
+							</div>
+							<ul id="tavern-script-list" data-testid="tavern-script-list" class="item-list compact-list"></ul>
+							<div id="tavern-script-runners" data-testid="tavern-script-runners" class="tavern-script-runners-host"></div>
+						</div>
+
+						<div class="asset-group">
+							<div class="section-header">
+								<h3 data-i18n="assets.regexScripts">Regex Scripts</h3>
+								<button
+									id="add-regex-script-btn"
+									data-testid="add-regex-script-btn"
+									class="btn btn-xs btn-secondary"
+									type="button"
+									title="Add a regex script"
+									data-i18n-title="assets.addRegexScriptTitle"
+									data-i18n="assets.addRegexScript"
+								>+ Add Regex</button>
+							</div>
+							<ul id="regex-script-list" data-testid="regex-script-list" class="item-list compact-list"></ul>
+						</div>
+
+						<div class="asset-group">
+							<div class="section-header">
 								<h3 data-i18n="assets.lorebooks">Lorebooks</h3>
 								<button
 									id="new-lorebook-btn"
@@ -781,6 +814,115 @@
 				<div class="modal-footer">
 					<button id="cancel-lorebook-editor-btn" class="btn btn-ghost" type="button" data-i18n="settings.cancel">Cancel</button>
 					<button id="save-lorebook-editor-btn" data-testid="save-lorebook-editor-btn" class="btn btn-primary" type="submit" data-i18n="loreEdit.save">Save Lorebook</button>
+				</div>
+			</form>
+		</div>
+	</div>
+
+	<!-- Tavern Helper Script Editor Modal -->
+	<div id="tavern-script-editor-modal" data-testid="tavern-script-editor-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="tavern-script-editor-title">
+		<div class="modal-backdrop" id="tavern-script-editor-backdrop"></div>
+		<div class="modal-panel modal-panel-lg">
+			<div class="modal-header">
+				<h2 id="tavern-script-editor-title" data-i18n="scriptEdit.title">Tavern Helper Script</h2>
+				<button id="close-tavern-script-editor-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Script Editor">✕</button>
+			</div>
+			<form id="tavern-script-editor-form" class="modal-body">
+				<div class="lore-scope-grid">
+					<div class="field">
+						<label for="th-script-name" data-i18n="scriptEdit.name">Script Name</label>
+						<input id="th-script-name" data-testid="th-script-name" class="text-input" type="text" required />
+					</div>
+					<div class="field">
+						<label for="th-script-scope" data-i18n="loreEdit.scope">Scope</label>
+						<select id="th-script-scope" data-testid="th-script-scope" class="select-input">
+							<option value="global" data-i18n="loreEdit.scopeGlobal">Global (all characters)</option>
+						</select>
+					</div>
+				</div>
+				<div class="field">
+					<label for="th-script-info" data-i18n="scriptEdit.info">Description / Info (optional)</label>
+					<input id="th-script-info" data-testid="th-script-info" class="text-input" type="text" />
+				</div>
+				<div class="field">
+					<div class="field-label-row">
+						<label for="th-script-content" data-i18n="scriptEdit.code">JavaScript / ES Module Code</label>
+						<label class="btn btn-xs btn-secondary script-import-label">
+							<span data-i18n="scriptEdit.importJson">Import JSON</span>
+							<input id="th-script-import-input" data-testid="th-script-import-input" type="file" accept=".json" class="sr-only" />
+						</label>
+					</div>
+					<textarea id="th-script-content" data-testid="th-script-content" class="text-input code-textarea" rows="10" required placeholder="import 'https://...';"></textarea>
+				</div>
+				<label class="checkbox-row">
+					<input id="th-script-enabled" data-testid="th-script-enabled" type="checkbox" checked />
+					<span data-i18n="scriptEdit.enabled">Enabled</span>
+				</label>
+				<div class="modal-footer">
+					<button id="cancel-tavern-script-editor-btn" class="btn btn-ghost" type="button" data-i18n="settings.cancel">Cancel</button>
+					<button id="save-tavern-script-editor-btn" data-testid="save-tavern-script-editor-btn" class="btn btn-primary" type="submit" data-i18n="scriptEdit.save">Save Script</button>
+				</div>
+			</form>
+		</div>
+	</div>
+
+	<!-- Regex Script Editor Modal -->
+	<div id="regex-script-editor-modal" data-testid="regex-script-editor-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="regex-script-editor-title">
+		<div class="modal-backdrop" id="regex-script-editor-backdrop"></div>
+		<div class="modal-panel modal-panel-lg">
+			<div class="modal-header">
+				<h2 id="regex-script-editor-title" data-i18n="regexEdit.title">Regex Script</h2>
+				<button id="close-regex-script-editor-btn" class="icon-btn icon-btn-sm" type="button" aria-label="Close Regex Editor">✕</button>
+			</div>
+			<form id="regex-script-editor-form" class="modal-body">
+				<div class="lore-scope-grid">
+					<div class="field">
+						<label for="rx-script-name" data-i18n="regexEdit.name">Script Name</label>
+						<input id="rx-script-name" data-testid="rx-script-name" class="text-input" type="text" required />
+					</div>
+					<div class="field">
+						<label for="rx-script-scope" data-i18n="loreEdit.scope">Scope</label>
+						<select id="rx-script-scope" data-testid="rx-script-scope" class="select-input">
+							<option value="global" data-i18n="loreEdit.scopeGlobal">Global (all characters)</option>
+						</select>
+					</div>
+				</div>
+				<div class="field">
+					<div class="field-label-row">
+						<label for="rx-script-find" data-i18n="regexEdit.findRegex">Find Regex</label>
+						<label class="btn btn-xs btn-secondary script-import-label">
+							<span data-i18n="scriptEdit.importJson">Import JSON</span>
+							<input id="rx-script-import-input" data-testid="rx-script-import-input" type="file" accept=".json" class="sr-only" />
+						</label>
+					</div>
+					<input id="rx-script-find" data-testid="rx-script-find" class="text-input code-input" type="text" required placeholder="/pattern/gs" />
+				</div>
+				<div class="field">
+					<label for="rx-script-replace" data-i18n="regexEdit.replaceString">Replace With</label>
+					<textarea id="rx-script-replace" data-testid="rx-script-replace" class="text-input code-textarea" rows="5"></textarea>
+				</div>
+				<div class="field">
+					<span class="settings-section-title" data-i18n="regexEdit.placement">Placement</span>
+					<div class="script-flags-row">
+						<label class="checkbox-row"><input type="checkbox" name="rx-placement" value="ai_output" checked /><span>AI Output</span></label>
+						<label class="checkbox-row"><input type="checkbox" name="rx-placement" value="user_input" /><span>User Input</span></label>
+						<label class="checkbox-row"><input type="checkbox" name="rx-placement" value="prompt" /><span>Prompt</span></label>
+						<label class="checkbox-row"><input type="checkbox" name="rx-placement" value="slash_command" /><span>Slash Command</span></label>
+						<label class="checkbox-row"><input type="checkbox" name="rx-placement" value="world_info" /><span>World Info</span></label>
+					</div>
+				</div>
+				<div class="field">
+					<span class="settings-section-title" data-i18n="regexEdit.flags">Options</span>
+					<div class="script-flags-row">
+						<label class="checkbox-row"><input id="rx-script-markdown-only" data-testid="rx-script-markdown-only" type="checkbox" checked /><span data-i18n="regexEdit.markdownOnly">Display Only (markdownOnly)</span></label>
+						<label class="checkbox-row"><input id="rx-script-prompt-only" data-testid="rx-script-prompt-only" type="checkbox" /><span data-i18n="regexEdit.promptOnly">Prompt Only (promptOnly)</span></label>
+						<label class="checkbox-row"><input id="rx-script-run-on-edit" data-testid="rx-script-run-on-edit" type="checkbox" checked /><span data-i18n="regexEdit.runOnEdit">Run on Edit</span></label>
+						<label class="checkbox-row"><input id="rx-script-disabled" data-testid="rx-script-disabled" type="checkbox" /><span data-i18n="regexEdit.disabled">Disabled</span></label>
+					</div>
+				</div>
+				<div class="modal-footer">
+					<button id="cancel-regex-script-editor-btn" class="btn btn-ghost" type="button" data-i18n="settings.cancel">Cancel</button>
+					<button id="save-regex-script-editor-btn" data-testid="save-regex-script-editor-btn" class="btn btn-primary" type="submit" data-i18n="regexEdit.save">Save Regex</button>
 				</div>
 			</form>
 		</div>

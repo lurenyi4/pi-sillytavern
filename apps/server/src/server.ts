@@ -13,6 +13,7 @@ import {
 	type LorebookScope,
 	type Preset,
 } from "@pi-sillytavern/core";
+import { isEsModuleScript } from "@pi-sillytavern/plugin-compat";
 import {
 	BUILT_IN_EXTENSIONS,
 	getBuiltInPreset,
@@ -1354,6 +1355,268 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				const deleted = await store.deleteModule(id);
 				sendJson(res, deleted ? 200 : 404, { deleted, id });
 				return;
+			}
+		}
+
+		// ---- Regex Scripts ----
+		if (pathname === "/api/regex-scripts") {
+			if (method === "GET") {
+				const charId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const scripts = charId
+					? await store.listRegexScriptsForCharacter(charId)
+					: await store.listRegexScripts("global");
+				sendJson(res, 200, { scripts });
+				return;
+			}
+			if (method === "POST") {
+				const body = await readJsonBody<{
+					ownerId?: string;
+					scope?: string;
+					characterId?: string;
+					scriptName?: string;
+					findRegex?: string;
+					replaceString?: string;
+					trimStrings?: string[];
+					placement?: string[];
+					disabled?: boolean;
+					markdownOnly?: boolean;
+					promptOnly?: boolean;
+					runOnEdit?: boolean;
+					substituteRegex?: number;
+					minDepth?: number;
+					maxDepth?: number;
+				}>(req);
+				const resolveOwner = (rawOwner?: string, rawScope?: string, rawCharId?: string): string => {
+					if (rawOwner?.trim()) return rawOwner.trim();
+					const s = rawScope?.trim() ?? "";
+					if (!s || s === "global") return "global";
+					if (s.startsWith("character:")) return s.slice("character:".length).trim() || "global";
+					if (s === "character" && rawCharId?.trim()) return rawCharId.trim();
+					return "global";
+				};
+				const ownerId = resolveOwner(body.ownerId, body.scope, body.characterId);
+				const existing = await store.listRegexScripts(ownerId);
+				const created = {
+					id: `regex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+					scriptName: body.scriptName?.trim() || "New Regex Script",
+					findRegex: typeof body.findRegex === "string" ? body.findRegex : "",
+					replaceString: typeof body.replaceString === "string" ? body.replaceString : "",
+					trimStrings: Array.isArray(body.trimStrings)
+						? body.trimStrings.filter((s): s is string => typeof s === "string")
+						: [],
+					placement:
+						Array.isArray(body.placement) && body.placement.length > 0
+							? (body.placement as Array<
+									| "md_display"
+									| "user_input"
+									| "ai_output"
+									| "slash_command"
+									| "world_info"
+									| "reasoning"
+									| "prompt"
+									| "translation"
+								>)
+							: (["ai_output"] as const),
+					disabled: Boolean(body.disabled),
+					markdownOnly: body.markdownOnly ?? true,
+					promptOnly: Boolean(body.promptOnly),
+					runOnEdit: body.runOnEdit ?? true,
+					substituteRegex: typeof body.substituteRegex === "number" ? body.substituteRegex : 0,
+					...(typeof body.minDepth === "number" ? { minDepth: body.minDepth } : {}),
+					...(typeof body.maxDepth === "number" ? { maxDepth: body.maxDepth } : {}),
+					scope: ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const),
+				};
+				await store.saveRegexScripts(ownerId, [...existing, { ...created, placement: [...created.placement] }]);
+				sendJson(res, 201, { script: created });
+				return;
+			}
+		}
+		if (pathname.startsWith("/api/regex-scripts/")) {
+			const parts = pathname
+				.slice("/api/regex-scripts/".length)
+				.split("/")
+				.map((p) => decodeURIComponent(p));
+			if (parts.length === 2 && parts[0] && parts[1]) {
+				const [rawScope, scriptId] = parts;
+				const queryCharId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const ownerId =
+					rawScope === "character" && queryCharId
+						? queryCharId
+						: rawScope.startsWith("character:")
+							? rawScope.slice("character:".length)
+							: rawScope.startsWith("module:")
+								? rawScope.slice("module:".length)
+								: rawScope;
+				const existing = await store.listRegexScripts(ownerId);
+				const idx = existing.findIndex((s) => s.id === scriptId);
+				if (idx === -1) {
+					sendError(res, 404, `Regex script "${scriptId}" not found in scope "${ownerId}"`);
+					return;
+				}
+				if (method === "PATCH") {
+					const body = await readJsonBody<{
+						disabled?: boolean;
+						scriptName?: string;
+						findRegex?: string;
+						replaceString?: string;
+						placement?: Array<
+							| "md_display"
+							| "user_input"
+							| "ai_output"
+							| "slash_command"
+							| "world_info"
+							| "reasoning"
+							| "prompt"
+							| "translation"
+						>;
+						markdownOnly?: boolean;
+						promptOnly?: boolean;
+						runOnEdit?: boolean;
+						substituteRegex?: number;
+						minDepth?: number | null;
+						maxDepth?: number | null;
+					}>(req);
+					const next = {
+						...existing[idx],
+						...(typeof body.disabled === "boolean" ? { disabled: body.disabled } : {}),
+						...(typeof body.scriptName === "string" ? { scriptName: body.scriptName } : {}),
+						...(typeof body.findRegex === "string" ? { findRegex: body.findRegex } : {}),
+						...(typeof body.replaceString === "string" ? { replaceString: body.replaceString } : {}),
+						...(Array.isArray(body.placement) && body.placement.length > 0 ? { placement: body.placement } : {}),
+						...(typeof body.markdownOnly === "boolean" ? { markdownOnly: body.markdownOnly } : {}),
+						...(typeof body.promptOnly === "boolean" ? { promptOnly: body.promptOnly } : {}),
+						...(typeof body.runOnEdit === "boolean" ? { runOnEdit: body.runOnEdit } : {}),
+						...(typeof body.substituteRegex === "number" ? { substituteRegex: body.substituteRegex } : {}),
+					};
+					if (body.minDepth === null) delete next.minDepth;
+					else if (typeof body.minDepth === "number") next.minDepth = body.minDepth;
+					if (body.maxDepth === null) delete next.maxDepth;
+					else if (typeof body.maxDepth === "number") next.maxDepth = body.maxDepth;
+					const updatedList = existing.slice();
+					updatedList[idx] = next;
+					await store.saveRegexScripts(ownerId, updatedList);
+					sendJson(res, 200, { script: next });
+					return;
+				}
+				if (method === "DELETE") {
+					const filtered = existing.filter((s) => s.id !== scriptId);
+					await store.saveRegexScripts(ownerId, filtered);
+					sendJson(res, 200, { deleted: true, id: scriptId });
+					return;
+				}
+			}
+		}
+
+		// ---- Tavern Helper Scripts ----
+		if (pathname === "/api/tavern-scripts") {
+			if (method === "GET") {
+				const charId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const scripts = charId
+					? await store.listTavernScriptsForCharacter(charId)
+					: await store.listTavernScripts("global");
+				sendJson(res, 200, {
+					scripts: scripts.map((s) => ({
+						...s,
+						isEsModule: isEsModuleScript(s.content),
+					})),
+				});
+				return;
+			}
+			if (method === "POST") {
+				const body = await readJsonBody<{
+					ownerId?: string;
+					scope?: string;
+					characterId?: string;
+					id?: string;
+					name?: string;
+					content?: string;
+					info?: string;
+					enabled?: boolean;
+				}>(req);
+				const resolveOwner = (rawOwner?: string, rawScope?: string, rawCharId?: string): string => {
+					if (rawOwner?.trim()) return rawOwner.trim();
+					const s = rawScope?.trim() ?? "";
+					if (!s || s === "global") return "global";
+					if (s.startsWith("character:")) return s.slice("character:".length).trim() || "global";
+					if (s === "character" && rawCharId?.trim()) return rawCharId.trim();
+					return "global";
+				};
+				const ownerId = resolveOwner(body.ownerId, body.scope, body.characterId);
+				const content = typeof body.content === "string" ? body.content : "";
+				if (!content.trim()) {
+					sendError(res, 400, "Script content is required");
+					return;
+				}
+				const existing = await store.listTavernScripts(ownerId);
+				const created = {
+					id: body.id?.trim() || `th-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+					name: body.name?.trim() || "Tavern Helper Script",
+					content,
+					...(typeof body.info === "string" && body.info.trim() ? { info: body.info.trim() } : {}),
+					enabled: body.enabled !== false,
+					scope: ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const),
+				};
+				await store.saveTavernScripts(ownerId, [...existing, created]);
+				sendJson(res, 201, {
+					script: {
+						...created,
+						isEsModule: isEsModuleScript(created.content),
+					},
+				});
+				return;
+			}
+		}
+		if (pathname.startsWith("/api/tavern-scripts/")) {
+			const parts = pathname
+				.slice("/api/tavern-scripts/".length)
+				.split("/")
+				.map((p) => decodeURIComponent(p));
+			if (parts.length === 2 && parts[0] && parts[1]) {
+				const [rawScope, scriptId] = parts;
+				const queryCharId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const ownerId =
+					rawScope === "character" && queryCharId
+						? queryCharId
+						: rawScope.startsWith("character:")
+							? rawScope.slice("character:".length)
+							: rawScope;
+				const existing = await store.listTavernScripts(ownerId);
+				const idx = existing.findIndex((s) => s.id === scriptId);
+				if (idx === -1) {
+					sendError(res, 404, `Tavern Helper script "${scriptId}" not found in scope "${ownerId}"`);
+					return;
+				}
+				if (method === "PATCH") {
+					const body = await readJsonBody<{
+						enabled?: boolean;
+						name?: string;
+						content?: string;
+						info?: string;
+					}>(req);
+					const next = {
+						...existing[idx],
+						...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+						...(typeof body.name === "string" ? { name: body.name } : {}),
+						...(typeof body.content === "string" ? { content: body.content } : {}),
+						...(typeof body.info === "string" ? { info: body.info } : {}),
+					};
+					const updatedList = existing.slice();
+					updatedList[idx] = next;
+					await store.saveTavernScripts(ownerId, updatedList);
+					sendJson(res, 200, {
+						script: {
+							...next,
+							isEsModule: isEsModuleScript(next.content),
+						},
+					});
+					return;
+				}
+				if (method === "DELETE") {
+					const filtered = existing.filter((s) => s.id !== scriptId);
+					await store.saveTavernScripts(ownerId, filtered);
+					sendJson(res, 200, { deleted: true, id: scriptId });
+					return;
+				}
 			}
 		}
 

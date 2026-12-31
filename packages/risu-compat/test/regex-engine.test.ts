@@ -267,4 +267,156 @@ describe("Regex / Edit Script Engine", () => {
 		expect(validateSafeRegex("<thinking>([\\s\\S]*?)<\\/thinking>").safe).toBe(true);
 		expect(validateSafeRegex("(\\r?\\n)+").safe).toBe(true);
 	});
+
+	it("executes complex SillyTavern character-card regexes (KURO_OPENING, multiline tags, lookarounds, backreferences, stringified placement/depth) and reports diagnostics", () => {
+		const scripts = normalizeRegexScripts([
+			{
+				id: "kuro-opening",
+				scriptName: "KURO Opening UI",
+				findRegex: "/\\[\\[KURO_OPENING\\]\\]/g",
+				replaceString: '<style>.kuro-open{color:#f43f5e}</style><div class="kuro-open">欢迎来到绯色库洛录</div>',
+				placement: ["2"],
+				disabled: false,
+				markdownOnly: true,
+				promptOnly: false,
+				runOnEdit: true,
+				minDepth: "0",
+				maxDepth: "5",
+			},
+			{
+				id: "kuro-status",
+				scriptName: "KURO Status Block",
+				findRegex: "/\\s*<KURO>([\\s\\S]*?)<\\/KURO>\\s*/gs",
+				replaceString: '<style>.kuro-hud{padding:8px}</style><div class="kuro-hud">$1</div>',
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+				promptOnly: false,
+				runOnEdit: true,
+			},
+			{
+				id: "lookaround-tag",
+				scriptName: "Lookaround Formatter",
+				findRegex: "/(?<=【)([^】]+)(?=】)/g",
+				replaceString: "<strong>$1</strong>",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+				promptOnly: false,
+			},
+			{
+				id: "backref-pair",
+				scriptName: "Backreference Tag",
+				findRegex: "/<(note|tip)>([\\s\\S]*?)<\\/\\1>/g",
+				replaceString: "[$1:$2]",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+				promptOnly: false,
+			},
+		]);
+
+		const greeting1 = applyRegexScriptsWithMetadata("[[KURO_OPENING]]", scripts, {
+			stage: "editdisplay",
+			placement: "ai_output",
+			depth: 0,
+		});
+		expect(greeting1.text).toContain("欢迎来到绯色库洛录");
+		expect(greeting1.text).not.toContain("[[KURO_OPENING]]");
+		expect(greeting1.diagnostics).toEqual([]);
+
+		const greeting2 = applyRegexScriptsWithMetadata(
+			"开场白正文\n<KURO>\nHP: 100 / 100\n好感度: 50\n</KURO>\n【绯色契约】<note>提示</note>",
+			scripts,
+			{
+				stage: "editdisplay",
+				placement: "ai_output",
+				depth: 0,
+			},
+		);
+		expect(greeting2.text).toContain('<div class="kuro-hud">');
+		expect(greeting2.text).toContain("HP: 100 / 100");
+		expect(greeting2.text).not.toContain("<KURO>");
+		expect(greeting2.text).toContain("【<strong>绯色契约</strong>】");
+		expect(greeting2.text).toContain("[note:提示]");
+		expect(greeting2.diagnostics).toEqual([]);
+
+		// Unsafe regex emits diagnostic instead of failing silently
+		const unsafeResult = applyRegexScriptsWithMetadata(
+			"aaaa!",
+			normalizeRegexScripts([
+				{
+					id: "bad-redos",
+					scriptName: "ReDoS Script",
+					findRegex: "/(a+)+$/g",
+					replaceString: "X",
+					placement: [2],
+					disabled: false,
+					markdownOnly: true,
+				},
+			]),
+			{ stage: "editdisplay", placement: "ai_output", depth: 0 },
+		);
+		expect(unsafeResult.diagnostics.length).toBe(1);
+		expect(unsafeResult.diagnostics[0].scriptName).toBe("ReDoS Script");
+		expect(unsafeResult.diagnostics[0].reason.length).toBeGreaterThan(0);
+	});
+
+	it("blocks ReDoS nested quantifiers hidden behind lookarounds, backreferences, or >2048-char padding on short inputs", () => {
+		const paddedBomb = `/(a+)+$|${"x".repeat(2050)}/g`;
+		const bypassScripts = normalizeRegexScripts([
+			{
+				id: "lookaround-redos-bypass",
+				scriptName: "Lookaround ReDoS Bypass",
+				findRegex: "/(?=.)(a+)+$/g",
+				replaceString: "BOOM",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+			},
+			{
+				id: "padded-redos-bypass",
+				scriptName: "Padded >2048 ReDoS Bypass",
+				findRegex: paddedBomb,
+				replaceString: "BOOM",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+			},
+			{
+				id: "backref-redos-bypass",
+				scriptName: "Backref ReDoS Bypass",
+				findRegex: "/(b)\\1(a+)+$/g",
+				replaceString: "BOOM",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+			},
+			{
+				id: "inside-lookaround-redos",
+				scriptName: "Inside Lookaround ReDoS",
+				findRegex: "/(?=(a+)+$)/g",
+				replaceString: "BOOM",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+			},
+		]);
+
+		const shortEvilInput = `${"a".repeat(28)}!`;
+		const start = performance.now();
+		const res = applyRegexScriptsWithMetadata(shortEvilInput, bypassScripts, {
+			stage: "editdisplay",
+			placement: "ai_output",
+			depth: 0,
+		});
+		const elapsedMs = performance.now() - start;
+
+		expect(res.text).toBe(shortEvilInput);
+		expect(elapsedMs).toBeLessThan(100);
+		expect(res.diagnostics.length).toBe(4);
+		for (const diag of res.diagnostics) {
+			expect(diag.reason.toLowerCase()).toContain("nested quantifiers");
+		}
+	});
 });

@@ -199,9 +199,10 @@ export interface ChatSession {
 	metadata?: Record<string, unknown>;
 }
 
-export type RegexPlacement = "user_input" | "ai_output" | "slash_command" | "world_info" | "prompt" | "translation";
+export type RegexPlacement =
+	"md_display" | "user_input" | "ai_output" | "slash_command" | "world_info" | "reasoning" | "prompt" | "translation";
 
-export type RegexScriptScope = "global" | `module:${string}` | `character:${string}`;
+export type RegexScriptScope = "global" | `preset:${string}` | `module:${string}` | `character:${string}`;
 
 export interface RegexScript {
 	id: string;
@@ -219,6 +220,28 @@ export interface RegexScript {
 	maxDepth?: number;
 	/** Owning scope tag (`global`, `module:<id>`, or `character:<id>`) for partitioned persistence. */
 	scope?: RegexScriptScope;
+}
+
+export type TavernHelperScriptScope = "global" | `character:${string}`;
+
+export interface TavernHelperScriptButton {
+	name: string;
+	visible: boolean;
+}
+
+export interface TavernHelperScript {
+	id: string;
+	name: string;
+	content: string;
+	info?: string;
+	enabled: boolean;
+	button?: {
+		enabled: boolean;
+		buttons: TavernHelperScriptButton[];
+	};
+	data?: Record<string, unknown>;
+	/** Owning scope tag (`global` or `character:<id>`) for partitioned persistence. */
+	scope?: TavernHelperScriptScope;
 }
 
 export type TriggerScriptType = "start" | "manual" | "after" | "output" | "input" | "display" | "request";
