@@ -199,6 +199,9 @@ export class DeepSeekProvider implements LLMProvider {
 				}
 			}
 
+			if (request.signal?.aborted) {
+				throw new Error("Generation aborted");
+			}
 			if (chunkCount === 0) {
 				throw new Error("Provider returned an empty stream response");
 			}

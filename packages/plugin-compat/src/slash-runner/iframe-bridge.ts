@@ -331,12 +331,13 @@ export class IframeRpcHost {
 			return response;
 		};
 
-		if (this.allowedOrigins && options?.origin !== undefined && !this.allowedOrigins.has(options.origin)) {
+		if (this.allowedOrigins && (!options?.origin || !this.allowedOrigins.has(options.origin))) {
+			const originLabel = options?.origin === undefined ? "<missing>" : options.origin;
 			return sendResponse({
 				__piStRpc: true,
 				kind: "response",
 				id: data.id,
-				error: { message: `Origin "${options.origin}" is not allowed`, code: "ORIGIN_DENIED" },
+				error: { message: `Origin "${originLabel}" is not allowed`, code: "ORIGIN_DENIED" },
 			});
 		}
 
@@ -1011,6 +1012,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				SINGLE_VARIABLE_UPDATED: "mag_single_variable_updated"
 			},
 			getMvuData: function (option) {
+				if (option && option.type) {
+					return callRpc("getVariables", [option]);
+				}
 				return callRpc("getAllVariables", option ? [option] : []);
 			},
 			replaceMvuData: function (data, option) {
@@ -1019,9 +1023,13 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			getMvuVariable: function (mvuData, path, defaultValue) {
 				return window._.get(mvuData, path, defaultValue);
 			},
-			setMvuVariable: function (mvuData, path, value) {
-				window._.set(mvuData, path, value);
-				return callRpc("insertOrAssignVariables", [mvuData, { type: "chat" }]);
+			setMvuVariable: function (mvuData, path, value, option) {
+				if (mvuData && typeof mvuData === "object") {
+					window._.set(mvuData, path, value);
+				}
+				var patch = {};
+				window._.set(patch, path, value);
+				return callRpc("insertOrAssignVariables", [patch, option && option.type ? option : { type: "chat" }]);
 			}
 		};
 		initializeGlobal("Mvu", mvuShim);

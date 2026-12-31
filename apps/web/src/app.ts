@@ -2557,6 +2557,8 @@ async function streamGeneration(
 	let streamedReasoning = "";
 	let hadError = false;
 	let errorMessage = "";
+	let sawDone = false;
+	let wasAborted = false;
 	let wasAbortedByNav = false;
 
 	const syncLiveMessage = (text: string, reasoning: string): void => {
@@ -2634,6 +2636,7 @@ async function streamGeneration(
 			const { value, done } = await reader.read();
 			if (done) break;
 			if (state.navigationSeq !== streamNavSeq || state.activeChat?.id !== chatId) {
+				wasAborted = true;
 				wasAbortedByNav = true;
 				abortController.abort();
 				break;
@@ -2682,6 +2685,7 @@ async function streamGeneration(
 						renderSuggestedOptions(state.activeChat.suggestedOptions);
 					}
 				} else if (eventType === "done") {
+					sawDone = true;
 					if (
 						state.activeChat?.id === chatId &&
 						!parsed.stoppedByTrigger &&
@@ -2699,14 +2703,21 @@ async function streamGeneration(
 				}
 			}
 		}
+
+		if (abortController.signal.aborted) {
+			wasAborted = true;
+		} else if (!sawDone && !hadError && !wasAborted) {
+			hadError = true;
+			errorMessage = "Connection closed before response completed.";
+		}
 	} catch (error) {
 		const err = error as Error;
-		if (err.name === "AbortError") {
+		if (err.name === "AbortError" || abortController.signal.aborted) {
+			wasAborted = true;
 			if (state.navigationSeq !== streamNavSeq || state.activeChat?.id !== chatId) {
 				wasAbortedByNav = true;
 			} else {
 				showToast("Generation stopped", "info");
-				announceStreamStatus("Generation stopped.");
 			}
 		} else {
 			hadError = true;
@@ -2720,7 +2731,16 @@ async function streamGeneration(
 			el("send-btn").removeAttribute("disabled");
 			setHudStreamingState(false);
 		}
-		announceStreamStatus(hadError ? "Generation failed." : "Response complete.");
+		const completedSuccessfully = sawDone && !hadError && !wasAborted;
+		if (hadError) {
+			announceStreamStatus("Generation failed.");
+		} else if (wasAborted) {
+			if (!wasAbortedByNav) {
+				announceStreamStatus("Generation stopped.");
+			}
+		} else if (completedSuccessfully) {
+			announceStreamStatus("Response complete.");
+		}
 
 		// Product Excellence: never hijack navigation if user switched chats during streaming!
 		const stillOnOriginChat =
@@ -2729,7 +2749,7 @@ async function streamGeneration(
 			await openChat(chatId, { preserveScroll: !followBottom || state.autoScrollPaused });
 		}
 		await refreshChatsList();
-		if (!hadError && !wasAbortedByNav) {
+		if (completedSuccessfully && !wasAbortedByNav) {
 			broadcastIframeEvent("js_stream_token_received_fully", [streamedText]);
 			broadcastIframeEvent("message_received", [chatId]);
 		}
@@ -2747,7 +2767,7 @@ async function streamGeneration(
 		}
 	}
 
-	return !hadError;
+	return sawDone && !hadError && !wasAborted;
 }
 
 async function regenerateLastAssistant(messageId: string): Promise<void> {

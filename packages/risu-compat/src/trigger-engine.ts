@@ -205,6 +205,7 @@ export class TriggerEngine {
 	private readonly maxRecursionDepth: number;
 	private readonly maxLoopIterations: number;
 	private readonly luaEngines = new Map<string, RisuLuaEngine>();
+	private readonly loadingLuaEngines = new Map<string, Promise<RisuLuaEngine>>();
 
 	constructor(options: TriggerEngineOptions = {}) {
 		this.luaTimeoutMs = options.luaTimeoutMs ?? 5000;
@@ -310,6 +311,7 @@ export class TriggerEngine {
 			engine.dispose();
 		}
 		this.luaEngines.clear();
+		this.loadingLuaEngines.clear();
 	}
 
 	private async getOrLoadLuaEngine(
@@ -320,16 +322,30 @@ export class TriggerEngine {
 	): Promise<RisuLuaEngine> {
 		const existing = this.luaEngines.get(key);
 		if (existing && !existing.isDisposed) {
-			existing.setHost(host);
 			return existing;
 		}
-		const engine = new RisuLuaEngine({
-			timeoutMs: this.luaTimeoutMs,
-			triggerId,
-		});
-		await engine.loadScript(code, host);
-		this.luaEngines.set(key, engine);
-		return engine;
+		const pending = this.loadingLuaEngines.get(key);
+		if (pending) {
+			return pending;
+		}
+		const loadPromise = (async () => {
+			const engine = new RisuLuaEngine({
+				timeoutMs: this.luaTimeoutMs,
+				triggerId,
+			});
+			try {
+				await engine.loadScript(code, host);
+				this.luaEngines.set(key, engine);
+				return engine;
+			} catch (err) {
+				engine.dispose();
+				throw err;
+			} finally {
+				this.loadingLuaEngines.delete(key);
+			}
+		})();
+		this.loadingLuaEngines.set(key, loadPromise);
+		return loadPromise;
 	}
 
 	private evaluateConditions(conditions: readonly TriggerCondition[], host: TriggerRuntimeHost): boolean {
@@ -490,20 +506,16 @@ export class TriggerEngine {
 			if (luaCode !== null) {
 				const key = hashScriptKey(scriptIndex * 1000 + j, luaCode);
 				const luaEngine = await this.getOrLoadLuaEngine(key, luaCode, script.comment || `trigger-${scriptIndex}`, host);
-				luaEngine.resetRunState();
 
 				const lifecycle = modeToLuaLifecycle(mode);
-				if (lifecycle) {
-					if (lifecycle === "onButtonClick") {
-						await luaEngine.callLifecycle(lifecycle, host, options.data ?? options.triggerName ?? "");
-					} else {
-						await luaEngine.callLifecycle(lifecycle, host);
-					}
-				}
+				const runOutcome =
+					lifecycle === "onButtonClick"
+						? await luaEngine.runLifecycleWithState(lifecycle, host, options.data ?? options.triggerName ?? "")
+						: await luaEngine.runLifecycleWithState(lifecycle ?? undefined, host);
 
-				result.logs.push(...luaEngine.getLogs());
-				result.alerts.push(...luaEngine.getAlerts());
-				if (luaEngine.wasStopped()) {
+				result.logs.push(...runOutcome.logs);
+				result.alerts.push(...runOutcome.alerts);
+				if (runOutcome.stopped) {
 					result.stopped = true;
 				}
 				continue;

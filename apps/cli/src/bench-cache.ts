@@ -83,15 +83,21 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 		llmProvider = options.llmProvider;
 		actualProviderName = options.llmProvider.name;
 		model = options.model ?? "custom-bench";
-	} else if (requestedProvider === "gemini" && process.env.GEMINI_API_KEY) {
+	} else if (requestedProvider === "gemini") {
+		if (!process.env.GEMINI_API_KEY) {
+			throw new Error("GEMINI_API_KEY environment variable is required for --provider gemini");
+		}
 		llmProvider = new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY });
 		actualProviderName = "gemini";
 		model = options.model ?? "gemini-2.5-flash";
-	} else if (requestedProvider === "deepseek" && process.env.DEEPSEEK_API_KEY) {
+	} else if (requestedProvider === "deepseek") {
+		if (!process.env.DEEPSEEK_API_KEY) {
+			throw new Error("DEEPSEEK_API_KEY environment variable is required for --provider deepseek");
+		}
 		llmProvider = new DeepSeekProvider({ apiKey: process.env.DEEPSEEK_API_KEY });
 		actualProviderName = "deepseek";
 		model = options.model ?? "deepseek-chat";
-	} else {
+	} else if (requestedProvider === "faux") {
 		llmProvider = new FauxProvider({
 			responses: [
 				(_req, idx) => ({
@@ -99,14 +105,10 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 				}),
 			],
 		});
-		actualProviderName = requestedProvider === "faux" ? "faux" : `${requestedProvider} (faux-simulated)`;
-		model =
-			options.model ??
-			(requestedProvider === "gemini"
-				? "gemini-2.5-flash"
-				: requestedProvider === "deepseek"
-					? "deepseek-chat"
-					: "faux-bench");
+		actualProviderName = "faux";
+		model = options.model ?? "faux-bench";
+	} else {
+		throw new Error(`Unknown provider "${String(requestedProvider)}". Expected one of: faux, gemini, deepseek`);
 	}
 
 	const compiler = new PromptCompiler();

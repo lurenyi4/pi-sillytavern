@@ -1323,12 +1323,10 @@ export class TavernHelper {
 	/** Evaluates an EJS template against the current TavernRuntimeHost state. */
 	async evalEjsTemplate(template: string, extraGlobals?: Record<string, unknown>): Promise<string> {
 		const hostVars = this.host.getVariables();
-		const scopedVars: ScopedVariables =
-			this.currentMessageIdOverride !== undefined
-				? Object.assign(Object.create(null) as ScopedVariables, hostVars, {
-						message: this.resolveVariableBag({ type: "message" }).bag,
-					})
-				: hostVars;
+		const messageBinding = this.resolveVariableBag({ type: "message" });
+		const scopedVars: ScopedVariables = Object.assign(Object.create(null) as ScopedVariables, hostVars, {
+			message: messageBinding.bag,
+		});
 		const res = await evaluateEjs(String(template ?? ""), {
 			variables: scopedVars,
 			character: this.host.getActiveCharacter(),
@@ -1338,6 +1336,19 @@ export class TavernHelper {
 			userName: this.host.userName,
 			globals: extraGlobals,
 		});
+		for (const scope of res.mutatedScopes) {
+			if (scope === "message") {
+				messageBinding.setBag(scopedVars.message);
+			} else {
+				this.resolveVariableBag({ type: scope }).setBag(scopedVars[scope]);
+			}
+			void this.host.eventBus.emit("VARIABLES_UPDATED", {
+				sessionId: this.host.getSession().id,
+				scope,
+				patch: cloneDeep(scopedVars[scope]),
+				variables: this.host.getVariables(),
+			});
+		}
 		return res.output;
 	}
 

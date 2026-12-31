@@ -2795,6 +2795,7 @@ export class ChatOrchestrator {
 			let rawContent = "";
 			let rawReasoning = "";
 			let providerUsageReported = false;
+			let sawDone = false;
 			let finalUsage: UsageMetrics = {
 				inputTokens: compiled.totalEstimatedTokens,
 				outputTokens: 0,
@@ -2835,6 +2836,7 @@ export class ChatOrchestrator {
 						finalUsage = evt.usage;
 						yield { event: "usage", data: evt.usage };
 					} else if (evt.type === "done") {
+						sawDone = true;
 						rawContent = evt.content || rawContent;
 						rawReasoning = evt.reasoning ?? rawReasoning;
 						if (evt.usage) {
@@ -2867,6 +2869,12 @@ export class ChatOrchestrator {
 			if (controller.signal.aborted) {
 				await rollbackAppendedUserMessage();
 				yield { event: "error", data: { message: "Generation aborted" } };
+				return;
+			}
+
+			if (!sawDone) {
+				await rollbackAppendedUserMessage();
+				yield { event: "error", data: { message: "Provider stream ended without a terminal done event" } };
 				return;
 			}
 

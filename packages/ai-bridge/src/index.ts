@@ -27,4 +27,10 @@ export type {
 	StreamEvent,
 	UsageMetrics,
 } from "./types.ts";
-export { computeCacheHitRate, createEmptyUsage, type NormalizeUsageInput, normalizeUsage } from "./usage.ts";
+export {
+	collectStreamCompletion,
+	computeCacheHitRate,
+	createEmptyUsage,
+	type NormalizeUsageInput,
+	normalizeUsage,
+} from "./usage.ts";

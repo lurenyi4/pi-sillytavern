@@ -45,6 +45,17 @@ function parseFlags(args: string[]): { positional: string[]; flags: Record<strin
 	return { positional, flags };
 }
 
+const VALID_PROVIDERS = new Set(["faux", "gemini", "deepseek"] as const);
+type CliProviderName = "faux" | "gemini" | "deepseek";
+
+function parseProviderFlag(raw: string | undefined): CliProviderName | null {
+	if (raw === undefined) return "faux";
+	if (VALID_PROVIDERS.has(raw as CliProviderName)) {
+		return raw as CliProviderName;
+	}
+	return null;
+}
+
 export async function runCli(
 	argv: string[],
 	io: { write: (text: string) => void; error: (text: string) => void } = {
@@ -99,7 +110,11 @@ export async function runCli(
 			);
 			return 1;
 		}
-		const provider = (flags.provider as "faux" | "gemini" | "deepseek" | undefined) ?? "faux";
+		const provider = parseProviderFlag(flags.provider);
+		if (!provider) {
+			io.error(`Unknown provider "${flags.provider}". Expected one of: faux, gemini, deepseek`);
+			return 1;
+		}
 		const turns = flags.turns ? Number.parseInt(flags.turns, 10) : 5;
 		const result = await runBenchCache({
 			cardPath,
@@ -113,7 +128,11 @@ export async function runCli(
 	}
 
 	if (command === "chat") {
-		const provider = (flags.provider as "faux" | "gemini" | "deepseek" | undefined) ?? "faux";
+		const provider = parseProviderFlag(flags.provider);
+		if (!provider) {
+			io.error(`Unknown provider "${flags.provider}". Expected one of: faux, gemini, deepseek`);
+			return 1;
+		}
 		await runReplChat({
 			cardPath: flags.card ?? positional[0],
 			provider,
