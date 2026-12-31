@@ -376,4 +376,22 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 			expect(elapsed, `${tc.label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(200);
 		}
 	});
+
+	it("fails closed on {{#each}} zero-output CPU bombs via cumulative scanned-character work budget", () => {
+		const items = Array.from({ length: 10_000 }, () => "1").join(",");
+		const bigComment = `{{// ${"x".repeat(200_000)}}}`;
+		const commentBomb = `{{#each ${items}}}${bigComment}{{/each}}`;
+
+		const start1 = performance.now();
+		expect(() => evaluateCbs(commentBomb)).toThrow(/maximum work budget/i);
+		expect(performance.now() - start1).toBeLessThan(200);
+
+		// Sibling: small loop body repeatedly reading a large variable into a zero-output settempvar
+		const varBomb = `{{#each ${items}}}{{settempvar::tmp::{{getvar::big}}}}{{/each}}`;
+		const start2 = performance.now();
+		expect(() => evaluateCbs(varBomb, { variables: { big: "x".repeat(200_000) } })).toThrow(
+			/maximum (?:work budget|output length)/i,
+		);
+		expect(performance.now() - start2).toBeLessThan(200);
+	});
 });

@@ -66,6 +66,7 @@ export interface CbsEvalResult {
 const TRIM_SENTINEL = "\uE000TRIM\uE001";
 export const MAX_CBS_EACH_ITERATIONS = 10_000;
 export const MAX_CBS_OUTPUT_LENGTH = 1_000_000;
+export const MAX_CBS_SCANNED_CHARS = 5_000_000;
 const MAX_CBS_EVAL_DEPTH = 64;
 
 function toStringRecord(input?: Record<string, string | number | boolean>): Record<string, string> {
@@ -651,6 +652,7 @@ class CbsEvaluator {
 	private readonly seed: string;
 	private totalIterations = 0;
 	private totalOutputLength = 0;
+	private totalScannedChars = 0;
 	private evalDepth = 0;
 
 	constructor(ctx: CbsContext) {
@@ -691,6 +693,14 @@ class CbsEvaluator {
 		return 0;
 	}
 
+	private chargeScannedChars(count: number): void {
+		if (count <= 0) return;
+		this.totalScannedChars += count;
+		if (this.totalScannedChars > MAX_CBS_SCANNED_CHARS) {
+			throw new RangeError(`CBS evaluation exceeded maximum work budget (${MAX_CBS_SCANNED_CHARS} scanned chars)`);
+		}
+	}
+
 	private appendBounded(current: string, chunk: string): string {
 		if (chunk.length === 0) return current;
 		this.totalOutputLength += chunk.length;
@@ -728,6 +738,7 @@ class CbsEvaluator {
 	}
 
 	private evalSegment(input: string): string {
+		this.chargeScannedChars(input.length);
 		this.evalDepth++;
 		if (this.evalDepth > MAX_CBS_EVAL_DEPTH) {
 			this.evalDepth--;
@@ -837,6 +848,7 @@ class CbsEvaluator {
 				}
 
 				const macroResult = this.evalMacro(inner);
+				this.chargeScannedChars(macroResult.length);
 				const transformedMacro =
 					this.evalDepth === 1 && this.ctx.macroValueTransform && macroResult !== `{{${inner}}}`
 						? this.ctx.macroValueTransform(macroResult)

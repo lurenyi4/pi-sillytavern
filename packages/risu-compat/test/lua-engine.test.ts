@@ -349,4 +349,172 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			engine.dispose();
 		}
 	});
+
+	it("prevents pcall, xpcall, and coroutine.resume from swallowing Lua execution timeouts", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 120 });
+		try {
+			await engine.init(host);
+
+			// Verify internal timeout probe is not exposed on _G and normal pcall/xpcall/coroutine still work
+			const normalCheck = (await engine.eval(
+				`
+				local ok1, a, b, c = pcall(function() return 1, nil, 3 end)
+				local ok2, err2 = pcall(function() error("regular_err") end)
+				local ok3, err3 = xpcall(function() error("xp_err") end, function(e) return "handled:" .. tostring(e) end)
+				local co = coroutine.create(function() error("co_err") end)
+				local ok4, err4 = coroutine.resume(co)
+				return {
+					hidden = __risu_is_timed_out == nil,
+					ok1 = ok1, a = a, b_is_nil = (b == nil), c = c,
+					ok2 = ok2, err2 = tostring(err2),
+					ok3 = ok3, err3 = tostring(err3),
+					ok4 = ok4, err4 = tostring(err4),
+				}
+				`,
+				host,
+			)) as Record<string, unknown>;
+
+			expect(normalCheck.hidden).toBe(true);
+			expect(normalCheck.ok1).toBe(true);
+			expect(normalCheck.a).toBe(1);
+			expect(normalCheck.b_is_nil).toBe(true);
+			expect(normalCheck.c).toBe(3);
+			expect(normalCheck.ok2).toBe(false);
+			expect(String(normalCheck.err2)).toContain("regular_err");
+			expect(normalCheck.ok3).toBe(false);
+			expect(String(normalCheck.err3)).toContain("handled:");
+			expect(normalCheck.ok4).toBe(false);
+			expect(String(normalCheck.err4)).toContain("co_err");
+
+			const timeoutBypassVectors = [
+				{ label: "pcall loop", code: "while true do pcall(function() while true do end end) end" },
+				{
+					label: "nested pcall",
+					code: "while true do pcall(function() pcall(function() while true do end end) end) end",
+				},
+				{
+					label: "xpcall loop",
+					code: "while true do xpcall(function() while true do end end, function(e) return e end) end",
+				},
+				{
+					label: "xpcall spinning msgh",
+					code: "xpcall(function() while true do end end, function() while true do end end)",
+				},
+				{
+					label: "coroutine.resume loop",
+					code: "while true do local co = coroutine.create(function() while true do end end); coroutine.resume(co) end",
+				},
+			];
+
+			for (const vector of timeoutBypassVectors) {
+				const start = performance.now();
+				await expect(engine.eval(vector.code, host), vector.label).rejects.toThrow(/timed out/i);
+				const elapsed = performance.now() - start;
+				expect(elapsed, `${vector.label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(1500);
+			}
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("blocks C-level string backtracking, OOM bombs, string.dump, and bytecode load while preserving legitimate string APIs", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			await engine.init(host);
+
+			const dosVectors = [
+				{
+					label: "string.find backtracking",
+					code: `return ("a"):rep(28):find("a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b")`,
+				},
+				{
+					label: "string.match backtracking",
+					code: `return ("a"):rep(28):match("a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b")`,
+				},
+				{
+					label: "string.gsub backtracking",
+					code: `return ("a"):rep(28):gsub("a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b", "x")`,
+				},
+				{
+					label: "string.gmatch backtracking",
+					code: `for _ in ("a"):rep(28):gmatch("a*a*a*a*a*a*a*a*a*a*a*a*a*a*a*b") do end`,
+				},
+				{
+					label: "string.rep OOM",
+					code: `return string.rep("a", 500000000)`,
+				},
+				{
+					label: "method :rep OOM",
+					code: `return ("a"):rep(500000000)`,
+				},
+				{
+					label: "string.gsub string repl OOM",
+					code: `return ("a"):rep(10000):gsub("a", ("b"):rep(10000))`,
+				},
+				{
+					label: "table.concat OOM",
+					code: `local t = {}; local s = ("a"):rep(100000); for i = 1, 20 do t[i] = s end; return table.concat(t)`,
+				},
+				{
+					label: "string.pack OOM",
+					code: `return string.pack("c500000000", "a")`,
+				},
+			];
+
+			for (const vector of dosVectors) {
+				const start = performance.now();
+				await expect(engine.eval(vector.code, host), vector.label).rejects.toThrow();
+				const elapsed = performance.now() - start;
+				expect(elapsed, `${vector.label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(200);
+			}
+
+			// Verify string.dump is removed, load() rejects binary bytecode, and legitimate string APIs work
+			const legit = (await engine.eval(
+				`
+				local binFn, binErr = load("\\27Lua\\84\\0", "bin", "bt")
+				local txtFn = load("return 40 + 2", "txt", "bt")
+				local k, v = ("  hello = world  "):match("^%s*(%w+)%s*=%s*(.-)%s*$")
+				local plainStart, plainEnd = ("a*a*a*a*a*a*a*a*a*a*b"):find("a*a*a*a*a*a*a*a*a*a*b", 1, true)
+				local repStr = ("ab"):rep(3, "-")
+				local gsubStr = ("foo bar"):gsub("%w+", string.upper)
+				local words = {}
+				for w in ("one two three"):gmatch("%w+") do
+					table.insert(words, w)
+				end
+				return {
+					dump_is_nil = (string.dump == nil),
+					mt_dump_is_nil = (getmetatable("").__index.dump == nil),
+					mt_matches_string = (getmetatable("").__index == string),
+					bin_rejected = (binFn == nil and type(binErr) == "string"),
+					txt_result = txtFn(),
+					k = k,
+					v = v,
+					plainStart = plainStart,
+					plainEnd = plainEnd,
+					repStr = repStr,
+					gsubStr = gsubStr,
+					joined = table.concat(words, ","),
+				}
+				`,
+				host,
+			)) as Record<string, unknown>;
+
+			expect(legit.dump_is_nil).toBe(true);
+			expect(legit.mt_dump_is_nil).toBe(true);
+			expect(legit.mt_matches_string).toBe(true);
+			expect(legit.bin_rejected).toBe(true);
+			expect(legit.txt_result).toBe(42);
+			expect(legit.k).toBe("hello");
+			expect(legit.v).toBe("world");
+			expect(legit.plainStart).toBe(1);
+			expect(legit.plainEnd).toBe(21);
+			expect(legit.repStr).toBe("ab-ab-ab");
+			expect(legit.gsubStr).toBe("FOO BAR");
+			expect(legit.joined).toBe("one,two,three");
+		} finally {
+			engine.dispose();
+		}
+	});
 });

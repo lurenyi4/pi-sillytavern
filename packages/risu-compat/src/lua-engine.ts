@@ -143,6 +143,432 @@ if os then
 	os.setlocale = nil
 end
 
+do
+	local _is_timed_out = __risu_is_timed_out
+	__risu_is_timed_out = nil
+
+	local _raw_error = error
+	local _raw_type = type
+	local _raw_tostring = tostring
+	local _raw_tonumber = tonumber
+	local _raw_select = select
+	local _raw_pcall = pcall
+	local _raw_xpcall = xpcall
+	local _raw_load = load
+	local _raw_table_pack = table.pack
+	local _raw_table_unpack = table.unpack
+	local _raw_table_concat = table.concat
+	local _raw_math_tointeger = math.tointeger
+	local _raw_math_floor = math.floor
+
+	local MAX_STRING_OUTPUT_BYTES = 1000000
+	local MAX_PATTERN_SUBJECT_BYTES = 200000
+	local MAX_PATTERN_BYTES = 512
+	local MAX_PATTERN_QUANTIFIERS = 8
+	local MAX_CONSECUTIVE_QUANTIFIERS = 3
+	local MAX_GSUB_CAPTURE_REFS = 16
+
+	local function _check_timeout()
+		if _is_timed_out() then
+			_raw_error("Lua script execution timeout", 0)
+		end
+	end
+
+	-- Wrap pcall so LuaTimeoutError / expired execution deadlines cannot be swallowed
+	pcall = function(fn, ...)
+		_check_timeout()
+		local results = _raw_table_pack(_raw_pcall(fn, ...))
+		if not results[1] and _is_timed_out() then
+			_raw_error(results[2] or "Lua script execution timeout", 0)
+		end
+		_check_timeout()
+		return _raw_table_unpack(results, 1, results.n)
+	end
+
+	-- Wrap xpcall so neither xpcall nor a custom message handler can swallow timeouts
+	xpcall = function(fn, msgh, ...)
+		_check_timeout()
+		local wrappedMsgh = msgh
+		if _raw_type(msgh) == "function" then
+			wrappedMsgh = function(err)
+				if _is_timed_out() then
+					return err
+				end
+				return msgh(err)
+			end
+		end
+		local results = _raw_table_pack(_raw_xpcall(fn, wrappedMsgh, ...))
+		if not results[1] and _is_timed_out() then
+			_raw_error(results[2] or "Lua script execution timeout", 0)
+		end
+		_check_timeout()
+		return _raw_table_unpack(results, 1, results.n)
+	end
+
+	-- Sibling sweep: wrap coroutine.resume and coroutine.close which also catch errors as (false, err)
+	if coroutine then
+		if coroutine.resume then
+			local _raw_coroutine_resume = coroutine.resume
+			coroutine.resume = function(...)
+				_check_timeout()
+				local results = _raw_table_pack(_raw_coroutine_resume(...))
+				if not results[1] and _is_timed_out() then
+					_raw_error(results[2] or "Lua script execution timeout", 0)
+				end
+				_check_timeout()
+				return _raw_table_unpack(results, 1, results.n)
+			end
+		end
+		if coroutine.close then
+			local _raw_coroutine_close = coroutine.close
+			coroutine.close = function(...)
+				_check_timeout()
+				local results = _raw_table_pack(_raw_coroutine_close(...))
+				if not results[1] and _is_timed_out() then
+					_raw_error(results[2] or "Lua script execution timeout", 0)
+				end
+				_check_timeout()
+				return _raw_table_unpack(results, 1, results.n)
+			end
+		end
+	end
+
+	-- Force text-only mode "t" on load() to prevent arbitrary Lua bytecode loading into WASM
+	if _raw_load then
+		load = function(chunk, chunkname, _mode, ...)
+			_check_timeout()
+			if _raw_select("#", ...) >= 1 then
+				return _raw_load(chunk, chunkname, "t", (...))
+			end
+			return _raw_load(chunk, chunkname, "t")
+		end
+	end
+
+	-- Bound table.concat output size to prevent C-level OOM
+	if _raw_table_concat then
+		table.concat = function(list, sep, i, j)
+			_check_timeout()
+			if _raw_type(list) ~= "table" then
+				return _raw_table_concat(list, sep, i, j)
+			end
+			local s = ""
+			if sep ~= nil then
+				local sepType = _raw_type(sep)
+				if sepType == "string" or sepType == "number" then
+					s = _raw_tostring(sep)
+				else
+					return _raw_table_concat(list, sep, i, j)
+				end
+			end
+			local startIdx = i ~= nil and _raw_math_tointeger(i) or 1
+			local endIdx = j ~= nil and _raw_math_tointeger(j) or #list
+			if not startIdx or not endIdx then
+				return _raw_table_concat(list, sep, i, j)
+			end
+			if startIdx <= endIdx then
+				local totalBytes = 0
+				local sepLen = #s
+				for idx = startIdx, endIdx do
+					local v = list[idx]
+					local vt = _raw_type(v)
+					if vt == "string" then
+						totalBytes = totalBytes + #v
+					elseif vt == "number" then
+						totalBytes = totalBytes + #_raw_tostring(v)
+					else
+						return _raw_table_concat(list, sep, i, j)
+					end
+					if idx > startIdx then
+						totalBytes = totalBytes + sepLen
+					end
+					if totalBytes > MAX_STRING_OUTPUT_BYTES then
+						_raw_error("table.concat output exceeds maximum allowed length (1000000 bytes)", 2)
+					end
+				end
+			end
+			return _raw_table_concat(list, sep, i, j)
+		end
+	end
+
+	-- Harden string library against C-level OOM, catastrophic backtracking, and bytecode dumping
+	if string then
+		string.dump = nil
+
+		local _raw_string_byte = string.byte
+		local _raw_string_rep = string.rep
+		local _raw_string_find = string.find
+		local _raw_string_match = string.match
+		local _raw_string_gsub = string.gsub
+		local _raw_string_gmatch = string.gmatch
+		local _raw_string_pack = string.pack
+
+		local function _coerce_string(val, argIdx, fnName)
+			local t = _raw_type(val)
+			if t == "string" then
+				return val
+			elseif t == "number" then
+				return _raw_tostring(val)
+			end
+			_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (string expected, got " .. t .. ")", 3)
+		end
+
+		local function _validate_pattern(subject, pattern, fnName)
+			if #subject > MAX_PATTERN_SUBJECT_BYTES then
+				_raw_error(fnName .. " subject exceeds maximum allowed length (" .. _raw_tostring(MAX_PATTERN_SUBJECT_BYTES) .. " bytes)", 3)
+			end
+			if #pattern > MAX_PATTERN_BYTES then
+				_raw_error(fnName .. " pattern exceeds maximum allowed length (" .. _raw_tostring(MAX_PATTERN_BYTES) .. " bytes)", 3)
+			end
+
+			local len = #pattern
+			local idx = 1
+			local quantifiers = 0
+			local consecutive = 0
+			local maxConsecutive = 0
+
+			while idx <= len do
+				local b = _raw_string_byte(pattern, idx)
+				if b == 40 or b == 41 then
+					-- '(' or ')': capture boundary, does not reset adjacent quantified atoms
+					idx = idx + 1
+				else
+					-- Parse one pattern atom
+					if b == 37 then
+						-- '%' escape / class / balanced / frontier
+						local nextB = _raw_string_byte(pattern, idx + 1)
+						if nextB == 98 then
+							-- %bxy balanced match
+							idx = idx + 4
+						elseif nextB == 102 and _raw_string_byte(pattern, idx + 2) == 91 then
+							-- %f[...] frontier
+							idx = idx + 3
+							if _raw_string_byte(pattern, idx) == 94 then idx = idx + 1 end
+							if _raw_string_byte(pattern, idx) == 93 then idx = idx + 1 end
+							while idx <= len do
+								local cb = _raw_string_byte(pattern, idx)
+								if cb == 37 then
+									idx = idx + 2
+								elseif cb == 93 then
+									idx = idx + 1
+									break
+								else
+									idx = idx + 1
+								end
+							end
+						else
+							idx = idx + 2
+						end
+					elseif b == 91 then
+						-- '[' character class
+						idx = idx + 1
+						if _raw_string_byte(pattern, idx) == 94 then idx = idx + 1 end
+						if _raw_string_byte(pattern, idx) == 93 then idx = idx + 1 end
+						while idx <= len do
+							local cb = _raw_string_byte(pattern, idx)
+							if cb == 37 then
+								idx = idx + 2
+							elseif cb == 93 then
+								idx = idx + 1
+								break
+							else
+								idx = idx + 1
+							end
+						end
+					else
+						idx = idx + 1
+					end
+
+					-- Check if this atom is followed by a quantifier (*, +, -, ?)
+					local q = _raw_string_byte(pattern, idx)
+					if q == 42 or q == 43 or q == 45 or q == 63 then
+						quantifiers = quantifiers + 1
+						consecutive = consecutive + 1
+						if consecutive > maxConsecutive then
+							maxConsecutive = consecutive
+						end
+						idx = idx + 1
+					else
+						consecutive = 0
+					end
+				end
+			end
+
+			if quantifiers > MAX_PATTERN_QUANTIFIERS then
+				_raw_error(fnName .. " pattern exceeds maximum quantifier count (" .. _raw_tostring(MAX_PATTERN_QUANTIFIERS) .. ")", 3)
+			end
+			if maxConsecutive > MAX_CONSECUTIVE_QUANTIFIERS then
+				_raw_error(fnName .. " pattern has excessive consecutive quantifiers (" .. _raw_tostring(maxConsecutive) .. ")", 3)
+			end
+			if (quantifiers >= 4 and #subject > 4096) or (quantifiers >= 6 and #subject > 512) then
+				_raw_error(fnName .. " pattern complexity exceeds limit for subject length", 3)
+			end
+		end
+
+		string.rep = function(s, n, sep)
+			_check_timeout()
+			local str = _coerce_string(s, 1, "rep")
+			local num = _raw_tonumber(n)
+			local intN = num and _raw_math_tointeger(num)
+			if not intN then
+				_raw_error("bad argument #2 to 'rep' (number has no integer representation)", 2)
+			end
+			local sepStr = ""
+			if sep ~= nil then
+				sepStr = _coerce_string(sep, 3, "rep")
+			end
+			if intN <= 0 then
+				return ""
+			end
+			if #str == 0 and #sepStr == 0 then
+				return ""
+			end
+			if intN > MAX_STRING_OUTPUT_BYTES or (#str * intN + #sepStr * (intN - 1)) > MAX_STRING_OUTPUT_BYTES then
+				_raw_error("string.rep output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+			end
+			if sep ~= nil then
+				return _raw_string_rep(str, intN, sepStr)
+			end
+			return _raw_string_rep(str, intN)
+		end
+
+		string.find = function(s, pattern, init, plain)
+			_check_timeout()
+			local str = _coerce_string(s, 1, "find")
+			local pat = _coerce_string(pattern, 2, "find")
+			if plain then
+				if #str > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("string.find subject exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				return _raw_string_find(str, pat, init, true)
+			end
+			_validate_pattern(str, pat, "string.find")
+			return _raw_string_find(str, pat, init, false)
+		end
+
+		string.match = function(s, pattern, init)
+			_check_timeout()
+			local str = _coerce_string(s, 1, "match")
+			local pat = _coerce_string(pattern, 2, "match")
+			_validate_pattern(str, pat, "string.match")
+			return _raw_string_match(str, pat, init)
+		end
+
+		string.gsub = function(s, pattern, repl, n)
+			_check_timeout()
+			local str = _coerce_string(s, 1, "gsub")
+			local pat = _coerce_string(pattern, 2, "gsub")
+			_validate_pattern(str, pat, "string.gsub")
+
+			local replType = _raw_type(repl)
+			if replType == "string" or replType == "number" then
+				local replStr = _raw_tostring(repl)
+				if #replStr > MAX_STRING_OUTPUT_BYTES then
+					_raw_error("string.gsub replacement exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+				end
+				-- Guard against capture-amplification bombs (e.g. "%0%0%0...")
+				local captureRefs = 0
+				local rIdx = 1
+				while rIdx <= #replStr do
+					if _raw_string_byte(replStr, rIdx) == 37 then
+						local nb = _raw_string_byte(replStr, rIdx + 1)
+						if nb and nb >= 48 and nb <= 57 then
+							captureRefs = captureRefs + 1
+							if captureRefs > MAX_GSUB_CAPTURE_REFS then
+								_raw_error("string.gsub replacement has excessive capture references", 2)
+							end
+						end
+						rIdx = rIdx + 2
+					else
+						rIdx = rIdx + 1
+					end
+				end
+				if #replStr > 0 and (#str + 1) * #replStr > MAX_STRING_OUTPUT_BYTES then
+					local maxSafe = _raw_math_floor(MAX_STRING_OUTPUT_BYTES / #replStr)
+					if n == nil or (_raw_type(n) == "number" and n > maxSafe) then
+						-- Probe replacement count safely if large repl could OOM on many matches
+						local _, matchCount = _raw_string_gsub(str, pat, "", maxSafe + 1)
+						if matchCount > maxSafe then
+							_raw_error("string.gsub output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+						end
+					end
+				end
+				if n ~= nil then
+					return _raw_string_gsub(str, pat, replStr, n)
+				end
+				return _raw_string_gsub(str, pat, replStr)
+			elseif replType == "function" then
+				local totalReplBytes = #str
+				local wrappedRepl = function(...)
+					_check_timeout()
+					local r = repl(...)
+					local rt = _raw_type(r)
+					if rt == "string" then
+						totalReplBytes = totalReplBytes + #r
+					elseif rt == "number" then
+						totalReplBytes = totalReplBytes + #_raw_tostring(r)
+					end
+					if totalReplBytes > MAX_STRING_OUTPUT_BYTES then
+						_raw_error("string.gsub output exceeds maximum allowed length (" .. _raw_tostring(MAX_STRING_OUTPUT_BYTES) .. " bytes)", 2)
+					end
+					return r
+				end
+				if n ~= nil then
+					return _raw_string_gsub(str, pat, wrappedRepl, n)
+				end
+				return _raw_string_gsub(str, pat, wrappedRepl)
+			end
+
+			if n ~= nil then
+				return _raw_string_gsub(str, pat, repl, n)
+			end
+			return _raw_string_gsub(str, pat, repl)
+		end
+
+		string.gmatch = function(s, pattern, init)
+			_check_timeout()
+			local str = _coerce_string(s, 1, "gmatch")
+			local pat = _coerce_string(pattern, 2, "gmatch")
+			_validate_pattern(str, pat, "string.gmatch")
+			local iter = init ~= nil and _raw_string_gmatch(str, pat, init) or _raw_string_gmatch(str, pat)
+			return function(...)
+				_check_timeout()
+				return iter(...)
+			end
+		end
+
+		if _raw_string_pack then
+			string.pack = function(fmt, ...)
+				_check_timeout()
+				local fmtStr = _coerce_string(fmt, 1, "pack")
+				if #fmtStr > 256 then
+					_raw_error("string.pack format exceeds maximum allowed length (256 bytes)", 2)
+				end
+				-- Reject huge fixed-width specifiers like "c500000000"
+				local numVal = 0
+				for idx = 1, #fmtStr do
+					local b = _raw_string_byte(fmtStr, idx)
+					if b >= 48 and b <= 57 then
+						numVal = numVal * 10 + (b - 48)
+						if numVal > 65536 then
+							_raw_error("string.pack format width exceeds maximum allowed size (65536 bytes)", 2)
+						end
+					else
+						numVal = 0
+					end
+				end
+				return _raw_string_pack(fmtStr, ...)
+			end
+		end
+
+		-- Ensure string method syntax (s:rep, s:find, s:match, s:gsub, s:gmatch, s:dump)
+		-- uses the exact hardened string table instead of a separate metatable copy.
+		local strMt = getmetatable("")
+		if _raw_type(strMt) == "table" then
+			strMt.__index = string
+		end
+	end
+end
+
 __risu_edit_listeners = {
 	editDisplay = {},
 	editInput = {},
@@ -274,6 +700,7 @@ export class RisuLuaEngine {
 	private currentHost: TriggerRuntimeHost | null = null;
 	private execChain: Promise<void> = Promise.resolve();
 	private activeOps = 0;
+	private activeDeadlineMs: number | null = null;
 	private readonly timeoutMs: number;
 	private readonly triggerId: string;
 	private readonly logs: string[] = [];
@@ -523,16 +950,19 @@ export class RisuLuaEngine {
 
 	private async executeInThreadOn(engine: LuaEngine, code: string): Promise<unknown> {
 		const thread = engine.global.newThread();
+		const prevDeadline = this.activeDeadlineMs;
+		this.activeDeadlineMs = Date.now() + this.timeoutMs;
 		try {
 			thread.loadString(code);
 			const result = await thread.run(0, { timeout: this.timeoutMs });
 			return sanitizeLuaValue(result[0]);
 		} catch (error) {
-			if (error instanceof LuaTimeoutError || (error instanceof Error && /timeout/i.test(error.message))) {
+			if (error instanceof LuaTimeoutError || (error instanceof Error && /timeout|timed out/i.test(error.message))) {
 				throw new Error(`Lua script execution timed out after ${this.timeoutMs}ms`);
 			}
 			throw error;
 		} finally {
+			this.activeDeadlineMs = prevDeadline;
 			try {
 				thread.close();
 			} catch {
@@ -550,6 +980,11 @@ export class RisuLuaEngine {
 
 	private bindHostApi(engine: LuaEngine): void {
 		const g = engine.global;
+
+		// Internal helper for sandbox timeout enforcement (captured as upvalue & removed from _G in SANDBOX_BOOTSTRAP_LUA)
+		g.set("__risu_is_timed_out", (): boolean => {
+			return this.activeDeadlineMs !== null && Date.now() >= this.activeDeadlineMs;
+		});
 
 		// Internal helper for await()
 		g.set("__risu_is_promise", (val: unknown): boolean => {
