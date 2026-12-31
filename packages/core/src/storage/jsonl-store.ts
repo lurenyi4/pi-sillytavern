@@ -22,6 +22,7 @@ interface IndexedSessionSummary extends ChatSessionSummary {
 }
 
 const MAX_INDEX_IO_CONCURRENCY = 32;
+const FORBIDDEN_CLEARED_KEYS = new Set<string>(["__proto__", "constructor", "prototype", "id", "updatedAt"]);
 
 export interface SessionHeaderRecord {
 	type: "session_header";
@@ -44,6 +45,7 @@ export interface MessageUpdateRecord {
 	type: "message_update";
 	messageId: string;
 	patch: Partial<ChatMessage>;
+	clearedFields?: (keyof ChatMessage)[];
 	timestamp: number;
 }
 
@@ -483,10 +485,14 @@ export class JsonlChatStore {
 		patch: Partial<ChatMessage>,
 		timestamp = Date.now(),
 	): Promise<void> {
+		const clearedFields = Object.entries(patch)
+			.filter(([key, value]) => value === undefined && !FORBIDDEN_CLEARED_KEYS.has(key))
+			.map(([key]) => key as keyof ChatMessage);
 		await this.appendRecord(sessionId, {
 			type: "message_update",
 			messageId,
 			patch,
+			...(clearedFields.length > 0 ? { clearedFields } : {}),
 			timestamp,
 		});
 	}
@@ -659,11 +665,20 @@ export class JsonlChatStore {
 				case "message_update": {
 					const idx = messageIndexById.get(record.messageId);
 					if (idx !== undefined) {
-						session.messages[idx] = {
+						const updatedMessage: ChatMessage = {
 							...session.messages[idx],
 							...structuredClone(record.patch),
 							updatedAt: record.timestamp,
 						};
+						if (Array.isArray(record.clearedFields)) {
+							const mutable = updatedMessage as unknown as Record<string, unknown>;
+							for (const key of record.clearedFields) {
+								if (typeof key === "string" && !FORBIDDEN_CLEARED_KEYS.has(key) && Object.hasOwn(mutable, key)) {
+									delete mutable[key];
+								}
+							}
+						}
+						session.messages[idx] = updatedMessage;
 					}
 					session.updatedAt = Math.max(session.updatedAt, record.timestamp);
 					break;

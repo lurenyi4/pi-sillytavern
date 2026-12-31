@@ -574,4 +574,135 @@ describe("P1 Regression Suite: Shared Compat Prompt Pipeline & Historical Iframe
 		expect(varsAfterRegen.error).toBeUndefined();
 		expect(varsAfterRegen.result).toEqual({});
 	});
+
+	it("persists cleared reasoning (undefined) across reload for swipe, regenerate, and setChatMessages", async () => {
+		tempDir = await mkdtemp(join(tmpdir(), "pi-st-clear-reasoning-"));
+		const faux = new RecordingFauxProvider({
+			responses: ["Regenerated response without reasoning."],
+		});
+		server = createServer({
+			dataDir: tempDir,
+			port: 0,
+			host: "127.0.0.1",
+			fauxProvider: faux,
+		});
+		const { url: baseUrl } = await server.start();
+
+		const createRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ title: "Clear Reasoning Persistence" }),
+		});
+		expect(createRes.status).toBe(201);
+		const chat = (await createRes.json()) as { id: string };
+
+		const now = Date.now();
+		await server.store.chatStore.appendMessage(
+			chat.id,
+			{
+				id: "msg-user-0",
+				role: "user",
+				name: "User",
+				content: "Think carefully",
+				swipes: [{ id: "sw-u-0", content: "Think carefully", createdAt: now }],
+				swipeId: 0,
+				createdAt: now,
+			},
+			now,
+		);
+		await server.store.chatStore.appendMessage(
+			chat.id,
+			{
+				id: "msg-asst-0",
+				role: "assistant",
+				name: "Assistant",
+				content: "Swipe 0 with reasoning",
+				reasoning: "Swipe 0 chain of thought",
+				swipes: [
+					{
+						id: "sw-a-0",
+						content: "Swipe 0 with reasoning",
+						reasoning: "Swipe 0 chain of thought",
+						createdAt: now + 1,
+					},
+					{
+						id: "sw-a-1",
+						content: "Swipe 1 without reasoning",
+						createdAt: now + 2,
+					},
+				],
+				swipeId: 0,
+				createdAt: now + 1,
+			},
+			now + 1,
+		);
+
+		// 1. Swipe from swipe 0 (with reasoning) to swipe 1 (without reasoning)
+		const swipeRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "swipe", messageId: "msg-asst-0", swipeId: 1 }),
+		});
+		expect(swipeRes.status).toBe(200);
+		const swipeView = (await swipeRes.json()) as {
+			messages: Array<{ id: string; swipeId: number; content: string; reasoning?: string }>;
+		};
+		const swipedInView = swipeView.messages.find((m) => m.id === "msg-asst-0");
+		expect(swipedInView?.swipeId).toBe(1);
+		expect(swipedInView?.reasoning).toBeUndefined();
+
+		const persistedAfterSwipe = await server.store.getChat(chat.id);
+		const swipedPersisted = persistedAfterSwipe?.messages.find((m) => m.id === "msg-asst-0");
+		expect(swipedPersisted?.swipeId).toBe(1);
+		expect(swipedPersisted?.reasoning).toBeUndefined();
+
+		// 2. Swipe back to swipe 0 (restoring reasoning), then regenerate without reasoning
+		const swipeBackRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "swipe", messageId: "msg-asst-0", swipeId: 0 }),
+		});
+		expect(swipeBackRes.status).toBe(200);
+		const persistedSwipe0 = await server.store.getChat(chat.id);
+		expect(persistedSwipe0?.messages.find((m) => m.id === "msg-asst-0")?.reasoning).toBe("Swipe 0 chain of thought");
+
+		const regenRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ regenerate: true }),
+		});
+		expect(regenRes.status).toBe(200);
+		expect(await regenRes.text()).toContain("event: done");
+
+		const persistedAfterRegen = await server.store.getChat(chat.id);
+		const regenPersisted = persistedAfterRegen?.messages.find((m) => m.id === "msg-asst-0");
+		expect(regenPersisted?.swipeId).toBe(2);
+		expect(regenPersisted?.content).toBe("Regenerated response without reasoning.");
+		expect(regenPersisted?.reasoning).toBeUndefined();
+
+		// 3. Switch back to swipe 0 (with reasoning), then use RPC setChatMessages to switch to swipe 1 (no reasoning)
+		const swipeBackAgainRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ action: "swipe", messageId: "msg-asst-0", swipeId: 0 }),
+		});
+		expect(swipeBackAgainRes.status).toBe(200);
+
+		const persistedBeforeSetChat = await server.store.getChat(chat.id);
+		const asstIdx = persistedBeforeSetChat?.messages.findIndex((m) => m.id === "msg-asst-0") ?? -1;
+		expect(asstIdx).toBeGreaterThanOrEqual(0);
+		expect(persistedBeforeSetChat?.messages[asstIdx]?.reasoning).toBe("Swipe 0 chain of thought");
+
+		const setMsgRes = await postRpc(baseUrl, chat.id, "setChatMessages", [[{ message_id: asstIdx, swipe_id: 1 }]], {
+			messageId: "msg-asst-0",
+			iframeName: "iframe-clear-reasoning",
+		});
+		expect(setMsgRes.error).toBeUndefined();
+
+		const persistedAfterSetChat = await server.store.getChat(chat.id);
+		const setChatPersisted = persistedAfterSetChat?.messages.find((m) => m.id === "msg-asst-0");
+		expect(setChatPersisted?.swipeId).toBe(1);
+		expect(setChatPersisted?.content).toBe("Swipe 1 without reasoning");
+		expect(setChatPersisted?.reasoning).toBeUndefined();
+	});
 });

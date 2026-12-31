@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -187,5 +187,59 @@ describe("JsonlChatStore", () => {
 		const summaries = await store.listSessionSummaries();
 		expect(summaries.map((s) => s.id)).not.toContain("deleted-race-1");
 		expect(await store.listSessions()).not.toContain("deleted-race-1");
+	});
+
+	it("clears undefined fields (such as reasoning) in updateMessage across full reload and compaction, and ignores prototype keys", async () => {
+		await store.createSession({ id: "clear-field-1", characterId: "char-1", createdAt: 10 });
+		await store.appendMessage(
+			"clear-field-1",
+			{
+				...makeMessage("m1", "assistant", "Original with reasoning", 11),
+				reasoning: "Internal chain of thought",
+			},
+			11,
+		);
+
+		await store.updateMessage(
+			"clear-field-1",
+			"m1",
+			{
+				content: "Updated without reasoning",
+				reasoning: undefined,
+			},
+			12,
+		);
+
+		const reloaded = await store.loadSession("clear-field-1");
+		expect(reloaded.messages[0].content).toBe("Updated without reasoning");
+		expect(reloaded.messages[0].reasoning).toBeUndefined();
+		expect(Object.hasOwn(reloaded.messages[0], "reasoning")).toBe(false);
+
+		// Compact and reload again to confirm cleared field stays absent
+		await store.compactSession("clear-field-1");
+		const afterCompact = await store.loadSession("clear-field-1");
+		expect(afterCompact.messages[0].content).toBe("Updated without reasoning");
+		expect(afterCompact.messages[0].reasoning).toBeUndefined();
+		expect(Object.hasOwn(afterCompact.messages[0], "reasoning")).toBe(false);
+
+		// Guard against prototype / structural keys in raw JSONL clearedFields
+		await store.updateMessage("clear-field-1", "m1", { reasoning: "Restored thought" }, 13);
+		await appendFile(
+			join(dir, "clear-field-1.jsonl"),
+			`${JSON.stringify({
+				type: "message_update",
+				messageId: "m1",
+				patch: { content: "After guarded replay" },
+				clearedFields: ["__proto__", "constructor", "prototype", "id", "updatedAt", "reasoning"],
+				timestamp: 14,
+			})}\n`,
+			"utf8",
+		);
+		const guarded = await store.loadSession("clear-field-1");
+		expect(guarded.messages[0].id).toBe("m1");
+		expect(guarded.messages[0].updatedAt).toBe(14);
+		expect(guarded.messages[0].content).toBe("After guarded replay");
+		expect(guarded.messages[0].reasoning).toBeUndefined();
+		expect(Object.hasOwn(guarded.messages[0], "reasoning")).toBe(false);
 	});
 });
