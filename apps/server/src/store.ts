@@ -5,6 +5,7 @@ import {
 	type CharacterCard,
 	type ChatSession,
 	type ChatSessionSummary,
+	findLorebookByRef,
 	JsonlChatStore,
 	type Lorebook,
 	mapWithConcurrency,
@@ -306,8 +307,10 @@ export class FileDataStore {
 
 	/**
 	 * Idempotently adopts any legacy pre-PR stored character that has an embedded `characterBook`
-	 * with no explicit `extensions.world` key into `lorebooks/` (scope: "character", boundCharacterId: char.id)
-	 * and links `extensions.world = adopted.id`, keeping `characterBook` in sync.
+	 * with either no explicit `extensions.world` key or a non-empty `extensions.world` whose target
+	 * is not yet present in `lorebooks/`, writing it into `lorebooks/` (scope: "character",
+	 * boundCharacterId: char.id) and linking `extensions.world = adopted.id`, keeping `characterBook`
+	 * in sync. Characters with explicitly unbound `extensions.world` (`""` or `null`) are skipped.
 	 */
 	async adoptLegacyCharacterBooks(): Promise<void> {
 		if (this.legacyAdoptPromise) {
@@ -315,23 +318,45 @@ export class FileDataStore {
 		}
 		const run = (async () => {
 			const characters = await listJsonCollection<CharacterCard>(this.charactersDir);
-			const candidates = characters.filter((char) => {
+			const potentialCandidates = characters.filter((char) => {
 				if (!char.characterBook || typeof char.characterBook !== "object") return false;
 				const ext =
 					char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
 						? (char.extensions as Record<string, unknown>)
 						: undefined;
-				return !ext || !Object.hasOwn(ext, "world") || ext.world === undefined;
+				if (!ext || !Object.hasOwn(ext, "world") || ext.world === undefined) {
+					return true;
+				}
+				return typeof ext.world === "string" && ext.world.trim().length > 0;
+			});
+			if (potentialCandidates.length === 0) return;
+
+			const existingLorebooks = await listJsonCollection<Lorebook>(this.lorebooksDir);
+			const candidates = potentialCandidates.filter((char) => {
+				const ext =
+					char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
+						? (char.extensions as Record<string, unknown>)
+						: undefined;
+				if (!ext || !Object.hasOwn(ext, "world") || ext.world === undefined) {
+					return true;
+				}
+				const worldRef = typeof ext.world === "string" ? ext.world.trim() : "";
+				if (!worldRef) return false;
+				return !findLorebookByRef(worldRef, existingLorebooks);
 			});
 			if (candidates.length === 0) return;
 
-			const existingLorebooks = await listJsonCollection<Lorebook>(this.lorebooksDir);
 			const usedIds = new Set<string>(existingLorebooks.map((b) => b.id));
 			const byId = new Map<string, Lorebook>(existingLorebooks.map((b) => [b.id, b]));
 
 			for (const char of candidates) {
 				const embedded = char.characterBook;
 				if (!embedded) continue;
+				const ext =
+					char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
+						? (char.extensions as Record<string, unknown>)
+						: undefined;
+				const extWorldRef = typeof ext?.world === "string" ? ext.world.trim() : "";
 
 				// Check if a stored lorebook already exists for this character
 				let adopted: Lorebook | undefined;
@@ -341,7 +366,7 @@ export class FileDataStore {
 						adopted = matched;
 					}
 				}
-				if (!adopted) {
+				if (!adopted && !extWorldRef) {
 					adopted = existingLorebooks.find((b) => b.boundCharacterId === char.id);
 				}
 
@@ -357,7 +382,7 @@ export class FileDataStore {
 					adopted = {
 						...embedded,
 						id: candidateId,
-						name: embedded.name?.trim() ? embedded.name : `${char.name} Lorebook`,
+						name: embedded.name?.trim() ? embedded.name : extWorldRef || `${char.name} Lorebook`,
 						enabled: embedded.enabled ?? true,
 						scope: "character",
 						boundCharacterId: char.id,
@@ -372,9 +397,7 @@ export class FileDataStore {
 					...char,
 					characterBook: adopted,
 					extensions: {
-						...(char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
-							? char.extensions
-							: {}),
+						...(ext ?? {}),
 						world: adopted.id,
 					},
 				};
@@ -576,12 +599,25 @@ export class FileDataStore {
 	async getCharacter(id: string): Promise<CharacterCard | null> {
 		assertSafeId(id);
 		const char = await readJsonFile<CharacterCard>(join(this.charactersDir, `${id}.json`));
-		if (char?.characterBook) {
+		if (char?.characterBook && typeof char.characterBook === "object") {
 			const ext =
 				char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
 					? (char.extensions as Record<string, unknown>)
 					: undefined;
-			if (!ext || !Object.hasOwn(ext, "world") || ext.world === undefined) {
+			const hasNoWorldKey = !ext || !Object.hasOwn(ext, "world") || ext.world === undefined;
+			const worldRef = typeof ext?.world === "string" ? ext.world.trim() : "";
+			let needsAdopt = hasNoWorldKey;
+			if (!needsAdopt && worldRef) {
+				const directMatch =
+					SAFE_ID_RE.test(worldRef) && !worldRef.includes("..")
+						? await readJsonFile<Lorebook>(join(this.lorebooksDir, `${worldRef}.json`))
+						: null;
+				if (!directMatch || directMatch.id !== worldRef) {
+					const existingLorebooks = await listJsonCollection<Lorebook>(this.lorebooksDir);
+					needsAdopt = !findLorebookByRef(worldRef, existingLorebooks);
+				}
+			}
+			if (needsAdopt) {
 				await this.adoptLegacyCharacterBooks();
 				return readJsonFile<CharacterCard>(join(this.charactersDir, `${id}.json`));
 			}
@@ -749,12 +785,86 @@ export class FileDataStore {
 
 	async deleteLorebook(id: string): Promise<boolean> {
 		assertSafeId(id);
+		const existing = await this.getLorebook(id);
 		try {
 			await unlink(join(this.lorebooksDir, `${id}.json`));
-			return true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 			throw error;
+		}
+		await this.pruneLorebookReferences(id, existing?.name);
+		return true;
+	}
+
+	private async pruneLorebookReferences(lorebookId: string, lorebookName?: string): Promise<void> {
+		const targetId = lorebookId.trim();
+		const targetNameLower = typeof lorebookName === "string" ? lorebookName.trim().toLowerCase() : "";
+		const matchesRef = (rawRef: unknown): boolean => {
+			const str =
+				typeof rawRef === "string"
+					? rawRef.trim()
+					: rawRef &&
+							typeof rawRef === "object" &&
+							!Array.isArray(rawRef) &&
+							typeof (rawRef as Record<string, unknown>).name === "string"
+						? ((rawRef as Record<string, unknown>).name as string).trim()
+						: "";
+			if (!str) return false;
+			if (str === targetId) return true;
+			if (targetNameLower && str.toLowerCase() === targetNameLower) return true;
+			return false;
+		};
+
+		const auxKeys = ["extraWorldbooks", "extra_worldbooks", "charLore", "worldbooks"] as const;
+		const characters = await listJsonCollection<CharacterCard>(this.charactersDir);
+		const updates: Promise<void>[] = [];
+
+		for (const char of characters) {
+			const ext: Record<string, unknown> =
+				char.extensions && typeof char.extensions === "object" && !Array.isArray(char.extensions)
+					? { ...char.extensions }
+					: {};
+			let changed = false;
+			let clearCharBook = false;
+
+			const matchesCharBook = char.characterBook?.id === targetId;
+			const matchesWorld = typeof ext.world === "string" && matchesRef(ext.world);
+			if (matchesCharBook || matchesWorld) {
+				if (char.characterBook !== undefined) {
+					clearCharBook = true;
+					changed = true;
+				}
+				if (ext.world !== "") {
+					ext.world = "";
+					changed = true;
+				}
+			}
+
+			for (const key of auxKeys) {
+				const arr = ext[key];
+				if (!Array.isArray(arr)) continue;
+				const filtered = arr.filter((item) => !matchesRef(item));
+				if (filtered.length !== arr.length) {
+					ext[key] = filtered;
+					changed = true;
+				}
+			}
+
+			if (changed) {
+				const updated: CharacterCard = {
+					...char,
+					extensions: ext,
+					modificationDate: Math.floor(Date.now() / 1000),
+				};
+				if (clearCharBook) {
+					delete updated.characterBook;
+				}
+				updates.push(atomicWriteJson(join(this.charactersDir, `${char.id}.json`), updated));
+			}
+		}
+
+		if (updates.length > 0) {
+			await Promise.all(updates);
 		}
 	}
 

@@ -795,18 +795,24 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				let nextExtensions: Record<string, unknown> | undefined;
 				let nextCharacterBook: Lorebook | undefined | null = null;
 				if (body.extensions && typeof body.extensions === "object" && !Array.isArray(body.extensions)) {
+					const incomingExt = body.extensions as Record<string, unknown>;
 					nextExtensions = {
 						...(existing.extensions ?? {}),
-						...body.extensions,
+						...incomingExt,
 					};
-					if (Object.hasOwn(body.extensions, "extraWorldbooks")) {
-						const rawExtras = (body.extensions as Record<string, unknown>).extraWorldbooks;
+					if (Object.hasOwn(incomingExt, "extraWorldbooks")) {
+						const rawExtras = incomingExt.extraWorldbooks;
 						nextExtensions.extraWorldbooks = Array.isArray(rawExtras)
 							? rawExtras.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
 							: [];
+						for (const legacyKey of ["extra_worldbooks", "charLore", "worldbooks"] as const) {
+							if (!Object.hasOwn(incomingExt, legacyKey) || incomingExt[legacyKey] == null) {
+								delete nextExtensions[legacyKey];
+							}
+						}
 					}
-					if (Object.hasOwn(body.extensions, "world")) {
-						const rawWorld = (body.extensions as Record<string, unknown>).world;
+					if (Object.hasOwn(incomingExt, "world")) {
+						const rawWorld = incomingExt.world;
 						const worldRef = typeof rawWorld === "string" ? rawWorld.trim() : "";
 						nextExtensions.world = worldRef;
 						if (worldRef) {

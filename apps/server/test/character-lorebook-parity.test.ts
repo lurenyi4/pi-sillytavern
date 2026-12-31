@@ -18,7 +18,7 @@ describe("Character-Bound Lorebook & SillyTavern Parity", () => {
 			return { content: "Parity test reply." };
 		};
 		const faux = new FauxProvider({
-			responses: Array.from({ length: 20 }, () => recordAndReply),
+			responses: Array.from({ length: 30 }, () => recordAndReply),
 		});
 		server = createServer({ dataDir, port: 0, host: "127.0.0.1", fauxProvider: faux });
 		const started = await server.start();
@@ -771,5 +771,447 @@ describe("Character-Bound Lorebook & SillyTavern Parity", () => {
 		expect(chat.messages[0].content).toContain("Alt greeting one");
 		expect(chat.messages[0].swipes[0].content).toContain("Alt greeting one");
 		expect(chat.messages[0].swipes[1].content).toContain("Alt greeting two");
+	});
+
+	it("clears legacy extra_worldbooks, charLore, and worldbooks keys on PUT /api/characters/:id, clears boundCharacterId, and stops chat injection", async () => {
+		const aux1Res = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "legacy-aux-1",
+				name: "Legacy Aux One",
+				scope: "character",
+				boundCharacterId: "legacy-aux-char",
+				entries: [
+					{
+						uid: "la-1",
+						keys: ["relic"],
+						secondaryKeys: [],
+						content: "LEGACY_AUX_ONE_SECRET",
+						constant: true,
+						selective: false,
+						insertionOrder: 10,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(aux1Res.status).toBe(201);
+
+		const aux2Res = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "legacy-aux-2",
+				name: "Legacy Aux Two",
+				scope: "character",
+				boundCharacterId: "legacy-aux-char",
+				entries: [
+					{
+						uid: "la-2",
+						keys: ["relic"],
+						secondaryKeys: [],
+						content: "LEGACY_AUX_TWO_SECRET",
+						constant: true,
+						selective: false,
+						insertionOrder: 20,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(aux2Res.status).toBe(201);
+
+		const aux3Res = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "legacy-aux-3",
+				name: "Legacy Aux Three",
+				scope: "character",
+				boundCharacterId: "legacy-aux-char",
+				entries: [
+					{
+						uid: "la-3",
+						keys: ["relic"],
+						secondaryKeys: [],
+						content: "LEGACY_AUX_THREE_SECRET",
+						constant: true,
+						selective: false,
+						insertionOrder: 30,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(aux3Res.status).toBe(201);
+
+		const charRes = await fetch(`${baseUrl}/api/characters`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "legacy-aux-char",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Legacy Aux Character",
+				description: "Has legacy auxiliary lorebook keys.",
+				personality: "",
+				scenario: "",
+				firstMes: "Hello.",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "",
+				extensions: {
+					world: "",
+					extra_worldbooks: ["Legacy Aux One"],
+					charLore: [{ name: "Legacy Aux Two" }],
+					worldbooks: ["legacy-aux-3"],
+				},
+			}),
+		});
+		expect(charRes.status).toBe(201);
+
+		// Confirm all 3 legacy auxiliary lorebooks inject before clearing
+		const chatRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ characterId: "legacy-aux-char", title: "Legacy Aux Chat" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const chat = (await chatRes.json()) as { id: string };
+
+		const beforeIdx = capturedRequests.length;
+		const beforeSend = await fetch(`${baseUrl}/api/chats/${chat.id}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Tell me about the relic." }),
+		});
+		expect(beforeSend.status).toBe(200);
+		await beforeSend.text();
+		const beforePrompt = capturedRequests[beforeIdx]?.compiledPrompt.fullCanonical ?? "";
+		expect(beforePrompt).toContain("LEGACY_AUX_ONE_SECRET");
+		expect(beforePrompt).toContain("LEGACY_AUX_TWO_SECRET");
+		expect(beforePrompt).toContain("LEGACY_AUX_THREE_SECRET");
+
+		// Update character via PUT with extraWorldbooks: [] (omitting legacy keys)
+		const putRes = await fetch(`${baseUrl}/api/characters/legacy-aux-char`, {
+			method: "PUT",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				extensions: {
+					extraWorldbooks: [],
+				},
+			}),
+		});
+		expect(putRes.status).toBe(200);
+		const putData = (await putRes.json()) as {
+			character: { extensions: Record<string, unknown> };
+		};
+		expect(putData.character.extensions.extraWorldbooks).toEqual([]);
+		expect("extra_worldbooks" in putData.character.extensions).toBe(false);
+		expect("charLore" in putData.character.extensions).toBe(false);
+		expect("worldbooks" in putData.character.extensions).toBe(false);
+
+		// Verify boundCharacterId was cleared on all 3 previously owned auxiliary lorebooks
+		for (const bookId of ["legacy-aux-1", "legacy-aux-2", "legacy-aux-3"]) {
+			const lbRes = await fetch(`${baseUrl}/api/lorebooks/${bookId}`);
+			expect(lbRes.status).toBe(200);
+			const lbData = (await lbRes.json()) as { lorebook: { boundCharacterId?: string } };
+			expect(lbData.lorebook.boundCharacterId).toBeUndefined();
+		}
+
+		// Confirm none of the 3 legacy auxiliary lorebooks inject in chat anymore
+		const afterIdx = capturedRequests.length;
+		const afterSend = await fetch(`${baseUrl}/api/chats/${chat.id}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Tell me about the relic again." }),
+		});
+		expect(afterSend.status).toBe(200);
+		await afterSend.text();
+		const afterPrompt = capturedRequests[afterIdx]?.compiledPrompt.fullCanonical ?? "";
+		expect(afterPrompt).not.toContain("LEGACY_AUX_ONE_SECRET");
+		expect(afterPrompt).not.toContain("LEGACY_AUX_TWO_SECRET");
+		expect(afterPrompt).not.toContain("LEGACY_AUX_THREE_SECRET");
+	});
+
+	it("auto-adopts legacy pre-PR character with BOTH characterBook and non-empty extensions.world while skipping explicitly unbound extensions.world === ''", async () => {
+		// Write two pre-PR character files directly on disk without creating files in lorebooks/
+		const legacyWithWorldCard = {
+			id: "legacy-both-world-char",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "Legacy Both World",
+			description: "Exported from SillyTavern with both character_book and extensions.world.",
+			personality: "",
+			scenario: "",
+			firstMes: "Greetings.",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "",
+			characterVersion: "",
+			extensions: {
+				world: "Old Book Name",
+			},
+			characterBook: {
+				id: "old-book-id",
+				name: "Old Book Name",
+				enabled: true,
+				entries: [
+					{
+						uid: "old-1",
+						keys: ["sunstone"],
+						secondaryKeys: [],
+						comment: "Sunstone",
+						content: "LEGACY_BOTH_WORLD_ADOPTED_LORE",
+						constant: false,
+						selective: false,
+						insertionOrder: 50,
+						enabled: true,
+					},
+				],
+			},
+		};
+		await writeFile(
+			join(dataDir, "characters", "legacy-both-world-char.json"),
+			JSON.stringify(legacyWithWorldCard, null, 2),
+			"utf8",
+		);
+
+		const unboundCard = {
+			id: "legacy-unbound-world-char",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "Legacy Unbound World",
+			description: "Explicitly unbound with extensions.world === ''.",
+			personality: "",
+			scenario: "",
+			firstMes: "Hello.",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "",
+			characterVersion: "",
+			extensions: {
+				world: "",
+			},
+			characterBook: {
+				id: "should-not-resurrect-book",
+				name: "Should Not Resurrect",
+				enabled: true,
+				entries: [
+					{
+						uid: "snr-1",
+						keys: ["sunstone"],
+						secondaryKeys: [],
+						content: "UNBOUND_SHOULD_NOT_APPEAR",
+						constant: true,
+						selective: false,
+						insertionOrder: 50,
+						enabled: true,
+					},
+				],
+			},
+		};
+		await writeFile(
+			join(dataDir, "characters", "legacy-unbound-world-char.json"),
+			JSON.stringify(unboundCard, null, 2),
+			"utf8",
+		);
+
+		// GET /api/characters/:id should auto-adopt legacy-both-world-char
+		const charRes = await fetch(`${baseUrl}/api/characters/legacy-both-world-char`);
+		expect(charRes.status).toBe(200);
+		const charData = (await charRes.json()) as {
+			character: { extensions: { world?: string }; characterBook?: { id: string; name: string } };
+		};
+		expect(charData.character.extensions.world).toBe("old-book-id");
+		expect(charData.character.characterBook?.id).toBe("old-book-id");
+
+		// GET /api/lorebooks should include the adopted book and NOT the explicitly unbound one
+		const listRes = await fetch(`${baseUrl}/api/lorebooks`);
+		expect(listRes.status).toBe(200);
+		const listData = (await listRes.json()) as {
+			lorebooks: Array<{ id: string; name: string; scope: string; boundCharacterId?: string }>;
+		};
+		const adopted = listData.lorebooks.find((b) => b.id === "old-book-id");
+		expect(adopted).toBeDefined();
+		expect(adopted?.name).toBe("Old Book Name");
+		expect(adopted?.scope).toBe("character");
+		expect(adopted?.boundCharacterId).toBe("legacy-both-world-char");
+		expect(listData.lorebooks.some((b) => b.id === "should-not-resurrect-book")).toBe(false);
+
+		// Verify the explicitly unbound character stays unbound
+		const unboundRes = await fetch(`${baseUrl}/api/characters/legacy-unbound-world-char`);
+		expect(unboundRes.status).toBe(200);
+		const unboundData = (await unboundRes.json()) as {
+			character: { extensions: { world?: string } };
+		};
+		expect(unboundData.character.extensions.world).toBe("");
+
+		// Verify adopted lorebook is injected in chat for legacy-both-world-char
+		const chatRes = await fetch(`${baseUrl}/api/chats`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ characterId: "legacy-both-world-char", title: "Legacy Both Chat" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const chat = (await chatRes.json()) as { id: string };
+
+		const reqIdx = capturedRequests.length;
+		const sendRes = await fetch(`${baseUrl}/api/chats/${chat.id}/generate`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({ userInput: "Tell me about the sunstone." }),
+		});
+		expect(sendRes.status).toBe(200);
+		await sendRes.text();
+		const promptText = capturedRequests[reqIdx]?.compiledPrompt.fullCanonical ?? "";
+		expect(promptText).toContain("LEGACY_BOTH_WORLD_ADOPTED_LORE");
+		expect(promptText).not.toContain("UNBOUND_SHOULD_NOT_APPEAR");
+	});
+
+	it("cleans up character bindings and characterBook on DELETE /api/lorebooks/:id without resurrection and allows clean primary re-binding", async () => {
+		const charRes = await fetch(`${baseUrl}/api/characters`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "delete-lb-char",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Delete Lorebook Char",
+				description: "Tests lorebook deletion cleanup.",
+				personality: "",
+				scenario: "",
+				firstMes: "Hi.",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "",
+				extensions: {},
+			}),
+		});
+		expect(charRes.status).toBe(201);
+
+		// Create primary and auxiliary character-bound lorebooks
+		const primaryRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "del-primary-book",
+				name: "Primary To Delete",
+				scope: "character",
+				boundCharacterId: "delete-lb-char",
+				entries: [
+					{
+						uid: "dp-1",
+						keys: ["old"],
+						secondaryKeys: [],
+						content: "OLD_PRIMARY_CONTENT",
+						constant: false,
+						selective: false,
+						insertionOrder: 10,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(primaryRes.status).toBe(201);
+
+		const auxRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "del-aux-book",
+				name: "Aux To Delete",
+				scope: "character",
+				boundCharacterId: "delete-lb-char",
+				entries: [],
+			}),
+		});
+		expect(auxRes.status).toBe(201);
+
+		// Delete both the primary and auxiliary lorebooks
+		const delPrimary = await fetch(`${baseUrl}/api/lorebooks/del-primary-book`, { method: "DELETE" });
+		expect(delPrimary.status).toBe(200);
+
+		const delAux = await fetch(`${baseUrl}/api/lorebooks/del-aux-book`, { method: "DELETE" });
+		expect(delAux.status).toBe(200);
+
+		// Verify character's characterBook is cleared, extensions.world === "", and extraWorldbooks stripped
+		const charAfterDel = (await (await fetch(`${baseUrl}/api/characters/delete-lb-char`)).json()) as {
+			character: {
+				characterBook?: unknown;
+				extensions: { world?: string; extraWorldbooks?: string[] };
+			};
+		};
+		expect(charAfterDel.character.characterBook).toBeUndefined();
+		expect(charAfterDel.character.extensions.world).toBe("");
+		expect(charAfterDel.character.extensions.extraWorldbooks).toEqual([]);
+
+		// Verify deleted lorebooks do NOT resurrect on subsequent listLorebooks() or getCharacter()
+		const listAfterDel = (await (await fetch(`${baseUrl}/api/lorebooks`)).json()) as {
+			lorebooks: Array<{ id: string }>;
+		};
+		expect(listAfterDel.lorebooks.some((b) => b.id === "del-primary-book")).toBe(false);
+		expect(listAfterDel.lorebooks.some((b) => b.id === "del-aux-book")).toBe(false);
+
+		const charReRead = (await (await fetch(`${baseUrl}/api/characters/delete-lb-char`)).json()) as {
+			character: { characterBook?: unknown; extensions: { world?: string } };
+		};
+		expect(charReRead.character.characterBook).toBeUndefined();
+		expect(charReRead.character.extensions.world).toBe("");
+
+		// Create a new character-bound lorebook and verify it cleanly becomes the character's primary lorebook
+		const newPrimaryRes = await fetch(`${baseUrl}/api/lorebooks`, {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				id: "new-primary-book",
+				name: "Fresh Primary Book",
+				scope: "character",
+				boundCharacterId: "delete-lb-char",
+				entries: [
+					{
+						uid: "np-1",
+						keys: ["fresh"],
+						secondaryKeys: [],
+						content: "FRESH_PRIMARY_CONTENT",
+						constant: false,
+						selective: false,
+						insertionOrder: 10,
+						enabled: true,
+					},
+				],
+			}),
+		});
+		expect(newPrimaryRes.status).toBe(201);
+
+		const charAfterRebind = (await (await fetch(`${baseUrl}/api/characters/delete-lb-char`)).json()) as {
+			character: {
+				characterBook?: { id: string; name: string };
+				extensions: { world?: string; extraWorldbooks?: string[] };
+			};
+		};
+		expect(charAfterRebind.character.extensions.world).toBe("new-primary-book");
+		expect(charAfterRebind.character.characterBook?.id).toBe("new-primary-book");
+		expect(charAfterRebind.character.characterBook?.name).toBe("Fresh Primary Book");
+		expect(charAfterRebind.character.extensions.extraWorldbooks).toEqual([]);
 	});
 });
