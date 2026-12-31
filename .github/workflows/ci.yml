@@ -13,6 +13,11 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+env:
+  GIT_CONFIG_COUNT: "1"
+  GIT_CONFIG_KEY_0: "core.autocrlf"
+  GIT_CONFIG_VALUE_0: "false"
+
 jobs:
   check-and-test:
     name: Check & Test (${{ matrix.os }})
