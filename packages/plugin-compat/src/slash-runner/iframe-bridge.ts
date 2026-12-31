@@ -1,9 +1,10 @@
-import { BUILT_IN_EXTENSION_NAMES, BUILT_IN_EXTENSION_SETTINGS } from "../builtin-extensions.ts";
+import { BUILT_IN_EXTENSION_NAMES, BUILT_IN_EXTENSION_SETTINGS, TAVERN_HELPER_VERSION } from "../builtin-extensions.ts";
 import { parseDecorators } from "../prompt-template/decorators.ts";
 import {
 	extractStyledHtmlFragments,
 	generateJQueryLiteShim,
 	generateOpaqueOriginStorageShim,
+	generateZodV4Shim,
 } from "./iframe-compat-helpers.ts";
 import { type TavernHelper, tavern_events } from "./tavern-helper.ts";
 
@@ -550,10 +551,14 @@ export class IframeRpcHost {
 }
 
 export interface IframeContextSnapshot {
+	chatId?: string;
 	characterId?: string;
 	characterName?: string;
 	userName?: string;
 	chatMessages?: Array<{ name?: string; is_user?: boolean; mes?: string }>;
+	charWorldbooks?: { primary: string | null; additional: string[] };
+	worldbookNames?: string[];
+	globalWorldbookNames?: string[];
 }
 
 export interface IframeClientShimOptions {
@@ -628,15 +633,62 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	const scriptNameJson = safeJsonForInlineScript(options.scriptName ?? "");
 	const iframeNameJson = safeJsonForInlineScript(options.iframeName ?? "");
 	const contextSnapshotJson = safeJsonForInlineScript(options.contextSnapshot ?? {});
+	const tavernHelperVersionJson = safeJsonForInlineScript(TAVERN_HELPER_VERSION);
 	const storageNamespaceJson = safeJsonForInlineScript(
 		`${options.contextSnapshot?.characterId || "global"}:${options.scriptId || options.iframeName || "iframe"}`,
 	);
 	const storageShim = generateOpaqueOriginStorageShim();
 	const jqueryShim = generateJQueryLiteShim();
+	const zodShim = generateZodV4Shim();
 
 	return `(function () {
 	if (window.__piStShimInstalled) return;
 	window.__piStShimInstalled = true;
+	// Inherit host-provided Vue 3 & Lodash runtimes when running in same-origin iframe
+	if (!window.Vue) {
+		try {
+			if (window.parent && window.parent !== window && window.parent.Vue) {
+				window.Vue = window.parent.Vue;
+			}
+		} catch (_vueErr) {}
+	}
+	if (!window._) {
+		try {
+			if (window.parent && window.parent !== window && window.parent._) {
+				window._ = window.parent._;
+			}
+		} catch (_lodashErr) {}
+	}
+	// Remap deprecated "unload" listeners to "pagehide" to avoid Chromium Permissions-Policy console errors
+	if (typeof window.addEventListener === "function") {
+		var origAddEventListener = window.addEventListener.bind(window);
+		window.addEventListener = function (type, listener, options) {
+			return origAddEventListener(type === "unload" ? "pagehide" : type, listener, options);
+		};
+	}
+	if (typeof window.removeEventListener === "function") {
+		var origRemoveEventListener = window.removeEventListener.bind(window);
+		window.removeEventListener = function (type, listener, options) {
+			return origRemoveEventListener(type === "unload" ? "pagehide" : type, listener, options);
+		};
+	}
+	if (typeof HTMLElement !== "undefined" && HTMLElement.prototype && typeof HTMLElement.prototype.focus === "function") {
+		var origElemFocus = HTMLElement.prototype.focus;
+		HTMLElement.prototype.focus = function (opts) {
+			try {
+				if (
+					typeof document !== "undefined" &&
+					!document.hasFocus() &&
+					typeof navigator !== "undefined" &&
+					navigator.userActivation &&
+					!navigator.userActivation.isActive
+				) {
+					return;
+				}
+			} catch (_fErr) {}
+			return origElemFocus.apply(this, arguments);
+		};
+	}
 	var pending = new Map();
 	var listeners = new Map();
 	var reqCounter = 0;
@@ -647,6 +699,37 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var GENERATE_TIMEOUT_MS = Math.max(TIMEOUT_MS, 120000);
 	var stContextRef = null;
 	${storageShim}
+
+	function sanitizeForPostMessage(val, depth) {
+		var d = depth || 0;
+		if (d > 12 || val === null || val === undefined) return val;
+		var t = typeof val;
+		if (t === "string" || t === "number" || t === "boolean") return val;
+		if (t === "function" || t === "symbol" || t === "bigint") return undefined;
+		if (typeof val.then === "function") return undefined;
+		if (typeof Node !== "undefined" && val instanceof Node) return undefined;
+		if (val instanceof Date) return val.toISOString();
+		if (val instanceof RegExp) return val.toString();
+		if (Array.isArray(val)) {
+			var arr = [];
+			for (var i = 0; i < val.length; i++) arr.push(sanitizeForPostMessage(val[i], d + 1));
+			return arr;
+		}
+		if (t === "object") {
+			var out = {};
+			var ks = [];
+			try { ks = Object.keys(val); } catch (_e) { return {}; }
+			for (var k = 0; k < ks.length; k++) {
+				var key = ks[k];
+				try {
+					var v = sanitizeForPostMessage(val[key], d + 1);
+					if (v !== undefined) out[key] = v;
+				} catch (_e2) {}
+			}
+			return out;
+		}
+		return undefined;
+	}
 
 	function callRpc(method, args) {
 		if (disposed) {
@@ -660,7 +743,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				reject(new Error("TavernHelper RPC timeout for " + method));
 			}, effectiveTimeout);
 			pending.set(id, { resolve: resolve, reject: reject, timer: timer });
-			window.parent.postMessage({ __piStRpc: true, kind: "request", id: id, method: method, args: args || [] }, TARGET_ORIGIN);
+			var safeArgs = sanitizeForPostMessage(args || [], 0);
+			window.parent.postMessage({ __piStRpc: true, kind: "request", id: id, method: method, args: safeArgs }, TARGET_ORIGIN);
 		});
 	}
 
@@ -736,7 +820,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			callRpc("__subscribeEvent", [event]).catch(function () {});
 		}
 		list.push({ fn: fn, once: !!once });
-		return function () { removeListener(event, fn); };
+		var unsub = function () { removeListener(event, fn); };
+		unsub.stop = unsub;
+		return unsub;
 	}
 
 	function removeListener(event, fn) {
@@ -774,10 +860,12 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				if (cancelled || !evName) return;
 				activeUnsub = addListener(evName, fn, false);
 			}).catch(function () {});
-			return function () {
+			var unsubBtn = function () {
 				cancelled = true;
 				if (activeUnsub) activeUnsub();
 			};
+			unsubBtn.stop = unsubBtn;
+			return unsubBtn;
 		},
 		errorCatched: function (fn) {
 			if (typeof fn !== "function") return fn;
@@ -826,6 +914,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var LOCAL_SCRIPT_ID = ${scriptIdJson};
 	var LOCAL_SCRIPT_NAME = ${scriptNameJson};
 	var LOCAL_IFRAME_NAME = ${iframeNameJson};
+	var LOCAL_TAVERN_HELPER_VERSION = ${tavernHelperVersionJson};
+	var INITIAL_CONTEXT_SNAPSHOT = ${contextSnapshotJson};
 	if (LOCAL_SCRIPT_ID) {
 		helper.getScriptId = function () { return LOCAL_SCRIPT_ID; };
 	}
@@ -834,6 +924,30 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	}
 	if (LOCAL_IFRAME_NAME) {
 		helper.getIframeName = function () { return LOCAL_IFRAME_NAME; };
+	}
+	helper.getTavernHelperVersion = function () { return LOCAL_TAVERN_HELPER_VERSION; };
+	if (INITIAL_CONTEXT_SNAPSHOT && INITIAL_CONTEXT_SNAPSHOT.charWorldbooks) {
+		helper.getCharWorldbookNames = function (target) {
+			if (!target || target === "current") {
+				return {
+					primary: INITIAL_CONTEXT_SNAPSHOT.charWorldbooks.primary || null,
+					additional: Array.isArray(INITIAL_CONTEXT_SNAPSHOT.charWorldbooks.additional)
+						? INITIAL_CONTEXT_SNAPSHOT.charWorldbooks.additional.slice()
+						: []
+				};
+			}
+			return callRpc("getCharWorldbookNames", [target]);
+		};
+	}
+	if (INITIAL_CONTEXT_SNAPSHOT && Array.isArray(INITIAL_CONTEXT_SNAPSHOT.worldbookNames)) {
+		helper.getWorldbookNames = function () {
+			return INITIAL_CONTEXT_SNAPSHOT.worldbookNames.slice();
+		};
+	}
+	if (INITIAL_CONTEXT_SNAPSHOT && Array.isArray(INITIAL_CONTEXT_SNAPSHOT.globalWorldbookNames)) {
+		helper.getGlobalWorldbookNames = function () {
+			return INITIAL_CONTEXT_SNAPSHOT.globalWorldbookNames.slice();
+		};
 	}
 
 	// ==================== initializeGlobal / waitGlobalInitialized (cross-iframe hub) ====================
@@ -893,7 +1007,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 					id: id,
 					name: globalName,
 					method: methodName,
-					args: args || []
+					args: sanitizeForPostMessage(args || [], 0)
 				}, TARGET_ORIGIN);
 			} catch (err) {
 				clearTimeout(timer);
@@ -1274,10 +1388,222 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			}
 			return true;
 		}
-		window._ = {
-			get: lodashGet, set: lodashSet, has: lodashHas, merge: lodashMerge,
-			cloneDeep: cloneDeep, isEmpty: lodashIsEmpty, clamp: lodashClamp, uniq: lodashUniq, isEqual: lodashIsEqual
+		var ESCAPE_HTML_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+		var UNESCAPE_HTML_MAP = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'" };
+		function lodashEscape(str) {
+			return String(str == null ? "" : str).replace(/[&<>"']/g, function (ch) { return ESCAPE_HTML_MAP[ch] || ch; });
+		}
+		function lodashUnescape(str) {
+			return String(str == null ? "" : str).replace(/&(?:amp|lt|gt|quot|#39|#x27);/g, function (ent) { return UNESCAPE_HTML_MAP[ent] || ent; });
+		}
+		function lodashUnset(obj, path) {
+			if (obj == null || typeof obj !== "object") return true;
+			var segs = splitPath(path);
+			if (segs.length === 0) return true;
+			var parent = segs.length === 1 ? obj : lodashGet(obj, segs.slice(0, -1));
+			var last = segs[segs.length - 1];
+			if (parent != null && typeof parent === "object" && !FORBIDDEN[last]) {
+				delete parent[last];
+			}
+			return true;
+		}
+		function lodashPick(obj, keys) {
+			var out = {};
+			if (obj == null || typeof obj !== "object") return out;
+			var list = Array.isArray(keys) ? keys : Array.prototype.slice.call(arguments, 1);
+			for (var i = 0; i < list.length; i++) {
+				var k = String(list[i]);
+				if (!FORBIDDEN[k] && Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
+			}
+			return out;
+		}
+		function lodashOmit(obj, keys) {
+			var out = {};
+			if (obj == null || typeof obj !== "object") return out;
+			var drop = new Set(Array.isArray(keys) ? keys.map(String) : Array.prototype.slice.call(arguments, 1).map(String));
+			var all = Object.keys(obj);
+			for (var i = 0; i < all.length; i++) {
+				if (!FORBIDDEN[all[i]] && !drop.has(all[i])) out[all[i]] = obj[all[i]];
+			}
+			return out;
+		}
+		function lodashDebounce(fn, wait) {
+			var timer = null;
+			var debounced = function () {
+				var ctx = this, args = arguments;
+				if (timer) clearTimeout(timer);
+				timer = setTimeout(function () { timer = null; fn.apply(ctx, args); }, Number(wait) || 0);
+			};
+			debounced.cancel = function () { if (timer) { clearTimeout(timer); timer = null; } };
+			return debounced;
+		}
+		function lodashThrottle(fn, wait) {
+			var last = 0, timer = null;
+			var w = Number(wait) || 0;
+			var throttled = function () {
+				var ctx = this, args = arguments, now = Date.now();
+				var rem = w - (now - last);
+				if (rem <= 0) {
+					if (timer) { clearTimeout(timer); timer = null; }
+					last = now;
+					fn.apply(ctx, args);
+				} else if (!timer) {
+					timer = setTimeout(function () { timer = null; last = Date.now(); fn.apply(ctx, args); }, rem);
+				}
+			};
+			throttled.cancel = function () { if (timer) { clearTimeout(timer); timer = null; } };
+			return throttled;
+		}
+		function lodashUpdate(obj, path, updater) {
+			if (obj == null || typeof obj !== "object") return obj;
+			var cur = lodashGet(obj, path);
+			var next = typeof updater === "function" ? updater(cur) : updater;
+			return lodashSet(obj, path, next);
+		}
+		function lodashDefaults(target) {
+			if (target == null || typeof target !== "object") return target;
+			for (var a = 1; a < arguments.length; a++) {
+				var src = arguments[a];
+				if (!src || typeof src !== "object") continue;
+				var ks = Object.keys(src);
+				for (var k = 0; k < ks.length; k++) {
+					var key = ks[k];
+					if (!FORBIDDEN[key] && target[key] === undefined) target[key] = src[key];
+				}
+			}
+			return target;
+		}
+		function lodashDefaultsDeep(target) {
+			if (target == null || typeof target !== "object") return target;
+			for (var a = 1; a < arguments.length; a++) {
+				var src = arguments[a];
+				if (!isPlain(src)) continue;
+				var ks = Object.keys(src);
+				for (var k = 0; k < ks.length; k++) {
+					var key = ks[k];
+					if (FORBIDDEN[key] || src[key] === undefined) continue;
+					if (isPlain(src[key]) && isPlain(target[key])) lodashDefaultsDeep(target[key], src[key]);
+					else if (target[key] === undefined) target[key] = cloneDeep(src[key]);
+				}
+			}
+			return target;
+		}
+		var lodashMethods = {
+			get: lodashGet, set: lodashSet, has: lodashHas, unset: lodashUnset, update: lodashUpdate,
+			merge: lodashMerge, defaults: lodashDefaults, defaultsDeep: lodashDefaultsDeep,
+			assign: Object.assign, cloneDeep: cloneDeep, isEmpty: lodashIsEmpty, clamp: lodashClamp,
+			uniq: lodashUniq, isEqual: lodashIsEqual, escape: lodashEscape, unescape: lodashUnescape,
+			pick: lodashPick, omit: lodashOmit, debounce: lodashDebounce, throttle: lodashThrottle,
+			isPlainObject: isPlain,
+			isString: function (v) { return typeof v === "string"; },
+			isNumber: function (v) { return typeof v === "number"; },
+			isBoolean: function (v) { return typeof v === "boolean"; },
+			isArray: Array.isArray,
+			isObject: function (v) { return v !== null && (typeof v === "object" || typeof v === "function"); },
+			isFunction: function (v) { return typeof v === "function"; },
+			isNil: function (v) { return v === null || v === undefined; },
+			isNull: function (v) { return v === null; },
+			isUndefined: function (v) { return v === undefined; },
+			keys: function (o) { return o && typeof o === "object" ? Object.keys(o) : []; },
+			values: function (o) { return o && typeof o === "object" ? Object.values(o) : []; },
+			entries: function (o) { return o && typeof o === "object" ? Object.entries(o) : []; },
+			map: function (col, fn) {
+				var iter = typeof fn === "string" ? function (x) { return lodashGet(x, fn); } : fn;
+				if (Array.isArray(col)) return col.map(iter);
+				if (col && typeof col === "object") return Object.keys(col).map(function (k) { return iter(col[k], k, col); });
+				return [];
+			},
+			filter: function (col, fn) {
+				var iter = typeof fn === "string" ? function (x) { return Boolean(lodashGet(x, fn)); } : (typeof fn === "function" ? fn : Boolean);
+				if (Array.isArray(col)) return col.filter(iter);
+				if (col && typeof col === "object") return Object.keys(col).filter(function (k) { return iter(col[k], k, col); }).map(function (k) { return col[k]; });
+				return [];
+			},
+			find: function (col, fn) {
+				if (Array.isArray(col)) return col.find(fn);
+				if (col && typeof col === "object") {
+					var ks = Object.keys(col);
+					for (var i = 0; i < ks.length; i++) if (fn(col[ks[i]], ks[i], col)) return col[ks[i]];
+				}
+				return undefined;
+			},
+			forEach: function (col, fn) {
+				if (Array.isArray(col)) { col.forEach(fn); return col; }
+				if (col && typeof col === "object") { Object.keys(col).forEach(function (k) { fn(col[k], k, col); }); }
+				return col;
+			},
+			reduce: function (col, fn, acc) {
+				if (Array.isArray(col)) return arguments.length >= 3 ? col.reduce(fn, acc) : col.reduce(fn);
+				if (col && typeof col === "object") return Object.keys(col).reduce(function (a, k) { return fn(a, col[k], k, col); }, acc);
+				return acc;
+			},
+			some: function (col, fn) { return Array.isArray(col) ? col.some(fn) : false; },
+			every: function (col, fn) { return Array.isArray(col) ? col.every(fn) : true; },
+			includes: function (col, val) {
+				if (typeof col === "string" || Array.isArray(col)) return col.indexOf(val) !== -1;
+				if (col && typeof col === "object") return Object.values(col).indexOf(val) !== -1;
+				return false;
+			},
+			mapValues: function (o, fn) {
+				var out = {};
+				if (!o || typeof o !== "object") return out;
+				var ks = Object.keys(o);
+				for (var i = 0; i < ks.length; i++) out[ks[i]] = fn(o[ks[i]], ks[i], o);
+				return out;
+			},
+			compact: function (arr) { return Array.isArray(arr) ? arr.filter(Boolean) : []; },
+			flatten: function (arr) { return Array.isArray(arr) ? arr.flat() : []; },
+			flatMap: function (col, fn) { return Array.isArray(col) ? col.flatMap(fn) : []; },
+			first: function (arr) { return Array.isArray(arr) ? arr[0] : undefined; },
+			head: function (arr) { return Array.isArray(arr) ? arr[0] : undefined; },
+			last: function (arr) { return Array.isArray(arr) && arr.length > 0 ? arr[arr.length - 1] : undefined; },
+			uniqBy: function (arr, fn) {
+				if (!Array.isArray(arr)) return [];
+				var seen = new Set();
+				var out = [];
+				var iter = typeof fn === "string" ? function (x) { return lodashGet(x, fn); } : fn;
+				for (var i = 0; i < arr.length; i++) {
+					var key = iter(arr[i]);
+					if (!seen.has(key)) { seen.add(key); out.push(arr[i]); }
+				}
+				return out;
+			},
+			sortBy: function (arr, fn) {
+				if (!Array.isArray(arr)) return [];
+				var iter = typeof fn === "string" ? function (x) { return lodashGet(x, fn); } : (typeof fn === "function" ? fn : function (x) { return x; });
+				return arr.slice().sort(function (a, b) {
+					var ka = iter(a), kb = iter(b);
+					return ka < kb ? -1 : ka > kb ? 1 : 0;
+				});
+			},
+			noop: function () {},
+			identity: function (x) { return x; },
+			trim: function (s) { return String(s == null ? "" : s).trim(); },
+			startsWith: function (s, t) { return String(s == null ? "" : s).startsWith(String(t)); },
+			endsWith: function (s, t) { return String(s == null ? "" : s).endsWith(String(t)); }
 		};
+		function LodashWrapper(val) {
+			this.__wrapped__ = val;
+		}
+		LodashWrapper.prototype.value = function () { return this.__wrapped__; };
+		LodashWrapper.prototype.valueOf = function () { return this.__wrapped__; };
+		LodashWrapper.prototype.toJSON = function () { return this.__wrapped__; };
+		LodashWrapper.prototype.chain = function () { return this; };
+		var methodNames = Object.keys(lodashMethods);
+		for (var mi = 0; mi < methodNames.length; mi++) {
+			(function (mName) {
+				LodashWrapper.prototype[mName] = function () {
+					var args = [this.__wrapped__].concat(Array.prototype.slice.call(arguments));
+					return new LodashWrapper(lodashMethods[mName].apply(null, args));
+				};
+			})(methodNames[mi]);
+		}
+		function lodashFn(val) {
+			return val instanceof LodashWrapper ? val : new LodashWrapper(val);
+		}
+		lodashFn.chain = function (val) { return new LodashWrapper(val); };
+		Object.assign(lodashFn, lodashMethods);
+		window._ = lodashFn;
 	}
 
 	// ==================== window.YAML (lightweight parse/stringify) ====================
@@ -1449,52 +1775,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	// ==================== window.tavern_events & window.z ====================
 	window.tavern_events = ${eventsJson};
-	if (!window.z) {
-		function makeSchema(check) {
-			var schema = {
-				safeParse: function (val) {
-					try { return { success: true, data: check(val) }; }
-					catch (err) { return { success: false, error: { message: err && err.message ? err.message : String(err) } }; }
-				},
-				parse: function (val) { return check(val); },
-				optional: function () {
-					return makeSchema(function (v) { return v === undefined ? undefined : check(v); });
-				},
-				nullable: function () {
-					return makeSchema(function (v) { return v === null ? null : check(v); });
-				},
-				default: function (defVal) {
-					return makeSchema(function (v) { return v === undefined ? (typeof defVal === "function" ? defVal() : defVal) : check(v); });
-				}
-			};
-			return schema;
-		}
-		window.z = {
-			string: function () { return makeSchema(function (v) { if (typeof v !== "string") throw new Error("Expected string"); return v; }); },
-			number: function () { return makeSchema(function (v) { if (typeof v !== "number" || !Number.isFinite(v)) throw new Error("Expected number"); return v; }); },
-			boolean: function () { return makeSchema(function (v) { if (typeof v !== "boolean") throw new Error("Expected boolean"); return v; }); },
-			any: function () { return makeSchema(function (v) { return v; }); },
-			unknown: function () { return makeSchema(function (v) { return v; }); },
-			enum: function (values) { return makeSchema(function (v) { if (!Array.isArray(values) || values.indexOf(v) === -1) throw new Error("Invalid enum value"); return v; }); },
-			array: function (itemSchema) {
-				return makeSchema(function (v) {
-					if (!Array.isArray(v)) throw new Error("Expected array");
-					return v.map(function (item) { return itemSchema.parse(item); });
-				});
-			},
-			object: function (shape) {
-				return makeSchema(function (v) {
-					if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error("Expected object");
-					var out = {};
-					var keys = Object.keys(shape || {});
-					for (var k = 0; k < keys.length; k++) {
-						var key = keys[k];
-						out[key] = shape[key].parse(v[key]);
-					}
-					return out;
-				});
-			}
-		};
+	${zodShim}
+	if (typeof window.registerVariableSchema !== "function") {
+		window.registerVariableSchema = function () {};
 	}
 
 	${jqueryShim}
@@ -1556,14 +1839,65 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			executeSlashCommandsWithOptions: function (cmd) { return helper.triggerSlashWithResult(cmd); },
 			registerMacro: function (name, val) {
 				return helper.registerMacroLike("{{" + name + "}}", typeof val === "function" ? val : String(val == null ? "" : val));
-			}
+			},
+			unregisterMacro: function (name) {
+				return helper.unregisterMacroLike("{{" + name + "}}");
+			},
+			getCurrentChatId: function () {
+				return contextSnapshot.chatId || "current";
+			},
+			getCurrentLocale: function () {
+				return (typeof navigator !== "undefined" && navigator.language) || "en-US";
+			},
+			getRequestHeaders: function () {
+				return { "Content-Type": "application/json" };
+			},
+			getCharacterCardFields: function () {
+				return { description: "", personality: "", scenario: "", system: "", jailbreak: "", persona: "", mesExamples: "" };
+			},
+			getChatCompletionModel: function () {
+				return "";
+			},
+			chatCompletionSettings: {},
+			loadWorldInfo: function (name) {
+				return Promise.resolve(helper.getWorldbook(name)).then(function (list) {
+					var entries = {};
+					if (Array.isArray(list)) {
+						for (var i = 0; i < list.length; i++) {
+							var e = list[i];
+							if (!e) continue;
+							var uid = e.uid !== undefined ? e.uid : i;
+							entries[String(uid)] = {
+								uid: uid,
+								key: Array.isArray(e.strategy && e.strategy.keys) ? e.strategy.keys : (Array.isArray(e.keys) ? e.keys : []),
+								comment: e.name || e.comment || "",
+								content: e.content || "",
+								disable: e.enabled === false,
+								constant: !!(e.strategy && e.strategy.type === "constant"),
+								order: (e.position && typeof e.position.order === "number") ? e.position.order : 100
+							};
+						}
+					}
+					return { entries: entries };
+				});
+			},
+			callGenericPopup: function () {
+				return Promise.resolve(0);
+			},
+			POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null },
+			POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4, CROP: 5 },
+			ToolManager: {
+				registerFunctionTool: function () {},
+				unregisterFunctionTool: function () {},
+				isToolCallingSupported: function () { return false; }
+			},
+			unregisterFunctionTool: function () {}
+		};
+		stContext.getContext = function () {
+			return stContext;
 		};
 		stContextRef = stContext;
-		window.SillyTavern = {
-			getContext: function () {
-				return stContext;
-			}
-		};
+		window.SillyTavern = stContext;
 	}
 
 	helper.builtin = {
@@ -1813,9 +2147,10 @@ export interface ExtractIframeBlocksResult {
 	textWithPlaceholders: string;
 }
 
-const FENCED_HTML_RE = /```(?:html|htm)\s*\r?\n([\s\S]*?)```/gi;
+const FENCED_HTML_RE = /```(html|htm)?[ \t]*\r?\n([\s\S]*?)```/gi;
 const RAW_HTML_DOC_RE = /(?:<!DOCTYPE\s+html[^>]*>\s*)?<html\b[^>]*>[\s\S]*?<\/html>/gi;
 const INTERACTIVE_HTML_HINT_RE = /<(?:!doctype|html|head|body|script|style|canvas|svg|iframe)\b/i;
+const BARE_FENCE_HTML_DOC_RE = /^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i;
 
 /**
  * Detects JS-Slash-Runner `<html>...</html>`, fenced `` ```html ... ``` ``, and `@@iframe`
@@ -1842,10 +2177,11 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		};
 	}
 
-	// 2. Extract fenced ```html ... ``` blocks containing interactive/document HTML
-	let working = content.replace(FENCED_HTML_RE, (fullMatch, inner: string) => {
+	// 2. Extract fenced ```html ... ``` (and bare ``` ... ``` containing HTML document/body markup)
+	let working = content.replace(FENCED_HTML_RE, (fullMatch, lang: string | undefined, inner: string) => {
 		const trimmed = inner.trim();
-		if (!INTERACTIVE_HTML_HINT_RE.test(trimmed)) {
+		const isExplicitHtml = Boolean(lang);
+		if (isExplicitHtml ? !INTERACTIVE_HTML_HINT_RE.test(trimmed) : !BARE_FENCE_HTML_DOC_RE.test(trimmed)) {
 			return fullMatch;
 		}
 		counter++;

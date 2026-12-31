@@ -1928,10 +1928,23 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				res.end();
 				return;
 			}
+			if (pathname === "/version") {
+				sendJson(res, 200, {
+					pkgVersion: "1.12.14",
+					gitBranch: "release",
+					gitRevision: "pi-sillytavern",
+					commitDate: "",
+					isLatest: true,
+					agent: "pi-sillytavern",
+				});
+				return;
+			}
 			if (pathname === "/" || pathname === "/index.html") {
 				if (await tryServeFile(res, join(webDir, "public", "index.html"), headOnly)) return;
 			} else if (pathname === "/styles.css") {
 				if (await tryServeFile(res, join(webDir, "public", "styles.css"), headOnly)) return;
+			} else if (/^\/vendor\/[a-zA-Z0-9._-]+\.js$/.test(pathname)) {
+				if (await tryServeFile(res, join(webDir, "dist", pathname.slice(1)), headOnly)) return;
 			} else if (/^\/[a-zA-Z0-9._-]+\.(?:js|js\.map)$/.test(pathname)) {
 				if (await tryServeFile(res, join(webDir, "dist", pathname.slice(1)), headOnly)) return;
 			}

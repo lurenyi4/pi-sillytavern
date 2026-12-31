@@ -1272,7 +1272,26 @@ export class ChatOrchestrator {
 		// Pre-filter regex scripts applicable to editdisplay / markdown stage once per view
 		// Upstream SillyTavern: any script with `markdownOnly: true` runs on markdown display (even if `promptOnly` is also true).
 		const displayRegexScripts = context.regexScripts.filter((script) => !script.disabled && script.markdownOnly);
+		const extWorld =
+			context.character.extensions &&
+			typeof context.character.extensions === "object" &&
+			!Array.isArray(context.character.extensions) &&
+			typeof (context.character.extensions as Record<string, unknown>).world === "string"
+				? ((context.character.extensions as Record<string, unknown>).world as string).trim() || null
+				: null;
+		const boundLorebooks = context.lorebooks.filter((lb) => lb.boundCharacterId === context.character.id);
+		const primaryWorldbookName =
+			(extWorld && context.lorebooks.find((lb) => lb.name === extWorld || lb.id === extWorld)?.name) ??
+			boundLorebooks[0]?.name ??
+			extWorld ??
+			null;
+		const additionalWorldbookNames = boundLorebooks
+			.map((lb) => lb.name)
+			.filter((name) => name !== primaryWorldbookName);
+		const worldbookNames = context.lorebooks.map((lb) => lb.name);
+		const globalWorldbookNames = context.lorebooks.filter((lb) => !lb.boundCharacterId).map((lb) => lb.name);
 		const contextSnapshot: IframeContextSnapshot = {
+			chatId: session.id,
 			characterId: context.character.id,
 			characterName: context.character.name,
 			userName: context.activeUserName,
@@ -1281,6 +1300,12 @@ export class ChatOrchestrator {
 				is_user: m.role === "user",
 				mes: m.content,
 			})),
+			charWorldbooks: {
+				primary: primaryWorldbookName,
+				additional: additionalWorldbookNames,
+			},
+			worldbookNames,
+			globalWorldbookNames,
 		};
 
 		const hasEditDisplayTriggers = context.triggerScripts.length > 0;

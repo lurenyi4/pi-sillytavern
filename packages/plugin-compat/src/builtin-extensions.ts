@@ -1,6 +1,6 @@
 import type { ExtensionType } from "./slash-runner/runtime.ts";
 
-export const TAVERN_HELPER_VERSION = "3.0.0";
+export const TAVERN_HELPER_VERSION = "3.5.0";
 
 export const BUILT_IN_EXTENSION_NAMES: readonly string[] = Object.freeze([
 	"third-party/JS-Slash-Runner",

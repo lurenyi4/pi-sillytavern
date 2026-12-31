@@ -117,7 +117,7 @@ test.describe("Chinese i18n, Built-in Extensions Parity & Starter Presets UX", (
 		const probe = frame.locator("#ext-probe");
 		await expect(probe).toContainText('"hasJsr":true', { timeout: 10_000 });
 		await expect(probe).toContainText('"hasPt":true');
-		await expect(probe).toContainText('"ver":"3.0.0"');
+		await expect(probe).toContainText('"ver":"3.5.0"');
 		await expect(probe).toContainText('"hasCtxJsr":true');
 		await expect(probe).toContainText('"hasCtxPt":true');
 	});

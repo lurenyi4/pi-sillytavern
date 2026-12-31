@@ -1201,7 +1201,10 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 
 		const iframe = document.createElement("iframe");
 		iframe.className = "tavern-script-runner";
-		iframe.setAttribute("sandbox", "allow-scripts");
+		iframe.setAttribute(
+			"sandbox",
+			"allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads",
+		);
 		iframe.dataset.scriptId = script.id;
 		iframe.dataset.scriptName = script.name;
 		iframe.title = `Tavern Helper Script: ${script.name}`;
@@ -2600,10 +2603,18 @@ function renderSidebar(): void {
 
 // ---- Message Rendering, Steered Retry, Copy, Fork, Continue & Inline Editor ----
 
-function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: boolean } = {}): HTMLDivElement {
+function buildMessageElement(
+	msg: RenderedMessage,
+	options: { isLastAssistant?: boolean; messageIndex?: number } = {},
+): HTMLDivElement {
 	const card = document.createElement("div");
-	card.className = `message role-${msg.role}`;
+	card.className = `message role-${msg.role} mes`;
 	card.dataset.messageId = msg.id;
+	if (typeof options.messageIndex === "number") {
+		card.setAttribute("mesid", String(options.messageIndex));
+	}
+	card.setAttribute("is_user", msg.role === "user" ? "true" : "false");
+	card.setAttribute("is_system", msg.role === "system" ? "true" : "false");
 	card.setAttribute("data-testid", "message-item");
 
 	const header = document.createElement("div");
@@ -2906,7 +2917,7 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 		card.appendChild(editor);
 	} else {
 		const body = document.createElement("div");
-		body.className = "message-body";
+		body.className = "message-body mes_text";
 		const displayText = (msg.displayContent ?? msg.content).replace(/<!--PI_ST_IFRAME:[^>]+-->/g, "").trim();
 		body.innerHTML = renderRichMarkdown(displayText);
 		card.appendChild(body);
@@ -2917,7 +2928,10 @@ function buildMessageElement(msg: RenderedMessage, options: { isLastAssistant?: 
 			const scopedBlockId = `${msg.id}::${block.id}`;
 			const iframe = document.createElement("iframe");
 			iframe.className = "iframe-widget";
-			iframe.setAttribute("sandbox", "allow-scripts");
+			iframe.setAttribute(
+				"sandbox",
+				"allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads",
+			);
 			iframe.dataset.blockId = scopedBlockId;
 			iframe.dataset.messageId = msg.id;
 			const widgetNs = `${state.activeChat?.characterId || state.activeCharacterId || "global"}:${scopedBlockId}`;
@@ -3019,7 +3033,7 @@ function initVirtualList(): void {
 					}
 				}
 			}
-			return buildMessageElement(msg, { isLastAssistant: index === lastAssistantIndex });
+			return buildMessageElement(msg, { isLastAssistant: index === lastAssistantIndex, messageIndex: index });
 		},
 		onItemMounted: (card, msg) => {
 			if (state.activeChat) {

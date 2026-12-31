@@ -196,6 +196,7 @@ export function wrapTavernHelperScriptHtml(
 </head>
 <body>
 <div id="extensions_settings"></div>
+<select id="world_info_sort_order" style="display:none" aria-hidden="true"><option value="13">Custom</option></select>
 ${userScriptTag}
 </body>
 </html>`;
