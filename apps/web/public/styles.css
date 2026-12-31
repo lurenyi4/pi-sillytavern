@@ -2584,6 +2584,42 @@ body {
 	flex-wrap: wrap;
 }
 
+.tavern-script-runners-host {
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	margin-top: 6px;
+}
+
+.tavern-script-runner-slot {
+	display: contents;
+}
+
+.tavern-script-runner-slot.has-ui {
+	display: flex;
+	flex-direction: column;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--surface-2);
+	overflow: hidden;
+}
+
+.tavern-script-panel-header {
+	display: none;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 6px 10px;
+	font-size: 12px;
+	font-weight: 600;
+	background: var(--surface-3);
+	border-bottom: 1px solid var(--border);
+}
+
+.tavern-script-runner-slot.has-ui .tavern-script-panel-header {
+	display: flex;
+}
+
 .tavern-script-runner {
 	position: fixed;
 	width: 0;
@@ -2591,6 +2627,42 @@ body {
 	border: 0;
 	visibility: hidden;
 	pointer-events: none;
+}
+
+.tavern-script-runner-slot.has-ui .tavern-script-runner {
+	position: static;
+	width: 100%;
+	min-height: 120px;
+	height: 220px;
+	visibility: visible;
+	pointer-events: auto;
+	background: transparent;
+}
+
+.tavern-script-runner-slot.has-ui.is-collapsed .tavern-script-runner {
+	position: fixed;
+	width: 0;
+	height: 0;
+	visibility: hidden;
+	pointer-events: none;
+}
+
+.code-textarea,
+.code-input {
+	font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.script-flags-row {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 10px 14px;
+	margin-top: 4px;
+}
+
+.script-import-label {
+	cursor: pointer;
 }
 
 .badge-error {

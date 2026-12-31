@@ -17,6 +17,14 @@ export const MAX_REGEX_AMBIGUOUS_CHOICES = 3;
 export const MAX_REGEX_CAPTURING_GROUPS = 16;
 export const MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK = 40;
 
+export interface SafeRegexAnalysisOptions {
+	allowLookarounds?: boolean;
+	allowBackreferences?: boolean;
+	maxCapturingGroups?: number;
+	maxAmbiguousChoices?: number;
+	allowSeparatedOverlappingQuantifiers?: boolean;
+}
+
 export interface CharSet {
 	w0: number; // ASCII 0..31
 	w1: number; // ASCII 32..63
@@ -224,13 +232,15 @@ function analyzeNode(
 	followSet: CharSet,
 	incomingActive: CharSet[],
 	state: AnalysisState,
+	options: SafeRegexAnalysisOptions,
 ): AnalysisResult {
+	const maxAmbiguousChoices = options.maxAmbiguousChoices ?? MAX_REGEX_AMBIGUOUS_CHOICES;
 	switch (node.kind) {
 		case "anchor":
 			return { error: null, outgoingActive: incomingActive };
 
 		case "atom": {
-			if (node.isBackref) {
+			if (node.isBackref && !options.allowBackreferences) {
 				return {
 					error: "Backreferences are not permitted in untrusted regular expressions",
 					outgoingActive: [],
@@ -247,12 +257,20 @@ function analyzeNode(
 
 		case "group":
 			if (node.lookaround) {
-				return {
-					error: "Lookaround assertions are not permitted in untrusted regular expressions",
-					outgoingActive: [],
-				};
+				if (!options.allowLookarounds) {
+					return {
+						error: "Lookaround assertions are not permitted in untrusted regular expressions",
+						outgoingActive: [],
+					};
+				}
+				// Always analyze the lookaround body so nested quantifiers / catastrophic
+				// backtracking inside lookarounds are still caught, while preserving
+				// zero-width incomingActive for subsequent sibling nodes.
+				const inner = analyzeNode(node.body, insideRepeatingQuantifier, emptyCharSet(), [], state, options);
+				if (inner.error) return inner;
+				return { error: null, outgoingActive: incomingActive };
 			}
-			return analyzeNode(node.body, insideRepeatingQuantifier, followSet, incomingActive, state);
+			return analyzeNode(node.body, insideRepeatingQuantifier, followSet, incomingActive, state, options);
 
 		case "alt": {
 			const branchFirsts: CharSet[] = [];
@@ -290,16 +308,16 @@ function analyzeNode(
 			if (overlappingOrNullableCount > 0) {
 				const capturePenalty = countCapturingGroups(node) > 1 ? 1 : 0;
 				state.ambiguousChoices += Math.max(1, Math.ceil(Math.log2(overlappingOrNullableCount + 1))) + capturePenalty;
-				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
+				if (state.ambiguousChoices > maxAmbiguousChoices) {
 					return {
-						error: `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`,
+						error: `Regex exceeds maximum ambiguous branching complexity (${maxAmbiguousChoices})`,
 						outgoingActive: [],
 					};
 				}
 			}
 			const mergedOutgoing: CharSet[] = [];
 			for (const branch of node.branches) {
-				const res = analyzeNode(branch, insideRepeatingQuantifier, followSet, incomingActive, state);
+				const res = analyzeNode(branch, insideRepeatingQuantifier, followSet, incomingActive, state, options);
 				if (res.error) return res;
 				for (const cs of res.outgoingActive) {
 					addUniqueCharSet(mergedOutgoing, cs);
@@ -320,7 +338,7 @@ function analyzeNode(
 
 			let active = incomingActive;
 			for (let i = 0; i < node.items.length; i++) {
-				const res = analyzeNode(node.items[i], insideRepeatingQuantifier, itemFollows[i], active, state);
+				const res = analyzeNode(node.items[i], insideRepeatingQuantifier, itemFollows[i], active, state, options);
 				if (res.error) return res;
 				active = res.outgoingActive;
 			}
@@ -380,7 +398,7 @@ function analyzeNode(
 				}
 			}
 
-			if (isVariableRepeating) {
+			if (isVariableRepeating && !options.allowSeparatedOverlappingQuantifiers) {
 				const leading = firstCharSet(node.body);
 				for (const prevSet of incomingActive) {
 					if (charSetsOverlap(prevSet, leading)) {
@@ -396,9 +414,9 @@ function analyzeNode(
 				const choiceBits = Number.isFinite(node.max) ? Math.max(1, Math.ceil(Math.log2(node.max - node.min + 1))) : 1;
 				const capturePenalty = countCapturingGroups(node.body) > 1 ? 1 : 0;
 				state.ambiguousChoices += choiceBits + capturePenalty;
-				if (state.ambiguousChoices > MAX_REGEX_AMBIGUOUS_CHOICES) {
+				if (state.ambiguousChoices > maxAmbiguousChoices) {
 					return {
-						error: `Regex exceeds maximum ambiguous branching complexity (${MAX_REGEX_AMBIGUOUS_CHOICES})`,
+						error: `Regex exceeds maximum ambiguous branching complexity (${maxAmbiguousChoices})`,
 						outgoingActive: [],
 					};
 				}
@@ -406,7 +424,14 @@ function analyzeNode(
 
 			const bodyFollow = node.max > 1 ? unionCharSets(firstCharSet(node.body), followSet) : followSet;
 			const bodyIncoming = node.max === 0 ? [] : incomingActive;
-			const bodyRes = analyzeNode(node.body, insideRepeatingQuantifier || isRepeating, bodyFollow, bodyIncoming, state);
+			const bodyRes = analyzeNode(
+				node.body,
+				insideRepeatingQuantifier || isRepeating,
+				bodyFollow,
+				bodyIncoming,
+				state,
+				options,
+			);
 			if (bodyRes.error) return bodyRes;
 
 			const outgoing: CharSet[] = [];
@@ -428,10 +453,11 @@ function analyzeNode(
 	}
 }
 
-export function analyzeRegexAst(ast: RegexNode): string | null {
+export function analyzeRegexAst(ast: RegexNode, options: SafeRegexAnalysisOptions = {}): string | null {
+	const maxCapturingGroups = options.maxCapturingGroups ?? MAX_REGEX_CAPTURING_GROUPS;
 	const totalCaptures = countCapturingGroups(ast);
-	if (totalCaptures > MAX_REGEX_CAPTURING_GROUPS) {
-		return `Regex capturing group count (${totalCaptures}) exceeds maximum (${MAX_REGEX_CAPTURING_GROUPS})`;
+	if (totalCaptures > maxCapturingGroups) {
+		return `Regex capturing group count (${totalCaptures}) exceeds maximum (${maxCapturingGroups})`;
 	}
-	return analyzeNode(ast, false, emptyCharSet(), [], { ambiguousChoices: 0 }).error;
+	return analyzeNode(ast, false, emptyCharSet(), [], { ambiguousChoices: 0 }, options).error;
 }

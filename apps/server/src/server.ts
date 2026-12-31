@@ -13,6 +13,7 @@ import {
 	type LorebookScope,
 	type Preset,
 } from "@pi-sillytavern/core";
+import { isEsModuleScript } from "@pi-sillytavern/plugin-compat";
 import {
 	BUILT_IN_EXTENSIONS,
 	getBuiltInPreset,
@@ -1370,9 +1371,12 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			if (method === "POST") {
 				const body = await readJsonBody<{
 					ownerId?: string;
+					scope?: string;
+					characterId?: string;
 					scriptName?: string;
 					findRegex?: string;
 					replaceString?: string;
+					trimStrings?: string[];
 					placement?: string[];
 					disabled?: boolean;
 					markdownOnly?: boolean;
@@ -1382,14 +1386,24 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					minDepth?: number;
 					maxDepth?: number;
 				}>(req);
-				const ownerId = body.ownerId?.trim() || "global";
+				const resolveOwner = (rawOwner?: string, rawScope?: string, rawCharId?: string): string => {
+					if (rawOwner?.trim()) return rawOwner.trim();
+					const s = rawScope?.trim() ?? "";
+					if (!s || s === "global") return "global";
+					if (s.startsWith("character:")) return s.slice("character:".length).trim() || "global";
+					if (s === "character" && rawCharId?.trim()) return rawCharId.trim();
+					return "global";
+				};
+				const ownerId = resolveOwner(body.ownerId, body.scope, body.characterId);
 				const existing = await store.listRegexScripts(ownerId);
 				const created = {
 					id: `regex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 					scriptName: body.scriptName?.trim() || "New Regex Script",
 					findRegex: typeof body.findRegex === "string" ? body.findRegex : "",
 					replaceString: typeof body.replaceString === "string" ? body.replaceString : "",
-					trimStrings: [],
+					trimStrings: Array.isArray(body.trimStrings)
+						? body.trimStrings.filter((s): s is string => typeof s === "string")
+						: [],
 					placement:
 						Array.isArray(body.placement) && body.placement.length > 0
 							? (body.placement as Array<
@@ -1438,8 +1452,13 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 						scriptName?: string;
 						findRegex?: string;
 						replaceString?: string;
+						placement?: Array<"user_input" | "ai_output" | "slash_command" | "world_info" | "prompt" | "translation">;
 						markdownOnly?: boolean;
 						promptOnly?: boolean;
+						runOnEdit?: boolean;
+						substituteRegex?: number;
+						minDepth?: number | null;
+						maxDepth?: number | null;
 					}>(req);
 					const next = {
 						...existing[idx],
@@ -1447,9 +1466,16 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 						...(typeof body.scriptName === "string" ? { scriptName: body.scriptName } : {}),
 						...(typeof body.findRegex === "string" ? { findRegex: body.findRegex } : {}),
 						...(typeof body.replaceString === "string" ? { replaceString: body.replaceString } : {}),
+						...(Array.isArray(body.placement) && body.placement.length > 0 ? { placement: body.placement } : {}),
 						...(typeof body.markdownOnly === "boolean" ? { markdownOnly: body.markdownOnly } : {}),
 						...(typeof body.promptOnly === "boolean" ? { promptOnly: body.promptOnly } : {}),
+						...(typeof body.runOnEdit === "boolean" ? { runOnEdit: body.runOnEdit } : {}),
+						...(typeof body.substituteRegex === "number" ? { substituteRegex: body.substituteRegex } : {}),
 					};
+					if (body.minDepth === null) delete next.minDepth;
+					else if (typeof body.minDepth === "number") next.minDepth = body.minDepth;
+					if (body.maxDepth === null) delete next.maxDepth;
+					else if (typeof body.maxDepth === "number") next.maxDepth = body.maxDepth;
 					const updatedList = existing.slice();
 					updatedList[idx] = next;
 					await store.saveRegexScripts(ownerId, updatedList);
@@ -1472,19 +1498,34 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				const scripts = charId
 					? await store.listTavernScriptsForCharacter(charId)
 					: await store.listTavernScripts("global");
-				sendJson(res, 200, { scripts });
+				sendJson(res, 200, {
+					scripts: scripts.map((s) => ({
+						...s,
+						isEsModule: isEsModuleScript(s.content),
+					})),
+				});
 				return;
 			}
 			if (method === "POST") {
 				const body = await readJsonBody<{
 					ownerId?: string;
+					scope?: string;
+					characterId?: string;
 					id?: string;
 					name?: string;
 					content?: string;
 					info?: string;
 					enabled?: boolean;
 				}>(req);
-				const ownerId = body.ownerId?.trim() || "global";
+				const resolveOwner = (rawOwner?: string, rawScope?: string, rawCharId?: string): string => {
+					if (rawOwner?.trim()) return rawOwner.trim();
+					const s = rawScope?.trim() ?? "";
+					if (!s || s === "global") return "global";
+					if (s.startsWith("character:")) return s.slice("character:".length).trim() || "global";
+					if (s === "character" && rawCharId?.trim()) return rawCharId.trim();
+					return "global";
+				};
+				const ownerId = resolveOwner(body.ownerId, body.scope, body.characterId);
 				const content = typeof body.content === "string" ? body.content : "";
 				if (!content.trim()) {
 					sendError(res, 400, "Script content is required");
@@ -1500,7 +1541,12 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					scope: ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const),
 				};
 				await store.saveTavernScripts(ownerId, [...existing, created]);
-				sendJson(res, 201, { script: created });
+				sendJson(res, 201, {
+					script: {
+						...created,
+						isEsModule: isEsModuleScript(created.content),
+					},
+				});
 				return;
 			}
 		}
@@ -1541,7 +1587,12 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					const updatedList = existing.slice();
 					updatedList[idx] = next;
 					await store.saveTavernScripts(ownerId, updatedList);
-					sendJson(res, 200, { script: next });
+					sendJson(res, 200, {
+						script: {
+							...next,
+							isEsModule: isEsModuleScript(next.content),
+						},
+					});
 					return;
 				}
 				if (method === "DELETE") {

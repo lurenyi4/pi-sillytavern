@@ -361,4 +361,62 @@ describe("Regex / Edit Script Engine", () => {
 		expect(unsafeResult.diagnostics[0].scriptName).toBe("ReDoS Script");
 		expect(unsafeResult.diagnostics[0].reason.length).toBeGreaterThan(0);
 	});
+
+	it("blocks ReDoS nested quantifiers hidden behind lookarounds, backreferences, or >2048-char padding on short inputs", () => {
+		const paddedBomb = `/(a+)+$|${"x".repeat(2050)}/g`;
+		const bypassScripts = normalizeRegexScripts([
+			{
+				id: "lookaround-redos-bypass",
+				scriptName: "Lookaround ReDoS Bypass",
+				findRegex: "/(?=.)(a+)+$/g",
+				replaceString: "BOOM",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+			},
+			{
+				id: "padded-redos-bypass",
+				scriptName: "Padded >2048 ReDoS Bypass",
+				findRegex: paddedBomb,
+				replaceString: "BOOM",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+			},
+			{
+				id: "backref-redos-bypass",
+				scriptName: "Backref ReDoS Bypass",
+				findRegex: "/(b)\\1(a+)+$/g",
+				replaceString: "BOOM",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+			},
+			{
+				id: "inside-lookaround-redos",
+				scriptName: "Inside Lookaround ReDoS",
+				findRegex: "/(?=(a+)+$)/g",
+				replaceString: "BOOM",
+				placement: [2],
+				disabled: false,
+				markdownOnly: true,
+			},
+		]);
+
+		const shortEvilInput = `${"a".repeat(28)}!`;
+		const start = performance.now();
+		const res = applyRegexScriptsWithMetadata(shortEvilInput, bypassScripts, {
+			stage: "editdisplay",
+			placement: "ai_output",
+			depth: 0,
+		});
+		const elapsedMs = performance.now() - start;
+
+		expect(res.text).toBe(shortEvilInput);
+		expect(elapsedMs).toBeLessThan(100);
+		expect(res.diagnostics.length).toBe(4);
+		for (const diag of res.diagnostics) {
+			expect(diag.reason.toLowerCase()).toContain("nested quantifiers");
+		}
+	});
 });

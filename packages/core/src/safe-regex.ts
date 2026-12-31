@@ -16,6 +16,7 @@ import {
 	MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK,
 	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
 	type RegexNode,
+	type SafeRegexAnalysisOptions,
 	unionCharSets,
 } from "./safe-regex-analysis.ts";
 
@@ -25,11 +26,16 @@ export {
 	MAX_REGEX_QUANTIFIER_BOUND,
 	MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK,
 	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
+	type SafeRegexAnalysisOptions,
 };
 
 export const MAX_REGEX_PATTERN_LENGTH = 2_048;
 export const MAX_REGEX_INPUT_LENGTH = 100_000;
 export const MAX_REGEX_GROUP_DEPTH = 32;
+
+export interface SafeRegexValidationOptions extends SafeRegexAnalysisOptions {
+	maxPatternLength?: number;
+}
 
 export type SafeRegexValidationResult = { safe: true } | { safe: false; reason: string };
 
@@ -628,7 +634,11 @@ class RegexSafetyParser {
  * Validates that an untrusted ECMAScript regex pattern is bounded and free of
  * catastrophic/polynomial backtracking hazards (CWE-1333).
  */
-export function validateSafeRegex(pattern: string, flags = ""): SafeRegexValidationResult {
+export function validateSafeRegex(
+	pattern: string,
+	flags = "",
+	options: SafeRegexValidationOptions = {},
+): SafeRegexValidationResult {
 	if (flags.includes("v")) {
 		return {
 			safe: false,
@@ -636,10 +646,11 @@ export function validateSafeRegex(pattern: string, flags = ""): SafeRegexValidat
 		};
 	}
 
-	if (pattern.length > MAX_REGEX_PATTERN_LENGTH) {
+	const maxPatternLength = options.maxPatternLength ?? MAX_REGEX_PATTERN_LENGTH;
+	if (pattern.length > maxPatternLength) {
 		return {
 			safe: false,
-			reason: `Regex pattern length (${pattern.length}) exceeds maximum allowed (${MAX_REGEX_PATTERN_LENGTH})`,
+			reason: `Regex pattern length (${pattern.length}) exceeds maximum allowed (${maxPatternLength})`,
 		};
 	}
 
@@ -649,7 +660,7 @@ export function validateSafeRegex(pattern: string, flags = ""): SafeRegexValidat
 		return { safe: false, reason: parser.unsafeReason };
 	}
 
-	const issue = analyzeRegexAst(ast);
+	const issue = analyzeRegexAst(ast, options);
 	if (issue) {
 		return { safe: false, reason: issue };
 	}

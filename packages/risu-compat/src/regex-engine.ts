@@ -243,7 +243,7 @@ function escapeRegExp(literal: string): string {
 const MAX_COMPILED_REGEX_CACHE = 2048;
 const MAX_ST_REGEX_PATTERN_LENGTH = 8_192;
 const MAX_REGEX_PIPELINE_TEXT_LENGTH = Math.max(MAX_REGEX_INPUT_LENGTH, 512_000);
-const COMPILED_REGEX_CACHE = new Map<string, { regex: RegExp | null; reason?: string }>();
+const COMPILED_REGEX_CACHE = new Map<string, { regex: RegExp | null; forceVm: boolean; reason?: string }>();
 
 /**
  * Detects adjacent or optional-only-separated overlapping quantifier chains like
@@ -253,31 +253,24 @@ const COMPILED_REGEX_CACHE = new Map<string, { regex: RegExp | null; reason?: st
 const ADJACENT_QUANTIFIER_HAZARD_RE =
 	/(?:[*+]|\{\d+,\d*\})\??\)?(?:\s*|\(\?:[^)]+\)\?|\\?.?\?)\(?(?:\?:)?(?:\\.|\[[^\]]+\]|[^()|*+?{}])(?:[*+]|\{\d+,\d*\})/;
 
-function isPermittedComplexSillyTavernRegex(body: string, reason: string): boolean {
-	if (body.length > MAX_ST_REGEX_PATTERN_LENGTH) return false;
-	if (
-		reason.startsWith("Lookaround assertions") ||
-		reason.startsWith("Backreferences") ||
-		reason.startsWith("Regex capturing group count") ||
-		reason.startsWith("Regex pattern length") ||
-		reason.startsWith("Regex exceeds maximum ambiguous branching complexity")
-	) {
-		return true;
-	}
-	if (reason.startsWith("Overlapping variable/unbounded quantifiers")) {
-		return !ADJACENT_QUANTIFIER_HAZARD_RE.test(body);
-	}
-	return false;
-}
+const RELAXED_ST_REGEX_OPTIONS = {
+	maxPatternLength: MAX_ST_REGEX_PATTERN_LENGTH,
+	allowLookarounds: true,
+	allowBackreferences: true,
+	maxCapturingGroups: 64,
+	maxAmbiguousChoices: 16,
+	allowSeparatedOverlappingQuantifiers: true,
+} as const;
 
-function compileRegex(rawPattern: string): { regex: RegExp | null; reason?: string } {
-	if (!rawPattern) return { regex: null, reason: "Empty regex pattern" };
+function compileRegex(rawPattern: string): { regex: RegExp | null; forceVm: boolean; reason?: string } {
+	if (!rawPattern) return { regex: null, forceVm: false, reason: "Empty regex pattern" };
 	const cached = COMPILED_REGEX_CACHE.get(rawPattern);
 	if (cached !== undefined) {
 		if (cached.regex) cached.regex.lastIndex = 0;
 		return cached;
 	}
 	let compiled: RegExp | null = null;
+	let forceVm = false;
 	let reason: string | undefined;
 	try {
 		let body = rawPattern;
@@ -292,11 +285,19 @@ function compileRegex(rawPattern: string): { regex: RegExp | null; reason?: stri
 				}
 			}
 		}
-		const safety = validateSafeRegex(body, flags);
-		if (safety.safe || isPermittedComplexSillyTavernRegex(body, safety.reason)) {
+		const strictSafety = validateSafeRegex(body, flags);
+		if (strictSafety.safe) {
 			compiled = new RegExp(body, flags);
+		} else if (!ADJACENT_QUANTIFIER_HAZARD_RE.test(body)) {
+			const relaxedSafety = validateSafeRegex(body, flags, RELAXED_ST_REGEX_OPTIONS);
+			if (relaxedSafety.safe) {
+				compiled = new RegExp(body, flags);
+				forceVm = true;
+			} else {
+				reason = relaxedSafety.reason;
+			}
 		} else {
-			reason = safety.reason;
+			reason = strictSafety.reason;
 		}
 	} catch (err) {
 		compiled = null;
@@ -308,7 +309,7 @@ function compileRegex(rawPattern: string): { regex: RegExp | null; reason?: stri
 			COMPILED_REGEX_CACHE.delete(oldestKey);
 		}
 	}
-	const entry = { regex: compiled, reason };
+	const entry = { regex: compiled, forceVm, reason };
 	COMPILED_REGEX_CACHE.set(rawPattern, entry);
 	return entry;
 }
@@ -559,7 +560,7 @@ export function applyRegexScripts(
 
 					return replacement;
 				},
-				{ maxInputLength: MAX_REGEX_PIPELINE_TEXT_LENGTH },
+				{ maxInputLength: MAX_REGEX_PIPELINE_TEXT_LENGTH, forceVm: compiled.forceVm },
 			);
 
 			if (movedTopChunks.length > 0) {

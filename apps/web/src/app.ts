@@ -132,9 +132,10 @@ interface RenderedMessage {
 interface RenderedTavernScriptPayload {
 	id: string;
 	name: string;
-	scope: "global" | "character" | "preset";
+	scope: string;
 	enabled: boolean;
 	isEsModule: boolean;
+	contentHash?: string;
 	wrappedHtml: string;
 }
 
@@ -143,6 +144,7 @@ interface TavernScriptSummary {
 	name: string;
 	scope: string;
 	enabled: boolean;
+	content?: string;
 	info?: string;
 	characterId?: string;
 	isEsModule?: boolean;
@@ -156,6 +158,9 @@ interface RegexScriptSummary {
 	disabled: boolean;
 	scope: string;
 	placement: string[];
+	markdownOnly?: boolean;
+	promptOnly?: boolean;
+	runOnEdit?: boolean;
 }
 
 interface TavernScriptRuntimeStatus {
@@ -917,6 +922,61 @@ const BROWSER_OWNED_RPC_METHODS = new Set([
 	"reloadIframe",
 ]);
 
+const SCRIPT_STORAGE_PREFIX = "pi-st:script-storage:";
+
+interface RegisteredIframeGlobal {
+	ownerWin: Window;
+	methods: string[];
+	snapshot: Record<string, unknown>;
+}
+
+const registeredIframeGlobals = new Map<string, RegisteredIframeGlobal>();
+const pendingGlobalCalls = new Map<string, { callerWin: Window; originalId: string }>();
+let lastOpenedChatId: string | null = null;
+
+function cleanupGlobalsForWindow(win: Window): void {
+	for (const [name, rec] of Array.from(registeredIframeGlobals.entries())) {
+		if (rec.ownerWin === win) {
+			registeredIframeGlobals.delete(name);
+		}
+	}
+	for (const [callId, rec] of Array.from(pendingGlobalCalls.entries())) {
+		if (rec.callerWin === win) {
+			pendingGlobalCalls.delete(callId);
+		}
+	}
+}
+
+function getStorageNamespaceForBinding(binding: PluginIframeBinding): string {
+	const charId = state.activeChat?.characterId || state.activeCharacterId || "global";
+	const scriptId = binding.iframe.dataset.scriptId || binding.blockId || "iframe";
+	return `${charId}:${scriptId}`;
+}
+
+function hydrateIframeStorage(win: Window, binding: PluginIframeBinding): void {
+	try {
+		const ns = getStorageNamespaceForBinding(binding);
+		const prefix = `${SCRIPT_STORAGE_PREFIX}${ns}:`;
+		const entries: Record<string, string> = {};
+		let count = 0;
+		for (let i = 0; i < window.localStorage.length; i++) {
+			const fullKey = window.localStorage.key(i);
+			if (fullKey?.startsWith(prefix)) {
+				const val = window.localStorage.getItem(fullKey);
+				if (val !== null) {
+					entries[fullKey.slice(prefix.length)] = val;
+					count++;
+				}
+			}
+		}
+		if (count > 0) {
+			win.postMessage({ __piStRpc: true, kind: "storage_hydrate", entries }, "*");
+		}
+	} catch {
+		// Ignore host storage access errors
+	}
+}
+
 function revokeIframeBindings(options: { includeScriptRunners?: boolean } = {}): void {
 	const includeScriptRunners = options.includeScriptRunners === true;
 	for (const [win, binding] of Array.from(iframeBindings.entries())) {
@@ -927,10 +987,40 @@ function revokeIframeBindings(options: { includeScriptRunners?: boolean } = {}):
 		binding.resolveReady();
 		iframeBindings.delete(win);
 		iframeEventSubscriptions.delete(win);
+		cleanupGlobalsForWindow(win);
 	}
 }
 
 let activeScriptRunnerSignature = "";
+
+function syncScriptRunnerContexts(chat: ChatDetail): void {
+	const activeChar = state.characters.find((c) => c.id === chat.characterId);
+	const charName = activeChar?.name || "Character";
+	const userName = state.settings.userName || "User";
+	const chatMessages = chat.messages.map((m) => ({
+		name: m.name ?? (m.role === "user" ? userName : charName),
+		is_user: m.role === "user",
+		mes: m.content,
+	}));
+	for (const [win, binding] of iframeBindings.entries()) {
+		if (!binding.isScriptRunner || binding.chatId !== chat.id) continue;
+		if (!binding.iframe.isConnected || binding.iframe.contentWindow !== win) continue;
+		try {
+			win.postMessage(
+				{
+					__piStRpc: true,
+					kind: "context_sync",
+					chatMessages,
+					characterName: charName,
+					userName,
+				},
+				"*",
+			);
+		} catch {
+			// Ignore detached iframe postMessage errors
+		}
+	}
+}
 
 function renderTavernScriptRunners(chat: ChatDetail | null): void {
 	const host = document.getElementById("tavern-script-runners");
@@ -938,10 +1028,15 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 
 	const scripts = (chat?.tavernScripts ?? []).filter((s) => s.enabled);
 	const nextSignature = chat
-		? `${chat.id}::${scripts.map((s) => `${s.id}:${s.wrappedHtml.length}:${s.wrappedHtml}`).join("|")}`
+		? `${chat.id}::${chat.characterId}::${scripts
+				.map((s) => `${s.id}:${s.name}:${s.isEsModule ? 1 : 0}:${s.contentHash ?? ""}:${s.enabled ? 1 : 0}`)
+				.join("|")}`
 		: "";
 
 	if (nextSignature === activeScriptRunnerSignature) {
+		if (chat) {
+			syncScriptRunnerContexts(chat);
+		}
 		return;
 	}
 	activeScriptRunnerSignature = nextSignature;
@@ -953,6 +1048,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 		binding.resolveReady();
 		iframeBindings.delete(win);
 		iframeEventSubscriptions.delete(win);
+		cleanupGlobalsForWindow(win);
 	}
 	host.innerHTML = "";
 	state.tavernScriptStatuses = {};
@@ -967,14 +1063,34 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 			status: "loading",
 			isEsModule: script.isEsModule,
 		};
+		const slot = document.createElement("div");
+		slot.className = "tavern-script-runner-slot";
+		slot.dataset.scriptId = script.id;
+		slot.setAttribute("data-testid", `tavern-script-panel-${script.id}`);
+
+		const panelHeader = document.createElement("div");
+		panelHeader.className = "tavern-script-panel-header";
+		const panelTitle = document.createElement("span");
+		panelTitle.textContent = script.name;
+		const togglePanelBtn = document.createElement("button");
+		togglePanelBtn.type = "button";
+		togglePanelBtn.className = "btn btn-xs btn-ghost";
+		togglePanelBtn.textContent = t("assets.scriptPanelCollapse");
+		togglePanelBtn.addEventListener("click", () => {
+			const collapsed = slot.classList.toggle("is-collapsed");
+			togglePanelBtn.textContent = collapsed ? t("assets.scriptPanelExpand") : t("assets.scriptPanelCollapse");
+		});
+		panelHeader.append(panelTitle, togglePanelBtn);
+
 		const iframe = document.createElement("iframe");
 		iframe.className = "tavern-script-runner";
 		iframe.setAttribute("sandbox", "allow-scripts");
-		iframe.setAttribute("aria-hidden", "true");
 		iframe.dataset.scriptId = script.id;
 		iframe.dataset.scriptName = script.name;
 		iframe.title = `Tavern Helper Script: ${script.name}`;
-		host.appendChild(iframe);
+
+		slot.append(panelHeader, iframe);
+		host.appendChild(slot);
 
 		const win = iframe.contentWindow;
 		if (win) {
@@ -1542,6 +1658,14 @@ function renderTavernScriptsList(): void {
 		const controls = document.createElement("div");
 		controls.className = "item-actions";
 
+		const editBtn = document.createElement("button");
+		editBtn.type = "button";
+		editBtn.className = "btn btn-xs btn-ghost";
+		editBtn.textContent = t("sidebar.edit");
+		editBtn.setAttribute("data-testid", `tavern-script-edit-${script.id}`);
+		editBtn.addEventListener("click", () => openTavernScriptEditor(script));
+		controls.appendChild(editBtn);
+
 		const toggleBtn = document.createElement("button");
 		toggleBtn.type = "button";
 		toggleBtn.className = `btn btn-xs ${script.enabled ? "btn-primary" : "btn-ghost"}`;
@@ -1657,6 +1781,14 @@ function renderRegexScriptsList(): void {
 		controls.className = "item-actions";
 
 		if (!isModuleScope) {
+			const editBtn = document.createElement("button");
+			editBtn.type = "button";
+			editBtn.className = "btn btn-xs btn-ghost";
+			editBtn.textContent = t("sidebar.edit");
+			editBtn.setAttribute("data-testid", `regex-script-edit-${script.id}`);
+			editBtn.addEventListener("click", () => openRegexScriptEditor(script));
+			controls.appendChild(editBtn);
+
 			const toggleBtn = document.createElement("button");
 			toggleBtn.type = "button";
 			toggleBtn.className = `btn btn-xs ${enabled ? "btn-primary" : "btn-ghost"}`;
@@ -1691,6 +1823,32 @@ function renderRegexScriptsList(): void {
 				}
 			});
 			controls.appendChild(toggleBtn);
+
+			const delBtn = document.createElement("button");
+			delBtn.type = "button";
+			delBtn.className = "btn btn-xs btn-ghost danger-text";
+			delBtn.textContent = "×";
+			delBtn.setAttribute("aria-label", `Delete regex ${script.scriptName || script.id}`);
+			delBtn.setAttribute("data-testid", `regex-script-delete-${script.id}`);
+			delBtn.addEventListener("click", async () => {
+				const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? "";
+				const charQuery =
+					script.scope === "character" && activeCharId ? `?characterId=${encodeURIComponent(activeCharId)}` : "";
+				try {
+					await apiJson(
+						`/api/regex-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
+						{ method: "DELETE" },
+					);
+					showToast(t("toast.regexDeleted", { name: script.scriptName || script.id }), "info");
+					await refreshScriptsForCharacter(activeCharId || null);
+					if (state.activeChat) {
+						await openChat(state.activeChat.id, { preserveScroll: true });
+					}
+				} catch (error) {
+					showToast(t("toast.regexUpdateFailed", { error: (error as Error).message }), "error");
+				}
+			});
+			controls.appendChild(delBtn);
 		}
 
 		li.append(main, controls);
@@ -3086,7 +3244,19 @@ async function openChat(
 		if (options.highlightMessageId) {
 			virtualList?.scrollToMessage(options.highlightMessageId);
 		}
+		const switchedChat = lastOpenedChatId !== chatId;
+		lastOpenedChatId = chatId;
 		broadcastIframeEvent("chat_id_changed", [chatId]);
+		if (switchedChat) {
+			broadcastIframeEvent("chat_changed", [chatId]);
+			if (detail.messages.length > 0) {
+				const lastIdx = detail.messages.length - 1;
+				const lastMsg = detail.messages[lastIdx];
+				broadcastIframeEvent(lastMsg.role === "user" ? "user_message_rendered" : "character_message_rendered", [
+					lastIdx,
+				]);
+			}
+		}
 		await Promise.all([
 			refreshDiagnostics(chatId),
 			fetchSessionOptions(chatId),
@@ -3250,6 +3420,8 @@ function exportActiveChat(format: "json" | "md"): void {
 async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
 	if (!state.activeChat) return;
 	const chatId = state.activeChat.id;
+	const prevIndex =
+		typeof payload.messageId === "string" ? state.activeChat.messages.findIndex((m) => m.id === payload.messageId) : -1;
 	try {
 		const updated = await apiJson<ChatDetail & { slashResult?: string }>(
 			`/api/chats/${encodeURIComponent(chatId)}/messages`,
@@ -3265,12 +3437,27 @@ async function mutateMessage(payload: Record<string, unknown>): Promise<void> {
 		state.activeChat = updated;
 		syncActiveChatSummary();
 		renderChat({ preserveScroll: true });
-		if (payload.action === "edit") {
-			broadcastIframeEvent("message_edited", [payload.messageId]);
-		} else if (payload.action === "delete") {
-			broadcastIframeEvent("message_deleted", [payload.messageId]);
-		} else if (payload.action === "swipe") {
-			broadcastIframeEvent("message_swiped", [payload.messageId]);
+		const resolvedIndex =
+			typeof payload.messageId === "string" ? updated.messages.findIndex((m) => m.id === payload.messageId) : prevIndex;
+		const eventIndex = resolvedIndex >= 0 ? resolvedIndex : prevIndex;
+		if (payload.action === "edit" && eventIndex >= 0) {
+			broadcastIframeEvent("message_edited", [eventIndex]);
+			const editedMsg = updated.messages[eventIndex];
+			if (editedMsg) {
+				broadcastIframeEvent(editedMsg.role === "user" ? "user_message_rendered" : "character_message_rendered", [
+					eventIndex,
+				]);
+			}
+		} else if (payload.action === "delete" && prevIndex >= 0) {
+			broadcastIframeEvent("message_deleted", [prevIndex]);
+		} else if (payload.action === "swipe" && eventIndex >= 0) {
+			broadcastIframeEvent("message_swiped", [eventIndex]);
+			const swipedMsg = updated.messages[eventIndex];
+			if (swipedMsg) {
+				broadcastIframeEvent(swipedMsg.role === "user" ? "user_message_rendered" : "character_message_rendered", [
+					eventIndex,
+				]);
+			}
 		}
 	} catch (error) {
 		showErrorBanner({ message: t("toast.msgActionFailed", { error: (error as Error).message }) });
@@ -3535,8 +3722,12 @@ async function streamGeneration(
 			await waitForConnectedIframesReady();
 		}
 		if (completedSuccessfully && !wasAbortedByNav) {
+			const messages = state.activeChat?.messages ?? [];
+			const targetIdx = messages.findIndex((m) => m.id === targetMessageId);
+			const receivedIndex = targetIdx >= 0 ? targetIdx : Math.max(0, messages.length - 1);
 			broadcastIframeEvent("js_stream_token_received_fully", [streamedText]);
-			broadcastIframeEvent("message_received", [chatId]);
+			broadcastIframeEvent("message_received", [receivedIndex]);
+			broadcastIframeEvent("character_message_rendered", [receivedIndex]);
 		}
 		broadcastIframeEvent("generation_ended", [chatId]);
 
@@ -3687,6 +3878,7 @@ async function sendPrompt(inputText: string): Promise<void> {
 			swipeId: 0,
 		};
 
+		const userMessageIndex = state.activeChat.messages.length;
 		state.activeChat.messages.push(optimisticUser, pendingAssistant);
 		if (!virtualList) {
 			initVirtualList();
@@ -3695,7 +3887,8 @@ async function sendPrompt(inputText: string): Promise<void> {
 			scrollToBottom: true,
 			sessionKey: chatId,
 		});
-		broadcastIframeEvent("message_sent", [trimmed]);
+		broadcastIframeEvent("message_sent", [userMessageIndex]);
+		broadcastIframeEvent("user_message_rendered", [userMessageIndex]);
 
 		await streamGeneration(
 			chatId,
@@ -4499,6 +4692,240 @@ async function openLorebookEditor(bookId: string): Promise<void> {
 	}
 }
 
+// ---- Tavern Helper Script & Regex Script Editor Modals ----
+
+let editingTavernScript: { id: string; scope: string } | null = null;
+let editingRegexScript: { id: string; scope: string } | null = null;
+
+function populateScriptScopeSelect(selectEl: HTMLSelectElement, currentScope: string, disableSwitch: boolean): void {
+	selectEl.innerHTML = "";
+	const globalOpt = document.createElement("option");
+	globalOpt.value = "global";
+	globalOpt.textContent = t("loreEdit.scopeGlobal");
+	selectEl.appendChild(globalOpt);
+
+	const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId;
+	const activeChar = activeCharId ? state.characters.find((c) => c.id === activeCharId) : undefined;
+	if (activeCharId) {
+		const charOpt = document.createElement("option");
+		charOpt.value = `character:${activeCharId}`;
+		charOpt.textContent = activeChar
+			? `${t("assets.scopeCharacter")} (${activeChar.name})`
+			: `${t("assets.scopeCharacter")} (${activeCharId})`;
+		selectEl.appendChild(charOpt);
+	}
+	if (
+		currentScope &&
+		currentScope !== "global" &&
+		!Array.from(selectEl.options).some((o) => o.value === currentScope)
+	) {
+		const customOpt = document.createElement("option");
+		customOpt.value = currentScope;
+		customOpt.textContent = currentScope;
+		selectEl.appendChild(customOpt);
+	}
+	selectEl.value = currentScope || "global";
+	selectEl.disabled = disableSwitch;
+}
+
+function openTavernScriptEditor(existing?: TavernScriptSummary): void {
+	const modal = document.getElementById("tavern-script-editor-modal");
+	if (!modal) return;
+	editingTavernScript = existing ? { id: existing.id, scope: existing.scope } : null;
+	el("tavern-script-editor-title").textContent = existing ? t("scriptEdit.editTitle") : t("scriptEdit.newTitle");
+	el<HTMLInputElement>("th-script-name").value = existing?.name ?? "";
+	el<HTMLInputElement>("th-script-info").value = existing?.info ?? "";
+	el<HTMLTextAreaElement>("th-script-content").value = existing?.content ?? "";
+	el<HTMLInputElement>("th-script-enabled").checked = existing ? existing.enabled : true;
+	const defaultScope = existing?.scope ?? "global";
+	populateScriptScopeSelect(el<HTMLSelectElement>("th-script-scope"), defaultScope, Boolean(existing));
+	modalManager.open(modal, { initialFocus: el("th-script-name") });
+}
+
+function openRegexScriptEditor(existing?: RegexScriptSummary): void {
+	const modal = document.getElementById("regex-script-editor-modal");
+	if (!modal) return;
+	editingRegexScript = existing ? { id: existing.id, scope: existing.scope } : null;
+	el("regex-script-editor-title").textContent = existing ? t("regexEdit.editTitle") : t("regexEdit.newTitle");
+	el<HTMLInputElement>("rx-script-name").value = existing?.scriptName ?? "";
+	el<HTMLInputElement>("rx-script-find").value = existing?.findRegex ?? "";
+	el<HTMLTextAreaElement>("rx-script-replace").value = existing?.replaceString ?? "";
+	el<HTMLInputElement>("rx-script-markdown-only").checked = existing ? existing.markdownOnly !== false : true;
+	el<HTMLInputElement>("rx-script-prompt-only").checked = existing ? Boolean(existing.promptOnly) : false;
+	el<HTMLInputElement>("rx-script-run-on-edit").checked = existing ? existing.runOnEdit !== false : true;
+	el<HTMLInputElement>("rx-script-disabled").checked = existing ? Boolean(existing.disabled) : false;
+	const placements = new Set(existing?.placement?.length ? existing.placement : ["ai_output"]);
+	for (const cb of modal.querySelectorAll<HTMLInputElement>('input[name="rx-placement"]')) {
+		cb.checked = placements.has(cb.value);
+	}
+	const defaultScope = existing?.scope ?? "global";
+	populateScriptScopeSelect(el<HTMLSelectElement>("rx-script-scope"), defaultScope, Boolean(existing));
+	modalManager.open(modal, { initialFocus: el("rx-script-name") });
+}
+
+function setupScriptEditorModals(): void {
+	// Tavern Helper Script modal
+	document.getElementById("add-tavern-script-btn")?.addEventListener("click", () => openTavernScriptEditor());
+	document
+		.getElementById("close-tavern-script-editor-btn")
+		?.addEventListener("click", () => modalManager.close(el("tavern-script-editor-modal")));
+	document
+		.getElementById("cancel-tavern-script-editor-btn")
+		?.addEventListener("click", () => modalManager.close(el("tavern-script-editor-modal")));
+	document
+		.getElementById("tavern-script-editor-backdrop")
+		?.addEventListener("click", () => modalManager.close(el("tavern-script-editor-modal")));
+
+	document.getElementById("th-script-import-input")?.addEventListener("change", async (ev) => {
+		const input = ev.target as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = "";
+		if (!file) return;
+		try {
+			const parsed: unknown = JSON.parse(await file.text());
+			const item = (Array.isArray(parsed) ? parsed[0] : parsed) as Record<string, unknown> | undefined;
+			if (!item || typeof item !== "object") throw new Error("Expected JSON object");
+			if (typeof item.name === "string") el<HTMLInputElement>("th-script-name").value = item.name;
+			if (typeof item.content === "string") el<HTMLTextAreaElement>("th-script-content").value = item.content;
+			if (typeof item.info === "string") el<HTMLInputElement>("th-script-info").value = item.info;
+			if (typeof item.enabled === "boolean") el<HTMLInputElement>("th-script-enabled").checked = item.enabled;
+		} catch (error) {
+			showToast(t("toast.importJsonFailed", { error: (error as Error).message }), "error");
+		}
+	});
+
+	document.getElementById("tavern-script-editor-form")?.addEventListener("submit", async (ev) => {
+		ev.preventDefault();
+		const name = el<HTMLInputElement>("th-script-name").value.trim();
+		const content = el<HTMLTextAreaElement>("th-script-content").value;
+		const info = el<HTMLInputElement>("th-script-info").value.trim();
+		const enabled = el<HTMLInputElement>("th-script-enabled").checked;
+		const scope = el<HTMLSelectElement>("th-script-scope").value || "global";
+		if (!name || !content.trim()) return;
+		try {
+			if (editingTavernScript) {
+				await apiJson(
+					`/api/tavern-scripts/${encodeURIComponent(editingTavernScript.scope)}/${encodeURIComponent(editingTavernScript.id)}`,
+					{
+						method: "PATCH",
+						body: JSON.stringify({ name, content, info, enabled }),
+					},
+				);
+				showToast(t("toast.scriptSaved", { name }), "success");
+			} else {
+				await apiJson("/api/tavern-scripts", {
+					method: "POST",
+					body: JSON.stringify({ name, content, info, enabled, scope }),
+				});
+				showToast(t("toast.scriptCreated", { name }), "success");
+			}
+			modalManager.close(el("tavern-script-editor-modal"));
+			await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
+			if (state.activeChat) {
+				await openChat(state.activeChat.id, { preserveScroll: true });
+			}
+		} catch (error) {
+			showToast(t("toast.scriptUpdateFailed", { error: (error as Error).message }), "error");
+		}
+	});
+
+	// Regex Script modal
+	document.getElementById("add-regex-script-btn")?.addEventListener("click", () => openRegexScriptEditor());
+	document
+		.getElementById("close-regex-script-editor-btn")
+		?.addEventListener("click", () => modalManager.close(el("regex-script-editor-modal")));
+	document
+		.getElementById("cancel-regex-script-editor-btn")
+		?.addEventListener("click", () => modalManager.close(el("regex-script-editor-modal")));
+	document
+		.getElementById("regex-script-editor-backdrop")
+		?.addEventListener("click", () => modalManager.close(el("regex-script-editor-modal")));
+
+	document.getElementById("rx-script-import-input")?.addEventListener("change", async (ev) => {
+		const input = ev.target as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = "";
+		if (!file) return;
+		try {
+			const parsed: unknown = JSON.parse(await file.text());
+			const item = (Array.isArray(parsed) ? parsed[0] : parsed) as Record<string, unknown> | undefined;
+			if (!item || typeof item !== "object") throw new Error("Expected JSON object");
+			if (typeof item.scriptName === "string") el<HTMLInputElement>("rx-script-name").value = item.scriptName;
+			if (typeof item.findRegex === "string") el<HTMLInputElement>("rx-script-find").value = item.findRegex;
+			if (typeof item.replaceString === "string")
+				el<HTMLTextAreaElement>("rx-script-replace").value = item.replaceString;
+			if (typeof item.markdownOnly === "boolean")
+				el<HTMLInputElement>("rx-script-markdown-only").checked = item.markdownOnly;
+			if (typeof item.promptOnly === "boolean") el<HTMLInputElement>("rx-script-prompt-only").checked = item.promptOnly;
+			if (typeof item.runOnEdit === "boolean") el<HTMLInputElement>("rx-script-run-on-edit").checked = item.runOnEdit;
+			if (typeof item.disabled === "boolean") el<HTMLInputElement>("rx-script-disabled").checked = item.disabled;
+		} catch (error) {
+			showToast(t("toast.importJsonFailed", { error: (error as Error).message }), "error");
+		}
+	});
+
+	document.getElementById("regex-script-editor-form")?.addEventListener("submit", async (ev) => {
+		ev.preventDefault();
+		const modal = el("regex-script-editor-modal");
+		const scriptName = el<HTMLInputElement>("rx-script-name").value.trim();
+		const findRegex = el<HTMLInputElement>("rx-script-find").value;
+		const replaceString = el<HTMLTextAreaElement>("rx-script-replace").value;
+		const scope = el<HTMLSelectElement>("rx-script-scope").value || "global";
+		const markdownOnly = el<HTMLInputElement>("rx-script-markdown-only").checked;
+		const promptOnly = el<HTMLInputElement>("rx-script-prompt-only").checked;
+		const runOnEdit = el<HTMLInputElement>("rx-script-run-on-edit").checked;
+		const disabled = el<HTMLInputElement>("rx-script-disabled").checked;
+		const placement = Array.from(modal.querySelectorAll<HTMLInputElement>('input[name="rx-placement"]:checked')).map(
+			(cb) => cb.value,
+		);
+		if (!scriptName || !findRegex.trim()) return;
+		try {
+			if (editingRegexScript) {
+				await apiJson(
+					`/api/regex-scripts/${encodeURIComponent(editingRegexScript.scope)}/${encodeURIComponent(editingRegexScript.id)}`,
+					{
+						method: "PATCH",
+						body: JSON.stringify({
+							scriptName,
+							findRegex,
+							replaceString,
+							placement: placement.length > 0 ? placement : ["ai_output"],
+							markdownOnly,
+							promptOnly,
+							runOnEdit,
+							disabled,
+						}),
+					},
+				);
+				showToast(t("toast.regexSaved", { name: scriptName }), "success");
+			} else {
+				await apiJson("/api/regex-scripts", {
+					method: "POST",
+					body: JSON.stringify({
+						scriptName,
+						findRegex,
+						replaceString,
+						placement: placement.length > 0 ? placement : ["ai_output"],
+						markdownOnly,
+						promptOnly,
+						runOnEdit,
+						disabled,
+						scope,
+					}),
+				});
+				showToast(t("toast.regexCreated", { name: scriptName }), "success");
+			}
+			modalManager.close(modal);
+			await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
+			if (state.activeChat) {
+				await openChat(state.activeChat.id, { preserveScroll: true });
+			}
+		} catch (error) {
+			showToast(t("toast.regexUpdateFailed", { error: (error as Error).message }), "error");
+		}
+	});
+}
+
 // ---- Iframe RPC Relay ----
 
 function setupIframeRpcRelay(): void {
@@ -4514,6 +4941,220 @@ function setupIframeRpcRelay(): void {
 				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
 					binding.ready = true;
 					binding.resolveReady();
+					hydrateIframeStorage(source, binding);
+					// Replay any already-registered cross-iframe globals to newly ready iframes
+					for (const [gName, rec] of registeredIframeGlobals.entries()) {
+						if (rec.ownerWin === source) continue;
+						try {
+							source.postMessage(
+								{
+									__piStRpc: true,
+									kind: "global_available",
+									name: gName,
+									methods: rec.methods,
+									snapshot: rec.snapshot,
+								},
+								"*",
+							);
+						} catch {
+							// Ignore detached postMessage error
+						}
+					}
+				}
+			}
+			return;
+		}
+		if (data.kind === "storage_sync") {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					const ns = getStorageNamespaceForBinding(binding);
+					const prefix = `${SCRIPT_STORAGE_PREFIX}${ns}:`;
+					try {
+						if (data.op === "set" && typeof data.key === "string" && typeof data.value === "string") {
+							window.localStorage.setItem(`${prefix}${data.key}`, data.value);
+						} else if (data.op === "remove" && typeof data.key === "string") {
+							window.localStorage.removeItem(`${prefix}${data.key}`);
+						} else if (data.op === "clear") {
+							const toDelete: string[] = [];
+							for (let i = 0; i < window.localStorage.length; i++) {
+								const k = window.localStorage.key(i);
+								if (k?.startsWith(prefix)) toDelete.push(k);
+							}
+							for (const k of toDelete) window.localStorage.removeItem(k);
+						}
+					} catch {
+						// Ignore host storage quota/security errors
+					}
+				}
+			}
+			return;
+		}
+		if (data.kind === "script_ui_state") {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source && binding.isScriptRunner) {
+					const slot = binding.iframe.closest(".tavern-script-runner-slot");
+					const hasUi = data.hasUi === true;
+					if (slot) {
+						slot.classList.toggle("has-ui", hasUi);
+					}
+					if (hasUi) {
+						const rawHeight = Number(data.height);
+						if (Number.isFinite(rawHeight) && rawHeight > 0) {
+							const clamped = Math.min(Math.max(Math.ceil(rawHeight) + 12, 120), 480);
+							binding.iframe.style.height = `${clamped}px`;
+						}
+					} else {
+						binding.iframe.style.height = "";
+					}
+				}
+			}
+			return;
+		}
+		if (data.kind === "global_init" && typeof data.name === "string") {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					const methods = Array.isArray(data.methods)
+						? data.methods.filter((m): m is string => typeof m === "string")
+						: [];
+					const snapshot =
+						data.snapshot && typeof data.snapshot === "object" && !Array.isArray(data.snapshot)
+							? (data.snapshot as Record<string, unknown>)
+							: {};
+					registeredIframeGlobals.set(data.name, { ownerWin: source, methods, snapshot });
+					for (const [win, other] of iframeBindings.entries()) {
+						if (win === source || !other.iframe.isConnected || other.iframe.contentWindow !== win) continue;
+						try {
+							win.postMessage(
+								{
+									__piStRpc: true,
+									kind: "global_available",
+									name: data.name,
+									methods,
+									snapshot,
+								},
+								"*",
+							);
+						} catch {
+							// Ignore detached postMessage errors
+						}
+					}
+				}
+			}
+			return;
+		}
+		if (data.kind === "global_wait" && typeof data.name === "string") {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					const existing = registeredIframeGlobals.get(data.name);
+					if (existing && existing.ownerWin !== source && iframeBindings.has(existing.ownerWin)) {
+						try {
+							source.postMessage(
+								{
+									__piStRpc: true,
+									kind: "global_available",
+									name: data.name,
+									methods: existing.methods,
+									snapshot: existing.snapshot,
+								},
+								"*",
+							);
+						} catch {
+							// Ignore
+						}
+					}
+				}
+			}
+			return;
+		}
+		if (
+			data.kind === "global_call" &&
+			typeof data.id === "string" &&
+			typeof data.name === "string" &&
+			typeof data.method === "string"
+		) {
+			const source = event.source as Window | null;
+			if (source) {
+				const binding = iframeBindings.get(source);
+				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					const rec = registeredIframeGlobals.get(data.name);
+					const ownerBinding = rec ? iframeBindings.get(rec.ownerWin) : undefined;
+					if (!rec || !ownerBinding?.iframe.isConnected || ownerBinding.iframe.contentWindow !== rec.ownerWin) {
+						try {
+							source.postMessage(
+								{
+									__piStRpc: true,
+									kind: "global_call_result",
+									id: data.id,
+									error: { message: `Global "${data.name}" is no longer available` },
+								},
+								"*",
+							);
+						} catch {
+							// Ignore
+						}
+						return;
+					}
+					const relayId = `${data.id}:${Date.now()}:${Math.random().toString(36).slice(2, 6)}`;
+					pendingGlobalCalls.set(relayId, { callerWin: source, originalId: data.id });
+					try {
+						rec.ownerWin.postMessage(
+							{
+								__piStRpc: true,
+								kind: "global_invoke",
+								id: relayId,
+								name: data.name,
+								method: data.method,
+								args: Array.isArray(data.args) ? data.args : [],
+							},
+							"*",
+						);
+					} catch (err) {
+						pendingGlobalCalls.delete(relayId);
+						try {
+							source.postMessage(
+								{
+									__piStRpc: true,
+									kind: "global_call_result",
+									id: data.id,
+									error: { message: err instanceof Error ? err.message : String(err) },
+								},
+								"*",
+							);
+						} catch {
+							// Ignore
+						}
+					}
+				}
+			}
+			return;
+		}
+		if (data.kind === "global_invoke_result" && typeof data.id === "string") {
+			const pendingCall = pendingGlobalCalls.get(data.id);
+			if (pendingCall) {
+				pendingGlobalCalls.delete(data.id);
+				const callerBinding = iframeBindings.get(pendingCall.callerWin);
+				if (callerBinding?.iframe.isConnected && callerBinding.iframe.contentWindow === pendingCall.callerWin) {
+					try {
+						pendingCall.callerWin.postMessage(
+							{
+								__piStRpc: true,
+								kind: "global_call_result",
+								id: pendingCall.originalId,
+								...(data.error ? { error: data.error } : { result: data.result }),
+							},
+							"*",
+						);
+					} catch {
+						// Ignore
+					}
 				}
 			}
 			return;
@@ -5118,26 +5759,8 @@ function setupEvents(): void {
 		}
 	});
 
-	// Add Global Tavern Helper Script
-	document.getElementById("add-tavern-script-btn")?.addEventListener("click", async () => {
-		const name = window.prompt(t("assets.scriptPromptName"), "My Script")?.trim();
-		if (!name) return;
-		const content = window.prompt(t("assets.scriptPromptCode"), "") ?? "";
-		if (!content.trim()) return;
-		try {
-			await apiJson("/api/tavern-scripts", {
-				method: "POST",
-				body: JSON.stringify({ name, content, enabled: true, scope: "global" }),
-			});
-			showToast(t("toast.scriptCreated", { name }), "success");
-			await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
-			if (state.activeChat) {
-				await openChat(state.activeChat.id, { preserveScroll: true });
-			}
-		} catch (error) {
-			showToast(t("toast.scriptUpdateFailed", { error: (error as Error).message }), "error");
-		}
-	});
+	// Tavern Helper Script & Regex Script Editor Modals
+	setupScriptEditorModals();
 
 	// Lorebook Editor modal
 	el("new-lorebook-btn").addEventListener("click", () => openNewLorebookEditor());

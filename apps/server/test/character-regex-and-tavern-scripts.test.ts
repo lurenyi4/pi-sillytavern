@@ -206,4 +206,103 @@ describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", 
 			await server.stop();
 		}
 	});
+
+	it("applies markdownOnly:false, promptOnly:false, placement:[2] regex scripts to Greeting 1 & Greeting 2 without double-applying, and returns isEsModule & scope on /api/tavern-scripts", async () => {
+		const dataDir = await makeTempDir();
+		const server = createServer({ dataDir, port: 0, host: "127.0.0.1" });
+		const info = await server.start();
+		try {
+			const baseUrl = info.url;
+			const card = {
+				spec: "chara_card_v2",
+				spec_version: "2.0",
+				data: {
+					name: "NonMarkdownRegexCard",
+					first_mes: "Greeting 1: <RAW_TAG>Alpha</RAW_TAG>",
+					alternate_greetings: ["Greeting 2: <RAW_TAG>Beta</RAW_TAG>"],
+					extensions: {
+						regex_scripts: [
+							{
+								id: "non-md-rx",
+								scriptName: "Unscoped Output Replacement",
+								findRegex: "/<RAW_TAG>([\\s\\S]*?)<\\/RAW_TAG>/g",
+								replaceString: "[TRANSFORMED:$1]",
+								placement: [2],
+								disabled: false,
+								markdownOnly: false,
+								promptOnly: false,
+								runOnEdit: true,
+							},
+						],
+					},
+				},
+			};
+
+			const importRes = await fetch(`${baseUrl}/api/import`, {
+				method: "POST",
+				headers: { "content-type": "application/json", "x-filename": "non-md.json" },
+				body: JSON.stringify(card),
+			});
+			expect(importRes.status).toBe(201);
+			const imported = (await importRes.json()) as { id: string };
+
+			const chatRes = await fetch(`${baseUrl}/api/chats`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ characterId: imported.id }),
+			});
+			expect(chatRes.status).toBe(201);
+			const chat = (await chatRes.json()) as {
+				id: string;
+				messages: Array<{ id: string; content: string; displayContent: string }>;
+			};
+			expect(chat.messages[0].content).toBe("Greeting 1: [TRANSFORMED:Alpha]");
+			expect(chat.messages[0].displayContent).toBe("Greeting 1: [TRANSFORMED:Alpha]");
+
+			// Swipe to Greeting 2
+			const swipeRes = await fetch(`${baseUrl}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ action: "swipe", messageId: chat.messages[0].id, swipeId: 1 }),
+			});
+			expect(swipeRes.status).toBe(200);
+			const swiped = (await swipeRes.json()) as {
+				messages: Array<{ content: string; displayContent: string }>;
+			};
+			expect(swiped.messages[0].content).toBe("Greeting 2: [TRANSFORMED:Beta]");
+			expect(swiped.messages[0].displayContent).toBe("Greeting 2: [TRANSFORMED:Beta]");
+
+			// POST /api/tavern-scripts honors scope="character:<id>" and GET includes isEsModule
+			const postCharScript = await fetch(`${baseUrl}/api/tavern-scripts`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({
+					name: "Char Scoped ESM",
+					scope: `character:${imported.id}`,
+					content: "import 'https://example.com/scoped.js';",
+					enabled: true,
+				}),
+			});
+			expect(postCharScript.status).toBe(201);
+			const createdCharScript = (await postCharScript.json()) as {
+				script: { id: string; scope: string; isEsModule: boolean };
+			};
+			expect(createdCharScript.script.scope).toBe(`character:${imported.id}`);
+			expect(createdCharScript.script.isEsModule).toBe(true);
+
+			const listCharScripts = await fetch(
+				`${baseUrl}/api/tavern-scripts?characterId=${encodeURIComponent(imported.id)}`,
+			);
+			expect(listCharScripts.status).toBe(200);
+			const listed = (await listCharScripts.json()) as {
+				scripts: Array<{ id: string; scope: string; isEsModule?: boolean }>;
+			};
+			const found = listed.scripts.find((s) => s.id === createdCharScript.script.id);
+			expect(found).toBeDefined();
+			expect(found?.scope).toBe(`character:${imported.id}`);
+			expect(found?.isEsModule).toBe(true);
+		} finally {
+			await server.stop();
+		}
+	});
 });

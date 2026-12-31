@@ -1,6 +1,10 @@
 import { BUILT_IN_EXTENSION_NAMES, BUILT_IN_EXTENSION_SETTINGS } from "../builtin-extensions.ts";
 import { parseDecorators } from "../prompt-template/decorators.ts";
-import { extractStyledHtmlFragments, generateJQueryLiteShim } from "./iframe-compat-helpers.ts";
+import {
+	extractStyledHtmlFragments,
+	generateJQueryLiteShim,
+	generateOpaqueOriginStorageShim,
+} from "./iframe-compat-helpers.ts";
 import { type TavernHelper, tavern_events } from "./tavern-helper.ts";
 
 export interface IframeRpcRequest {
@@ -567,7 +571,7 @@ export interface IframeClientShimOptions {
 	contextSnapshot?: IframeContextSnapshot;
 }
 
-function safeJsonForInlineScript(value: unknown): string {
+export function safeJsonForInlineScript(value: unknown): string {
 	return JSON.stringify(value)
 		.replace(/</g, "\\u003c")
 		.replace(/>/g, "\\u003e")
@@ -590,6 +594,10 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	const scriptNameJson = safeJsonForInlineScript(options.scriptName ?? "");
 	const iframeNameJson = safeJsonForInlineScript(options.iframeName ?? "");
 	const contextSnapshotJson = safeJsonForInlineScript(options.contextSnapshot ?? {});
+	const storageNamespaceJson = safeJsonForInlineScript(
+		`${options.contextSnapshot?.characterId || "global"}:${options.scriptId || options.iframeName || "iframe"}`,
+	);
+	const storageShim = generateOpaqueOriginStorageShim();
 	const jqueryShim = generateJQueryLiteShim();
 
 	return `(function () {
@@ -600,8 +608,11 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var reqCounter = 0;
 	var disposed = false;
 	var TARGET_ORIGIN = ${targetOrigin};
+	var STORAGE_NAMESPACE = ${storageNamespaceJson};
 	var TIMEOUT_MS = ${timeoutMs};
 	var GENERATE_TIMEOUT_MS = Math.max(TIMEOUT_MS, 120000);
+	var stContextRef = null;
+	${storageShim}
 
 	function callRpc(method, args) {
 		if (disposed) {
@@ -623,6 +634,38 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		if (disposed) return;
 		var data = event && event.data;
 		if (!data || data.__piStRpc !== true) return;
+		if (data.kind === "storage_hydrate" && typeof window.__piStHydrateStorage === "function") {
+			window.__piStHydrateStorage(data.entries);
+			return;
+		}
+		if (data.kind === "context_sync" && stContextRef) {
+			if (Array.isArray(data.chatMessages)) {
+				stContextRef.chat = data.chatMessages.slice();
+			}
+			if (typeof data.characterName === "string" && data.characterName) {
+				stContextRef.name2 = data.characterName;
+			}
+			if (typeof data.userName === "string" && data.userName) {
+				stContextRef.name1 = data.userName;
+			}
+			return;
+		}
+		if (data.kind === "global_available" && typeof data.name === "string") {
+			handleRemoteGlobalAvailable(data.name, data.methods, data.snapshot);
+			return;
+		}
+		if (data.kind === "global_not_found" && typeof data.name === "string") {
+			handleRemoteGlobalNotFound(data.name);
+			return;
+		}
+		if (data.kind === "global_invoke" && typeof data.id === "string" && typeof data.name === "string") {
+			handleGlobalInvoke(data.id, data.name, data.method, data.args);
+			return;
+		}
+		if (data.kind === "global_call_result" && typeof data.id === "string") {
+			handleGlobalCallResult(data.id, data.result, data.error);
+			return;
+		}
 		if (data.kind === "response" && pending.has(data.id)) {
 			var entry = pending.get(data.id);
 			pending.delete(data.id);
@@ -759,22 +802,194 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		helper.getIframeName = function () { return LOCAL_IFRAME_NAME; };
 	}
 
-	// ==================== initializeGlobal / waitGlobalInitialized ====================
+	// ==================== initializeGlobal / waitGlobalInitialized (cross-iframe hub) ====================
 	var initializedGlobals = new Map();
+	var fallbackGlobals = new Map();
 	var globalWaiters = new Map();
+	var globalCallPending = new Map();
+	var globalCallSeq = 0;
+
+	function extractGlobalDescriptor(value) {
+		var methods = [];
+		var snapshot = {};
+		if (value && (typeof value === "object" || typeof value === "function")) {
+			var seen = Object.create(null);
+			var cur = value;
+			var depth = 0;
+			while (cur && cur !== Object.prototype && cur !== Function.prototype && depth < 4) {
+				var names = [];
+				try { names = Object.getOwnPropertyNames(cur); } catch (_e) { names = []; }
+				for (var i = 0; i < names.length; i++) {
+					var k = names[i];
+					if (k === "constructor" || k === "__proto__" || k === "prototype" || seen[k]) continue;
+					seen[k] = true;
+					try {
+						var v = value[k];
+						if (typeof v === "function") {
+							methods.push(k);
+						} else if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
+							snapshot[k] = v;
+						} else if (typeof v === "object") {
+							try { snapshot[k] = JSON.parse(JSON.stringify(v)); } catch (_j) {}
+						}
+					} catch (_e2) {}
+				}
+				cur = Object.getPrototypeOf(cur);
+				depth++;
+			}
+		}
+		return { methods: methods, snapshot: snapshot };
+	}
+
+	function callRemoteGlobalMethod(globalName, methodName, args) {
+		if (disposed) {
+			return Promise.reject(new Error("TavernHelper RPC bridge disposed"));
+		}
+		return new Promise(function (resolve, reject) {
+			var id = "gcall-" + (++globalCallSeq) + "-" + Date.now();
+			var timer = setTimeout(function () {
+				globalCallPending.delete(id);
+				reject(new Error("Cross-iframe global call timeout: " + globalName + "." + methodName));
+			}, TIMEOUT_MS);
+			globalCallPending.set(id, { resolve: resolve, reject: reject, timer: timer });
+			try {
+				window.parent.postMessage({
+					__piStRpc: true,
+					kind: "global_call",
+					id: id,
+					name: globalName,
+					method: methodName,
+					args: args || []
+				}, TARGET_ORIGIN);
+			} catch (err) {
+				clearTimeout(timer);
+				globalCallPending.delete(id);
+				reject(err);
+			}
+		});
+	}
+
+	function createRemoteGlobalProxy(globalName, methods, snapshot) {
+		var target = Object.assign({}, snapshot && typeof snapshot === "object" ? snapshot : {});
+		if (Array.isArray(methods)) {
+			for (var i = 0; i < methods.length; i++) {
+				(function (mName) {
+					target[mName] = function () {
+						return callRemoteGlobalMethod(globalName, mName, Array.prototype.slice.call(arguments));
+					};
+				})(methods[i]);
+			}
+		}
+		if (typeof Proxy === "function") {
+			return new Proxy(target, {
+				get: function (obj, prop, receiver) {
+					if (typeof prop === "symbol" || prop === "then" || prop === "toJSON") {
+						return Reflect.get(obj, prop, receiver);
+					}
+					if (Object.prototype.hasOwnProperty.call(obj, prop)) {
+						return obj[prop];
+					}
+					if (typeof prop === "string") {
+						return function () {
+							return callRemoteGlobalMethod(globalName, prop, Array.prototype.slice.call(arguments));
+						};
+					}
+					return undefined;
+				}
+			});
+		}
+		return target;
+	}
+
+	function resolveGlobalWaiters(key, value) {
+		var waiters = globalWaiters.get(key);
+		if (!waiters) return;
+		globalWaiters.delete(key);
+		for (var w = 0; w < waiters.length; w++) {
+			if (waiters[w].timer) clearTimeout(waiters[w].timer);
+			if (waiters[w].fallbackTimer) clearTimeout(waiters[w].fallbackTimer);
+			waiters[w].resolve(value);
+		}
+	}
+
+	function handleRemoteGlobalAvailable(name, methods, snapshot) {
+		var key = String(name);
+		var proxy = createRemoteGlobalProxy(key, methods, snapshot);
+		initializedGlobals.set(key, proxy);
+		try { window[key] = proxy; } catch (_e) {}
+		resolveGlobalWaiters(key, proxy);
+	}
+
+	function handleRemoteGlobalNotFound(name) {
+		var key = String(name);
+		if (!initializedGlobals.has(key) && fallbackGlobals.has(key)) {
+			resolveGlobalWaiters(key, fallbackGlobals.get(key));
+		}
+	}
+
+	function handleGlobalInvoke(id, name, method, args) {
+		var target = initializedGlobals.get(String(name));
+		if (!target || typeof target[method] !== "function") {
+			try {
+				window.parent.postMessage({
+					__piStRpc: true,
+					kind: "global_invoke_result",
+					id: id,
+					error: { message: "Global method not found: " + name + "." + method }
+				}, TARGET_ORIGIN);
+			} catch (_e) {}
+			return;
+		}
+		Promise.resolve().then(function () {
+			return target[method].apply(target, Array.isArray(args) ? args : []);
+		}).then(function (result) {
+			try {
+				window.parent.postMessage({
+					__piStRpc: true,
+					kind: "global_invoke_result",
+					id: id,
+					result: result
+				}, TARGET_ORIGIN);
+			} catch (_e) {}
+		}, function (err) {
+			try {
+				window.parent.postMessage({
+					__piStRpc: true,
+					kind: "global_invoke_result",
+					id: id,
+					error: { message: err && err.message ? err.message : String(err) }
+				}, TARGET_ORIGIN);
+			} catch (_e) {}
+		});
+	}
+
+	function handleGlobalCallResult(id, result, error) {
+		var entry = globalCallPending.get(id);
+		if (!entry) return;
+		globalCallPending.delete(id);
+		clearTimeout(entry.timer);
+		if (error) {
+			entry.reject(new Error(error.message || "Cross-iframe global call failed"));
+		} else {
+			entry.resolve(result);
+		}
+	}
 
 	function initializeGlobal(name, value) {
 		var key = String(name);
 		initializedGlobals.set(key, value);
 		try { window[key] = value; } catch (_e) {}
-		var waiters = globalWaiters.get(key);
-		if (waiters) {
-			globalWaiters.delete(key);
-			for (var w = 0; w < waiters.length; w++) {
-				if (waiters[w].timer) clearTimeout(waiters[w].timer);
-				waiters[w].resolve(value);
-			}
-		}
+		resolveGlobalWaiters(key, value);
+		try {
+			var desc = extractGlobalDescriptor(value);
+			window.parent.postMessage({
+				__piStRpc: true,
+				kind: "global_init",
+				name: key,
+				methods: desc.methods,
+				snapshot: desc.snapshot
+			}, TARGET_ORIGIN);
+		} catch (_e) {}
 		return value;
 	}
 
@@ -789,19 +1004,41 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				list = [];
 				globalWaiters.set(key, list);
 			}
-			var waiter = { resolve: resolve, reject: reject, timer: null };
+			var waiter = { resolve: resolve, reject: reject, timer: null, fallbackTimer: null };
+			var removeWaiter = function () {
+				var cur = globalWaiters.get(key);
+				if (!cur) return;
+				var filtered = cur.filter(function (item) { return item !== waiter; });
+				if (filtered.length === 0) globalWaiters.delete(key);
+				else globalWaiters.set(key, filtered);
+			};
 			if (typeof timeoutMs === "number" && timeoutMs > 0) {
 				waiter.timer = setTimeout(function () {
-					var cur = globalWaiters.get(key);
-					if (cur) {
-						var filtered = cur.filter(function (item) { return item !== waiter; });
-						if (filtered.length === 0) globalWaiters.delete(key);
-						else globalWaiters.set(key, filtered);
+					if (waiter.fallbackTimer) clearTimeout(waiter.fallbackTimer);
+					removeWaiter();
+					if (fallbackGlobals.has(key)) {
+						resolve(fallbackGlobals.get(key));
+					} else {
+						reject(new Error("waitGlobalInitialized timeout for " + key));
 					}
-					reject(new Error("waitGlobalInitialized timeout for " + key));
 				}, timeoutMs);
 			}
+			if (fallbackGlobals.has(key)) {
+				var grace = typeof timeoutMs === "number" && timeoutMs > 0 ? Math.min(Math.floor(timeoutMs / 2), 120) : 120;
+				waiter.fallbackTimer = setTimeout(function () {
+					if (waiter.timer) clearTimeout(waiter.timer);
+					removeWaiter();
+					resolve(initializedGlobals.has(key) ? initializedGlobals.get(key) : fallbackGlobals.get(key));
+				}, Math.max(10, grace));
+			}
 			list.push(waiter);
+			try {
+				window.parent.postMessage({
+					__piStRpc: true,
+					kind: "global_wait",
+					name: key
+				}, TARGET_ORIGIN);
+			} catch (_e) {}
 		});
 	}
 
@@ -841,10 +1078,16 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		globalWaiters.forEach(function (waiters) {
 			for (var w = 0; w < waiters.length; w++) {
 				if (waiters[w].timer) clearTimeout(waiters[w].timer);
+				if (waiters[w].fallbackTimer) clearTimeout(waiters[w].fallbackTimer);
 				waiters[w].reject(new Error("TavernHelper RPC bridge disposed"));
 			}
 		});
 		globalWaiters.clear();
+		globalCallPending.forEach(function (entry) {
+			clearTimeout(entry.timer);
+			entry.reject(new Error("TavernHelper RPC bridge disposed"));
+		});
+		globalCallPending.clear();
 		listeners.clear();
 	}
 	helper.dispose = disposeBridge;
@@ -1108,7 +1351,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		};
 	}
 
-	// ==================== window.Mvu (minimal MVU shim) ====================
+	// ==================== window.Mvu (fallback shim; superseded if external script registers Mvu) ====================
 	if (!window.Mvu) {
 		var mvuShim = {
 			events: {
@@ -1136,7 +1379,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				return callRpc("setVariable", [path, value, option && option.type ? option : { type: "chat" }]);
 			}
 		};
-		initializeGlobal("Mvu", mvuShim);
+		fallbackGlobals.set("Mvu", mvuShim);
+		window.Mvu = mvuShim;
 	}
 
 	// ==================== window.tavern_events & window.z ====================
@@ -1250,6 +1494,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				return helper.registerMacroLike("{{" + name + "}}", typeof val === "function" ? val : String(val == null ? "" : val));
 			}
 		};
+		stContextRef = stContext;
 		window.SillyTavern = {
 			getContext: function () {
 				return stContext;

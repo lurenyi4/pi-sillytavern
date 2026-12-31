@@ -1044,6 +1044,7 @@ export class FileDataStore {
 		disabledModuleIds?: ReadonlySet<string>,
 	): Promise<RegexScript[]> {
 		assertSafeId(characterId);
+		await this.adoptLegacyCharacterExtensions(characterId);
 		const excludeOwnerIds = new Set<string>(disabledModuleIds ?? []);
 		const characterIds = new Set<string>([characterId]);
 		try {

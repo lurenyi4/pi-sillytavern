@@ -4,6 +4,126 @@
  */
 
 /**
+ * Generates an in-iframe `localStorage` and `sessionStorage` shim that activates
+ * automatically when `<iframe sandbox="allow-scripts">` throws `SecurityError`
+ * on opaque-origin storage access. Backed by an in-memory map + parent-window
+ * `postMessage` sync (`kind: "storage_sync"`) namespaced per character/script.
+ */
+export function generateOpaqueOriginStorageShim(): string {
+	return `
+	// ==================== Opaque-origin localStorage / sessionStorage shim ====================
+	(function () {
+		var STORAGE_NS = (typeof STORAGE_NAMESPACE === "string" && STORAGE_NAMESPACE) ? STORAGE_NAMESPACE : "default";
+		function createMemoryStorage(scopeName, syncToParent) {
+			var store = Object.create(null);
+			function keys() { return Object.keys(store); }
+			var api = {
+				getItem: function (k) {
+					var key = String(k);
+					return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null;
+				},
+				setItem: function (k, v) {
+					var key = String(k);
+					var val = String(v);
+					store[key] = val;
+					if (syncToParent) {
+						try {
+							window.parent.postMessage({
+								__piStRpc: true,
+								kind: "storage_sync",
+								scope: scopeName,
+								namespace: STORAGE_NS,
+								op: "set",
+								key: key,
+								value: val
+							}, TARGET_ORIGIN);
+						} catch (_e) {}
+					}
+				},
+				removeItem: function (k) {
+					var key = String(k);
+					delete store[key];
+					if (syncToParent) {
+						try {
+							window.parent.postMessage({
+								__piStRpc: true,
+								kind: "storage_sync",
+								scope: scopeName,
+								namespace: STORAGE_NS,
+								op: "remove",
+								key: key
+							}, TARGET_ORIGIN);
+						} catch (_e) {}
+					}
+				},
+				clear: function () {
+					var all = keys();
+					for (var i = 0; i < all.length; i++) delete store[all[i]];
+					if (syncToParent) {
+						try {
+							window.parent.postMessage({
+								__piStRpc: true,
+								kind: "storage_sync",
+								scope: scopeName,
+								namespace: STORAGE_NS,
+								op: "clear"
+							}, TARGET_ORIGIN);
+						} catch (_e) {}
+					}
+				},
+				key: function (index) {
+					var all = keys();
+					return index >= 0 && index < all.length ? all[index] : null;
+				},
+				__hydrate: function (entries) {
+					if (!entries || typeof entries !== "object") return;
+					var ks = Object.keys(entries);
+					for (var i = 0; i < ks.length; i++) {
+						if (typeof entries[ks[i]] === "string") {
+							store[ks[i]] = entries[ks[i]];
+						}
+					}
+				}
+			};
+			Object.defineProperty(api, "length", {
+				get: function () { return keys().length; },
+				enumerable: true,
+				configurable: true
+			});
+			return api;
+		}
+		function installStorageFallback(propName, scopeName, syncToParent) {
+			var accessible = false;
+			try {
+				var nativeStore = window[propName];
+				if (nativeStore && typeof nativeStore.getItem === "function") {
+					nativeStore.getItem("__pi_st_storage_probe__");
+					accessible = true;
+				}
+			} catch (_err) {
+				accessible = false;
+			}
+			if (!accessible) {
+				var shim = createMemoryStorage(scopeName, syncToParent);
+				try {
+					Object.defineProperty(window, propName, {
+						value: shim,
+						configurable: true,
+						enumerable: true,
+						writable: true
+					});
+				} catch (_defErr) {}
+				if (propName === "localStorage") {
+					window.__piStHydrateStorage = function (entries) { shim.__hydrate(entries); };
+				}
+			}
+		}
+		installStorageFallback("localStorage", "local", true);
+		installStorageFallback("sessionStorage", "session", false);
+	})();`;
+}
+
+/**
  * Generates a compact, zero-dependency `window.$` / `window.jQuery` shim
  * supporting common SillyTavern / JS-Slash-Runner script patterns
  * (`$(fn)`, `$(selector)`, `$(html)`, `.on/.off/.trigger/.click`,
@@ -377,6 +497,9 @@ export function extractStyledHtmlFragments(working: string, onExtract: (html: st
 		return `\uE010FENCE_${idx}\uE011`;
 	});
 
+	const restoreFences = (value: string): string =>
+		value.replace(/\uE010FENCE_(\d+)\uE011/g, (_m, idxStr: string) => fences[Number(idxStr)] ?? "");
+
 	let out = "";
 	let pos = 0;
 	const len = protectedText.length;
@@ -435,7 +558,7 @@ export function extractStyledHtmlFragments(working: string, onExtract: (html: st
 			(RICH_FRAGMENT_SIGNAL_RE.test(candidate) || tagName === "style" || tagName === "script" || tagName === "iframe")
 		) {
 			out += protectedText.slice(pos, lt);
-			out += onExtract(candidate);
+			out += onExtract(restoreFences(candidate));
 			pos = blockEnd;
 		} else {
 			out += protectedText.slice(pos, openTagEnd);
@@ -443,5 +566,5 @@ export function extractStyledHtmlFragments(working: string, onExtract: (html: st
 		}
 	}
 
-	return out.replace(/\uE010FENCE_(\d+)\uE011/g, (_m, idxStr: string) => fences[Number(idxStr)] ?? "");
+	return restoreFences(out);
 }

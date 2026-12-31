@@ -100,6 +100,7 @@ export interface RenderedTavernScript {
 	scope: string;
 	enabled: boolean;
 	isEsModule: boolean;
+	contentHash: string;
 	info?: string;
 	wrappedHtml: string;
 }
@@ -1423,6 +1424,7 @@ export class ChatOrchestrator {
 				scope: script.scope ?? `character:${ctx.character.id}`,
 				enabled: script.enabled,
 				isEsModule: isEsModuleScript(script.content),
+				contentHash: createHash("sha256").update(script.content).digest("hex"),
 				...(script.info ? { info: script.info } : {}),
 				wrappedHtml: wrapTavernHelperScriptHtml(script, {
 					contextSnapshot: prepared.contextSnapshot,
@@ -1533,11 +1535,25 @@ export class ChatOrchestrator {
 				globalVariables: toCbsVariables(variables.global),
 				resolveAsset: createAssetResolver(character),
 			};
-			const swipes: ChatSwipe[] = rawGreetings.map((greeting) => ({
-				id: randomUUID(),
-				content: evaluateCbs(greeting, cbsCtx).text,
-				createdAt: now,
-			}));
+			const swipes: ChatSwipe[] = rawGreetings.map((greeting) => {
+				const cbsText = evaluateCbs(greeting, cbsCtx).text;
+				const transformed =
+					regexScripts.length > 0
+						? applyRegexScripts(cbsText, regexScripts, {
+								stage: "editoutput",
+								placement: "ai_output",
+								isMarkdown: false,
+								isPrompt: false,
+								depth: 0,
+								cbsContext: cbsCtx,
+							})
+						: cbsText;
+				return {
+					id: randomUUID(),
+					content: transformed,
+					createdAt: now,
+				};
+			});
 			const firstMessage: ChatMessage = {
 				id: randomUUID(),
 				role: "assistant",

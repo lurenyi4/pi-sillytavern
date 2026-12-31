@@ -40,6 +40,8 @@ export {
 	MAX_REGEX_QUANTIFIER_BOUND,
 	MAX_REGEX_VARIABLE_QUANTIFIER_CAPTURE_WORK,
 	MAX_REGEX_VARIABLE_QUANTIFIER_SPAN,
+	type SafeRegexAnalysisOptions,
+	type SafeRegexValidationOptions,
 	type SafeRegexValidationResult,
 	validateSafeRegex,
 } from "./safe-regex.ts";

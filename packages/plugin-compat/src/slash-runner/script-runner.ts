@@ -1,5 +1,5 @@
 import type { TavernHelperScript } from "@pi-sillytavern/core";
-import { generateIframeClientShim, type IframeClientShimOptions } from "./iframe-bridge.ts";
+import { generateIframeClientShim, type IframeClientShimOptions, safeJsonForInlineScript } from "./iframe-bridge.ts";
 
 /**
  * Strips single-line comments, block comments, and string/template literals
@@ -102,10 +102,10 @@ export function wrapTavernHelperScriptHtml(
 		scriptName: options.scriptName ?? script.name,
 		iframeName: options.iframeName ?? `tavern-script::${script.id}`,
 	});
-	const targetOriginJson = JSON.stringify(options.targetOrigin ?? "*");
-	const scriptIdJson = JSON.stringify(script.id);
-	const scriptNameJson = JSON.stringify(script.name);
-	const modeJson = JSON.stringify(useModule ? "module" : "classic");
+	const targetOriginJson = safeJsonForInlineScript(options.targetOrigin ?? "*");
+	const scriptIdJson = safeJsonForInlineScript(script.id);
+	const scriptNameJson = safeJsonForInlineScript(script.name);
+	const modeJson = safeJsonForInlineScript(useModule ? "module" : "classic");
 
 	const statusReporter = `(function () {
 	var TARGET = ${targetOriginJson};
@@ -113,6 +113,8 @@ export function wrapTavernHelperScriptHtml(
 	var SCRIPT_NAME = ${scriptNameJson};
 	var MODE = ${modeJson};
 	var settledError = null;
+	var lastHasUi = false;
+	var lastHeight = 0;
 	function reportStatus(status, errorMessage) {
 		try {
 			window.parent.postMessage({
@@ -125,6 +127,33 @@ export function wrapTavernHelperScriptHtml(
 				error: errorMessage || undefined
 			}, TARGET);
 		} catch (_e) {}
+	}
+	function checkExtensionsSettingsUi() {
+		try {
+			var container = document.getElementById("extensions_settings");
+			if (!container) return;
+			var hasUi = container.children.length > 0 || (container.textContent || "").trim().length > 0;
+			var height = hasUi ? Math.max(container.scrollHeight || 0, document.body ? document.body.scrollHeight || 0 : 0, 120) : 0;
+			if (hasUi !== lastHasUi || (hasUi && Math.abs(height - lastHeight) > 8)) {
+				lastHasUi = hasUi;
+				lastHeight = height;
+				window.parent.postMessage({
+					__piStRpc: true,
+					kind: "script_ui_state",
+					scriptId: SCRIPT_ID,
+					scriptName: SCRIPT_NAME,
+					hasUi: hasUi,
+					height: height
+				}, TARGET);
+			}
+		} catch (_e) {}
+	}
+	function installUiObserver() {
+		var container = document.getElementById("extensions_settings");
+		if (!container || typeof MutationObserver !== "function") return;
+		var mo = new MutationObserver(checkExtensionsSettingsUi);
+		mo.observe(container, { childList: true, subtree: true, characterData: true, attributes: true });
+		checkExtensionsSettingsUi();
 	}
 	window.__piStReportScriptError = function (msg) {
 		settledError = String(msg || "Unknown script error");
@@ -139,7 +168,13 @@ export function wrapTavernHelperScriptHtml(
 		var msg = reason && reason.message ? reason.message : String(reason || "Unhandled promise rejection");
 		window.__piStReportScriptError(msg);
 	});
+	if (document.readyState === "loading") {
+		document.addEventListener("DOMContentLoaded", installUiObserver, { once: true });
+	} else {
+		installUiObserver();
+	}
 	window.addEventListener("load", function () {
+		checkExtensionsSettingsUi();
 		if (!settledError) {
 			reportStatus("loaded");
 		}
@@ -155,8 +190,9 @@ export function wrapTavernHelperScriptHtml(
 <html>
 <head>
 <meta charset="utf-8">
+<style>body{margin:0;padding:8px;font-family:system-ui,-apple-system,sans-serif;color:#e5e7eb;background:transparent;}#extensions_settings:empty{display:none;}</style>
 <script>${escapeInlineScriptBody(shimCode)}</script>
-<script>${statusReporter}</script>
+<script>${escapeInlineScriptBody(statusReporter)}</script>
 </head>
 <body>
 <div id="extensions_settings"></div>
