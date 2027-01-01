@@ -210,4 +210,59 @@ describe("matchLorebookEntries correctness and performance", () => {
 		});
 		expect(budgeted.dynamicEntries.length).toBeLessThan(2);
 	});
+
+	it("skips disabled lorebooks (book.enabled === false) for constant, keyword, and recursive passes", () => {
+		const disabledBook: Lorebook = {
+			id: "book-disabled",
+			name: "Disabled Book",
+			enabled: false,
+			recursiveScanning: true,
+			entries: [
+				makeEntry({
+					uid: "disabled-const",
+					constant: true,
+					content: "Should never appear",
+					insertionOrder: 1,
+				}),
+				makeEntry({
+					uid: "disabled-kw",
+					keys: ["sigil"],
+					content: "The sigil awakens the leviathan.",
+					insertionOrder: 2,
+				}),
+			],
+		};
+		const enabledBook: Lorebook = {
+			id: "book-enabled",
+			name: "Enabled Book",
+			enabled: true,
+			recursiveScanning: false,
+			entries: [
+				makeEntry({
+					uid: "enabled-kw-1",
+					keys: ["sigil"],
+					content: "The sigil mentions leviathan.",
+					insertionOrder: 3,
+				}),
+				makeEntry({
+					uid: "enabled-kw-2",
+					keys: ["leviathan"],
+					content: "Leviathan lore",
+					insertionOrder: 4,
+				}),
+				makeEntry({
+					uid: "enabled-const",
+					constant: true,
+					content: "Always active",
+					insertionOrder: 5,
+				}),
+			],
+		};
+
+		const res = matchLorebooks([disabledBook, enabledBook], ["We found a sigil."]);
+		expect(res.constantEntries.map((e) => e.uid)).toEqual(["enabled-const"]);
+		// Disabled book has recursiveScanning: true, but must NOT enable recursion for enabledBook
+		expect(res.dynamicEntries.map((e) => e.uid)).toEqual(["enabled-kw-1"]);
+		expect(res.recursionPasses).toBe(0);
+	});
 });

@@ -105,4 +105,43 @@ describe("PromptCacheAnalyzer", () => {
 		expect(report.divergenceTier).toBe(1);
 		expect(report.warnings.some((w) => w.includes("retroactively modified"))).toBe(true);
 	});
+
+	it("reports when a depth injection shifts the cacheable prefix boundary earlier into Tier 1 history", () => {
+		const baseChar = makeCharacter();
+		const history: ChatMessage[] = [
+			makeMsg("m1", "user", "Turn 1"),
+			makeMsg("m2", "assistant", "Reply 1"),
+			makeMsg("m3", "user", "Turn 2"),
+			makeMsg("m4", "assistant", "Reply 2"),
+		];
+
+		const prev = compiler.compile({
+			character: baseChar,
+			history,
+			userInput: "Turn 3",
+		});
+
+		const withDepthChar: CharacterCard = {
+			...baseChar,
+			extensions: {
+				depth_prompt: {
+					prompt: "Spliced depth prompt",
+					depth: 3,
+					role: "system",
+				},
+			},
+		};
+		const curr = compiler.compile({
+			character: withDepthChar,
+			history,
+			userInput: "Turn 3",
+		});
+
+		expect(curr.stablePrefixEndIndex).toBeLessThan(prev.stablePrefixEndIndex);
+		const report = analyzer.compare(prev, curr);
+		expect(report.tier0Preserved).toBe(true);
+		expect(report.tier1PrefixPreserved).toBe(false);
+		expect(report.firstDivergenceMessageIndex).toBe(curr.stablePrefixEndIndex);
+		expect(report.warnings.some((w) => w.includes("Depth injection shifted the cacheable prefix boundary"))).toBe(true);
+	});
 });

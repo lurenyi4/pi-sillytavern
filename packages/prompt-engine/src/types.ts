@@ -96,13 +96,15 @@ export interface CompiledPrompt {
 	tier0: Tier0StaticPrefix;
 	tier1: Tier1StableHistory;
 	tier2: Tier2VolatileTail;
-	/** Ordered messages: [...tier0.blocks, ...tier1.messages, ...tier2.blocks]. */
+	/** Ordered wire messages (including any depth-spliced Tier 2 injections). */
 	allMessages: PromptMessage[];
-	/** Canonical deterministic string of Tier 0 + Tier 1 (the cacheable stable prefix). */
+	/** Index in `allMessages` of the first Tier 2 block, or `allMessages.length` when none exist. */
+	stablePrefixEndIndex: number;
+	/** Canonical deterministic string of the contiguous stable prefix `allMessages.slice(0, stablePrefixEndIndex)`. */
 	stablePrefixCanonical: string;
 	/** SHA-256 of `stablePrefixCanonical`. */
 	stablePrefixHash: string;
-	/** Canonical deterministic string of the entire compiled prompt (Tier 0 + 1 + 2). */
+	/** Canonical deterministic string of the entire compiled prompt. */
 	fullCanonical: string;
 	cacheablePrefixTokens: number;
 	totalEstimatedTokens: number;

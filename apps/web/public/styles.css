@@ -2584,11 +2584,86 @@ body {
 	flex-wrap: wrap;
 }
 
+.script-dock-badge {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-width: 16px;
+	height: 16px;
+	padding: 0 4px;
+	margin-left: 4px;
+	border-radius: 999px;
+	background: var(--accent);
+	color: #fff;
+	font-size: 10px;
+	font-weight: 700;
+	line-height: 1;
+}
+
+.script-ui-dock {
+	background: var(--bg-1);
+	border-bottom: 1px solid var(--border);
+	display: flex;
+	flex-direction: column;
+	flex-shrink: 0;
+}
+
+.script-ui-dock.is-empty {
+	border-bottom: 0;
+	padding: 0;
+}
+
+.script-ui-dock.is-empty .script-ui-dock-header,
+.script-ui-dock.is-collapsed .script-ui-dock-header {
+	display: none;
+}
+
+.script-ui-dock.is-collapsed {
+	border-bottom: 0;
+}
+
+.script-ui-dock-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	padding: 6px 16px;
+	border-bottom: 1px solid var(--border);
+	background: var(--bg-1);
+}
+
+.script-ui-dock-title {
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--text-1);
+}
+
+.script-ui-dock-actions {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.script-ui-dock-body {
+	padding: 8px 16px;
+	max-height: 520px;
+	overflow-y: auto;
+}
+
+.script-ui-dock.is-empty .script-ui-dock-body,
+.script-ui-dock.is-collapsed .script-ui-dock-body {
+	height: 0;
+	max-height: 0;
+	padding: 0;
+	overflow: hidden;
+	visibility: hidden;
+	pointer-events: none;
+}
+
 .tavern-script-runners-host {
 	display: flex;
 	flex-direction: column;
 	gap: 8px;
-	margin-top: 6px;
 }
 
 .tavern-script-runner-slot {

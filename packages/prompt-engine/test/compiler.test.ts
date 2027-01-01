@@ -418,4 +418,73 @@ describe("PromptCompiler (3-Tier Cache-First)", () => {
 		const cumulativeHitRate = totalCachedTokens / totalInputTokens;
 		expect(cumulativeHitRate).toBeGreaterThanOrEqual(0.8);
 	});
+
+	it("skips disabled embedded and external lorebooks without shadowing enabled books with the same id", () => {
+		const disabledEmbedded: Lorebook = {
+			id: "shared-book-id",
+			name: "Disabled Embedded",
+			enabled: false,
+			entries: [
+				{
+					uid: "emb-const",
+					keys: [],
+					secondaryKeys: [],
+					comment: "Disabled embedded constant",
+					content: "DISABLED_EMBEDDED_CONST",
+					constant: true,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+			],
+		};
+		const enabledExternalSameId: Lorebook = {
+			id: "shared-book-id",
+			name: "Enabled External",
+			enabled: true,
+			entries: [
+				{
+					uid: "ext-kw",
+					keys: ["crystal"],
+					secondaryKeys: [],
+					comment: "Enabled external keyword",
+					content: "ENABLED_EXTERNAL_CRYSTAL",
+					constant: false,
+					selective: false,
+					insertionOrder: 2,
+					enabled: true,
+				},
+			],
+		};
+		const disabledExternal: Lorebook = {
+			id: "disabled-ext",
+			name: "Disabled External",
+			enabled: false,
+			entries: [
+				{
+					uid: "dis-ext-kw",
+					keys: ["crystal"],
+					secondaryKeys: [],
+					comment: "Disabled external keyword",
+					content: "DISABLED_EXTERNAL_CRYSTAL",
+					constant: false,
+					selective: false,
+					insertionOrder: 3,
+					enabled: true,
+				},
+			],
+		};
+
+		const character = makeCharacter({ characterBook: disabledEmbedded });
+		const compiled = compiler.compile({
+			character,
+			lorebooks: [enabledExternalSameId, disabledExternal],
+			history: [msg("m1", "user", "Tell me about the crystal.")],
+		});
+
+		const allText = compiled.allMessages.map((m) => m.content).join("\n");
+		expect(allText).not.toContain("DISABLED_EMBEDDED_CONST");
+		expect(allText).not.toContain("DISABLED_EXTERNAL_CRYSTAL");
+		expect(allText).toContain("ENABLED_EXTERNAL_CRYSTAL");
+	});
 });
