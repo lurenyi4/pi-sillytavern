@@ -8,6 +8,7 @@ import {
 	onLocaleChange,
 	resolveInitialLocale,
 	setLocale,
+	type TranslationKey,
 	t,
 } from "./i18n.js";
 import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
@@ -772,6 +773,10 @@ function confirmAction(options: { title: string; description: string; confirmLab
 	return new Promise<boolean>((resolve) => {
 		pendingConfirmResolve = resolve;
 	});
+}
+
+function confirmDeleteAsset(titleKey: TranslationKey, descKey: TranslationKey, name: string): Promise<boolean> {
+	return confirmAction({ title: t(titleKey), description: t(descKey, { name }), confirmLabel: t(titleKey) });
 }
 
 function resolveConfirmModal(confirmed: boolean): void {
@@ -2060,7 +2065,9 @@ function renderTavernScriptsList(): void {
 		delBtn.className = "btn btn-xs btn-ghost danger-text";
 		delBtn.textContent = "×";
 		delBtn.setAttribute("aria-label", `Delete script ${script.name}`);
+		delBtn.setAttribute("data-testid", `tavern-script-delete-${script.id}`);
 		delBtn.addEventListener("click", async () => {
+			if (!(await confirmDeleteAsset("confirm.deleteScriptTitle", "confirm.deleteScriptDesc", script.name))) return;
 			const charQuery =
 				script.scope === "character" && (script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId)
 					? `?characterId=${encodeURIComponent(script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId ?? "")}`
@@ -2184,6 +2191,8 @@ function renderRegexScriptsList(): void {
 			delBtn.setAttribute("aria-label", `Delete regex ${script.scriptName || script.id}`);
 			delBtn.setAttribute("data-testid", `regex-script-delete-${script.id}`);
 			delBtn.addEventListener("click", async () => {
+				const displayName = script.scriptName || script.id;
+				if (!(await confirmDeleteAsset("confirm.deleteRegexTitle", "confirm.deleteRegexDesc", displayName))) return;
 				const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? "";
 				const charQuery =
 					script.scope === "character" && activeCharId ? `?characterId=${encodeURIComponent(activeCharId)}` : "";
@@ -2544,12 +2553,7 @@ function renderSidebar(): void {
 				delBtn.setAttribute("aria-label", `${t("confirm.deletePresetTitle")} ${preset.name}`);
 				delBtn.setAttribute("data-testid", `delete-preset-${preset.id}`);
 				delBtn.addEventListener("click", async () => {
-					const confirmed = await confirmAction({
-						title: t("confirm.deletePresetTitle"),
-						description: t("confirm.deletePresetDesc", { name: preset.name }),
-						confirmLabel: t("confirm.deletePresetTitle"),
-					});
-					if (!confirmed) return;
+					if (!(await confirmDeleteAsset("confirm.deletePresetTitle", "confirm.deletePresetDesc", preset.name))) return;
 					try {
 						await apiJson(`/api/presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
 						if (state.activePresetId === preset.id) {
@@ -2706,12 +2710,7 @@ function renderSidebar(): void {
 			delBtn.setAttribute("aria-label", `${t("confirm.deleteLorebookTitle")} ${book.name}`);
 			delBtn.setAttribute("data-testid", `delete-lorebook-${book.id}`);
 			delBtn.addEventListener("click", async () => {
-				const confirmed = await confirmAction({
-					title: t("confirm.deleteLorebookTitle"),
-					description: t("confirm.deleteLorebookDesc", { name: book.name }),
-					confirmLabel: t("confirm.deleteLorebookTitle"),
-				});
-				if (!confirmed) return;
+				if (!(await confirmDeleteAsset("confirm.deleteLorebookTitle", "confirm.deleteLorebookDesc", book.name))) return;
 				try {
 					await apiJson(`/api/lorebooks/${encodeURIComponent(book.id)}`, { method: "DELETE" });
 					showToast(t("toast.lorebookDeleted", { name: book.name }), "info");
@@ -2810,12 +2809,7 @@ function renderSidebar(): void {
 			delBtn.setAttribute("aria-label", `${t("confirm.deleteModuleTitle")} ${mod.name}`);
 			delBtn.setAttribute("data-testid", `delete-module-${mod.id}`);
 			delBtn.addEventListener("click", async () => {
-				const confirmed = await confirmAction({
-					title: t("confirm.deleteModuleTitle"),
-					description: t("confirm.deleteModuleDesc", { name: mod.name }),
-					confirmLabel: t("confirm.deleteModuleTitle"),
-				});
-				if (!confirmed) return;
+				if (!(await confirmDeleteAsset("confirm.deleteModuleTitle", "confirm.deleteModuleDesc", mod.name))) return;
 				try {
 					await apiJson(`/api/modules/${encodeURIComponent(mod.id)}`, { method: "DELETE" });
 					showToast(t("toast.moduleDeleted", { name: mod.name }), "info");

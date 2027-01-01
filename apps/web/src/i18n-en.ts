@@ -313,6 +313,10 @@ export const EN_MESSAGES = {
 	"confirm.deleteLorebookDesc": 'Delete lorebook "{name}"?',
 	"confirm.deleteModuleTitle": "Delete Module",
 	"confirm.deleteModuleDesc": 'Delete module "{name}" and its associated scripts?',
+	"confirm.deleteScriptTitle": "Delete Script",
+	"confirm.deleteScriptDesc": 'Delete script "{name}"? This cannot be undone.',
+	"confirm.deleteRegexTitle": "Delete Regex Script",
+	"confirm.deleteRegexDesc": 'Delete regex script "{name}"? This cannot be undone.',
 	"confirm.deleteMsgTitle": "Delete Message",
 	"confirm.deleteMsgDesc": "Delete this message from the conversation?",
 

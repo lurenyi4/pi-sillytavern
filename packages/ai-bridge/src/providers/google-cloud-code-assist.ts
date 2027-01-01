@@ -98,7 +98,7 @@ export class GoogleCloudCodeAssistProvider implements LLMProvider {
 
 		const innerRequest: Record<string, unknown> = {
 			contents: formatted.contents,
-			...(formatted.systemInstruction ? { systemInstruction: { parts: [{ text: formatted.systemInstruction }] } } : {}),
+			...(formatted.systemInstruction ? { systemInstruction: { parts: formatted.systemInstruction.parts } } : {}),
 			...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
 		};
 
@@ -165,6 +165,7 @@ export class GoogleCloudCodeAssistProvider implements LLMProvider {
 			const reader = res.body.getReader();
 			const decoder = new TextDecoder("utf-8");
 			let buffer = "";
+			let eventCount = 0;
 
 			const processFrame = function* (dataLines: string[]): Generator<StreamEvent, void, unknown> {
 				if (dataLines.length === 0) return;
@@ -178,6 +179,7 @@ export class GoogleCloudCodeAssistProvider implements LLMProvider {
 				}
 				const root = asRecord(parsed);
 				if (!root) return;
+				eventCount++;
 				if (root.error !== undefined) {
 					throw new Error(extractErrorMessage(root, "Cloud Code Assist stream error"));
 				}
@@ -219,6 +221,9 @@ export class GoogleCloudCodeAssistProvider implements LLMProvider {
 				while (true) {
 					const { done, value } = await reader.read();
 					if (done) break;
+					if (request.signal?.aborted) {
+						throw new Error("Generation aborted");
+					}
 					buffer += decoder.decode(value, { stream: true });
 					const lines = buffer.split(/\r?\n/);
 					buffer = lines.pop() ?? "";
@@ -247,7 +252,15 @@ export class GoogleCloudCodeAssistProvider implements LLMProvider {
 					yield* processFrame(dataLines);
 				}
 			} finally {
+				await reader.cancel().catch(() => {});
 				reader.releaseLock();
+			}
+
+			if (request.signal?.aborted) {
+				throw new Error("Generation aborted");
+			}
+			if (eventCount === 0) {
+				throw new Error("Provider returned an empty stream response");
 			}
 
 			yield {

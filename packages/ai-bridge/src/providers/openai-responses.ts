@@ -168,6 +168,7 @@ export class OpenAIResponsesProvider implements LLMProvider {
 			const reader = res.body.getReader();
 			const decoder = new TextDecoder("utf-8");
 			let buffer = "";
+			let eventCount = 0;
 
 			const processFrame = function* (dataLines: string[]): Generator<StreamEvent, void, unknown> {
 				if (dataLines.length === 0) return;
@@ -181,6 +182,7 @@ export class OpenAIResponsesProvider implements LLMProvider {
 				}
 				const ev = asRecord(parsed);
 				if (!ev) return;
+				eventCount++;
 				const evType = typeof ev.type === "string" ? ev.type : "";
 
 				if (evType === "response.output_text.delta" && typeof ev.delta === "string" && ev.delta.length > 0) {
@@ -233,6 +235,9 @@ export class OpenAIResponsesProvider implements LLMProvider {
 				while (true) {
 					const { done, value } = await reader.read();
 					if (done) break;
+					if (request.signal?.aborted) {
+						throw new Error("Generation aborted");
+					}
 					buffer += decoder.decode(value, { stream: true });
 					const lines = buffer.split(/\r?\n/);
 					buffer = lines.pop() ?? "";
@@ -260,7 +265,15 @@ export class OpenAIResponsesProvider implements LLMProvider {
 					yield* processFrame(dataLines);
 				}
 			} finally {
+				await reader.cancel().catch(() => {});
 				reader.releaseLock();
+			}
+
+			if (request.signal?.aborted) {
+				throw new Error("Generation aborted");
+			}
+			if (eventCount === 0) {
+				throw new Error("Provider returned an empty stream response");
 			}
 
 			yield {

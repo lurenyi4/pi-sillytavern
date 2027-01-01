@@ -313,6 +313,10 @@ export const ZH_CN_MESSAGES: Record<TranslationKey, string> = {
 	"confirm.deleteLorebookDesc": "确定要删除世界书“{name}”吗？",
 	"confirm.deleteModuleTitle": "删除模块",
 	"confirm.deleteModuleDesc": "确定要删除模块“{name}”及其关联脚本吗？",
+	"confirm.deleteScriptTitle": "删除脚本",
+	"confirm.deleteScriptDesc": "确定要删除脚本“{name}”吗？此操作无法撤销。",
+	"confirm.deleteRegexTitle": "删除正则脚本",
+	"confirm.deleteRegexDesc": "确定要删除正则脚本“{name}”吗？此操作无法撤销。",
 	"confirm.deleteMsgTitle": "删除消息",
 	"confirm.deleteMsgDesc": "确定要从对话中删除这条消息吗？",
 

@@ -335,4 +335,71 @@ test.describe("Character-embedded regex_scripts & Tavern Helper ESM execution E2
 			await new Promise<void>((resolve) => esmHost.server.close(() => resolve()));
 		}
 	});
+
+	test("requires confirmation before deleting Tavern Helper scripts and Regex scripts (cancel keeps, confirm deletes)", async ({
+		page,
+		appServer,
+	}) => {
+		const { baseUrl } = appServer;
+		const pageErrors: string[] = [];
+		page.on("pageerror", (err) => pageErrors.push(err.message));
+
+		await page.goto(baseUrl);
+		await page.getByRole("tab", { name: /Assets/i }).click();
+
+		// Create a global Tavern Helper script via the modal editor
+		await page.locator("#add-tavern-script-btn").scrollIntoViewIfNeeded();
+		await page.locator("#add-tavern-script-btn").click();
+		await expect(page.locator("#tavern-script-editor-modal")).toBeVisible();
+		await page.locator("#th-script-name").fill("Guard Test Tavern Script");
+		await page.locator("#th-script-content").fill("console.log('guard');");
+		await page.locator("#tavern-script-editor-form button[type='submit']").click();
+		await expect(page.locator("#tavern-script-editor-modal")).toBeHidden();
+
+		const thRow = page.locator("#tavern-script-list .item-row", { hasText: "Guard Test Tavern Script" });
+		await expect(thRow).toBeVisible();
+
+		// Clicking × opens confirmation modal; Cancel keeps the script intact
+		await thRow.locator('button[data-testid^="tavern-script-delete-"]').click();
+		await expect(page.locator("#confirm-modal")).toBeVisible();
+		await page.locator("#confirm-modal-cancel").click();
+		await expect(page.locator("#confirm-modal")).toBeHidden();
+		await expect(thRow).toBeVisible();
+
+		// Clicking × again and confirming deletes the script
+		await thRow.locator('button[data-testid^="tavern-script-delete-"]').click();
+		await expect(page.locator("#confirm-modal")).toBeVisible();
+		await page.locator("#confirm-modal-confirm").click();
+		await expect(page.locator("#confirm-modal")).toBeHidden();
+		await expect(thRow).toHaveCount(0);
+
+		// Create a global Regex script via the modal editor
+		await page.locator("#add-regex-script-btn").scrollIntoViewIfNeeded();
+		await page.locator("#add-regex-script-btn").click();
+		await expect(page.locator("#regex-script-editor-modal")).toBeVisible();
+		await page.locator("#rx-script-name").fill("Guard Test Regex Script");
+		await page.locator("#rx-script-find").fill("/guard/g");
+		await page.locator("#rx-script-replace").fill("ok");
+		await page.locator("#regex-script-editor-form button[type='submit']").click();
+		await expect(page.locator("#regex-script-editor-modal")).toBeHidden();
+
+		const rxRow = page.locator("#regex-script-list .item-row", { hasText: "Guard Test Regex Script" });
+		await expect(rxRow).toBeVisible();
+
+		// Clicking × opens confirmation modal; Cancel keeps the regex script intact
+		await rxRow.locator('button[data-testid^="regex-script-delete-"]').click();
+		await expect(page.locator("#confirm-modal")).toBeVisible();
+		await page.locator("#confirm-modal-cancel").click();
+		await expect(page.locator("#confirm-modal")).toBeHidden();
+		await expect(rxRow).toBeVisible();
+
+		// Clicking × again and confirming deletes the regex script
+		await rxRow.locator('button[data-testid^="regex-script-delete-"]').click();
+		await expect(page.locator("#confirm-modal")).toBeVisible();
+		await page.locator("#confirm-modal-confirm").click();
+		await expect(page.locator("#confirm-modal")).toBeHidden();
+		await expect(rxRow).toHaveCount(0);
+
+		expect(pageErrors).toEqual([]);
+	});
 });

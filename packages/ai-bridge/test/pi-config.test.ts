@@ -679,6 +679,13 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 			const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
 			expect(parsedBody.project).toBe("proj-123");
 			expect(parsedBody.model).toBe("gemini-2.5-flash");
+			const innerReq = parsedBody.request as {
+				systemInstruction?: { parts?: Array<{ text?: unknown }> };
+			};
+			expect(innerReq.systemInstruction).toBeDefined();
+			expect(Array.isArray(innerReq.systemInstruction?.parts)).toBe(true);
+			expect(typeof innerReq.systemInstruction?.parts?.[0]?.text).toBe("string");
+			expect(innerReq.systemInstruction?.parts?.[0]?.text).toContain("Be helpful.");
 			const sse =
 				'data: {"response":{"candidates":[{"content":{"parts":[{"text":"CCA OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2,"totalTokenCount":10}}}\n\n';
 			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
@@ -1534,5 +1541,132 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		expect(errRes.refreshed).toBe(false);
 		expect(errRes.error).not.toContain("leaked-json-refresh-999");
 		expect(errRes.error).not.toContain("leaked-json-access-888");
+	});
+
+	it("fails closed on empty/comment-only SSE streams and cancels reader on mid-stream abort in GoogleCloudCodeAssistProvider & OpenAIResponsesProvider", async () => {
+		const compiler = new PromptCompiler();
+		const compiled = compiler.compile({
+			character: {
+				id: "c-stream-guard",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Guard",
+				description: "Stream guard test",
+				personality: "",
+				scenario: "",
+				firstMes: "Hi",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "Verify stream guards.",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "1.0",
+				extensions: {},
+			} satisfies CharacterCard,
+			history: [],
+			userInput: "Test",
+		});
+
+		// 1. Empty / comment-only 200 SSE stream must fail closed (not yield empty done)
+		const emptySseFetch = vi.fn(async (): Promise<Response> => {
+			return new Response(": keepalive\n\ndata: [DONE]\n\n", {
+				status: 200,
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+
+		const ccaEmpty = new GoogleCloudCodeAssistProvider({
+			apiKey: "tok",
+			projectId: "proj-1",
+			fetch: emptySseFetch as typeof fetch,
+		});
+		await expect(ccaEmpty.complete({ compiledPrompt: compiled, model: "gemini-2.5-flash" })).rejects.toThrow(
+			/empty stream response/i,
+		);
+
+		const oaiEmpty = new OpenAIResponsesProvider({
+			apiKey: "tok",
+			fetch: emptySseFetch as typeof fetch,
+		});
+		await expect(oaiEmpty.complete({ compiledPrompt: compiled, model: "gpt-5.1" })).rejects.toThrow(
+			/empty stream response/i,
+		);
+
+		// 2. Mid-stream AbortSignal aborts generation AND cancels underlying ReadableStream reader
+		const encoder = new TextEncoder();
+		const makeAbortableStream = (
+			firstChunk: string,
+			controller: AbortController,
+			onCancel: () => void,
+		): ReadableStream<Uint8Array> => {
+			let step = 0;
+			return new ReadableStream<Uint8Array>({
+				pull(ctrl) {
+					step++;
+					if (step === 1) {
+						ctrl.enqueue(encoder.encode(firstChunk));
+						controller.abort();
+					} else {
+						ctrl.enqueue(encoder.encode(firstChunk));
+					}
+				},
+				cancel() {
+					onCancel();
+				},
+			});
+		};
+
+		const ccaAbort = new AbortController();
+		const ccaCancelSpy = vi.fn();
+		const ccaAbortProvider = new GoogleCloudCodeAssistProvider({
+			apiKey: "tok",
+			projectId: "proj-1",
+			fetch: vi.fn(
+				async () =>
+					new Response(
+						makeAbortableStream(
+							'data: {"response":{"candidates":[{"content":{"parts":[{"text":"part1"}]}}]}}\n\n',
+							ccaAbort,
+							ccaCancelSpy,
+						),
+						{ status: 200, headers: { "content-type": "text/event-stream" } },
+					),
+			) as typeof fetch,
+		});
+		await expect(
+			ccaAbortProvider.complete({
+				compiledPrompt: compiled,
+				model: "gemini-2.5-flash",
+				signal: ccaAbort.signal,
+			}),
+		).rejects.toThrow(/Generation aborted/i);
+		expect(ccaCancelSpy).toHaveBeenCalledTimes(1);
+
+		const oaiAbort = new AbortController();
+		const oaiCancelSpy = vi.fn();
+		const oaiAbortProvider = new OpenAIResponsesProvider({
+			apiKey: "tok",
+			fetch: vi.fn(
+				async () =>
+					new Response(
+						makeAbortableStream(
+							'data: {"type":"response.output_text.delta","delta":"part1"}\n\n',
+							oaiAbort,
+							oaiCancelSpy,
+						),
+						{ status: 200, headers: { "content-type": "text/event-stream" } },
+					),
+			) as typeof fetch,
+		});
+		await expect(
+			oaiAbortProvider.complete({
+				compiledPrompt: compiled,
+				model: "gpt-5.1",
+				signal: oaiAbort.signal,
+			}),
+		).rejects.toThrow(/Generation aborted/i);
+		expect(oaiCancelSpy).toHaveBeenCalledTimes(1);
 	});
 });
