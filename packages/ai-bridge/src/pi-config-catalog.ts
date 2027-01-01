@@ -32,12 +32,14 @@ export interface PiProviderConfig {
 	fromPiLocal: boolean;
 }
 
+export type RedactedPiModelMetadata = Omit<PiModelMetadata, "headers">;
+
 export interface RedactedPiProviderInfo {
 	id: string;
 	label: string;
 	api: PiApiType;
 	baseUrl?: string;
-	models: PiModelMetadata[];
+	models: RedactedPiModelMetadata[];
 	authType?: PiAuthType;
 	source: PiCredentialSource;
 	configured: boolean;
@@ -214,3 +216,47 @@ export const BUILTIN_PI_PROVIDERS: Record<string, BuiltinPiProviderSpec> = {
 		defaultModels: ["gpt-4.1", "claude-3.7-sonnet"],
 	},
 };
+
+const FORBIDDEN_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function isSafeObjectKey(key: string): boolean {
+	return key.length > 0 && !FORBIDDEN_OBJECT_KEYS.has(key);
+}
+
+export function findPiProviderConfig(
+	piConfig: PiLocalConfigSnapshot | undefined,
+	providerId: string | undefined,
+): PiProviderConfig | undefined {
+	if (!piConfig || !providerId) return undefined;
+	const trimmed = providerId.trim();
+	if (!isSafeObjectKey(trimmed)) return undefined;
+	const providers = piConfig.providers;
+	if (!providers || typeof providers !== "object") return undefined;
+	if (Object.hasOwn(providers, trimmed)) return providers[trimmed];
+	const lower = trimmed.toLowerCase();
+	if (!isSafeObjectKey(lower)) return undefined;
+	if (Object.hasOwn(providers, lower)) return providers[lower];
+	if (lower === "gemini" && Object.hasOwn(providers, "google")) return providers.google;
+	if (lower === "google" && Object.hasOwn(providers, "gemini")) return providers.gemini;
+	for (const [key, val] of Object.entries(providers)) {
+		if (key.toLowerCase() === lower) return val;
+	}
+	return undefined;
+}
+
+export function parseExpiryMs(raw: unknown): number | undefined {
+	if (typeof raw === "number" && Number.isFinite(raw)) {
+		return raw > 0 && raw < 1e12 ? raw * 1000 : raw;
+	}
+	if (typeof raw === "string") {
+		const trimmed = raw.trim();
+		if (!trimmed) return undefined;
+		if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
+			const num = Number(trimmed);
+			if (Number.isFinite(num)) return num > 0 && num < 1e12 ? num * 1000 : num;
+		}
+		const parsed = Date.parse(trimmed);
+		return Number.isFinite(parsed) ? parsed : undefined;
+	}
+	return undefined;
+}

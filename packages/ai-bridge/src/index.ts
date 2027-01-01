@@ -1,6 +1,7 @@
 export { AIBridgeClient } from "./client.ts";
 export {
 	createProviderFromPiConfig,
+	findPiProviderConfig,
 	getModelPromptCacheTtlSeconds,
 	type LoadPiLocalConfigOptions,
 	loadPiLocalConfig,
@@ -12,6 +13,7 @@ export {
 	type PiModelMetadata,
 	type PiProviderConfig,
 	type RedactedPiLocalConfigSnapshot,
+	type RedactedPiModelMetadata,
 	type RedactedPiProviderInfo,
 	redactPiLocalConfig,
 	resolvePiAgentDir,

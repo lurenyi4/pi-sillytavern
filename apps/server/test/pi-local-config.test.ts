@@ -201,4 +201,138 @@ describe("Server local Pi config integration", () => {
 		expect(seenAuth).toBe("Bearer partner-secret-12345");
 		expect(seenCustomHeader).toBe("elite");
 	});
+
+	it("preserves activeProviderSource='pi-local' when saving unrelated settings (e.g. language) on fresh startup", async () => {
+		const dataDir = makeTempDir("pi-st-data-lang-");
+		const piDir = makeTempDir("pi-st-agent-lang-");
+
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"zhipu-plan": {
+						baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
+						api: "openai-completions",
+						models: [
+							{
+								id: "glm-4.5",
+								name: "GLM-4.5",
+								headers: { Authorization: "Bearer sk-per-model-secret-never-leak" },
+							},
+						],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({ "zhipu-plan": { type: "api_key", key: "sk-zhipu-key-123456789" } }),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "settings.json"),
+			JSON.stringify({ defaultProvider: "zhipu-plan", defaultModel: "glm-4.5" }),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// Save an unrelated setting (language) on fresh Pi-local startup
+		const putRes = await fetch(`${info.url}/api/settings`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ language: "zh-CN" }),
+		});
+		expect(putRes.status).toBe(200);
+		const putText = await putRes.text();
+		expect(putText).not.toContain("sk-per-model-secret-never-leak");
+		const putBody = JSON.parse(putText) as Record<string, any>;
+		expect(putBody.language).toBe("zh-CN");
+		expect(putBody.provider).toBe("zhipu-plan");
+		expect(putBody.model).toBe("glm-4.5");
+		expect(putBody.activeProviderSource).toBe("pi-local");
+
+		// Subsequent GET /api/settings must STILL preserve Pi-local auto-selection (not lock onto faux)
+		const getRes = await fetch(`${info.url}/api/settings`);
+		expect(getRes.status).toBe(200);
+		const getText = await getRes.text();
+		expect(getText).not.toContain("sk-per-model-secret-never-leak");
+		const getBody = JSON.parse(getText) as Record<string, any>;
+		expect(getBody.language).toBe("zh-CN");
+		expect(getBody.provider).toBe("zhipu-plan");
+		expect(getBody.model).toBe("glm-4.5");
+		expect(getBody.activeProviderSource).toBe("pi-local");
+	});
+
+	it("sends Authorization: Bearer in /api/settings/test for Anthropic OAuth credentials", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		let seenAuth = "";
+		let seenXApiKey: string | undefined;
+		const mockUpstream: Server = createHttpServer((req, res) => {
+			seenAuth = String(req.headers.authorization ?? "");
+			seenXApiKey = req.headers["x-api-key"] as string | undefined;
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4-20250514" }] }));
+		});
+		await new Promise<void>((resolve) => mockUpstream.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockUpstream.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockUpstream.closeAllConnections?.();
+					mockUpstream.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-antoauth-");
+		const piDir = makeTempDir("pi-st-agent-antoauth-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"anthropic-oauth": {
+						baseUrl: `http://127.0.0.1:${mockPort}`,
+						api: "anthropic-messages",
+						models: [{ id: "claude-sonnet-4-20250514" }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"anthropic-oauth": {
+					type: "oauth",
+					access: "oauth-ant-token-xyz",
+					expires: Date.now() + 3600_000,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const testRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ provider: "anthropic-oauth", model: "claude-sonnet-4-20250514" }),
+		});
+		expect(testRes.status).toBe(200);
+		const testBody = (await testRes.json()) as { ok: boolean };
+		expect(testBody.ok).toBe(true);
+		expect(seenAuth).toBe("Bearer oauth-ant-token-xyz");
+		expect(seenXApiKey).toBeUndefined();
+	});
 });

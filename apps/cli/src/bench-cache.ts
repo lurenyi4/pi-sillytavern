@@ -4,6 +4,7 @@ import {
 	createProviderFromPiConfig,
 	DeepSeekProvider,
 	FauxProvider,
+	findPiProviderConfig,
 	GeminiProvider,
 	type LLMProvider,
 	loadPiLocalConfig,
@@ -103,11 +104,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 		model = options.model ?? "faux-bench";
 	} else {
 		const piConfig = loadPiLocalConfig({ agentDir: options.piAgentDir });
-		const lower = requestedProvider.trim().toLowerCase();
-		const piProv =
-			piConfig.providers[requestedProvider] ??
-			piConfig.providers[lower] ??
-			(lower === "gemini" ? piConfig.providers.google : undefined);
+		const piProv = findPiProviderConfig(piConfig, requestedProvider);
 		if (piProv?.configured && piProv.apiKey) {
 			llmProvider = createProviderFromPiConfig(piProv);
 			actualProviderName = piProv.id;

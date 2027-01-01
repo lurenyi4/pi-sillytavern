@@ -259,6 +259,8 @@ export const EN_MESSAGES = {
 	"settings.keyPiLocalOauth": "From local Pi (OAuth)",
 	"settings.piLocalBadge": "Pi Local",
 	"settings.piLocalDetected": "Auto-detected {count} provider(s) from local Pi",
+	"settings.piLocalDetectedWithWarnings": "Local Pi config detected with {count} warning(s)",
+	"settings.piLocalDetectedUnconfigured": "Local Pi config detected (no authenticated providers)",
 	"settings.piLocalNotDetected": "No local Pi config detected",
 	"settings.reloadPiConfig": "Reload local Pi config",
 	"settings.reloadingPiConfig": "Reloading...",

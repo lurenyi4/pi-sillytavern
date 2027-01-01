@@ -104,10 +104,11 @@ describe("GeminiProvider explicit cachedContent eviction & quota/permission fall
 					]),
 				);
 
+			const deleteCache = vi.fn(async () => ({}));
 			const provider = new GeminiProvider({
 				client: {
 					models: { generateContentStream },
-					caches: { create: createCache, update: vi.fn(async () => ({})) },
+					caches: { create: createCache, update: vi.fn(async () => ({})), delete: deleteCache },
 				},
 				defaultExplicitCacheMinTokens: 50,
 			});
@@ -116,6 +117,7 @@ describe("GeminiProvider explicit cachedContent eviction & quota/permission fall
 			expect(result.content).toBe("Uncached fallback succeeded");
 			expect(result.explicitCacheUsed).toBe(false);
 			expect(provider.activeExplicitCacheCount).toBe(0);
+			expect(deleteCache).toHaveBeenCalledWith({ name: "cachedContents/quota-test" });
 			expect(generateContentStream).toHaveBeenCalledTimes(2);
 
 			const retryCall = (generateContentStream.mock.calls[1] as unknown as [Record<string, any>])[0];

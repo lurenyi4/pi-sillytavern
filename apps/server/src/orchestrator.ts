@@ -677,7 +677,14 @@ export class ChatOrchestrator {
 		}
 
 		const fingerprint = createHash("sha256")
-			.update(JSON.stringify({ apiKey: cred.apiKey, api: cred.api, headers: cred.headers ?? null }))
+			.update(
+				JSON.stringify({
+					apiKey: cred.apiKey,
+					authType: cred.authType ?? null,
+					api: cred.api,
+					headers: cred.headers ?? null,
+				}),
+			)
 			.digest("hex");
 		const normalizedBaseUrl = cred.effectiveBaseURL ? cred.effectiveBaseURL.replace(/\/+$/, "") : cred.normalizedOrigin;
 		const cacheKey = `${providerName}::${normalizedBaseUrl}::${fingerprint}`;
@@ -699,6 +706,7 @@ export class ChatOrchestrator {
 			provider = new AnthropicProvider({
 				providerName,
 				apiKey: cred.apiKey,
+				...(cred.authType ? { authType: cred.authType } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
 				fetch: createSsrfSafeFetch(),
@@ -2103,7 +2111,7 @@ export class ChatOrchestrator {
 				maxTokens: context.preset?.maxTokens,
 				stopSequences: context.preset?.stopSequences,
 				cache: {
-					enabled: mode === "raw" ? false : settings.provider === "gemini" ? settings.geminiExplicitCache : true,
+					enabled: mode === "raw" ? false : provider instanceof GeminiProvider ? settings.geminiExplicitCache : true,
 					sessionId: session.id,
 				},
 			});
@@ -3264,7 +3272,7 @@ export class ChatOrchestrator {
 					stopSequences: ctx.preset?.stopSequences,
 					signal: controller.signal,
 					cache: {
-						enabled: providerName === "gemini" ? settings.geminiExplicitCache : true,
+						enabled: provider instanceof GeminiProvider ? settings.geminiExplicitCache : true,
 						sessionId: session.id,
 					},
 				})) {

@@ -9,6 +9,7 @@ import {
 	createProviderFromPiConfig,
 	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
 	DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS,
+	findPiProviderConfig,
 	getModelPromptCacheTtlSeconds,
 	loadPiLocalConfig,
 	redactPiLocalConfig,
@@ -229,5 +230,112 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		expect(result.usage.cacheWriteTokens).toBe(100);
 		expect(result.usage.outputTokens).toBe(12);
 		expect(result.usage.cacheHitRate).toBeCloseTo(0.8, 5);
+	});
+
+	it("strips per-model headers in redactPiLocalConfig so model-level auth headers never leak", () => {
+		const dir = createTempPiDir();
+		const modelBearer = "Bearer sk-model-secret-bearer-777888";
+		const modelApiKey = "sk-model-x-api-key-999000";
+
+		writeFileSync(
+			join(dir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"custom-proxy": {
+						baseUrl: "https://proxy.example.com/v1",
+						api: "openai-completions",
+						headers: { Authorization: "Bearer sk-provider-secret-111" },
+						models: [
+							{
+								id: "secret-model",
+								name: "Secret Model",
+								headers: {
+									Authorization: modelBearer,
+									"x-api-key": modelApiKey,
+								},
+							},
+						],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({ "custom-proxy": { type: "api_key", key: "sk-main-proxy-secret" } }),
+			"utf8",
+		);
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		expect(snap.providers["custom-proxy"]?.models[0]?.headers?.Authorization).toBe(modelBearer);
+
+		const redacted = redactPiLocalConfig(snap);
+		const serialized = JSON.stringify(redacted);
+		expect(serialized).not.toContain(modelBearer);
+		expect(serialized).not.toContain(modelApiKey);
+		expect(serialized).not.toContain("sk-provider-secret-111");
+
+		const redactedModel = redacted.providers.find((p) => p.id === "custom-proxy")?.models[0] as
+			| Record<string, unknown>
+			| undefined;
+		expect(redactedModel).toBeDefined();
+		expect("headers" in (redactedModel ?? {})).toBe(false);
+	});
+
+	it("rejects expired OAuth tokens (ms, seconds, ISO) with warning and accepts valid future OAuth tokens", () => {
+		const dir = createTempPiDir();
+		const nowMs = Date.now();
+		const nowSec = Math.floor(nowMs / 1000);
+
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({
+				"expired-ms": { type: "oauth", access: "tok-exp-ms", expires: nowMs - 60_000 },
+				"expired-sec": { type: "oauth", access: "tok-exp-sec", expires: nowSec - 60 },
+				"expired-iso": { type: "oauth", access: "tok-exp-iso", expires: new Date(nowMs - 60_000).toISOString() },
+				"valid-ms": { type: "oauth", access: "tok-ok-ms", expires: nowMs + 3600_000 },
+				"valid-sec": { type: "oauth", access: "tok-ok-sec", expires: nowSec + 3600 },
+				"valid-iso": { type: "oauth", access: "tok-ok-iso", expires: new Date(nowMs + 3600_000).toISOString() },
+			}),
+			"utf8",
+		);
+		writeFileSync(join(dir, "settings.json"), JSON.stringify({ defaultProvider: "expired-ms" }), "utf8");
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+
+		expect(snap.providers["expired-ms"]).toBeUndefined();
+		expect(snap.providers["expired-sec"]).toBeUndefined();
+		expect(snap.providers["expired-iso"]).toBeUndefined();
+		expect(snap.warnings).toContain('OAuth token for "expired-ms" has expired; re-authenticate in Pi.');
+		expect(snap.warnings).toContain('OAuth token for "expired-sec" has expired; re-authenticate in Pi.');
+		expect(snap.warnings).toContain('OAuth token for "expired-iso" has expired; re-authenticate in Pi.');
+
+		expect(snap.providers["valid-ms"]?.configured).toBe(true);
+		expect(snap.providers["valid-ms"]?.authType).toBe("oauth");
+		expect(snap.providers["valid-sec"]?.configured).toBe(true);
+		expect(snap.providers["valid-iso"]?.configured).toBe(true);
+		expect(snap.defaultProvider).toBe("valid-ms");
+	});
+
+	it("guards against prototype-chain keys in models.json, auth.json, headers, and findPiProviderConfig", () => {
+		const dir = createTempPiDir();
+		writeFileSync(
+			join(dir, "models.json"),
+			'{"providers":{"__proto__":{"api":"openai-completions","baseUrl":"https://evil.example"},"constructor":{"api":"openai-completions"},"prototype":{"api":"openai-completions"},"safe-prov":{"api":"openai-completions","headers":{"__proto__":"bad","constructor":"bad","X-Ok":"1"},"models":[{"id":"m1"}]}}}',
+			"utf8",
+		);
+		writeFileSync(
+			join(dir, "auth.json"),
+			'{"__proto__":{"type":"api_key","key":"bad"},"constructor":{"type":"api_key","key":"bad"},"safe-prov":{"type":"api_key","key":"sk-safe-123456789"}}',
+			"utf8",
+		);
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		expect(findPiProviderConfig(snap, "toString")).toBeUndefined();
+		expect(findPiProviderConfig(snap, "constructor")).toBeUndefined();
+		expect(findPiProviderConfig(snap, "__proto__")).toBeUndefined();
+		expect(findPiProviderConfig(snap, "prototype")).toBeUndefined();
+		expect(findPiProviderConfig(snap, "safe-prov")?.configured).toBe(true);
+		expect(snap.providers["safe-prov"]?.headers).toEqual({ "X-Ok": "1" });
 	});
 });

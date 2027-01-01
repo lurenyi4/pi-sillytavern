@@ -4,6 +4,7 @@ import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../us
 
 export interface AnthropicProviderOptions {
 	apiKey?: string;
+	authType?: "api_key" | "oauth";
 	baseURL?: string;
 	providerName?: string;
 	headers?: Record<string, string>;
@@ -92,6 +93,7 @@ export class AnthropicProvider implements LLMProvider {
 	readonly name: string;
 	readonly promptCacheTtlSeconds = DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS;
 	private readonly apiKey: string;
+	private readonly authType: "api_key" | "oauth";
 	private readonly baseURL: string;
 	private readonly headers: Record<string, string>;
 	private readonly anthropicVersion: string;
@@ -100,6 +102,7 @@ export class AnthropicProvider implements LLMProvider {
 	constructor(options: AnthropicProviderOptions = {}) {
 		this.name = options.providerName ?? "anthropic";
 		this.apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY ?? "";
+		this.authType = options.authType ?? "api_key";
 		this.baseURL = options.baseURL?.trim() || DEFAULT_ANTHROPIC_BASE_URL;
 		this.headers = { ...(options.headers ?? {}) };
 		this.anthropicVersion = options.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION;
@@ -144,7 +147,11 @@ export class AnthropicProvider implements LLMProvider {
 			this.apiKey &&
 			!Object.keys(headers).some((k) => k.toLowerCase() === "x-api-key" || k.toLowerCase() === "authorization")
 		) {
-			headers["x-api-key"] = this.apiKey;
+			if (this.authType === "oauth") {
+				headers.Authorization = `Bearer ${this.apiKey}`;
+			} else {
+				headers["x-api-key"] = this.apiKey;
+			}
 		}
 
 		const endpoint = resolveMessagesEndpoint(this.baseURL);
@@ -201,73 +208,95 @@ export class AnthropicProvider implements LLMProvider {
 			let buffer = "";
 			let eventCount = 0;
 
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				if (request.signal?.aborted) {
-					throw new Error("Generation aborted");
+			const processLine = (rawLine: string): StreamEvent | undefined => {
+				const line = rawLine.trim();
+				if (!line.startsWith("data:")) return undefined;
+				const payloadStr = line.slice(5).trim();
+				if (!payloadStr || payloadStr === "[DONE]") return undefined;
+
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(payloadStr);
+				} catch {
+					return undefined;
 				}
-				buffer += decoder.decode(value, { stream: true });
-				const lines = buffer.split(/\r?\n/);
-				buffer = lines.pop() ?? "";
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+				eventCount++;
 
-				for (const rawLine of lines) {
-					const line = rawLine.trim();
-					if (!line.startsWith("data:")) continue;
-					const payloadStr = line.slice(5).trim();
-					if (!payloadStr || payloadStr === "[DONE]") continue;
-
-					let parsed: unknown;
-					try {
-						parsed = JSON.parse(payloadStr);
-					} catch {
-						continue;
-					}
-					if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
-					eventCount++;
-
-					const evt = parsed as Record<string, unknown>;
-					const evtType = evt.type;
-					if (evtType === "error") {
-						throw new Error(extractErrorMessage(evt, "Anthropic stream returned an error event"));
-					}
-					if (evtType === "message_start" && evt.message && typeof evt.message === "object") {
-						const usageObj = (evt.message as Record<string, unknown>).usage as Record<string, unknown> | undefined;
-						if (usageObj) {
-							const baseInput = typeof usageObj.input_tokens === "number" ? usageObj.input_tokens : 0;
-							cacheReadTokens =
-								typeof usageObj.cache_read_input_tokens === "number" ? usageObj.cache_read_input_tokens : 0;
-							cacheWriteTokens =
-								typeof usageObj.cache_creation_input_tokens === "number" ? usageObj.cache_creation_input_tokens : 0;
-							inputTokens = baseInput + cacheReadTokens + cacheWriteTokens;
-							if (typeof usageObj.output_tokens === "number") {
-								outputTokens = usageObj.output_tokens;
-							}
-							latestUsage = normalizeUsage({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
-							yield { type: "usage", usage: latestUsage };
-						}
-					} else if (evtType === "content_block_delta" && evt.delta && typeof evt.delta === "object") {
-						const delta = evt.delta as Record<string, unknown>;
-						if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
-							content += delta.text;
-							yield { type: "text_delta", text: delta.text };
-						} else if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
-							reasoning += delta.thinking;
-							yield { type: "reasoning_delta", text: delta.thinking };
-						}
-					} else if (evtType === "message_delta") {
-						const delta = evt.delta as Record<string, unknown> | undefined;
-						if (delta && typeof delta.stop_reason === "string") {
-							finishReason = delta.stop_reason;
-						}
-						const usageObj = evt.usage as Record<string, unknown> | undefined;
-						if (usageObj && typeof usageObj.output_tokens === "number") {
+				const evt = parsed as Record<string, unknown>;
+				const evtType = evt.type;
+				if (evtType === "error") {
+					throw new Error(extractErrorMessage(evt, "Anthropic stream returned an error event"));
+				}
+				if (evtType === "message_start" && evt.message && typeof evt.message === "object") {
+					const usageObj = (evt.message as Record<string, unknown>).usage as Record<string, unknown> | undefined;
+					if (usageObj) {
+						const baseInput = typeof usageObj.input_tokens === "number" ? usageObj.input_tokens : 0;
+						cacheReadTokens =
+							typeof usageObj.cache_read_input_tokens === "number" ? usageObj.cache_read_input_tokens : 0;
+						cacheWriteTokens =
+							typeof usageObj.cache_creation_input_tokens === "number" ? usageObj.cache_creation_input_tokens : 0;
+						inputTokens = baseInput + cacheReadTokens + cacheWriteTokens;
+						if (typeof usageObj.output_tokens === "number") {
 							outputTokens = usageObj.output_tokens;
-							latestUsage = normalizeUsage({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
-							yield { type: "usage", usage: latestUsage };
 						}
+						latestUsage = normalizeUsage({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+						return { type: "usage", usage: latestUsage };
+					}
+				} else if (evtType === "content_block_delta" && evt.delta && typeof evt.delta === "object") {
+					const delta = evt.delta as Record<string, unknown>;
+					if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+						content += delta.text;
+						return { type: "text_delta", text: delta.text };
+					}
+					if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
+						reasoning += delta.thinking;
+						return { type: "reasoning_delta", text: delta.thinking };
+					}
+				} else if (evtType === "message_delta") {
+					const delta = evt.delta as Record<string, unknown> | undefined;
+					if (delta && typeof delta.stop_reason === "string") {
+						finishReason = delta.stop_reason;
+					}
+					const usageObj = evt.usage as Record<string, unknown> | undefined;
+					if (usageObj && typeof usageObj.output_tokens === "number") {
+						outputTokens = usageObj.output_tokens;
+						latestUsage = normalizeUsage({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+						return { type: "usage", usage: latestUsage };
 					}
 				}
+				return undefined;
+			};
+
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) {
+						buffer += decoder.decode();
+						if (buffer.length > 0) {
+							for (const rawLine of buffer.split(/\r?\n/)) {
+								const streamEvent = processLine(rawLine);
+								if (streamEvent) yield streamEvent;
+							}
+							buffer = "";
+						}
+						break;
+					}
+					if (request.signal?.aborted) {
+						throw new Error("Generation aborted");
+					}
+					buffer += decoder.decode(value, { stream: true });
+					const lines = buffer.split(/\r?\n/);
+					buffer = lines.pop() ?? "";
+
+					for (const rawLine of lines) {
+						const streamEvent = processLine(rawLine);
+						if (streamEvent) yield streamEvent;
+					}
+				}
+			} finally {
+				await reader.cancel().catch(() => {});
+				reader.releaseLock();
 			}
 
 			if (request.signal?.aborted) {

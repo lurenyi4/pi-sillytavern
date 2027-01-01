@@ -3,12 +3,15 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import {
 	BUILTIN_PI_PROVIDERS,
+	findPiProviderConfig,
+	isSafeObjectKey,
 	type LoadPiLocalConfigOptions,
 	type PiApiType,
 	type PiAuthType,
 	type PiLocalConfigSnapshot,
 	type PiModelMetadata,
 	type PiProviderConfig,
+	parseExpiryMs,
 	type RedactedPiLocalConfigSnapshot,
 	type RedactedPiProviderInfo,
 } from "./pi-config-catalog.ts";
@@ -30,8 +33,10 @@ export type {
 	PiModelMetadata,
 	PiProviderConfig,
 	RedactedPiLocalConfigSnapshot,
+	RedactedPiModelMetadata,
 	RedactedPiProviderInfo,
 } from "./pi-config-catalog.ts";
+export { findPiProviderConfig };
 
 const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
 const VALID_API_TYPES = new Set<PiApiType>([
@@ -89,15 +94,17 @@ function normalizeApiType(raw: unknown, providerId: string): PiApiType {
 	if (typeof raw === "string" && VALID_API_TYPES.has(raw as PiApiType)) {
 		return raw as PiApiType;
 	}
-	return BUILTIN_PI_PROVIDERS[providerId.toLowerCase()]?.api ?? "openai-completions";
+	const lower = providerId.toLowerCase();
+	return Object.hasOwn(BUILTIN_PI_PROVIDERS, lower) ? BUILTIN_PI_PROVIDERS[lower].api : "openai-completions";
 }
 
 function sanitizeHeaders(raw: unknown): Record<string, string> | undefined {
 	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
 	const out: Record<string, string> = {};
 	for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
-		if (typeof v === "string" && k.trim()) {
-			out[k.trim()] = v;
+		const trimmed = k.trim();
+		if (typeof v === "string" && isSafeObjectKey(trimmed)) {
+			out[trimmed] = v;
 		}
 	}
 	return Object.keys(out).length > 0 ? out : undefined;
@@ -168,6 +175,11 @@ function extractAuthEntry(
 	}
 	const rec = rawEntry as Record<string, unknown>;
 	if (rec.type === "oauth" || (typeof rec.access === "string" && rec.access.trim().length > 0)) {
+		const expiresMs = parseExpiryMs(rec.expires);
+		if (expiresMs !== undefined && expiresMs <= Date.now()) {
+			warnings.push(`OAuth token for "${providerId}" has expired; re-authenticate in Pi.`);
+			return null;
+		}
 		const access =
 			typeof rec.access === "string" ? resolveSecretValue(rec.access, env, warnings, providerId) : undefined;
 		return access ? { apiKey: access, authType: "oauth" } : null;
@@ -194,15 +206,16 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 	const modelsParsed = parseJsonSafe(join(agentDir, "models.json"), warnings);
 	const settingsParsed = parseJsonSafe(join(agentDir, "settings.json"), warnings);
 
-	const providers: Record<string, PiProviderConfig> = {};
+	const providers: Record<string, PiProviderConfig> = Object.create(null) as Record<string, PiProviderConfig>;
 
 	const ensureProvider = (id: string, fromPiLocal: boolean): PiProviderConfig => {
-		const existing = providers[id];
+		const existing = Object.hasOwn(providers, id) ? providers[id] : undefined;
 		if (existing) {
 			if (fromPiLocal) existing.fromPiLocal = true;
 			return existing;
 		}
-		const builtin = BUILTIN_PI_PROVIDERS[id.toLowerCase()];
+		const lower = id.toLowerCase();
+		const builtin = Object.hasOwn(BUILTIN_PI_PROVIDERS, lower) ? BUILTIN_PI_PROVIDERS[lower] : undefined;
 		const api = builtin?.api ?? "openai-completions";
 		const baseUrl = builtin?.baseUrl;
 		const defaultModels: PiModelMetadata[] = (builtin?.defaultModels ?? []).map((modelId) => ({
@@ -235,9 +248,10 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 
 	if (rawProviders) {
 		for (const [providerId, rawCfg] of Object.entries(rawProviders)) {
-			if (!providerId.trim() || !rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) continue;
+			const trimmedId = providerId.trim();
+			if (!isSafeObjectKey(trimmedId) || !rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) continue;
 			const cfg = rawCfg as Record<string, unknown>;
-			const prov = ensureProvider(providerId.trim(), true);
+			const prov = ensureProvider(trimmedId, true);
 			prov.api = normalizeApiType(cfg.api, providerId);
 			if (typeof cfg.baseUrl === "string" && cfg.baseUrl.trim()) {
 				prov.baseUrl = cfg.baseUrl.trim();
@@ -301,10 +315,11 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 	// 2. Parse auth.json (takes precedence over models.json apiKey)
 	if (authParsed.data) {
 		for (const [providerId, rawAuth] of Object.entries(authParsed.data)) {
-			if (!providerId.trim()) continue;
-			const extracted = extractAuthEntry(rawAuth, env, warnings, providerId);
+			const trimmedId = providerId.trim();
+			if (!isSafeObjectKey(trimmedId)) continue;
+			const extracted = extractAuthEntry(rawAuth, env, warnings, trimmedId);
 			if (!extracted) continue;
-			const prov = ensureProvider(providerId.trim(), true);
+			const prov = ensureProvider(trimmedId, true);
 			prov.apiKey = extracted.apiKey;
 			prov.authType = extracted.authType;
 			prov.source = "pi-local";
@@ -355,7 +370,11 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 
 	const findProvider = (id: string | undefined): PiProviderConfig | undefined => {
 		if (!id) return undefined;
-		return providers[id] ?? providers[id.toLowerCase()];
+		const trimmed = id.trim();
+		if (!isSafeObjectKey(trimmed)) return undefined;
+		if (Object.hasOwn(providers, trimmed)) return providers[trimmed];
+		const lower = trimmed.toLowerCase();
+		return isSafeObjectKey(lower) && Object.hasOwn(providers, lower) ? providers[lower] : undefined;
 	};
 
 	const preferred = findProvider(settingsDefaultProvider);
@@ -406,7 +425,7 @@ export function redactPiLocalConfig(snapshot: PiLocalConfigSnapshot): RedactedPi
 			label: p.label,
 			api: p.api,
 			...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
-			models: p.models,
+			models: p.models.map(({ headers: _strippedHeaders, ...modelRest }) => modelRest),
 			...(p.authType ? { authType: p.authType } : {}),
 			source: p.source,
 			configured: p.configured,
@@ -437,12 +456,14 @@ export function createProviderFromPiConfig(
 	config: PiProviderConfig,
 	options?: {
 		apiKey?: string;
+		authType?: PiAuthType;
 		baseURL?: string;
 		headers?: Record<string, string>;
 		fetch?: typeof fetch;
 	},
 ): LLMProvider {
 	const apiKey = options?.apiKey ?? config.apiKey;
+	const authType = options?.authType ?? config.authType;
 	const baseURL = options?.baseURL ?? config.baseUrl;
 	const headers = { ...(config.headers ?? {}), ...(options?.headers ?? {}) };
 	const hasHeaders = Object.keys(headers).length > 0;
@@ -459,6 +480,7 @@ export function createProviderFromPiConfig(
 		return new AnthropicProvider({
 			providerName: config.id,
 			apiKey,
+			...(authType ? { authType } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
 			...(options?.fetch ? { fetch: options.fetch } : {}),

@@ -261,6 +261,8 @@ export const ZH_CN_MESSAGES: Record<TranslationKey, string> = {
 	"settings.keyPiLocalOauth": "来自本地 Pi (OAuth)",
 	"settings.piLocalBadge": "来自本地 Pi",
 	"settings.piLocalDetected": "已从本地 Pi 自动发现 {count} 个提供方",
+	"settings.piLocalDetectedWithWarnings": "检测到本地 Pi 配置，但有 {count} 条警告",
+	"settings.piLocalDetectedUnconfigured": "已检测到本地 Pi 配置（暂无已认证提供方）",
 	"settings.piLocalNotDetected": "未检测到本地 Pi 配置",
 	"settings.reloadPiConfig": "重新加载本地 Pi 配置",
 	"settings.reloadingPiConfig": "重新加载中...",

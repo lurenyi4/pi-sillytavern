@@ -75,6 +75,35 @@ test("auto-detects local Pi providers & models in Web UI, shows Pi Local badges,
 		const bodyText = await page.locator("body").innerText();
 		expect(bodyText).not.toContain(rawSecret);
 		expect(bodyText).not.toContain("sk-kimi-e2e-secret-333444");
+
+		// Simulate an expired OAuth token + unconfigured provider in models.json and reload
+		await writeFile(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"unauth-plan": {
+						baseUrl: "https://unauth.example.com/v1",
+						api: "openai-completions",
+						models: [{ id: "unauth-model", name: "Unauth Model" }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		await writeFile(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"expired-oauth": { type: "oauth", access: "tok-expired", expires: Date.now() - 60_000 },
+			}),
+			"utf8",
+		);
+		await page.getByTestId("reload-pi-config-btn").click();
+		await expect(page.getByTestId("pi-local-banner")).toHaveClass(/has-warnings/);
+		await expect(page.getByTestId("pi-local-status")).toContainText("warning");
+		await expect(page.getByTestId("pi-local-warnings")).toBeVisible();
+		await expect(page.getByTestId("pi-local-warnings")).toContainText('OAuth token for "expired-oauth" has expired');
+		const providerOptionsText = await page.getByTestId("setting-provider").innerText();
+		expect(providerOptionsText).toContain("Not configured");
 	} finally {
 		await srv.cleanup();
 		await rm(piDir, { recursive: true, force: true });

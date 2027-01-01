@@ -1570,9 +1570,10 @@ function syncHeaderModelSwitcher(): void {
 	const currentVal = `${state.settings.provider}::${state.settings.model}`;
 	select.innerHTML = "";
 
-	const allOptions: Array<{ provider: ProviderKind; model: string; piLocal?: boolean }> = [];
+	const allOptions: Array<{ provider: ProviderKind; model: string; piLocal?: boolean; configured?: boolean }> = [];
 	const seen = new Set<string>();
 	const piBadge = t("settings.piLocalBadge");
+	const notConfiguredLabel = t("settings.keyNotConfigured");
 
 	// Include auto-detected local Pi providers & models first so they are immediately selectable
 	for (const piProv of state.settings.piConfig?.providers ?? []) {
@@ -1581,7 +1582,7 @@ function syncHeaderModelSwitcher(): void {
 			const key = `${piProv.id}::${m.id}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			allOptions.push({ provider: piProv.id, model: m.id, piLocal: true });
+			allOptions.push({ provider: piProv.id, model: m.id, piLocal: true, configured: piProv.configured });
 		}
 	}
 
@@ -1592,7 +1593,7 @@ function syncHeaderModelSwitcher(): void {
 			const key = `${prov}::${m}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			allOptions.push({ provider: prov, model: m, piLocal: isPiLocal });
+			allOptions.push({ provider: prov, model: m, piLocal: isPiLocal, configured: true });
 		}
 	}
 	if (!seen.has(currentVal)) {
@@ -1601,15 +1602,19 @@ function syncHeaderModelSwitcher(): void {
 			provider: state.settings.provider,
 			model: state.settings.model,
 			piLocal: Boolean(piProv?.fromPiLocal),
+			configured: piProv ? piProv.configured : true,
 		});
 	}
 
 	for (const optItem of allOptions) {
 		const opt = document.createElement("option");
 		opt.value = `${optItem.provider}::${optItem.model}`;
-		opt.textContent = optItem.piLocal
-			? `${optItem.provider} · ${optItem.model} [${piBadge}]`
-			: `${optItem.provider} · ${optItem.model}`;
+		const badgeSuffix = optItem.piLocal
+			? optItem.configured === false
+				? ` [${piBadge} · ${notConfiguredLabel}]`
+				: ` [${piBadge}]`
+			: "";
+		opt.textContent = `${optItem.provider} · ${optItem.model}${badgeSuffix}`;
 		if (opt.value === currentVal) {
 			opt.selected = true;
 		}
@@ -4228,12 +4233,33 @@ async function importFiles(files: FileList | File[], options: { autoSelectPreset
 function renderPiLocalBanner(): void {
 	const banner = el<HTMLDivElement>("pi-local-banner");
 	const statusEl = el<HTMLSpanElement>("pi-local-status");
-	const piLocalProviders = (state.settings.piConfig?.providers ?? []).filter((p) => p.fromPiLocal);
-	const detected = Boolean(state.settings.piConfig?.detected && piLocalProviders.length > 0);
-	banner.classList.toggle("detected", detected);
-	statusEl.textContent = detected
-		? t("settings.piLocalDetected", { count: piLocalProviders.length })
-		: t("settings.piLocalNotDetected");
+	const warningsEl = el<HTMLDivElement>("pi-local-warnings");
+	const piConfig = state.settings.piConfig;
+	const readyProviders = (piConfig?.providers ?? []).filter((p) => p.fromPiLocal && p.configured);
+	const warnings = piConfig?.warnings ?? [];
+	const detected = Boolean(piConfig?.detected);
+	const hasReady = detected && readyProviders.length > 0;
+
+	banner.classList.toggle("detected", hasReady);
+	banner.classList.toggle("has-warnings", warnings.length > 0);
+
+	if (hasReady) {
+		statusEl.textContent = t("settings.piLocalDetected", { count: readyProviders.length });
+	} else if (detected && warnings.length > 0) {
+		statusEl.textContent = t("settings.piLocalDetectedWithWarnings", { count: warnings.length });
+	} else if (detected) {
+		statusEl.textContent = t("settings.piLocalDetectedUnconfigured");
+	} else {
+		statusEl.textContent = t("settings.piLocalNotDetected");
+	}
+
+	if (warnings.length > 0) {
+		warningsEl.textContent = warnings.join("\n");
+		warningsEl.classList.remove("hidden");
+	} else {
+		warningsEl.textContent = "";
+		warningsEl.classList.add("hidden");
+	}
 }
 
 function renderProviderSelectOptions(selectedProvider: ProviderKind): void {
@@ -4263,9 +4289,10 @@ function renderProviderSelectOptions(selectedProvider: ProviderKind): void {
 		appendOption(b.id, `${b.label}${suffix}`);
 	}
 
+	const notConfiguredLabel = t("settings.keyNotConfigured");
 	for (const piProv of state.settings.piConfig?.providers ?? []) {
 		if (!piProv.fromPiLocal) continue;
-		const tag = piProv.configured ? `${piBadge}` : `${piBadge}`;
+		const tag = piProv.configured ? piBadge : `${piBadge} · ${notConfiguredLabel}`;
 		appendOption(piProv.id, `${piProv.label} [${tag}]`);
 	}
 
@@ -6223,7 +6250,7 @@ function setupEvents(): void {
 			renderModelPresets(state.settings.provider, state.settings.model);
 			updateSettingsFieldVisibility(state.settings.provider);
 			syncProviderIndicators();
-			const count = (resp.piConfig.providers ?? []).filter((p) => p.fromPiLocal).length;
+			const count = (resp.piConfig.providers ?? []).filter((p) => p.fromPiLocal && p.configured).length;
 			showToast(t("toast.piConfigReloaded", { count }), "success");
 		} catch (error) {
 			showToast(t("toast.piConfigReloadFailed", { error: (error as Error).message }), "error");

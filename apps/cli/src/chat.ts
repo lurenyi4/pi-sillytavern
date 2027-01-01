@@ -6,11 +6,10 @@ import {
 	createProviderFromPiConfig,
 	DeepSeekProvider,
 	FauxProvider,
+	findPiProviderConfig,
 	GeminiProvider,
 	type LLMProvider,
 	loadPiLocalConfig,
-	type PiLocalConfigSnapshot,
-	type PiProviderConfig,
 } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, ChatMessage, Lorebook, Preset } from "@pi-sillytavern/core";
 import { type CompiledPrompt, PromptCacheAnalyzer, PromptCompiler } from "@pi-sillytavern/prompt-engine";
@@ -27,16 +26,6 @@ export interface ReplChatOptions {
 	input?: NodeJS.ReadableStream;
 	output?: NodeJS.WritableStream;
 	errorOutput?: NodeJS.WritableStream;
-}
-
-function findPiProvider(piConfig: PiLocalConfigSnapshot, name: string): PiProviderConfig | undefined {
-	const exact = piConfig.providers[name];
-	if (exact) return exact;
-	const lower = name.trim().toLowerCase();
-	if (piConfig.providers[lower]) return piConfig.providers[lower];
-	if (lower === "gemini" && piConfig.providers.google) return piConfig.providers.google;
-	if (lower === "google" && piConfig.providers.gemini) return piConfig.providers.gemini;
-	return Object.values(piConfig.providers).find((p) => p.id.toLowerCase() === lower);
 }
 
 function resolvePresetMaxContext(preset?: Preset): number | undefined {
@@ -112,7 +101,7 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 		});
 		model = options.model ?? "faux-cli";
 	} else {
-		const piProv = findPiProvider(piConfig, providerName);
+		const piProv = findPiProviderConfig(piConfig, providerName);
 		if (piProv?.configured && piProv.apiKey) {
 			provider = createProviderFromPiConfig(piProv);
 			model =

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import {
+	findPiProviderConfig,
 	maskSecret,
 	type PiApiType,
 	type PiAuthType,
@@ -92,22 +93,7 @@ export interface ServerSettings {
 export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 
-export function findPiProviderConfig(
-	piConfig: PiLocalConfigSnapshot | undefined,
-	provider: string,
-): PiProviderConfig | undefined {
-	if (!piConfig) return undefined;
-	const exact = piConfig.providers[provider];
-	if (exact) return exact;
-	const lower = provider.trim().toLowerCase();
-	if (piConfig.providers[lower]) return piConfig.providers[lower];
-	if (lower === "gemini" && piConfig.providers.google) return piConfig.providers.google;
-	if (lower === "google" && piConfig.providers.gemini) return piConfig.providers.gemini;
-	for (const [key, val] of Object.entries(piConfig.providers)) {
-		if (key.toLowerCase() === lower) return val;
-	}
-	return undefined;
-}
+export { findPiProviderConfig };
 
 export function normalizeEndpointOrigin(provider: string, baseURL?: string, piProvider?: PiProviderConfig): string {
 	if (provider === "faux") return "default";
@@ -746,7 +732,7 @@ export class FileDataStore {
 				? rest.explicitProviderOverride
 				: explicitOverrideUpdated
 					? true
-					: current.explicitProviderOverride;
+					: Boolean(current.explicitProviderOverride);
 
 		const resolveOptionalNumber = (
 			incoming: unknown,
@@ -778,7 +764,7 @@ export class FileDataStore {
 		const next: ServerSettings = {
 			provider: targetProvider,
 			model: typeof rest.model === "string" && rest.model.trim() ? rest.model.trim() : current.model,
-			...(nextExplicitOverride ? { explicitProviderOverride: true } : {}),
+			explicitProviderOverride: Boolean(nextExplicitOverride),
 			...(nextBaseURL ? { baseURL: nextBaseURL } : {}),
 			apiKeys: nextApiKeys,
 			geminiExplicitCache:

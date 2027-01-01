@@ -461,6 +461,7 @@ export class GeminiProvider implements LLMProvider {
 			} catch (streamInitErr) {
 				if (explicitCacheUsed && isStaleCachedContentError(streamInitErr)) {
 					this.cacheRegistry.delete(cacheKey);
+					this.evictRemoteCache(cacheName);
 					explicitCacheUsed = false;
 					cacheWriteTokens = 0;
 					latestUsage = normalizeUsage({ cacheWriteTokens: 0 });

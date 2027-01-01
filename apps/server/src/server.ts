@@ -506,13 +506,22 @@ async function testProviderConnection(
 			}
 			const modelsUrl = rawBase.endsWith("/v1") ? `${rawBase}/models` : `${rawBase}/v1/models`;
 			const safeFetch = createSsrfSafeFetch();
+			const testHeaders: Record<string, string> = {
+				"anthropic-version": "2023-06-01",
+				...(cred.headers ?? {}),
+			};
+			if (
+				!Object.keys(testHeaders).some((k) => k.toLowerCase() === "x-api-key" || k.toLowerCase() === "authorization")
+			) {
+				if (cred.authType === "oauth") {
+					testHeaders.Authorization = `Bearer ${apiKey}`;
+				} else {
+					testHeaders["x-api-key"] = apiKey;
+				}
+			}
 			const res = await safeFetch(modelsUrl, {
 				method: "GET",
-				headers: {
-					"anthropic-version": "2023-06-01",
-					"x-api-key": apiKey,
-					...(cred.headers ?? {}),
-				},
+				headers: testHeaders,
 				redirect: "manual",
 				signal: controller.signal,
 			});
