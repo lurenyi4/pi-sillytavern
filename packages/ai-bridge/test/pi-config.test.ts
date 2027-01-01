@@ -1,6 +1,7 @@
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { registerOAuthProvider, resetOAuthProviders } from "@mariozechner/pi-ai/oauth";
 import type { CharacterCard } from "@pi-sillytavern/core";
 import { PromptCompiler } from "@pi-sillytavern/prompt-engine";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +21,7 @@ import {
 	OpenAIResponsesProvider,
 	redactPiLocalConfig,
 	refreshExpiringPiOAuthProviders,
+	resolveSdkOAuthProvider,
 } from "../src/index.ts";
 
 const tempDirs: string[] = [];
@@ -1022,5 +1024,217 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		expect(snap.warnings.some((w) => w.includes("google-ai-ultra") && w.includes("ECONNREFUSED"))).toBe(true);
 		expect(snap.warnings.join("\n")).not.toContain(revokedRefresh);
 		expect(readFileSync(authPath, "utf8")).toBe(originalContent);
+	});
+
+	it("delegates google-ai-ultra refresh to @mariozechner/pi-ai/oauth when no env vars or custom clientId are set, scoping options.fetch with redirect:manual", async () => {
+		const dir = createTempPiDir();
+		const authPath = join(dir, "auth.json");
+		const baseNow = 1_800_000_000_000;
+		const oldAccess = "ya29.sdk-delegated-old-access-111";
+		const oldRefresh = "1//sdk-delegated-old-refresh-222";
+		const newAccess = "ya29.sdk-delegated-new-access-333";
+		const newRefresh = "1//sdk-delegated-new-refresh-444";
+
+		writeFileSync(
+			authPath,
+			JSON.stringify(
+				{
+					"google-ai-ultra": {
+						type: "oauth",
+						access: oldAccess,
+						refresh: oldRefresh,
+						expires: baseNow - 60_000,
+						projectId: "proj-sdk-ultra",
+					},
+					deepseek: {
+						type: "api_key",
+						key: "sk-sibling-preserved-by-sdk-refresh",
+					},
+				},
+				null,
+				2,
+			),
+			{ encoding: "utf8", mode: 0o600 },
+		);
+		if (process.platform !== "win32") {
+			chmodSync(authPath, 0o600);
+		}
+
+		const originalGlobalFetch = globalThis.fetch;
+		const sdkRefreshSpy = vi.fn(async (creds) => {
+			// Verify the SDK provider's own global `fetch` call is routed through options.fetch with redirect: "manual"
+			const res = await fetch("https://oauth2.googleapis.com/token", {
+				method: "POST",
+				headers: { "Content-Type": "application/x-www-form-urlencoded" },
+				body: new URLSearchParams({
+					client_id: "sdk-managed-google-client-id",
+					refresh_token: creds.refresh,
+					grant_type: "refresh_token",
+				}).toString(),
+			});
+			const data = (await res.json()) as { access_token: string; refresh_token: string; expires_in: number };
+			return {
+				...creds,
+				access: data.access_token,
+				refresh: data.refresh_token,
+				expires: baseNow + data.expires_in * 1000,
+			};
+		});
+
+		registerOAuthProvider({
+			id: "google-gemini-cli",
+			name: "Google Gemini CLI (Test Registry)",
+			login: async () => {
+				throw new Error("not used");
+			},
+			refreshToken: sdkRefreshSpy,
+			getApiKey: (creds) => creds.access,
+		});
+
+		try {
+			expect(resolveSdkOAuthProvider("google-ai-ultra")?.id).toBe("google-gemini-cli");
+			expect(resolveSdkOAuthProvider("google-gemini-cli")?.id).toBe("google-gemini-cli");
+			expect(resolveSdkOAuthProvider("google-antigravity")?.id).toBe("google-gemini-cli");
+
+			const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+			const seenFetchCalls: Array<{ url: string; redirect?: RequestRedirect; body: string }> = [];
+			const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+				const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+				seenFetchCalls.push({ url, redirect: init?.redirect, body: String(init?.body ?? "") });
+				return new Response(
+					JSON.stringify({
+						access_token: newAccess,
+						refresh_token: newRefresh,
+						expires_in: 3600,
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			});
+
+			const res = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
+				fetch: mockFetch as typeof fetch,
+				now: () => baseNow,
+			});
+
+			expect(res.refreshed).toBe(true);
+			expect(res.apiKey).toBe(newAccess);
+			expect(sdkRefreshSpy).toHaveBeenCalledTimes(1);
+			expect(mockFetch).toHaveBeenCalledTimes(1);
+			expect(seenFetchCalls[0]?.url).toBe("https://oauth2.googleapis.com/token");
+			expect(seenFetchCalls[0]?.redirect).toBe("manual");
+			expect(seenFetchCalls[0]?.body).toContain("client_id=sdk-managed-google-client-id");
+			expect(globalThis.fetch).toBe(originalGlobalFetch);
+
+			const persisted = JSON.parse(readFileSync(authPath, "utf8")) as Record<string, Record<string, unknown>>;
+			expect(persisted["google-ai-ultra"]?.access).toBe(newAccess);
+			expect(persisted["google-ai-ultra"]?.refresh).toBe(newRefresh);
+			expect(persisted["google-ai-ultra"]?.projectId).toBe("proj-sdk-ultra");
+			expect(persisted.deepseek?.key).toBe("sk-sibling-preserved-by-sdk-refresh");
+			if (process.platform !== "win32") {
+				expect(statSync(authPath).mode & 0o777).toBe(0o600);
+			}
+		} finally {
+			resetOAuthProviders();
+		}
+	});
+
+	it("delegates built-in anthropic, openai-codex, and github-copilot refresh to @mariozechner/pi-ai/oauth and rejects 3xx redirects", async () => {
+		expect(resolveSdkOAuthProvider("anthropic")?.id).toBe("anthropic");
+		expect(resolveSdkOAuthProvider("openai-codex")?.id).toBe("openai-codex");
+		expect(resolveSdkOAuthProvider("github-copilot")?.id).toBe("github-copilot");
+
+		const dir = createTempPiDir();
+		const authPath = join(dir, "auth.json");
+		const baseNow = 1_800_000_000_000;
+		const oldRefresh = "ant-refresh-secret-111";
+		const newAccess = "ant-access-fresh-222";
+		const newRefresh = "ant-refresh-rotated-333";
+
+		writeFileSync(
+			authPath,
+			JSON.stringify({
+				anthropic: {
+					type: "oauth",
+					access: "ant-access-expired-000",
+					refresh: oldRefresh,
+					expires: baseNow - 60_000,
+				},
+			}),
+			"utf8",
+		);
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+
+		// 1. Built-in anthropic OAuth provider delegates via @mariozechner/pi-ai/oauth using scoped options.fetch
+		let seenUrl = "";
+		let seenRedirect: RequestRedirect | undefined;
+		let seenBody = "";
+		const mockAnthropicFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			seenUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			seenRedirect = init?.redirect;
+			seenBody = String(init?.body ?? "");
+			return new Response(
+				JSON.stringify({
+					access_token: newAccess,
+					refresh_token: newRefresh,
+					expires_in: 3600,
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		});
+
+		const okRes = await ensureFreshPiProviderAuth(snap, "anthropic", {
+			fetch: mockAnthropicFetch as typeof fetch,
+			now: () => baseNow,
+		});
+		expect(okRes.refreshed).toBe(true);
+		expect(okRes.apiKey).toBe(newAccess);
+		expect(seenUrl).toContain("oauth/token");
+		expect(seenRedirect).toBe("manual");
+		expect(seenBody).toContain("grant_type");
+		expect(seenBody).toContain("client_id");
+
+		// 2. 3xx redirect from token endpoint is explicitly rejected even inside SDK delegation
+		const redirectFetch = vi.fn(async (): Promise<Response> => {
+			return new Response("", { status: 302, headers: { location: "http://127.0.0.1/ssrf" } });
+		});
+		const redirectRes = await ensureFreshPiProviderAuth(snap, "anthropic", {
+			fetch: redirectFetch as typeof fetch,
+			forceRefresh: true,
+			now: () => baseNow,
+		});
+		expect(redirectRes.refreshed).toBe(false);
+		expect(redirectRes.error).toContain("302 redirect");
+		expect(redirectRes.error).not.toContain(newRefresh);
+	});
+
+	it("includes actionable missing-client_id guidance when Google OAuth fails without registered SDK provider or env vars", async () => {
+		const dir = createTempPiDir();
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: "ya29.expired-no-client-111",
+					refresh: "1//refresh-no-client-222",
+					expires: Date.now() - 60_000,
+				},
+			}),
+			"utf8",
+		);
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		const mock400 = vi.fn(async (): Promise<Response> => {
+			return new Response(
+				JSON.stringify({ error: "invalid_request", error_description: "Missing required parameter: client_id" }),
+				{ status: 400, headers: { "content-type": "application/json" } },
+			);
+		});
+		const res = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
+			fetch: mock400 as typeof fetch,
+		});
+		expect(res.refreshed).toBe(false);
+		expect(res.error).toContain("invalid_request");
+		expect(res.error).toContain("PI_GOOGLE_OAUTH_CLIENT_ID");
+		expect(res.error).not.toContain("1//refresh-no-client-222");
 	});
 });

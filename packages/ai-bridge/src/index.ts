@@ -34,6 +34,7 @@ export {
 	type RefreshPiOAuthOptions,
 	refreshExpiringPiOAuthProviders,
 	refreshPiOAuthToken,
+	resolveSdkOAuthProvider,
 } from "./pi-oauth.ts";
 export {
 	AnthropicProvider,
