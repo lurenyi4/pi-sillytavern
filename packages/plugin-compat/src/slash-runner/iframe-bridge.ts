@@ -1415,16 +1415,29 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		function isPlain(v) {
 			return v !== null && typeof v === "object" && !Array.isArray(v);
 		}
-		function cloneDeep(v) {
+		function cloneDeep(v, depth, ancestors) {
+			var d = depth || 0;
 			if (v === null || typeof v !== "object") return v;
-			if (Array.isArray(v)) return v.map(cloneDeep);
-			var out = {};
-			var keys = Object.keys(v);
-			for (var k = 0; k < keys.length; k++) {
-				if (isForbiddenKey(keys[k])) continue;
-				out[keys[k]] = cloneDeep(v[keys[k]]);
+			if (d >= 64) return "[MaxDepth]";
+			var seen = ancestors || new Set();
+			if (seen.has(v)) return "[Circular]";
+			seen.add(v);
+			try {
+				if (Array.isArray(v)) {
+					var arr = [];
+					for (var i = 0; i < v.length; i++) arr.push(cloneDeep(v[i], d + 1, seen));
+					return arr;
+				}
+				var out = {};
+				var keys = Object.keys(v);
+				for (var k = 0; k < keys.length; k++) {
+					if (isForbiddenKey(keys[k])) continue;
+					out[keys[k]] = cloneDeep(v[keys[k]], d + 1, seen);
+				}
+				return out;
+			} finally {
+				seen.delete(v);
 			}
-			return out;
 		}
 		function lodashGet(obj, path, def) {
 			var segs = splitPath(path);
@@ -1461,22 +1474,36 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			if (last && !isForbiddenKey(last)) cur[last] = val;
 			return obj;
 		}
-		function lodashMerge(target) {
-			for (var a = 1; a < arguments.length; a++) {
-				var src = arguments[a];
-				if (!isPlain(src)) continue;
-				var keys = Object.keys(src);
-				for (var k = 0; k < keys.length; k++) {
-					var key = keys[k];
-					if (isForbiddenKey(key) || src[key] === undefined) continue;
-					if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) {
-						lodashMerge(target[key], src[key]);
-					} else {
-						target[key] = cloneDeep(src[key]);
+		function lodashMergeInternal(target, sources, depth, ancestors) {
+			if (depth >= 64 || target == null || typeof target !== "object" || ancestors.has(target)) return target;
+			ancestors.add(target);
+			try {
+				for (var a = 0; a < sources.length; a++) {
+					var src = sources[a];
+					if (!isPlain(src) || ancestors.has(src)) continue;
+					ancestors.add(src);
+					try {
+						var keys = Object.keys(src);
+						for (var k = 0; k < keys.length; k++) {
+							var key = keys[k];
+							if (isForbiddenKey(key) || src[key] === undefined) continue;
+							if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) {
+								lodashMergeInternal(target[key], [src[key]], depth + 1, ancestors);
+							} else {
+								target[key] = cloneDeep(src[key], depth + 1, ancestors);
+							}
+						}
+					} finally {
+						ancestors.delete(src);
 					}
 				}
+				return target;
+			} finally {
+				ancestors.delete(target);
 			}
-			return target;
+		}
+		function lodashMerge(target) {
+			return lodashMergeInternal(target, Array.prototype.slice.call(arguments, 1), 0, new Set());
 		}
 		function lodashIsEmpty(v) {
 			if (v == null) return true;
@@ -1492,21 +1519,26 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		function lodashUniq(arr) {
 			return Array.isArray(arr) ? Array.from(new Set(arr)) : [];
 		}
-		function lodashIsEqual(a, b) {
+		function lodashIsEqual(a, b, depth, seen) {
 			if (a === b) return true;
 			if (a !== a && b !== b) return true;
 			if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+			var d = depth || 0;
+			if (d >= 64) return false;
+			var visited = seen || new WeakMap();
+			if (visited.get(a) === b) return true;
+			visited.set(a, b);
 			if (Array.isArray(a) !== Array.isArray(b)) return false;
 			if (Array.isArray(a)) {
 				if (a.length !== b.length) return false;
-				for (var idx = 0; idx < a.length; idx++) if (!lodashIsEqual(a[idx], b[idx])) return false;
+				for (var idx = 0; idx < a.length; idx++) if (!lodashIsEqual(a[idx], b[idx], d + 1, visited)) return false;
 				return true;
 			}
 			var ka = Object.keys(a), kb = Object.keys(b);
 			if (ka.length !== kb.length) return false;
 			for (var idx2 = 0; idx2 < ka.length; idx2++) {
 				var kk = ka[idx2];
-				if (!Object.prototype.hasOwnProperty.call(b, kk) || !lodashIsEqual(a[kk], b[kk])) return false;
+				if (!Object.prototype.hasOwnProperty.call(b, kk) || !lodashIsEqual(a[kk], b[kk], d + 1, visited)) return false;
 			}
 			return true;
 		}
@@ -1596,20 +1628,36 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			}
 			return target;
 		}
-		function lodashDefaultsDeep(target) {
-			if (target == null || typeof target !== "object") return target;
-			for (var a = 1; a < arguments.length; a++) {
-				var src = arguments[a];
-				if (!isPlain(src)) continue;
-				var ks = Object.keys(src);
-				for (var k = 0; k < ks.length; k++) {
-					var key = ks[k];
-					if (isForbiddenKey(key) || src[key] === undefined) continue;
-					if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) lodashDefaultsDeep(target[key], src[key]);
-					else if (!Object.prototype.hasOwnProperty.call(target, key) || target[key] === undefined) target[key] = cloneDeep(src[key]);
+		function lodashDefaultsDeepInternal(target, sources, depth, ancestors) {
+			if (depth >= 64 || target == null || typeof target !== "object" || ancestors.has(target)) return target;
+			ancestors.add(target);
+			try {
+				for (var a = 0; a < sources.length; a++) {
+					var src = sources[a];
+					if (!isPlain(src) || ancestors.has(src)) continue;
+					ancestors.add(src);
+					try {
+						var ks = Object.keys(src);
+						for (var k = 0; k < ks.length; k++) {
+							var key = ks[k];
+							if (isForbiddenKey(key) || src[key] === undefined) continue;
+							if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) {
+								lodashDefaultsDeepInternal(target[key], [src[key]], depth + 1, ancestors);
+							} else if (!Object.prototype.hasOwnProperty.call(target, key) || target[key] === undefined) {
+								target[key] = cloneDeep(src[key], depth + 1, ancestors);
+							}
+						}
+					} finally {
+						ancestors.delete(src);
+					}
 				}
+				return target;
+			} finally {
+				ancestors.delete(target);
 			}
-			return target;
+		}
+		function lodashDefaultsDeep(target) {
+			return lodashDefaultsDeepInternal(target, Array.prototype.slice.call(arguments, 1), 0, new Set());
 		}
 		var lodashMethods = {
 			get: lodashGet, set: lodashSet, has: lodashHas, unset: lodashUnset, update: lodashUpdate,
@@ -1731,32 +1779,67 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	// ==================== window.YAML (lightweight parse/stringify) ====================
 	if (!window.YAML) {
-		function yamlStringify(val, indent) {
+		function yamlStringify(val, indent, ancestors, budget) {
+			var depth = indent || 0;
+			var seen = ancestors || new Set();
+			var state = budget || { nodes: 0, chars: 0 };
 			var pad = "";
-			for (var p = 0; p < (indent || 0); p++) pad += "  ";
+			for (var p = 0; p < depth; p++) pad += "  ";
 			if (val === null || val === undefined) return "null";
-			if (typeof val === "boolean" || typeof val === "number") return String(val);
+			if (typeof val === "boolean" || typeof val === "number") {
+				state.chars += 8;
+				return String(val);
+			}
 			if (typeof val === "string") {
-				return /[\\n:#{}\\[\\],&*!|>'"%@\`]/.test(val) || val === "" ? JSON.stringify(val) : val;
+				if (state.chars >= 262144) return '"[Truncated]"';
+				var encoded = /[\\n:#{}\\[\\],&*!|>'"%@\`]/.test(val) || val === "" ? JSON.stringify(val) : val;
+				state.chars += encoded.length;
+				return encoded;
 			}
-			if (Array.isArray(val)) {
-				if (val.length === 0) return "[]";
-				return val.map(function (item) {
-					if (item !== null && typeof item === "object") {
-						return pad + "-\\n" + yamlStringify(item, (indent || 0) + 1);
+			if (typeof val !== "object") return "null";
+			if (seen.has(val)) return '"[Circular]"';
+			if (depth >= 32) return '"[MaxDepth]"';
+			if (state.nodes >= 10000 || state.chars >= 262144) return '"[Truncated]"';
+			state.nodes++;
+			seen.add(val);
+			try {
+				if (Array.isArray(val)) {
+					if (val.length === 0) return "[]";
+					var arrLines = [];
+					for (var ai = 0; ai < val.length; ai++) {
+						if (state.nodes >= 10000 || state.chars >= 262144) {
+							arrLines.push(pad + '- "[Truncated]"');
+							break;
+						}
+						var item = val[ai];
+						if (item !== null && typeof item === "object") {
+							arrLines.push(pad + "-\\n" + yamlStringify(item, depth + 1, seen, state));
+						} else {
+							arrLines.push(pad + "- " + yamlStringify(item, depth + 1, seen, state));
+						}
 					}
-					return pad + "- " + yamlStringify(item, (indent || 0) + 1);
-				}).join("\\n");
-			}
-			var keys = Object.keys(val);
-			if (keys.length === 0) return "{}";
-			return keys.map(function (k) {
-				var v = val[k];
-				if (v !== null && typeof v === "object") {
-					return pad + k + ":\\n" + yamlStringify(v, (indent || 0) + 1);
+					return arrLines.join("\\n");
 				}
-				return pad + k + ": " + yamlStringify(v, (indent || 0) + 1);
-			}).join("\\n");
+				var keys = Object.keys(val);
+				if (keys.length === 0) return "{}";
+				var objLines = [];
+				for (var ki = 0; ki < keys.length; ki++) {
+					if (state.nodes >= 10000 || state.chars >= 262144) {
+						objLines.push(pad + '…: "[Truncated]"');
+						break;
+					}
+					var k = keys[ki];
+					var v = val[k];
+					if (v !== null && typeof v === "object") {
+						objLines.push(pad + k + ":\\n" + yamlStringify(v, depth + 1, seen, state));
+					} else {
+						objLines.push(pad + k + ": " + yamlStringify(v, depth + 1, seen, state));
+					}
+				}
+				return objLines.join("\\n");
+			} finally {
+				seen.delete(val);
+			}
 		}
 		function parseYamlScalar(raw) {
 			var s = raw.trim();

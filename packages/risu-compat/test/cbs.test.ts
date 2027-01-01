@@ -489,4 +489,23 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		expect(evaluateCbs("{{calc::2^3^2}}").text).toBe("512");
 		expect(evaluateCbs("{{? 2 ** 3 ** 2}}").text).toBe("512");
 	});
+
+	it("bounds deeply nested JSON in stringifyCbsValue (dict_element) and handles object variables safely in {{getvar::...}}", () => {
+		const cyc: Record<string, unknown> = { ok: 1 };
+		cyc.self = cyc;
+
+		const nestedJson = `${'{"a":'.repeat(64)}1${"}".repeat(64)}`;
+		const start = performance.now();
+		const resCyc = evaluateCbs("{{getvar::cyc}}", {
+			variables: { cyc } as unknown as Record<string, string | number | boolean>,
+		});
+		const resDeep = evaluateCbs("{{dict_element::{{getvar::deep}}::a}}", {
+			variables: { deep: nestedJson },
+		});
+		const elapsed = performance.now() - start;
+
+		expect(elapsed).toBeLessThan(200);
+		expect(resCyc.text).toBe("[object Object]");
+		expect(resDeep.text).toContain("[MaxDepth]");
+	});
 });

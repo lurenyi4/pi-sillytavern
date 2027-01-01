@@ -981,44 +981,112 @@ const RICH_FRAGMENT_SIGNAL_RE =
 const RISU_PRESERVED_ONLY_RE =
 	/^\s*(?:<button\s+type="button"\s+class="risu-trigger-btn"[^>]*>[\s\S]*?<\/button>|<img\s+src="\/api\/assets\/[^"]*"\s+alt="[^"]*"\s+class="risu-asset-img"\s*\/>)\s*$/i;
 
-function findMatchingCloseTagEnd(text: string, tagName: string, searchStart: number): number {
-	const lower = text.toLowerCase();
-	const openToken = `<${tagName}`;
-	const closeToken = `</${tagName}`;
-	let depth = 1;
-	let pos = searchStart;
+const OPEN_TAG_NAME_RE = /<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])/y;
+const CLOSE_TAG_NAME_RE = /<\/([a-zA-Z][a-zA-Z0-9-]*)(?=[\s>])/y;
 
-	while (pos < lower.length) {
-		const nextOpen = lower.indexOf(openToken, pos);
-		const nextClose = lower.indexOf(closeToken, pos);
-		if (nextClose === -1) return -1;
+interface OpenTagMatch {
+	tagName: string;
+	openTagEnd: number;
+	selfClosing: boolean;
+}
 
-		if (nextOpen !== -1 && nextOpen < nextClose) {
-			const afterOpen = lower[nextOpen + openToken.length];
-			if (!afterOpen || /[\s/>]/.test(afterOpen)) {
-				const openEnd = lower.indexOf(">", nextOpen + openToken.length);
-				if (openEnd === -1) return -1;
-				const selfClosing = lower[openEnd - 1] === "/";
-				if (!selfClosing) depth++;
-				pos = openEnd + 1;
+function isHtmlWhitespaceCode(code: number): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+/**
+ * Matches an opening HTML tag starting at `start` in O(tag length) without slicing `text`.
+ * Returns `null` if `text[start]` does not begin a valid `<tagName ...>` tag, or `noGt: true`
+ * when no `>` character exists anywhere at or after the tag name (allowing callers to abort early).
+ */
+function matchOpenTagAt(text: string, start: number): { match: OpenTagMatch | null; noGt: boolean } {
+	OPEN_TAG_NAME_RE.lastIndex = start;
+	const nameMatch = OPEN_TAG_NAME_RE.exec(text);
+	if (!nameMatch) {
+		return { match: null, noGt: false };
+	}
+	const afterName = OPEN_TAG_NAME_RE.lastIndex;
+	const gt = text.indexOf(">", afterName);
+	if (gt === -1) {
+		return { match: null, noGt: true };
+	}
+	return {
+		match: {
+			tagName: nameMatch[1].toLowerCase(),
+			openTagEnd: gt + 1,
+			selfClosing: text.charCodeAt(gt - 1) === 47, // '/'
+		},
+		noGt: false,
+	};
+}
+
+/**
+ * Computes exact matching close-tag end offsets for all `FRAGMENT_CONTAINER_TAGS` in `text`
+ * in a single O(N) pass using per-tag LIFO stacks. Eliminates O(N²) rescans on unclosed tags.
+ */
+function buildContainerCloseTagIndex(text: string): Map<number, number> {
+	const closeEndByOpenEnd = new Map<number, number>();
+	const stacks = new Map<string, number[]>();
+	const len = text.length;
+	let pos = 0;
+
+	while (pos < len) {
+		const lt = text.indexOf("<", pos);
+		if (lt === -1) break;
+
+		if (lt + 1 < len && text.charCodeAt(lt + 1) === 47) {
+			// Potential closing tag `</tagName...>`
+			CLOSE_TAG_NAME_RE.lastIndex = lt;
+			const closeMatch = CLOSE_TAG_NAME_RE.exec(text);
+			if (!closeMatch) {
+				pos = lt + 1;
 				continue;
 			}
-			pos = nextOpen + openToken.length;
+			const tagName = closeMatch[1].toLowerCase();
+			if (!FRAGMENT_CONTAINER_TAGS.has(tagName)) {
+				pos = CLOSE_TAG_NAME_RE.lastIndex;
+				continue;
+			}
+			const gt = text.indexOf(">", CLOSE_TAG_NAME_RE.lastIndex);
+			if (gt === -1) break;
+			const stack = stacks.get(tagName);
+			if (stack && stack.length > 0) {
+				const openTagEnd = stack.pop();
+				if (openTagEnd !== undefined) {
+					closeEndByOpenEnd.set(openTagEnd, gt + 1);
+				}
+			}
+			pos = gt + 1;
 			continue;
 		}
 
-		const afterClose = lower[nextClose + closeToken.length];
-		if (!afterClose || /[\s>]/.test(afterClose)) {
-			const closeEnd = lower.indexOf(">", nextClose + closeToken.length);
-			if (closeEnd === -1) return -1;
-			depth--;
-			pos = closeEnd + 1;
-			if (depth === 0) return pos;
+		// Potential opening tag `<tagName...>`
+		OPEN_TAG_NAME_RE.lastIndex = lt;
+		const openMatch = OPEN_TAG_NAME_RE.exec(text);
+		if (!openMatch) {
+			pos = lt + 1;
 			continue;
 		}
-		pos = nextClose + closeToken.length;
+		const tagName = openMatch[1].toLowerCase();
+		if (!FRAGMENT_CONTAINER_TAGS.has(tagName)) {
+			pos = OPEN_TAG_NAME_RE.lastIndex;
+			continue;
+		}
+		const gt = text.indexOf(">", OPEN_TAG_NAME_RE.lastIndex);
+		if (gt === -1) break;
+		const selfClosing = text.charCodeAt(gt - 1) === 47; // '/'
+		if (!selfClosing) {
+			let stack = stacks.get(tagName);
+			if (!stack) {
+				stack = [];
+				stacks.set(tagName, stack);
+			}
+			stack.push(gt + 1);
+		}
+		pos = gt + 1;
 	}
-	return -1;
+
+	return closeEndByOpenEnd;
 }
 
 export interface FencedCodeBlockMatch {
@@ -1145,6 +1213,7 @@ export function extractStyledHtmlFragments(working: string, onExtract: (html: st
 	const restoreFences = (value: string): string =>
 		value.replace(/\uE010FENCE_(\d+)\uE011/g, (_m, idxStr: string) => fences[Number(idxStr)] ?? "");
 
+	const closeTagIndex = buildContainerCloseTagIndex(protectedText);
 	let out = "";
 	let pos = 0;
 	const len = protectedText.length;
@@ -1156,24 +1225,26 @@ export function extractStyledHtmlFragments(working: string, onExtract: (html: st
 			break;
 		}
 
-		// Parse opening tag name
-		const tagMatch = /^<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])[^>]*>/.exec(protectedText.slice(lt));
+		// Parse opening tag name without slicing `protectedText`
+		const { match: tagMatch, noGt } = matchOpenTagAt(protectedText, lt);
+		if (noGt) {
+			out += protectedText.slice(pos);
+			break;
+		}
 		if (!tagMatch) {
 			out += protectedText.slice(pos, lt + 1);
 			pos = lt + 1;
 			continue;
 		}
 
-		const tagName = tagMatch[1].toLowerCase();
+		const { tagName, openTagEnd, selfClosing } = tagMatch;
 		if (!FRAGMENT_CONTAINER_TAGS.has(tagName)) {
-			out += protectedText.slice(pos, lt + tagMatch[0].length);
-			pos = lt + tagMatch[0].length;
+			out += protectedText.slice(pos, openTagEnd);
+			pos = openTagEnd;
 			continue;
 		}
 
-		const openTagEnd = lt + tagMatch[0].length;
-		const selfClosing = tagMatch[0].endsWith("/>");
-		let blockEnd = selfClosing ? openTagEnd : findMatchingCloseTagEnd(protectedText, tagName, openTagEnd);
+		let blockEnd = selfClosing ? openTagEnd : (closeTagIndex.get(openTagEnd) ?? -1);
 		if (blockEnd === -1) {
 			out += protectedText.slice(pos, openTagEnd);
 			pos = openTagEnd;
@@ -1182,17 +1253,17 @@ export function extractStyledHtmlFragments(working: string, onExtract: (html: st
 
 		// Merge consecutive sibling HTML container tags (e.g. `<style>...</style>\n<div...>...</div>\n<script>...</script>`)
 		while (blockEnd < len) {
-			const wsMatch = /^[ \t\r\n]*/.exec(protectedText.slice(blockEnd));
-			const nextPos = blockEnd + (wsMatch ? wsMatch[0].length : 0);
-			if (nextPos >= len || protectedText[nextPos] !== "<") break;
-			const nextTagMatch = /^<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])[^>]*>/.exec(protectedText.slice(nextPos));
+			let nextPos = blockEnd;
+			while (nextPos < len && isHtmlWhitespaceCode(protectedText.charCodeAt(nextPos))) {
+				nextPos++;
+			}
+			if (nextPos >= len || protectedText.charCodeAt(nextPos) !== 60) break; // '<'
+			const { match: nextTagMatch } = matchOpenTagAt(protectedText, nextPos);
 			if (!nextTagMatch) break;
-			const nextTag = nextTagMatch[1].toLowerCase();
-			if (!FRAGMENT_CONTAINER_TAGS.has(nextTag)) break;
-			const nextOpenEnd = nextPos + nextTagMatch[0].length;
-			const nextEnd = nextTagMatch[0].endsWith("/>")
-				? nextOpenEnd
-				: findMatchingCloseTagEnd(protectedText, nextTag, nextOpenEnd);
+			if (!FRAGMENT_CONTAINER_TAGS.has(nextTagMatch.tagName)) break;
+			const nextEnd = nextTagMatch.selfClosing
+				? nextTagMatch.openTagEnd
+				: (closeTagIndex.get(nextTagMatch.openTagEnd) ?? -1);
 			if (nextEnd === -1) break;
 			blockEnd = nextEnd;
 		}

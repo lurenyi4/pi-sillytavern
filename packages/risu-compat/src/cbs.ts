@@ -413,11 +413,90 @@ function parseCbsDict(raw: string): Record<string, unknown> {
 	return {};
 }
 
+const MAX_CBS_JSON_DEPTH = 32;
+const MAX_CBS_JSON_NODES = 10_000;
+const MAX_CBS_JSON_CHARS = 256 * 1024;
+
+function sanitizeForCbsJson(
+	val: unknown,
+	ancestors: Set<object>,
+	depth: number,
+	budget: { nodes: number; chars: number },
+): unknown {
+	if (val === null || val === undefined) return val;
+	const t = typeof val;
+	if (t === "string") {
+		const str = val as string;
+		const remaining = MAX_CBS_JSON_CHARS - budget.chars;
+		if (remaining <= 0) return "[Truncated]";
+		if (str.length > remaining) {
+			budget.chars = MAX_CBS_JSON_CHARS;
+			return `${str.slice(0, remaining)}...[Truncated]`;
+		}
+		budget.chars += str.length;
+		return str;
+	}
+	if (t === "bigint") {
+		const str = String(val);
+		budget.chars += str.length;
+		return str;
+	}
+	if (t === "number" || t === "boolean") {
+		budget.chars += 8;
+		return val;
+	}
+	if (t !== "object") return undefined;
+
+	const obj = val as object;
+	if (ancestors.has(obj)) return "[Circular]";
+	if (depth >= MAX_CBS_JSON_DEPTH) return "[MaxDepth]";
+	if (budget.nodes >= MAX_CBS_JSON_NODES || budget.chars >= MAX_CBS_JSON_CHARS) return "[Truncated]";
+	budget.nodes++;
+	budget.chars += 2;
+
+	ancestors.add(obj);
+	try {
+		if (Array.isArray(val)) {
+			const arr: unknown[] = [];
+			for (let i = 0; i < val.length; i++) {
+				if (budget.nodes >= MAX_CBS_JSON_NODES || budget.chars >= MAX_CBS_JSON_CHARS) {
+					arr.push("[Truncated]");
+					break;
+				}
+				arr.push(sanitizeForCbsJson(val[i], ancestors, depth + 1, budget));
+			}
+			return arr;
+		}
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+			if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+			if (budget.nodes >= MAX_CBS_JSON_NODES || budget.chars >= MAX_CBS_JSON_CHARS) {
+				out["…"] = "[Truncated]";
+				break;
+			}
+			budget.chars += k.length + 4;
+			out[k] = sanitizeForCbsJson(v, ancestors, depth + 1, budget);
+		}
+		return out;
+	} finally {
+		ancestors.delete(obj);
+	}
+}
+
 function stringifyCbsValue(val: unknown): string {
 	if (val === undefined || val === null) return "";
 	if (typeof val === "string") return val;
 	if (typeof val === "number" || typeof val === "boolean") return String(val);
-	return JSON.stringify(val);
+	try {
+		const safe = sanitizeForCbsJson(val, new Set<object>(), 0, { nodes: 0, chars: 0 });
+		const serialized = JSON.stringify(safe);
+		if (serialized === undefined) return "";
+		return serialized.length > MAX_CBS_JSON_CHARS
+			? `${serialized.slice(0, MAX_CBS_JSON_CHARS)}...[Truncated]`
+			: serialized;
+	} catch {
+		return "[Unserializable]";
+	}
 }
 
 // ==================== SAFE MATH EXPRESSION PARSER (NO eval / Function) ====================

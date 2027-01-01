@@ -1,12 +1,19 @@
 import vm from "node:vm";
 import { describe, expect, it } from "vitest";
 import {
+	evaluateEjs,
+	expandVariableMacros,
 	extractIframeBlocks,
+	formatVariableMacroValue,
 	generateIframeClientShim,
+	InMemoryTavernHost,
+	stripDollarMetaKeys,
 	TAVERN_HELPER_VERSION,
+	TavernHelper,
 	wrapIframeHtml,
 	wrapTavernHelperScriptHtml,
 } from "../src/index.ts";
+import { MAX_VARIABLE_FORMAT_OUTPUT_CHARS } from "../src/prompt-template/variable-macros.ts";
 
 describe("real-world character card compatibility regressions", () => {
 	it("bumps TAVERN_HELPER_VERSION to >= 3.4.17 for MVU compatibility", () => {
@@ -649,5 +656,145 @@ describe("real-world character card compatibility regressions", () => {
 		expect(rpcMsg).toBeDefined();
 		expect(rpcMsg.args[0].badThen).toBeUndefined();
 		expect(rpcMsg.args[0].badArr).toEqual(["ok", undefined]);
+	});
+
+	it("bounds cyclic objects, depth-20 DAGs, and deep nesting in stripDollarMetaKeys and formatVariableMacroValue (P1-1)", async () => {
+		const variables = {
+			global: {},
+			preset: {},
+			character: {},
+			chat: {} as Record<string, unknown>,
+			message: {},
+		};
+
+		// Repro 1: Cyclic object set via EJS setvar and expanded via variable macros
+		const ejsRes = await evaluateEjs('<% const a = { ok: 1, $meta: "hidden" }; a.self = a; setvar("x", a); %>', {
+			variables,
+		});
+		expect(ejsRes.mutatedScopes).toContain("chat");
+
+		const startCycle = performance.now();
+		const expandedGet = expandVariableMacros("{{get_chat_variable::x}}", variables);
+		const expandedYaml = expandVariableMacros("{{format_chat_variable::x}}", variables);
+		const expandedQuoted = expandVariableMacros("{{format_chat_variable_quoted::x}}", variables);
+		const cycleMs = performance.now() - startCycle;
+
+		expect(cycleMs).toBeLessThan(200);
+		expect(expandedGet.text).toContain("[Circular]");
+		expect(expandedGet.text).not.toContain("$meta");
+		expect(expandedYaml.text).toContain("[Circular]");
+		expect(expandedQuoted.text).toContain("[Circular]");
+
+		// Repro 2: Depth-20 shared-reference DAG (2^20 leaves = 18.8 MB unbounded)
+		let dag: Record<string, unknown> = { v: "abcdefghij" };
+		for (let i = 0; i < 20; i++) {
+			dag = { a: dag, b: dag };
+		}
+		const startDag = performance.now();
+		const dagJson = formatVariableMacroValue(dag, "get");
+		const dagYaml = formatVariableMacroValue(dag, "format");
+		const dagMs = performance.now() - startDag;
+
+		expect(dagMs).toBeLessThan(200);
+		expect(dagJson.length).toBeLessThanOrEqual(MAX_VARIABLE_FORMAT_OUTPUT_CHARS + 32);
+		expect(dagYaml.length).toBeLessThanOrEqual(MAX_VARIABLE_FORMAT_OUTPUT_CHARS + 32);
+		expect(dagJson).toContain("[Truncated]");
+
+		// Deeply nested plain object (depth 5000) degrades gracefully without RangeError
+		let deep: Record<string, unknown> = { leaf: "ok" };
+		for (let i = 0; i < 5000; i++) {
+			deep = { next: deep };
+		}
+		const cleanedDeep = stripDollarMetaKeys(deep);
+		const formattedDeep = formatVariableMacroValue(cleanedDeep, "get");
+		expect(formattedDeep).toContain("[MaxDepth]");
+	});
+
+	it("scans unclosed HTML tags in O(N) linear time without quadratic CPU DoS (P1-3)", () => {
+		const openUnclosed = "<div ".repeat(40_000);
+		const start1 = performance.now();
+		const res1 = extractIframeBlocks(openUnclosed);
+		const elapsed1 = performance.now() - start1;
+		expect(res1.blocks).toHaveLength(0);
+		expect(res1.textWithPlaceholders).toBe(openUnclosed);
+		expect(elapsed1).toBeLessThan(200);
+
+		const unclosedDivs = "<div>".repeat(20_000);
+		const start2 = performance.now();
+		const res2 = extractIframeBlocks(unclosedDivs);
+		const elapsed2 = performance.now() - start2;
+		expect(res2.blocks).toHaveLength(0);
+		expect(res2.textWithPlaceholders).toBe(unclosedDivs);
+		expect(elapsed2).toBeLessThan(200);
+
+		// Mixed: 5,000 unclosed <div> followed by a valid styled <div class="kuro-bar">ok</div>
+		const mixed = `${"<div>".repeat(5_000)}<div class="kuro-bar">ok</div>`;
+		const start3 = performance.now();
+		const res3 = extractIframeBlocks(mixed);
+		const elapsed3 = performance.now() - start3;
+		expect(res3.blocks).toHaveLength(1);
+		expect(res3.blocks[0].html).toBe('<div class="kuro-bar">ok</div>');
+		expect(elapsed3).toBeLessThan(200);
+	});
+
+	it("hardens iframe shim YAML.stringify / lodash helpers and slash arg parsing against cycles, DAGs, and O(N^2) scans (siblings)", async () => {
+		const sandboxWindow: Record<string, unknown> = {
+			addEventListener() {},
+			removeEventListener() {},
+			parent: { postMessage() {} },
+		};
+		sandboxWindow.window = sandboxWindow;
+		sandboxWindow.self = sandboxWindow;
+
+		const ctx = vm.createContext({
+			window: sandboxWindow,
+			self: sandboxWindow,
+			setTimeout,
+			clearTimeout,
+			Date,
+			RegExp,
+			Map,
+			Set,
+			WeakMap,
+			Promise,
+			Error,
+			Object,
+			Array,
+			Symbol,
+			JSON,
+			Math,
+		});
+		vm.runInContext(generateIframeClientShim({ timeoutMs: 5000 }), ctx);
+
+		const yaml = sandboxWindow.YAML as { stringify: (v: unknown) => string };
+		const lodash = sandboxWindow._ as {
+			cloneDeep: (v: unknown) => unknown;
+			merge: (t: unknown, s: unknown) => unknown;
+			isEqual: (a: unknown, b: unknown) => boolean;
+			defaultsDeep: (t: unknown, s: unknown) => unknown;
+		};
+
+		const cyc: Record<string, unknown> = { k: 1 };
+		cyc.self = cyc;
+		let dag: Record<string, unknown> = { v: "abcdefghij" };
+		for (let i = 0; i < 20; i++) dag = { a: dag, b: dag };
+
+		const t0 = performance.now();
+		expect(yaml.stringify(cyc)).toContain("[Circular]");
+		expect(yaml.stringify(dag)).toContain("[Truncated]");
+		expect((lodash.cloneDeep(cyc) as Record<string, unknown>).self).toBe("[Circular]");
+		expect(() => lodash.merge({}, cyc)).not.toThrow();
+		expect(() => lodash.defaultsDeep({}, cyc)).not.toThrow();
+		expect(lodash.isEqual(cyc, cyc)).toBe(true);
+		expect(performance.now() - t0).toBeLessThan(200);
+
+		// Sibling: parseSlashCommandArgs linear time on 10,000 named args
+		const host = new InMemoryTavernHost();
+		const th = new TavernHelper(host);
+		const manyArgs = `/echo ${"severity=info ".repeat(10_000)}done`;
+		const t1 = performance.now();
+		const out = await th.triggerSlash(manyArgs);
+		expect(out).toBe("done");
+		expect(performance.now() - t1).toBeLessThan(200);
 	});
 });

@@ -126,19 +126,44 @@ export function parseInitialVariablesContent(content: string): VariableMap {
 	return parsed;
 }
 
-function mergeMissingDeep(target: VariableMap, source: VariableMap, overwrite: boolean): boolean {
+const MAX_INITIAL_VAR_MERGE_DEPTH = 64;
+const MAX_INITIAL_VAR_MERGE_NODES = 50_000;
+
+function mergeMissingDeep(
+	target: VariableMap,
+	source: VariableMap,
+	overwrite: boolean,
+	depth = 0,
+	active: WeakSet<object> = new WeakSet<object>(),
+	budget: { nodes: number } = { nodes: 0 },
+): boolean {
+	if (depth >= MAX_INITIAL_VAR_MERGE_DEPTH || budget.nodes >= MAX_INITIAL_VAR_MERGE_NODES) {
+		return false;
+	}
+	if (active.has(source) || active.has(target)) {
+		return false;
+	}
+	active.add(source);
+	active.add(target);
 	let changed = false;
-	for (const [key, value] of Object.entries(source)) {
-		if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
-		const existing = Object.hasOwn(target, key) ? target[key] : undefined;
-		if (existing === undefined || overwrite) {
-			target[key] = cloneDeep(value);
-			changed = true;
-		} else if (isPlainObject(existing) && isPlainObject(value)) {
-			if (mergeMissingDeep(existing, value, overwrite)) {
+	try {
+		for (const [key, value] of Object.entries(source)) {
+			if (budget.nodes >= MAX_INITIAL_VAR_MERGE_NODES) break;
+			budget.nodes++;
+			if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+			const existing = Object.hasOwn(target, key) ? target[key] : undefined;
+			if (existing === undefined || overwrite) {
+				target[key] = cloneDeep(value);
 				changed = true;
+			} else if (isPlainObject(existing) && isPlainObject(value)) {
+				if (mergeMissingDeep(existing, value, overwrite, depth + 1, active, budget)) {
+					changed = true;
+				}
 			}
 		}
+	} finally {
+		active.delete(source);
+		active.delete(target);
 	}
 	return changed;
 }

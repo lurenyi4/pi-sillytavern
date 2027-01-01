@@ -31,7 +31,7 @@ import {
 	set as pathSet,
 	unset,
 } from "../prompt-template/lodash-lite.ts";
-import { expandVariableMacros } from "../prompt-template/variable-macros.ts";
+import { expandVariableMacros, formatVariableMacroValue } from "../prompt-template/variable-macros.ts";
 import {
 	type AudioChannel,
 	type AudioSettings,
@@ -170,7 +170,7 @@ function toStringRecord(map: VariableMap): Record<string, string | number | bool
 		if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") {
 			out[k] = v;
 		} else if (v !== null && v !== undefined) {
-			out[k] = JSON.stringify(v);
+			out[k] = formatVariableMacroValue(v, "get");
 		}
 	}
 	return out;
@@ -218,6 +218,8 @@ function splitPipes(input: string): string[] {
 	return segments;
 }
 
+const SLASH_NAMED_ARG_RE = /([a-zA-Z_][a-zA-Z0-9_-]*)=/y;
+
 function parseSlashCommandArgs(
 	rawArgs: string,
 	allowedNamedKeys?: ReadonlySet<string>,
@@ -231,7 +233,8 @@ function parseSlashCommandArgs(
 		if (i >= str.length) break;
 
 		const start = i;
-		const match = /^([a-zA-Z_][a-zA-Z0-9_-]*)=/.exec(str.slice(i));
+		SLASH_NAMED_ARG_RE.lastIndex = i;
+		const match = SLASH_NAMED_ARG_RE.exec(str);
 		if (!match || (allowedNamedKeys && !allowedNamedKeys.has(match[1]))) {
 			let positional = str.slice(start).trim();
 			if (
