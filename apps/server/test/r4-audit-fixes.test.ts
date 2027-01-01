@@ -281,7 +281,7 @@ describe("Part B — Auto-Patrol R4 Audit Fixes (Server, SSRF, Store, Gemini, We
 				models: {
 					async generateContentStream() {
 						return (async function* () {
-							yield { text: "ok" };
+							yield { candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
 						})();
 					},
 				},

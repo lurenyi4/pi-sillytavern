@@ -1,7 +1,7 @@
 import { expect, test } from "../fixtures/app-fixture.ts";
 
 test.describe("Real-world character card iframe & script compatibility E2E", () => {
-	test("same-origin script runner accesses window.parent cleanup hooks, Vue/Lodash/Zod v4, SillyTavern.saveChat, #chat .mes DOM, and bare fenced <body> widgets with zero errors", async ({
+	test("opaque-origin script runner supports Vue/Lodash/Zod v4, SillyTavern.saveChat, TavernHelper, and bare fenced <body> widgets with zero errors", async ({
 		page,
 		appServer,
 	}) => {
@@ -22,21 +22,21 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		const versionBody = (await versionRes.json()) as { pkgVersion: string };
 		expect(versionBody.pkgVersion).toBeTruthy();
 
-		// Create a character with a Tavern Helper script exercising all real-world card patterns:
-		// 1. window.parent.__kuroBubbleCleanup read/write/cleanup (previously threw SecurityError)
-		// 2. window.Vue & window._ (real Lodash _.debounce(SillyTavern.saveChat, 10))
-		// 3. Zod v4 APIs (z.z.ZodObject, z.z.looseObject, .describe, .prefault, .loose, z.coerce)
-		// 4. Synchronous getTavernHelperVersion() >= 3.4.17 & eventOn().stop()
-		// 5. Parent DOM transformation of #chat .mes[mesid="0"] .mes_text
+		// Create a character with a Tavern Helper script exercising real-world card patterns
+		// inside an opaque-origin sandboxed srcdoc iframe (without allow-same-origin):
+		// 1. window.Vue & window._ (Vue 3 loaded in own realm + Lodash _.debounce(SillyTavern.saveChat, 10))
+		// 2. Zod v4 APIs (z.z.ZodObject, z.z.looseObject, .describe, .prefault, .loose, z.coerce)
+		// 3. Synchronous getTavernHelperVersion() >= 3.4.17 & eventOn().stop()
+		// 4. Hidden #world_info_sort_order element and opaque-origin isolation (window.parent.document blocked)
 		const scriptCode = `
-			const pw = window.parent;
-			if (typeof pw.__kuroBubbleCleanup === "function") {
-				pw.__kuroBubbleCleanup();
+			let parentDocBlocked = false;
+			try {
+				void window.parent.document.title;
+			} catch (err) {
+				parentDocBlocked = err && err.name === "SecurityError";
 			}
-			let cleaned = false;
-			pw.__kuroBubbleCleanup = function () { cleaned = true; };
 
-			// Verify real Vue 3 and real Lodash 4 inherited from host
+			// Verify real Vue 3 and Lodash helpers in the iframe's own opaque-origin realm
 			const hasVue = Boolean(window.Vue && typeof window.Vue.createApp === "function" && typeof window.Vue.ref === "function");
 			const hasLodash = Boolean(window._ && typeof window._.debounce === "function" && typeof window._.escape === "function");
 
@@ -64,34 +64,22 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 			const sortEl = document.getElementById("world_info_sort_order");
 			if (sortEl) sortEl.dispatchEvent(new Event("change"));
 
-			// Verify parent DOM #chat .mes[mesid="0"] .mes_text is accessible and mutable
-			const injectBadge = () => {
-				const chat = pw.document.getElementById("chat");
-				const floor0 = chat && chat.querySelector('.mes[mesid="0"] .mes_text');
-				if (!floor0) return false;
-				let badge = floor0.querySelector("#compat-verified-badge");
-				if (!badge) {
-					badge = pw.document.createElement("div");
-					badge.id = "compat-verified-badge";
-					floor0.appendChild(badge);
-				}
-				badge.textContent = JSON.stringify({
-					hasVue,
-					hasLodash,
-					hasChatId: Boolean(chatId),
-					isZodObj,
-					hp: parsed.hp,
-					extra: parsed.extra,
-					thVer,
-					hasStop,
-					hasSortEl: Boolean(sortEl),
-					cleanupType: typeof pw.__kuroBubbleCleanup
-				});
-				return true;
-			};
-			if (!injectBadge()) {
-				setTimeout(injectBadge, 150);
-			}
+			const container = document.getElementById("extensions_settings") || document.body;
+			const badge = document.createElement("div");
+			badge.id = "compat-verified-badge";
+			badge.textContent = JSON.stringify({
+				hasVue,
+				hasLodash,
+				hasChatId: Boolean(chatId),
+				isZodObj,
+				hp: parsed.hp,
+				extra: parsed.extra,
+				thVer,
+				hasStop,
+				hasSortEl: Boolean(sortEl),
+				parentDocBlocked
+			});
+			container.appendChild(badge);
 		`;
 
 		// Greeting includes a bare fenced <body>...</body> block (no "html" language tag)
@@ -105,7 +93,7 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 				"<div id='app'></div>",
 				"<script>",
 				"document.getElementById('bare-widget-root').dataset.vueReady = String(Boolean(window.Vue && window._));",
-				"document.getElementById('bare-widget-root').dataset.ownRealmVue = String(window.Vue !== window.parent.Vue);",
+				"document.getElementById('bare-widget-root').dataset.opaqueOrigin = String(window.origin === 'null');",
 				"window.Vue.createApp({ data() { return { msg: 'Iframe Vue Mounted' }; }, template: '<span id=\"vue-mounted-text\">{{ msg }}</span>' }).mount('#app');",
 				"</script>",
 				"</body>",
@@ -186,21 +174,27 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		await expect(chatRow).toBeVisible();
 		await chatRow.locator(".item-name-btn").click();
 
-		// 1. Verify bare fenced <body> widget rendered as an iframe.iframe-widget with its own-realm Vue & Lodash
+		// 1. Verify bare fenced <body> widget rendered as an opaque-origin iframe.iframe-widget with its own-realm Vue & Lodash
 		const widgetIframe = page.locator("iframe.iframe-widget").first();
 		await expect(widgetIframe).toBeVisible();
+		const widgetSandbox = (await widgetIframe.getAttribute("sandbox")) ?? "";
+		expect(widgetSandbox).not.toContain("allow-same-origin");
 		const widgetRoot = widgetIframe.contentFrame().locator("#bare-widget-root");
 		await expect(widgetRoot).toHaveText("Bare Widget Ready");
 		await expect(widgetRoot).toHaveAttribute("data-vue-ready", "true");
-		await expect(widgetRoot).toHaveAttribute("data-own-realm-vue", "true");
+		await expect(widgetRoot).toHaveAttribute("data-opaque-origin", "true");
 		await expect(widgetIframe.contentFrame().locator("#app #vue-mounted-text")).toHaveText("Iframe Vue Mounted");
 		// Verify parent's own <div id="app" class="app-shell"> was NOT overwritten by the iframe's Vue.mount("#app")
 		await expect(page.locator("#app.app-shell")).toBeVisible();
 		await expect(page.locator("#vue-mounted-text")).toHaveCount(0);
 
-		// 2. Verify script runner mutated parent #chat .mes[mesid="0"] .mes_text with all checks passing
-		const badge = page.locator('#chat .mes[mesid="0"] .mes_text #compat-verified-badge');
-		await expect(badge).toBeVisible({ timeout: 10000 });
+		// 2. Verify script runner executed inside its own opaque-origin iframe with all checks passing
+		const scriptIframe = page.locator("iframe.tavern-script-runner").first();
+		await expect(scriptIframe).toHaveCount(1);
+		const scriptSandbox = (await scriptIframe.getAttribute("sandbox")) ?? "";
+		expect(scriptSandbox).not.toContain("allow-same-origin");
+		const badge = scriptIframe.contentFrame().locator("#compat-verified-badge");
+		await expect(badge).toHaveCount(1, { timeout: 10000 });
 		const report = JSON.parse((await badge.textContent()) ?? "{}") as Record<string, unknown>;
 		expect(report).toEqual({
 			hasVue: true,
@@ -212,7 +206,7 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 			thVer: "3.5.0",
 			hasStop: true,
 			hasSortEl: true,
-			cleanupType: "function",
+			parentDocBlocked: true,
 		});
 
 		// 3. Verify background layer iframe is rendered and stays strictly opaque-origin (no allow-same-origin)
@@ -273,12 +267,11 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 								content: [
 									"const seen = { started: [], ended: [] };",
 									"const syncBadge = () => {",
-									"  const doc = window.parent.document;",
-									"  let el = doc.getElementById('iframe-events-badge');",
+									"  let el = document.getElementById('iframe-events-badge');",
 									"  if (!el) {",
-									"    el = doc.createElement('div');",
+									"    el = document.createElement('div');",
 									"    el.id = 'iframe-events-badge';",
-									"    doc.body.appendChild(el);",
+									"    document.body.appendChild(el);",
 									"  }",
 									"  el.textContent = JSON.stringify(seen);",
 									"};",
@@ -320,8 +313,10 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		await chatRow.locator(".item-name-btn").click();
 
 		// Wait until the Tavern Helper script runner has subscribed to iframe_events
-		const badge = page.locator("#iframe-events-badge");
-		await expect(badge).toBeVisible({ timeout: 10000 });
+		const scriptIframe = page.locator("iframe.tavern-script-runner").first();
+		await expect(scriptIframe).toHaveCount(1);
+		const badge = scriptIframe.contentFrame().locator("#iframe-events-badge");
+		await expect(badge).toHaveCount(1, { timeout: 10000 });
 
 		// Swipe to Greeting 2, which mounts a message iframe widget
 		await page.locator('[data-testid="msg-swipe-next-btn"]').first().click();

@@ -1,5 +1,10 @@
 import type { TavernHelperScript } from "@pi-sillytavern/core";
-import { generateIframeClientShim, type IframeClientShimOptions, safeJsonForInlineScript } from "./iframe-bridge.ts";
+import {
+	buildVendorVueScriptTag,
+	generateIframeClientShim,
+	type IframeClientShimOptions,
+	safeJsonForInlineScript,
+} from "./iframe-bridge.ts";
 
 /**
  * Strips single-line comments, block comments, and string/template literals
@@ -208,7 +213,7 @@ export function wrapTavernHelperScriptHtml(
 <meta charset="utf-8">
 <style>body{margin:0;padding:8px;font-family:system-ui,-apple-system,sans-serif;color:#e5e7eb;background:transparent;}#extensions_settings:empty{display:none;}</style>
 <script>${escapeInlineScriptBody(shimCode)}</script>
-<script src="/vendor/vue.global.prod.js"></script>
+${buildVendorVueScriptTag(options.vendorBaseUrl)}
 <script>${escapeInlineScriptBody(statusReporter)}</script>
 </head>
 <body>

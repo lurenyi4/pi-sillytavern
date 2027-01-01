@@ -1,5 +1,6 @@
 import { computeDeepSeekCacheStats, type DeepSeekUsageLike, formatForDeepSeek } from "@pi-sillytavern/prompt-engine";
 import OpenAI from "openai";
+import { isSameOriginUrl } from "../pi-config-types.ts";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
 import { applyGithubCopilotHeaders, isGithubCopilotProvider } from "./copilot-headers.ts";
@@ -37,7 +38,7 @@ export interface DeepSeekProviderOptions {
 	fetch?: typeof fetch;
 }
 
-const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 export const DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS = 300;
 const JSON_CONTENT_TYPE_RE = /^application\/(?:[\w.+-]+\+)?json\b/i;
 const SSE_CONTENT_TYPE_RE = /^text\/event-stream\b/i;
@@ -167,16 +168,26 @@ export class DeepSeekProvider implements LLMProvider {
 
 	constructor(options: DeepSeekProviderOptions = {}) {
 		this.name = options.providerName ?? "deepseek";
-		this.baseURL = options.baseURL?.trim() || DEFAULT_DEEPSEEK_BASE_URL;
+		const trimmedBaseURL = options.baseURL?.trim() || undefined;
+		this.baseURL = trimmedBaseURL || DEFAULT_DEEPSEEK_BASE_URL;
+		const allowEnvFallback = isSameOriginUrl(trimmedBaseURL, DEFAULT_DEEPSEEK_BASE_URL);
+		const resolvedApiKey = options.apiKey ?? (allowEnvFallback ? (process.env.DEEPSEEK_API_KEY ?? "") : "");
 		this.headers = { ...(options.headers ?? {}) };
 		this.compat = options.compat ? { ...options.compat } : undefined;
+		const hasExplicitAuthHeader = Object.keys(this.headers).some((k) => k.toLowerCase() === "authorization");
+		const defaultHeaders: Record<string, string | null> = {
+			...this.headers,
+			...(!resolvedApiKey && !hasExplicitAuthHeader ? { Authorization: null } : {}),
+		};
 		const wrappedFetch = createStrictProviderFetch(options.fetch ?? globalThis.fetch);
 		this.client =
 			options.client ??
 			(new OpenAI({
-				apiKey: options.apiKey ?? process.env.DEEPSEEK_API_KEY ?? "",
+				apiKey: resolvedApiKey,
 				baseURL: this.baseURL,
-				...(Object.keys(this.headers).length > 0 ? { defaultHeaders: this.headers } : {}),
+				organization: null,
+				project: null,
+				...(Object.keys(defaultHeaders).length > 0 ? { defaultHeaders } : {}),
 				fetch: wrappedFetch as unknown as NonNullable<ConstructorParameters<typeof OpenAI>[0]>["fetch"],
 			}) as unknown as OpenAICompatibleClientLike);
 	}
@@ -292,6 +303,9 @@ export class DeepSeekProvider implements LLMProvider {
 			}
 			if (chunkCount === 0) {
 				throw new Error("Provider returned an empty stream response");
+			}
+			if (finishReason === undefined) {
+				throw new Error("Provider stream ended prematurely without a terminal finish_reason");
 			}
 
 			yield {

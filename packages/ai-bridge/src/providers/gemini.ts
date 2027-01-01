@@ -1,5 +1,6 @@
 import { GoogleGenAI } from "@google/genai";
 import { computeGeminiCacheStats, formatForGemini, type GeminiContent } from "@pi-sillytavern/prompt-engine";
+import { isSameOriginUrl } from "../pi-config-types.ts";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, normalizeUsage } from "../usage.ts";
 import {
@@ -11,6 +12,7 @@ import {
 } from "./gemini-cache-helpers.ts";
 import {
 	createFetchGeminiClient,
+	DEFAULT_GEMINI_BASE_URL,
 	type GeminiCachedContentLike,
 	type GeminiClientLike,
 	type GeminiStreamChunkLike,
@@ -79,10 +81,12 @@ export class GeminiProvider implements LLMProvider {
 
 	constructor(options: GeminiProviderOptions = {}) {
 		this.name = options.providerName ?? "gemini";
-		const httpOptions: Record<string, unknown> = {};
-		if (options.baseURL?.trim()) {
-			httpOptions.baseUrl = options.baseURL.trim();
-		}
+		const trimmedBaseURL = options.baseURL?.trim() || undefined;
+		const allowEnvFallback = isSameOriginUrl(trimmedBaseURL, DEFAULT_GEMINI_BASE_URL);
+		const resolvedApiKey = options.apiKey ?? (allowEnvFallback ? undefined : "");
+		const httpOptions: Record<string, unknown> = {
+			baseUrl: trimmedBaseURL || DEFAULT_GEMINI_BASE_URL,
+		};
 		if (options.headers && Object.keys(options.headers).length > 0) {
 			httpOptions.headers = { ...options.headers };
 		}
@@ -90,15 +94,16 @@ export class GeminiProvider implements LLMProvider {
 			options.client ??
 			(options.fetch || options.authType === "oauth"
 				? createFetchGeminiClient({
-						apiKey: options.apiKey,
+						apiKey: resolvedApiKey,
 						authType: options.authType,
-						baseURL: options.baseURL,
+						baseURL: trimmedBaseURL,
 						headers: options.headers,
 						fetch: options.fetch ?? globalThis.fetch,
 					})
 				: (new GoogleGenAI({
-						apiKey: options.apiKey,
-						...(Object.keys(httpOptions).length > 0 ? { httpOptions } : {}),
+						vertexai: false,
+						apiKey: resolvedApiKey,
+						httpOptions,
 					}) as unknown as GeminiClientLike));
 		this.explicitCacheMinTokens = options.defaultExplicitCacheMinTokens ?? 4096;
 		this.explicitCacheRefreshDeltaTokens = options.explicitCacheRefreshDeltaTokens ?? 4096;
@@ -419,6 +424,9 @@ export class GeminiProvider implements LLMProvider {
 			}
 			if (chunkCount === 0) {
 				throw new Error("Provider returned an empty stream response");
+			}
+			if (finishReason === undefined) {
+				throw new Error("Gemini stream ended prematurely without a terminal finishReason");
 			}
 
 			yield {

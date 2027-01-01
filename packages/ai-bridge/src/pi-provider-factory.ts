@@ -10,15 +10,28 @@ import {
 	resolvePiModelApi,
 } from "./pi-config-catalog.ts";
 import { createPiOAuthRetryFetch } from "./pi-oauth.ts";
-import { AnthropicProvider, DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS } from "./providers/anthropic.ts";
 import {
+	AnthropicProvider,
+	DEFAULT_ANTHROPIC_BASE_URL,
+	DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS,
+} from "./providers/anthropic.ts";
+import {
+	DEFAULT_DEEPSEEK_BASE_URL,
 	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
 	DeepSeekProvider,
 	isDeepSeekEndpoint,
 } from "./providers/deepseek.ts";
 import { DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS, GeminiProvider } from "./providers/gemini.ts";
-import { GoogleCloudCodeAssistProvider } from "./providers/google-cloud-code-assist.ts";
-import { OpenAIResponsesProvider } from "./providers/openai-responses.ts";
+import { DEFAULT_GEMINI_BASE_URL } from "./providers/gemini-fetch-client.ts";
+import {
+	DEFAULT_CLOUD_CODE_ASSIST_BASE_URL,
+	GoogleCloudCodeAssistProvider,
+} from "./providers/google-cloud-code-assist.ts";
+import {
+	DEFAULT_CODEX_BASE_URL,
+	DEFAULT_OPENAI_RESPONSES_BASE_URL,
+	OpenAIResponsesProvider,
+} from "./providers/openai-responses.ts";
 import type { LLMProvider } from "./types.ts";
 
 export function maskSecret(secret: string | undefined): string | undefined {
@@ -108,6 +121,23 @@ export function getModelPromptCacheTtlSeconds(
 	return undefined;
 }
 
+function getDefaultBaseUrlForApi(api: PiApiType): string {
+	switch (api) {
+		case "google-generative-ai":
+			return DEFAULT_GEMINI_BASE_URL;
+		case "google-gemini-cli":
+			return DEFAULT_CLOUD_CODE_ASSIST_BASE_URL;
+		case "anthropic-messages":
+			return DEFAULT_ANTHROPIC_BASE_URL;
+		case "openai-codex-responses":
+			return DEFAULT_CODEX_BASE_URL;
+		case "openai-responses":
+			return DEFAULT_OPENAI_RESPONSES_BASE_URL;
+		default:
+			return DEFAULT_DEEPSEEK_BASE_URL;
+	}
+}
+
 /**
  * Instantiates the appropriate `LLMProvider` adapter (`GeminiProvider`,
  * `GoogleCloudCodeAssistProvider`, `AnthropicProvider`, `OpenAIResponsesProvider`,
@@ -129,12 +159,14 @@ export function createProviderFromPiConfig(
 		piConfig?: PiLocalConfigSnapshot;
 	},
 ): LLMProvider {
-	const sameOrigin = isSameOriginUrl(options?.baseURL, config.baseUrl);
-	const apiKey = options?.apiKey ?? (sameOrigin ? config.apiKey : undefined);
-	const authType = options?.authType ?? (sameOrigin ? config.authType : undefined);
-	const baseURL = options?.baseURL ?? config.baseUrl;
 	const modelMeta = findPiModelMetadata(config, options?.model);
 	const effectiveApi = resolvePiModelApi(config, options?.model, config.api) ?? config.api;
+	const overrideBaseURL = options?.baseURL?.trim() || undefined;
+	const expectedBaseURL = config.baseUrl?.trim() || getDefaultBaseUrlForApi(effectiveApi);
+	const sameOrigin = !overrideBaseURL || isSameOriginUrl(overrideBaseURL, expectedBaseURL);
+	const apiKey = options?.apiKey ?? (sameOrigin ? (config.apiKey ?? "") : "");
+	const authType = options?.authType ?? (sameOrigin ? config.authType : undefined);
+	const baseURL = overrideBaseURL ?? config.baseUrl;
 	const headers = {
 		...(sameOrigin ? (config.headers ?? {}) : {}),
 		...(sameOrigin ? (modelMeta?.headers ?? {}) : {}),
@@ -162,7 +194,7 @@ export function createProviderFromPiConfig(
 		return new GoogleCloudCodeAssistProvider({
 			providerName: config.id,
 			apiKey,
-			...(config.oauthProjectId ? { projectId: config.oauthProjectId } : {}),
+			...(sameOrigin && config.oauthProjectId ? { projectId: config.oauthProjectId } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
 			...(effectiveFetch ? { fetch: effectiveFetch } : {}),
@@ -183,7 +215,7 @@ export function createProviderFromPiConfig(
 			providerName: config.id,
 			apiKey,
 			codexMode: effectiveApi === "openai-codex-responses",
-			...(config.oauthAccountId ? { accountId: config.oauthAccountId } : {}),
+			...(sameOrigin && config.oauthAccountId ? { accountId: config.oauthAccountId } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
 			...(effectiveFetch ? { fetch: effectiveFetch } : {}),

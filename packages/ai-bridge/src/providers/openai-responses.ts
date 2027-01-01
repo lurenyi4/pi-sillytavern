@@ -17,8 +17,8 @@ export interface OpenAIResponsesProviderOptions {
 	fetch?: typeof fetch;
 }
 
-const DEFAULT_OPENAI_RESPONSES_BASE_URL = "https://api.openai.com/v1";
-const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
+export const DEFAULT_OPENAI_RESPONSES_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 const DEFAULT_CODEX_INSTRUCTIONS = "You are a helpful assistant.";
 
 function resolveStablePrefixEndIndex(compiled: CompiledPrompt): number {
@@ -234,6 +234,7 @@ export class OpenAIResponsesProvider implements LLMProvider {
 			const decoder = new TextDecoder("utf-8");
 			let buffer = "";
 			let eventCount = 0;
+			let sawTerminalEvent = false;
 
 			const processFrame = function* (dataLines: string[]): Generator<StreamEvent, void, unknown> {
 				if (dataLines.length === 0) return;
@@ -242,8 +243,9 @@ export class OpenAIResponsesProvider implements LLMProvider {
 				let parsed: unknown;
 				try {
 					parsed = JSON.parse(payload);
-				} catch {
-					return;
+				} catch (parseErr) {
+					const detail = parseErr instanceof Error ? parseErr.message : String(parseErr);
+					throw new Error(`OpenAI Responses stream returned malformed SSE JSON frame: ${detail}`);
 				}
 				const ev = asRecord(parsed);
 				if (!ev) return;
@@ -265,6 +267,7 @@ export class OpenAIResponsesProvider implements LLMProvider {
 					return;
 				}
 				if (evType === "response.done" || evType === "response.completed" || evType === "response.incomplete") {
+					sawTerminalEvent = true;
 					const responseRec = asRecord(ev.response);
 					if (typeof responseRec?.status === "string") {
 						finishReason = responseRec.status;
@@ -339,6 +342,9 @@ export class OpenAIResponsesProvider implements LLMProvider {
 			}
 			if (eventCount === 0) {
 				throw new Error("Provider returned an empty stream response");
+			}
+			if (!sawTerminalEvent) {
+				throw new Error("OpenAI Responses stream ended prematurely without a terminal response completion event");
 			}
 
 			yield {

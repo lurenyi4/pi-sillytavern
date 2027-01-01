@@ -1,4 +1,5 @@
 import { type CompiledPrompt, type PromptMessage, stripReasoningTags } from "@pi-sillytavern/prompt-engine";
+import { isSameOriginUrl } from "../pi-config-types.ts";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
 import { applyGithubCopilotHeaders, isGithubCopilotProvider } from "./copilot-headers.ts";
@@ -15,7 +16,7 @@ export interface AnthropicProviderOptions {
 	fetch?: typeof fetch;
 }
 
-const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
 export const DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS = 300;
@@ -194,9 +195,11 @@ export class AnthropicProvider implements LLMProvider {
 
 	constructor(options: AnthropicProviderOptions = {}) {
 		this.name = options.providerName ?? "anthropic";
-		this.apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY ?? "";
+		const trimmedBaseURL = options.baseURL?.trim() || undefined;
+		this.baseURL = trimmedBaseURL || DEFAULT_ANTHROPIC_BASE_URL;
+		const allowEnvFallback = isSameOriginUrl(trimmedBaseURL, DEFAULT_ANTHROPIC_BASE_URL);
+		this.apiKey = options.apiKey ?? (allowEnvFallback ? (process.env.ANTHROPIC_API_KEY ?? "") : "");
 		this.authType = options.authType ?? "api_key";
-		this.baseURL = options.baseURL?.trim() || DEFAULT_ANTHROPIC_BASE_URL;
 		this.headers = { ...(options.headers ?? {}) };
 		this.anthropicVersion = options.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION;
 		this.fetchImpl = options.fetch ?? globalThis.fetch;
@@ -312,6 +315,7 @@ export class AnthropicProvider implements LLMProvider {
 			const decoder = new TextDecoder("utf-8");
 			let buffer = "";
 			let eventCount = 0;
+			let sawMessageStop = false;
 
 			const processLine = (rawLine: string): StreamEvent | undefined => {
 				const line = rawLine.trim();
@@ -322,8 +326,9 @@ export class AnthropicProvider implements LLMProvider {
 				let parsed: unknown;
 				try {
 					parsed = JSON.parse(payloadStr);
-				} catch {
-					return undefined;
+				} catch (parseErr) {
+					const detail = parseErr instanceof Error ? parseErr.message : String(parseErr);
+					throw new Error(`Anthropic stream returned malformed SSE JSON frame: ${detail}`);
 				}
 				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
 				eventCount++;
@@ -360,7 +365,7 @@ export class AnthropicProvider implements LLMProvider {
 					}
 				} else if (evtType === "message_delta") {
 					const delta = evt.delta as Record<string, unknown> | undefined;
-					if (delta && typeof delta.stop_reason === "string") {
+					if (delta && typeof delta.stop_reason === "string" && delta.stop_reason.length > 0) {
 						finishReason = delta.stop_reason;
 					}
 					const usageObj = evt.usage as Record<string, unknown> | undefined;
@@ -369,6 +374,8 @@ export class AnthropicProvider implements LLMProvider {
 						latestUsage = normalizeUsage({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
 						return { type: "usage", usage: latestUsage };
 					}
+				} else if (evtType === "message_stop") {
+					sawMessageStop = true;
 				}
 				return undefined;
 			};
@@ -409,6 +416,9 @@ export class AnthropicProvider implements LLMProvider {
 			}
 			if (eventCount === 0) {
 				throw new Error("Provider returned an empty stream response");
+			}
+			if (!sawMessageStop && finishReason === undefined) {
+				throw new Error("Anthropic stream ended prematurely without a terminal message_stop or stop_reason");
 			}
 
 			yield {
