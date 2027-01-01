@@ -18,7 +18,7 @@ import {
 	type RedactedPiLocalConfigSnapshot,
 	type RedactedPiProviderInfo,
 } from "./pi-config-catalog.ts";
-import { extractGitHubCopilotBaseUrl, extractOpenAICodexAccountId } from "./pi-oauth.ts";
+import { createPiOAuthRetryFetch, extractGitHubCopilotBaseUrl, extractOpenAICodexAccountId } from "./pi-oauth.ts";
 import { AnthropicProvider, DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS } from "./providers/anthropic.ts";
 import {
 	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
@@ -580,6 +580,7 @@ export function createProviderFromPiConfig(
 		baseURL?: string;
 		headers?: Record<string, string>;
 		fetch?: typeof fetch;
+		piConfig?: PiLocalConfigSnapshot;
 	},
 ): LLMProvider {
 	const sameOrigin = isSameOriginUrl(options?.baseURL, config.baseUrl);
@@ -588,6 +589,10 @@ export function createProviderFromPiConfig(
 	const baseURL = options?.baseURL ?? config.baseUrl;
 	const headers = { ...(sameOrigin ? (config.headers ?? {}) : {}), ...(options?.headers ?? {}) };
 	const hasHeaders = Object.keys(headers).length > 0;
+	const effectiveFetch =
+		authType === "oauth" && options?.piConfig && sameOrigin
+			? createPiOAuthRetryFetch(options.fetch ?? globalThis.fetch, options.piConfig, config.id)
+			: options?.fetch;
 
 	if (config.api === "google-generative-ai") {
 		return new GeminiProvider({
@@ -596,7 +601,7 @@ export function createProviderFromPiConfig(
 			...(authType ? { authType } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
-			...(options?.fetch ? { fetch: options.fetch } : {}),
+			...(effectiveFetch ? { fetch: effectiveFetch } : {}),
 		});
 	}
 	if (config.api === "google-gemini-cli") {
@@ -606,7 +611,7 @@ export function createProviderFromPiConfig(
 			...(config.oauthProjectId ? { projectId: config.oauthProjectId } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
-			...(options?.fetch ? { fetch: options.fetch } : {}),
+			...(effectiveFetch ? { fetch: effectiveFetch } : {}),
 		});
 	}
 	if (config.api === "anthropic-messages") {
@@ -616,7 +621,7 @@ export function createProviderFromPiConfig(
 			...(authType ? { authType } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
-			...(options?.fetch ? { fetch: options.fetch } : {}),
+			...(effectiveFetch ? { fetch: effectiveFetch } : {}),
 		});
 	}
 	if (config.api === "openai-responses" || config.api === "openai-codex-responses") {
@@ -627,7 +632,7 @@ export function createProviderFromPiConfig(
 			...(config.oauthAccountId ? { accountId: config.oauthAccountId } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
-			...(options?.fetch ? { fetch: options.fetch } : {}),
+			...(effectiveFetch ? { fetch: effectiveFetch } : {}),
 		});
 	}
 	return new DeepSeekProvider({
@@ -636,6 +641,6 @@ export function createProviderFromPiConfig(
 		...(baseURL ? { baseURL } : {}),
 		...(hasHeaders ? { headers } : {}),
 		...(config.compat ? { compat: config.compat } : {}),
-		...(options?.fetch ? { fetch: options.fetch } : {}),
+		...(effectiveFetch ? { fetch: effectiveFetch } : {}),
 	});
 }

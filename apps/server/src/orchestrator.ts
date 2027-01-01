@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	AIBridgeClient,
 	AnthropicProvider,
+	createPiOAuthRetryFetch,
 	DeepSeekProvider,
 	ensureFreshPiProviderAuth,
 	FauxProvider,
@@ -11,6 +12,7 @@ import {
 	loadPiLocalConfig,
 	OpenAIResponsesProvider,
 	type PiLocalConfigSnapshot,
+	refreshExpiringPiOAuthProviders,
 	type UsageMetrics,
 } from "@pi-sillytavern/ai-bridge";
 import {
@@ -639,6 +641,15 @@ export class ChatOrchestrator {
 		return this.piConfig;
 	}
 
+	async reloadPiConfigWithRefresh(): Promise<PiLocalConfigSnapshot> {
+		this.piConfig = loadPiLocalConfig({ agentDir: this.piAgentDir });
+		await refreshExpiringPiOAuthProviders(this.piConfig, {
+			fetch: createSsrfSafeFetch(),
+		});
+		this.invalidateProviderCache();
+		return this.piConfig;
+	}
+
 	async ensureFreshProviderAuth(providerName: string): Promise<void> {
 		if (!providerName || providerName === "faux") return;
 		const res = await ensureFreshPiProviderAuth(this.piConfig, providerName, {
@@ -709,6 +720,15 @@ export class ChatOrchestrator {
 			return cached.provider;
 		}
 
+		const baseFetch = createSsrfSafeFetch();
+		const piProv = findPiProviderConfig(this.piConfig, providerName);
+		const isPiOAuth = Boolean(cred.authType === "oauth" && piProv?.fromPiLocal && !cred.isCustomBaseUrl);
+		const providerFetch = isPiOAuth
+			? createPiOAuthRetryFetch(baseFetch, this.piConfig, providerName, {
+					onRefreshed: () => this.invalidateProviderCache(providerName),
+				})
+			: baseFetch;
+
 		let provider: LLMProvider;
 		if (cred.api === "google-gemini-cli") {
 			provider = new GoogleCloudCodeAssistProvider({
@@ -717,7 +737,7 @@ export class ChatOrchestrator {
 				...(cred.oauthProjectId ? { projectId: cred.oauthProjectId } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
-				fetch: createSsrfSafeFetch(),
+				fetch: providerFetch,
 			});
 		} else if (cred.api === "google-generative-ai" || providerName === "gemini" || providerName === "google") {
 			provider = new GeminiProvider({
@@ -726,7 +746,7 @@ export class ChatOrchestrator {
 				...(cred.authType ? { authType: cred.authType } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
-				fetch: createSsrfSafeFetch(),
+				fetch: providerFetch,
 			});
 		} else if (cred.api === "anthropic-messages") {
 			provider = new AnthropicProvider({
@@ -735,7 +755,7 @@ export class ChatOrchestrator {
 				...(cred.authType ? { authType: cred.authType } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
-				fetch: createSsrfSafeFetch(),
+				fetch: providerFetch,
 			});
 		} else if (cred.api === "openai-responses" || cred.api === "openai-codex-responses") {
 			provider = new OpenAIResponsesProvider({
@@ -745,7 +765,7 @@ export class ChatOrchestrator {
 				...(cred.oauthAccountId ? { accountId: cred.oauthAccountId } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
-				fetch: createSsrfSafeFetch(),
+				fetch: providerFetch,
 			});
 		} else {
 			provider = new DeepSeekProvider({
@@ -754,7 +774,7 @@ export class ChatOrchestrator {
 				baseURL: cred.effectiveBaseURL,
 				...(cred.headers ? { headers: cred.headers } : {}),
 				...(cred.compat ? { compat: cred.compat } : {}),
-				fetch: createSsrfSafeFetch(),
+				fetch: providerFetch,
 			});
 		}
 		this.providerCache.set(providerName, { cacheKey, provider });

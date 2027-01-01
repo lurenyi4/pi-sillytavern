@@ -6,6 +6,7 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	type AIBridgeClient,
+	createPiOAuthRetryFetch,
 	ensureFreshPiProviderAuth,
 	extractOpenAICodexAccountId,
 	type FauxProvider,
@@ -417,7 +418,10 @@ async function testProviderConnection(
 		await validateProviderBaseUrl(submittedBaseURL);
 	}
 
-	if (!submitted.apiKey?.trim() && !submitted.clearApiKey && piProv?.fromPiLocal && piProv.authType === "oauth") {
+	const isPiOAuth = Boolean(
+		!submitted.apiKey?.trim() && !submitted.clearApiKey && piProv?.fromPiLocal && piProv.authType === "oauth",
+	);
+	if (isPiOAuth) {
 		const refreshResult = await ensureFreshPiProviderAuth(piConfig, provider, {
 			fetch: createSsrfSafeFetch(),
 		});
@@ -468,6 +472,9 @@ async function testProviderConnection(
 
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), 8000);
+	const baseFetch = createSsrfSafeFetch();
+	const testFetch =
+		isPiOAuth && !cred.isCustomBaseUrl ? createPiOAuthRetryFetch(baseFetch, piConfig, provider) : baseFetch;
 	try {
 		if (cred.api === "google-gemini-cli") {
 			const ccaBase = (cred.effectiveBaseURL || "https://cloudcode-pa.googleapis.com").replace(/\/+$/, "");
@@ -475,8 +482,7 @@ async function testProviderConnection(
 				await validateProviderBaseUrl(cred.effectiveBaseURL);
 			}
 			const url = `${ccaBase}/v1internal:loadCodeAssist`;
-			const safeFetch = createSsrfSafeFetch();
-			const res = await safeFetch(url, {
+			const res = await testFetch(url, {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
@@ -544,8 +550,7 @@ async function testProviderConnection(
 			if (isOAuth && !Object.keys(testHeaders).some((k) => k.toLowerCase() === "authorization")) {
 				testHeaders.Authorization = `Bearer ${apiKey}`;
 			}
-			const safeFetch = createSsrfSafeFetch();
-			const res = await safeFetch(url, {
+			const res = await testFetch(url, {
 				method: "GET",
 				headers: Object.keys(testHeaders).length > 0 ? testHeaders : undefined,
 				redirect: "manual",
@@ -590,7 +595,6 @@ async function testProviderConnection(
 				await validateProviderBaseUrl(cred.effectiveBaseURL);
 			}
 			const modelsUrl = rawBase.endsWith("/v1") ? `${rawBase}/models` : `${rawBase}/v1/models`;
-			const safeFetch = createSsrfSafeFetch();
 			const testHeaders: Record<string, string> = {
 				"anthropic-version": "2023-06-01",
 				...(cred.headers ?? {}),
@@ -614,7 +618,7 @@ async function testProviderConnection(
 					testHeaders["anthropic-beta"] = "oauth-2025-04-20";
 				}
 			}
-			const res = await safeFetch(modelsUrl, {
+			const res = await testFetch(modelsUrl, {
 				method: "GET",
 				headers: testHeaders,
 				redirect: "manual",
@@ -659,7 +663,6 @@ async function testProviderConnection(
 			await validateProviderBaseUrl(cred.effectiveBaseURL);
 		}
 		const baseURL = rawBase.replace(/\/+$/, "");
-		const safeFetch = createSsrfSafeFetch();
 		const openaiTestHeaders: Record<string, string> = {
 			Authorization: `Bearer ${apiKey}`,
 			...(cred.headers ?? {}),
@@ -670,7 +673,7 @@ async function testProviderConnection(
 				openaiTestHeaders["chatgpt-account-id"] = accountId;
 			}
 		}
-		const res = await safeFetch(`${baseURL}/models`, {
+		const res = await testFetch(`${baseURL}/models`, {
 			method: "GET",
 			headers: openaiTestHeaders,
 			redirect: "manual",
@@ -854,7 +857,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			return;
 		}
 		if (pathname === "/api/pi-config/reload" && method === "POST") {
-			const piConfig = orchestrator.reloadPiConfig();
+			const piConfig = await orchestrator.reloadPiConfigWithRefresh();
 			const { settings, activeProviderSource } = await orchestrator.getEffectiveSettings();
 			sendJson(res, 200, {
 				piConfig: redactPiLocalConfig(piConfig),

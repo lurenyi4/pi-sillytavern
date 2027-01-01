@@ -21,14 +21,18 @@ export {
 	resolvePiAgentDir,
 } from "./pi-config.ts";
 export {
+	createPiOAuthRetryFetch,
+	DEFAULT_OAUTH_REFRESH_LEEWAY_MS,
 	type EnsureFreshPiAuthOptions,
 	type EnsureFreshPiAuthResult,
 	ensureFreshPiProviderAuth,
 	extractGitHubCopilotBaseUrl,
 	extractOpenAICodexAccountId,
+	type PiOAuthRetryFetchOptions,
 	persistRefreshedOAuthToAuthJson,
 	type RefreshedPiOAuthCredentials,
 	type RefreshPiOAuthOptions,
+	refreshExpiringPiOAuthProviders,
 	refreshPiOAuthToken,
 } from "./pi-oauth.ts";
 export {

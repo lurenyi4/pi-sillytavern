@@ -113,7 +113,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 			}
 		}
 		if (piProv?.configured && piProv.apiKey) {
-			llmProvider = createProviderFromPiConfig(piProv);
+			llmProvider = createProviderFromPiConfig(piProv, { piConfig });
 			actualProviderName = piProv.id;
 			model = options.model ?? piProv.models[0]?.id ?? "deepseek-chat";
 		} else if (requestedProvider === "gemini") {

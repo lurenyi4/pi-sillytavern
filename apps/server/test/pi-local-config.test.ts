@@ -677,4 +677,206 @@ describe("Server local Pi config integration", () => {
 		>;
 		expect(persisted["google-ai-ultra"]?.access).toBe(freshAccess);
 	});
+
+	it("proactively refreshes near-expiry google-ai-ultra OAuth token on POST /api/pi-config/reload", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const nearExpiryAccess = "ya29.reload-near-expiry-111";
+		const oldRefresh = "1//reload-refresh-222";
+		const freshAccess = "ya29.reload-fresh-333";
+		let refreshCalls = 0;
+
+		const mockOAuthServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/token" && req.method === "POST") {
+				refreshCalls++;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: freshAccess, expires_in: 3600 }));
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockOAuthServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockOAuthServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockOAuthServer.closeAllConnections?.();
+					mockOAuthServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-reload-oauth-");
+		const piDir = makeTempDir("pi-st-agent-reload-oauth-");
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: nearExpiryAccess,
+					refresh: oldRefresh,
+					// 2 minutes remaining -> within 5-minute proactive refresh safety buffer
+					expires: Date.now() + 2 * 60 * 1000,
+					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const reloadRes = await fetch(`${info.url}/api/pi-config/reload`, { method: "POST" });
+		expect(reloadRes.status).toBe(200);
+		const reloadText = await reloadRes.text();
+		expect(reloadText).not.toContain(nearExpiryAccess);
+		expect(reloadText).not.toContain(oldRefresh);
+		expect(reloadText).not.toContain(freshAccess);
+		expect(refreshCalls).toBe(1);
+
+		const persisted = JSON.parse(readFileSync(join(piDir, "auth.json"), "utf8")) as Record<
+			string,
+			Record<string, unknown>
+		>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(freshAccess);
+	});
+
+	it("handles reactive HTTP 401 retry-once on /api/settings/test and SSE chat streaming for google-ai-ultra OAuth", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const initialAccess = "ya29.active-but-revoked-111";
+		const refreshTok = "1//reactive-server-refresh-222";
+		const refreshedForTest = "ya29.refreshed-after-test-401";
+		const refreshedForChat = "ya29.refreshed-after-chat-401";
+
+		let refreshCalls = 0;
+		let modelsCalls = 0;
+		let generateCalls = 0;
+
+		const mockGoogleServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/token" && req.method === "POST") {
+				refreshCalls++;
+				const nextToken = refreshCalls === 1 ? refreshedForTest : refreshedForChat;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: nextToken, expires_in: 3600 }));
+				return;
+			}
+			if (req.url?.startsWith("/v1beta/models") && req.method === "GET") {
+				modelsCalls++;
+				if (req.headers.authorization !== `Bearer ${refreshedForTest}`) {
+					res.writeHead(401, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: { message: "Token revoked" } }));
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro" }] }));
+				return;
+			}
+			if (req.url?.includes(":streamGenerateContent") && req.method === "POST") {
+				generateCalls++;
+				if (req.headers.authorization !== `Bearer ${refreshedForChat}`) {
+					res.writeHead(401, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: { message: "Token revoked during chat" } }));
+					return;
+				}
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.end(
+					'data: {"candidates":[{"content":{"parts":[{"text":"Recovered from 401!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4}}\n\n',
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockGoogleServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockGoogleServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockGoogleServer.closeAllConnections?.();
+					mockGoogleServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-401-retry-");
+		const piDir = makeTempDir("pi-st-agent-401-retry-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"google-ai-ultra": {
+						baseUrl: `http://127.0.0.1:${mockPort}`,
+						api: "google-generative-ai",
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: initialAccess,
+					refresh: refreshTok,
+					expires: Date.now() + 60 * 60 * 1000, // Not expired locally -> forces reactive 401 path
+					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// 1. /api/settings/test hits 401 -> force-refreshes once -> retries once -> succeeds
+		const testRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ provider: "google-ai-ultra", model: "gemini-2.5-pro" }),
+		});
+		expect(testRes.status).toBe(200);
+		const testBody = (await testRes.json()) as { ok: boolean };
+		expect(testBody.ok).toBe(true);
+		expect(refreshCalls).toBe(1);
+		expect(modelsCalls).toBe(2);
+
+		// 2. Chat streaming hits 401 -> force-refreshes once -> retries once -> streams reply cleanly
+		const chatRes = await fetch(`${info.url}/api/chats`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ title: "Reactive 401 Chat Test" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const chat = (await chatRes.json()) as { id: string };
+
+		const genRes = await fetch(`${info.url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ userMessage: "Test 401 recovery" }),
+		});
+		expect(genRes.status).toBe(200);
+		const sseBody = await genRes.text();
+		expect(sseBody).toContain("Recovered from 401!");
+		expect(refreshCalls).toBe(2);
+		expect(generateCalls).toBe(2);
+
+		const persisted = JSON.parse(readFileSync(join(piDir, "auth.json"), "utf8")) as Record<
+			string,
+			Record<string, unknown>
+		>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(refreshedForChat);
+	});
 });

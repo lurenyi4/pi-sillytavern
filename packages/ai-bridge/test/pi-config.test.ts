@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CharacterCard } from "@pi-sillytavern/core";
@@ -6,9 +6,11 @@ import { PromptCompiler } from "@pi-sillytavern/prompt-engine";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	AnthropicProvider,
+	createPiOAuthRetryFetch,
 	createProviderFromPiConfig,
 	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
 	DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS,
+	DEFAULT_OAUTH_REFRESH_LEEWAY_MS,
 	ensureFreshPiProviderAuth,
 	findPiProviderConfig,
 	GeminiProvider,
@@ -17,6 +19,7 @@ import {
 	loadPiLocalConfig,
 	OpenAIResponsesProvider,
 	redactPiLocalConfig,
+	refreshExpiringPiOAuthProviders,
 } from "../src/index.ts";
 
 const tempDirs: string[] = [];
@@ -726,5 +729,298 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 			model: "gpt-5.1",
 		});
 		expect(codexRes.content).toBe("Codex OK");
+	});
+
+	it("proactively refreshes near-expiry (<= 5 min) OAuth token and atomically writes auth.json preserving siblings and 0o600 permissions", async () => {
+		const dir = createTempPiDir();
+		const authPath = join(dir, "auth.json");
+		const baseNow = 1_800_000_000_000;
+		const nearExpiry = baseNow + DEFAULT_OAUTH_REFRESH_LEEWAY_MS - 30_000; // 4.5 min remaining (within 5-min safety buffer)
+		const oldAccess = "ya29.near-expiry-access-111";
+		const oldRefresh = "1//near-expiry-refresh-222";
+		const newAccess = "ya29.proactive-refreshed-333";
+		const newRefresh = "1//proactive-rotated-444";
+
+		writeFileSync(
+			authPath,
+			JSON.stringify(
+				{
+					"google-ai-ultra": {
+						type: "oauth",
+						access: oldAccess,
+						refresh: oldRefresh,
+						expires: nearExpiry,
+						projectId: "proj-ultra-keep",
+						customMeta: "preserve-me",
+					},
+					anthropic: {
+						type: "api_key",
+						key: "sk-ant-sibling-preserved",
+					},
+				},
+				null,
+				2,
+			),
+			{ encoding: "utf8", mode: 0o600 },
+		);
+		if (process.platform !== "win32") {
+			chmodSync(authPath, 0o600);
+		}
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		const mockFetch = vi.fn(async (): Promise<Response> => {
+			return new Response(
+				JSON.stringify({
+					access_token: newAccess,
+					refresh_token: newRefresh,
+					expires_in: 3600,
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		});
+
+		const res = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
+			fetch: mockFetch as typeof fetch,
+			now: () => baseNow,
+		});
+
+		expect(res.refreshed).toBe(true);
+		expect(res.apiKey).toBe(newAccess);
+		expect(mockFetch).toHaveBeenCalledTimes(1);
+
+		// Verify atomic writeback preserved sibling entries, provider-specific fields, and POSIX 0o600 mode
+		const persisted = JSON.parse(readFileSync(authPath, "utf8")) as Record<string, Record<string, unknown>>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(newAccess);
+		expect(persisted["google-ai-ultra"]?.refresh).toBe(newRefresh);
+		expect(persisted["google-ai-ultra"]?.projectId).toBe("proj-ultra-keep");
+		expect(persisted["google-ai-ultra"]?.customMeta).toBe("preserve-me");
+		expect(persisted.anthropic?.key).toBe("sk-ant-sibling-preserved");
+		if (process.platform !== "win32") {
+			expect(statSync(authPath).mode & 0o777).toBe(0o600);
+		}
+	});
+
+	it("deduplicates concurrent OAuth refresh calls (single-flight) so only 1 refresh request executes and all callers get the new token", async () => {
+		const dir = createTempPiDir();
+		const authPath = join(dir, "auth.json");
+		const baseNow = 1_800_000_000_000;
+		const oldAccess = "ya29.concurrent-expired-111";
+		const oldRefresh = "1//concurrent-refresh-222";
+		const newAccess = "ya29.concurrent-fresh-333";
+		const newRefresh = "1//concurrent-rotated-444";
+
+		writeFileSync(
+			authPath,
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: oldAccess,
+					refresh: oldRefresh,
+					expires: baseNow - 10_000,
+				},
+			}),
+			"utf8",
+		);
+
+		const snapA = loadPiLocalConfig({ agentDir: dir, env: {} });
+		const snapB = loadPiLocalConfig({ agentDir: dir, env: {} });
+
+		let releaseFetch!: () => void;
+		const gate = new Promise<void>((resolve) => {
+			releaseFetch = resolve;
+		});
+		let refreshCalls = 0;
+
+		const mockFetch = vi.fn(async (): Promise<Response> => {
+			refreshCalls++;
+			await gate;
+			return new Response(
+				JSON.stringify({
+					access_token: newAccess,
+					refresh_token: newRefresh,
+					expires_in: 3600,
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		});
+
+		// Fire 5 concurrent refresh calls across two snapshot instances pointing to the same auth.json
+		const promises = [
+			ensureFreshPiProviderAuth(snapA, "google-ai-ultra", { fetch: mockFetch as typeof fetch, now: () => baseNow }),
+			ensureFreshPiProviderAuth(snapA, "google-ai-ultra", { fetch: mockFetch as typeof fetch, now: () => baseNow }),
+			ensureFreshPiProviderAuth(snapB, "google-ai-ultra", { fetch: mockFetch as typeof fetch, now: () => baseNow }),
+			ensureFreshPiProviderAuth(snapA, "google-ai-ultra", { fetch: mockFetch as typeof fetch, now: () => baseNow }),
+			ensureFreshPiProviderAuth(snapB, "google-ai-ultra", { fetch: mockFetch as typeof fetch, now: () => baseNow }),
+		];
+
+		releaseFetch();
+		const results = await Promise.all(promises);
+
+		expect(refreshCalls).toBe(1);
+		for (const r of results) {
+			expect(r.refreshed).toBe(true);
+			expect(r.apiKey).toBe(newAccess);
+		}
+		expect(snapA.providers["google-ai-ultra"]?.apiKey).toBe(newAccess);
+		expect(snapB.providers["google-ai-ultra"]?.apiKey).toBe(newAccess);
+	});
+
+	it("handles reactive HTTP 401 with 1 forced refresh + 1 retry (and stops after 1 retry if still 401)", async () => {
+		const dir = createTempPiDir();
+		const authPath = join(dir, "auth.json");
+		const baseNow = 1_800_000_000_000;
+		const staleAccess = "ya29.revoked-access-111";
+		const refreshTok = "1//reactive-refresh-222";
+		const freshAccess = "ya29.reactive-fresh-333";
+
+		writeFileSync(
+			authPath,
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: staleAccess,
+					refresh: refreshTok,
+					expires: baseNow + 60 * 60 * 1000, // Still looks valid locally, but revoked upstream
+				},
+			}),
+			"utf8",
+		);
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		let upstreamCalls = 0;
+		let refreshCalls = 0;
+		const seenAuthHeaders: string[] = [];
+
+		const baseFetchSuccess = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("oauth2.googleapis.com/token")) {
+				refreshCalls++;
+				return new Response(JSON.stringify({ access_token: freshAccess, expires_in: 3600 }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			upstreamCalls++;
+			const auth = new Headers(init?.headers).get("authorization") ?? "";
+			seenAuthHeaders.push(auth);
+			if (upstreamCalls === 1) {
+				return new Response(JSON.stringify({ error: { message: "Token revoked" } }), { status: 401 });
+			}
+			return new Response(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro" }] }), {
+				status: 200,
+				headers: { "content-type": "application/json" },
+			});
+		});
+
+		const onRefreshed = vi.fn();
+		const retryFetch = createPiOAuthRetryFetch(baseFetchSuccess as typeof fetch, snap, "google-ai-ultra", {
+			now: () => baseNow,
+			onRefreshed,
+		});
+
+		const res1 = await retryFetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", {
+			method: "GET",
+			headers: { Authorization: `Bearer ${staleAccess}` },
+		});
+		expect(res1.status).toBe(200);
+		expect(refreshCalls).toBe(1);
+		expect(upstreamCalls).toBe(2);
+		expect(seenAuthHeaders).toEqual([`Bearer ${staleAccess}`, `Bearer ${freshAccess}`]);
+		expect(onRefreshed).toHaveBeenCalledTimes(1);
+
+		// Second scenario: upstream STILL returns 401 after refresh -> must stop after 1 retry (no infinite loop)
+		let loopUpstreamCalls = 0;
+		let loopRefreshCalls = 0;
+		const baseFetchAlways401 = vi.fn(async (input: string | URL | Request): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("oauth2.googleapis.com/token")) {
+				loopRefreshCalls++;
+				return new Response(JSON.stringify({ access_token: "ya29.still-rejected", expires_in: 3600 }), {
+					status: 200,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			loopUpstreamCalls++;
+			return new Response(JSON.stringify({ error: { message: "Still unauthorized" } }), { status: 401 });
+		});
+
+		const loopGuardFetch = createPiOAuthRetryFetch(baseFetchAlways401 as typeof fetch, snap, "google-ai-ultra", {
+			now: () => baseNow,
+		});
+		const res2 = await loopGuardFetch("https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", {
+			method: "GET",
+			headers: { Authorization: `Bearer ${freshAccess}` },
+		});
+		expect(res2.status).toBe(401);
+		expect(loopRefreshCalls).toBe(1);
+		expect(loopUpstreamCalls).toBe(2); // Initial attempt + 1 retry only
+	});
+
+	it("surfaces actionable redacted error on refresh failure without corrupting auth.json or leaking tokens", async () => {
+		const dir = createTempPiDir();
+		const authPath = join(dir, "auth.json");
+		const baseNow = 1_800_000_000_000;
+		const oldAccess = "ya29.secret-expired-access-999";
+		const revokedRefresh = "1//secret-revoked-refresh-888";
+		const secretClientSecret = "GOCSPX-super-secret-client-777";
+		const originalContent = JSON.stringify(
+			{
+				"google-ai-ultra": {
+					type: "oauth",
+					access: oldAccess,
+					refresh: revokedRefresh,
+					clientSecret: secretClientSecret,
+					expires: baseNow - 60_000,
+				},
+				deepseek: {
+					type: "api_key",
+					key: "sk-deepseek-untouched",
+				},
+			},
+			null,
+			2,
+		);
+		writeFileSync(authPath, originalContent, "utf8");
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+
+		// 1. Invalid/revoked refresh token error echoing raw secrets back
+		const revokedFetch = vi.fn(async (): Promise<Response> => {
+			return new Response(
+				JSON.stringify({
+					error: "invalid_grant",
+					error_description: `Token ${revokedRefresh} with secret ${secretClientSecret} has been revoked`,
+				}),
+				{ status: 400, headers: { "content-type": "application/json" } },
+			);
+		});
+
+		const revokedRes = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
+			fetch: revokedFetch as typeof fetch,
+			now: () => baseNow,
+		});
+		expect(revokedRes.refreshed).toBe(false);
+		expect(revokedRes.apiKey).toBeUndefined();
+		expect(revokedRes.error).toContain("invalid_grant");
+		expect(revokedRes.error).not.toContain(revokedRefresh);
+		expect(revokedRes.error).not.toContain(secretClientSecret);
+		expect(revokedRes.error).not.toContain(oldAccess);
+		expect(readFileSync(authPath, "utf8")).toBe(originalContent);
+
+		// 2. Network error during reload refresh -> records warning, does not throw or corrupt auth.json
+		const networkErrFetch = vi.fn(async (): Promise<Response> => {
+			throw new Error(`ECONNREFUSED while sending refresh_token=${revokedRefresh}`);
+		});
+		const batchRes = await refreshExpiringPiOAuthProviders(snap, {
+			fetch: networkErrFetch as typeof fetch,
+			now: () => baseNow,
+		});
+		expect(batchRes.refreshed).toEqual([]);
+		expect(batchRes.failed).toHaveLength(1);
+		expect(batchRes.failed[0]?.error).toContain("ECONNREFUSED");
+		expect(batchRes.failed[0]?.error).not.toContain(revokedRefresh);
+		expect(snap.warnings.some((w) => w.includes("google-ai-ultra") && w.includes("ECONNREFUSED"))).toBe(true);
+		expect(snap.warnings.join("\n")).not.toContain(revokedRefresh);
+		expect(readFileSync(authPath, "utf8")).toBe(originalContent);
 	});
 });

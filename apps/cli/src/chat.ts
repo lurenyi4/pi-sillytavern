@@ -110,7 +110,7 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 			}
 		}
 		if (piProv?.configured && piProv.apiKey) {
-			provider = createProviderFromPiConfig(piProv);
+			provider = createProviderFromPiConfig(piProv, { piConfig });
 			model =
 				options.model ??
 				(inheritedPiProvider && piConfig.defaultModel ? piConfig.defaultModel : piProv.models[0]?.id) ??

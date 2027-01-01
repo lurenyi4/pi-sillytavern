@@ -1,5 +1,14 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+	chmodSync,
+	existsSync,
+	mkdirSync,
+	readFileSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { getOAuthProvider, type OAuthCredentials } from "@mariozechner/pi-ai/oauth";
 import {
@@ -10,7 +19,8 @@ import {
 	type PiProviderConfig,
 } from "./pi-config-catalog.ts";
 
-const REFRESH_LEEWAY_MS = 60_000;
+/** Proactively refresh OAuth tokens when <= 5 minutes remain before `expires`. */
+export const DEFAULT_OAUTH_REFRESH_LEEWAY_MS = 5 * 60 * 1000;
 const EXPIRY_SAFETY_BUFFER_MS = 5 * 60 * 1000;
 const OPENAI_JWT_CLAIM_PATH = "https://api.openai.com/auth";
 
@@ -42,6 +52,8 @@ export interface EnsureFreshPiAuthOptions extends RefreshPiOAuthOptions {
 	forceRefresh?: boolean;
 	/** Persist refreshed credentials atomically back to `<agentDir>/auth.json` (default: true). */
 	persist?: boolean;
+	/** Safety buffer window in ms before `expires` to trigger proactive refresh (default: 5 minutes). */
+	leewayMs?: number;
 }
 
 export interface EnsureFreshPiAuthResult {
@@ -51,7 +63,31 @@ export interface EnsureFreshPiAuthResult {
 	error?: string;
 }
 
+export interface PiOAuthRetryFetchOptions {
+	now?: () => number;
+	persist?: boolean;
+	/** Optional callback invoked after a reactive 401 refresh succeeds (e.g. to invalidate provider caches). */
+	onRefreshed?: (result: EnsureFreshPiAuthResult) => void;
+}
+
 const inFlightRefreshes = new Map<string, Promise<EnsureFreshPiAuthResult>>();
+
+function sanitizeOAuthErrorText(raw: string, secrets: Array<string | undefined> = []): string {
+	let cleaned = raw.trim();
+	for (const secret of secrets) {
+		const trimmed = secret?.trim();
+		if (trimmed && trimmed.length >= 6) {
+			cleaned = cleaned.split(trimmed).join("[REDACTED]");
+		}
+	}
+	cleaned = cleaned
+		.replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{6,}/gi, "$1[REDACTED]")
+		.replace(/\b(refresh_token|access_token|client_secret|id_token)\s*[:=]\s*["']?[^\s"',&}]+["']?/gi, "$1=[REDACTED]");
+	if (cleaned.length > 320) {
+		cleaned = `${cleaned.slice(0, 317)}...`;
+	}
+	return cleaned;
+}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -235,7 +271,9 @@ export async function refreshPiOAuthToken(
 			signal: options?.signal,
 		});
 		if (!result.ok || !result.data) {
-			throw new Error(`Google OAuth token refresh failed for "${providerId}": ${result.errorText}`);
+			throw new Error(
+				`Google OAuth token refresh failed for "${providerId}": ${sanitizeOAuthErrorText(result.errorText, [refreshToken, clientSecret, provider.apiKey])}`,
+			);
 		}
 		const access = readNonEmptyString(result.data, "access_token");
 		if (!access) {
@@ -264,7 +302,9 @@ export async function refreshPiOAuthToken(
 			signal: options?.signal,
 		});
 		if (!result.ok || !result.data) {
-			throw new Error(`Anthropic OAuth token refresh failed: ${result.errorText}`);
+			throw new Error(
+				`Anthropic OAuth token refresh failed: ${sanitizeOAuthErrorText(result.errorText, [refreshToken, provider.apiKey])}`,
+			);
 		}
 		const access = readNonEmptyString(result.data, "access_token");
 		if (!access) {
@@ -293,7 +333,9 @@ export async function refreshPiOAuthToken(
 			signal: options?.signal,
 		});
 		if (!result.ok || !result.data) {
-			throw new Error(`OpenAI Codex OAuth token refresh failed: ${result.errorText}`);
+			throw new Error(
+				`OpenAI Codex OAuth token refresh failed: ${sanitizeOAuthErrorText(result.errorText, [refreshToken, provider.apiKey])}`,
+			);
 		}
 		const access = readNonEmptyString(result.data, "access_token");
 		if (!access) {
@@ -324,7 +366,9 @@ export async function refreshPiOAuthToken(
 			signal: options?.signal,
 		});
 		if (!result.ok || !result.data) {
-			throw new Error(`GitHub Copilot token refresh failed: ${result.errorText}`);
+			throw new Error(
+				`GitHub Copilot token refresh failed: ${sanitizeOAuthErrorText(result.errorText, [refreshToken, provider.apiKey])}`,
+			);
 		}
 		const access = readNonEmptyString(result.data, "token");
 		if (!access) {
@@ -355,7 +399,9 @@ export async function refreshPiOAuthToken(
 			signal: options?.signal,
 		});
 		if (!result.ok || !result.data) {
-			throw new Error(`OAuth token refresh failed for "${providerId}": ${result.errorText}`);
+			throw new Error(
+				`OAuth token refresh failed for "${providerId}": ${sanitizeOAuthErrorText(result.errorText, [refreshToken, customClientSecret, provider.apiKey])}`,
+			);
 		}
 		const access = readNonEmptyString(result.data, "access_token") ?? readNonEmptyString(result.data, "access");
 		if (!access) {
@@ -445,20 +491,31 @@ export function persistRefreshedOAuthToAuthJson(
 	currentData[providerId] = mergedEntry;
 
 	const tmpPath = join(dirname(authPath), `.auth.json.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
-	writeFileSync(tmpPath, `${JSON.stringify(currentData, null, 2)}\n`, { encoding: "utf8", mode });
 	try {
-		chmodSync(tmpPath, mode);
-	} catch {
-		// Ignore chmod failures on filesystems that don't support POSIX modes (e.g. Windows)
+		writeFileSync(tmpPath, `${JSON.stringify(currentData, null, 2)}\n`, { encoding: "utf8", mode });
+		try {
+			chmodSync(tmpPath, mode);
+		} catch {
+			// Ignore chmod failures on filesystems that don't support POSIX modes (e.g. Windows)
+		}
+		renameSync(tmpPath, authPath);
+	} catch (err) {
+		try {
+			unlinkSync(tmpPath);
+		} catch {
+			// Ignore cleanup errors
+		}
+		throw err;
 	}
-	renameSync(tmpPath, authPath);
 }
 
 /**
  * Ensures a Pi local OAuth provider has a fresh (non-expired) access token.
- * If expired (or expiring within 60s) and a `refresh` token is present, refreshes it
- * via `refreshPiOAuthToken()`, updates the in-memory snapshot, and atomically persists
+ * If expired (or expiring within the 5-minute safety buffer) and a `refresh` token is present,
+ * refreshes it via `refreshPiOAuthToken()`, updates the in-memory snapshot, and atomically persists
  * the updated credentials back to `<agentDir>/auth.json`.
+ *
+ * Concurrent callers for the same `(authFilePath, providerId)` share a single in-flight refresh promise.
  */
 export async function ensureFreshPiProviderAuth(
 	snapshot: PiLocalConfigSnapshot | undefined,
@@ -474,29 +531,47 @@ export async function ensureFreshPiProviderAuth(
 	}
 
 	const now = options?.now ?? (() => Date.now());
+	const leewayMs = options?.leewayMs ?? DEFAULT_OAUTH_REFRESH_LEEWAY_MS;
+	const nowMs = now();
+	const isAlreadyExpired = prov.oauthExpiresAt !== undefined && prov.oauthExpiresAt <= nowMs;
 	const needsRefresh =
 		options?.forceRefresh === true ||
 		prov.oauthStatus === "refreshable" ||
-		(prov.oauthExpiresAt !== undefined && prov.oauthExpiresAt <= now() + REFRESH_LEEWAY_MS);
+		(prov.oauthExpiresAt !== undefined && prov.oauthExpiresAt <= nowMs + leewayMs);
 
 	if (!needsRefresh) {
 		return { refreshed: false, apiKey: prov.apiKey, expires: prov.oauthExpiresAt };
 	}
 
 	if (!prov.oauthRefreshToken) {
-		prov.oauthStatus = "expired";
-		prov.configured = false;
-		prov.apiKey = undefined;
-		return {
-			refreshed: false,
-			error: `OAuth token for "${prov.id}" has expired and has no refresh token; re-authenticate in Pi.`,
-		};
+		if (isAlreadyExpired || options?.forceRefresh === true) {
+			if (isAlreadyExpired) {
+				prov.oauthStatus = "expired";
+				prov.configured = false;
+				prov.apiKey = undefined;
+			}
+			return {
+				refreshed: false,
+				error: `OAuth token for "${prov.id}" has expired or was rejected and has no refresh token; re-authenticate in Pi.`,
+			};
+		}
+		// Still valid within safety window but no refresh token configured; keep using current token until expiry
+		return { refreshed: false, apiKey: prov.apiKey, expires: prov.oauthExpiresAt };
 	}
 
-	const dedupeKey = `${snapshot.agentDir}::${prov.id}`;
+	const authFilePath = join(snapshot.agentDir, "auth.json");
+	const dedupeKey = `${authFilePath}::${prov.id}`;
 	const existingFlight = inFlightRefreshes.get(dedupeKey);
 	if (existingFlight) {
-		return existingFlight;
+		return existingFlight.then((res) => {
+			if (res.refreshed && res.apiKey) {
+				prov.apiKey = res.apiKey;
+				if (res.expires !== undefined) prov.oauthExpiresAt = res.expires;
+				prov.oauthStatus = "active";
+				prov.configured = true;
+			}
+			return res;
+		});
 	}
 
 	const run = (async (): Promise<EnsureFreshPiAuthResult> => {
@@ -536,7 +611,13 @@ export async function ensureFreshPiProviderAuth(
 				expires: refreshed.expires,
 			};
 		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
+			const rawMessage = err instanceof Error ? err.message : String(err);
+			const message = sanitizeOAuthErrorText(rawMessage, [
+				prov.oauthRefreshToken,
+				prov.apiKey,
+				readNonEmptyString(prov.oauthRawEntry, "clientSecret"),
+				readNonEmptyString(prov.oauthRawEntry, "client_secret"),
+			]);
 			return {
 				refreshed: false,
 				apiKey: prov.oauthExpiresAt !== undefined && prov.oauthExpiresAt > now() ? prov.apiKey : undefined,
@@ -549,4 +630,128 @@ export async function ensureFreshPiProviderAuth(
 
 	inFlightRefreshes.set(dedupeKey, run);
 	return run;
+}
+
+function isReplayableBody(body: unknown): boolean {
+	return (
+		body === undefined ||
+		body === null ||
+		typeof body === "string" ||
+		body instanceof Uint8Array ||
+		body instanceof ArrayBuffer ||
+		body instanceof URLSearchParams
+	);
+}
+
+function buildUpdatedOAuthHeaders(
+	existing: RequestInit["headers"] | undefined,
+	newAccessToken: string,
+	codexAccountId?: string,
+): Headers {
+	const headers = new Headers(existing ?? undefined);
+	headers.set("Authorization", `Bearer ${newAccessToken}`);
+	if (codexAccountId) {
+		headers.set("chatgpt-account-id", codexAccountId);
+	}
+	return headers;
+}
+
+/**
+ * Wraps a `fetch` implementation with reactive HTTP 401 retry-once for Pi OAuth providers.
+ * If an upstream request returns HTTP 401, forces a single OAuth token refresh (sharing
+ * single-flight deduplication and atomic `auth.json` writeback) and retries the request
+ * exactly once with the refreshed Bearer token. Never loops more than once.
+ */
+export function createPiOAuthRetryFetch(
+	baseFetch: typeof fetch,
+	snapshot: PiLocalConfigSnapshot | undefined,
+	providerId: string | undefined,
+	options?: PiOAuthRetryFetchOptions,
+): typeof fetch {
+	return (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]): Promise<Response> => {
+		const firstRes = await baseFetch(input, init);
+		if (firstRes.status !== 401 || !snapshot || !providerId) {
+			return firstRes;
+		}
+		const prov = findPiProviderConfig(snapshot, providerId);
+		if (prov?.authType !== "oauth" || !isReplayableBody(init?.body)) {
+			return firstRes;
+		}
+
+		await firstRes.body?.cancel().catch(() => {});
+
+		const refreshResult = await ensureFreshPiProviderAuth(snapshot, providerId, {
+			fetch: baseFetch,
+			forceRefresh: true,
+			now: options?.now,
+			persist: options?.persist,
+			signal: init?.signal ?? undefined,
+		});
+
+		if (!refreshResult.refreshed || !refreshResult.apiKey) {
+			const errMsg =
+				refreshResult.error ?? `OAuth token refresh failed for "${prov.id}" after HTTP 401; re-authenticate in Pi.`;
+			return new Response(JSON.stringify({ error: { message: errMsg } }), {
+				status: 401,
+				statusText: "Unauthorized",
+				headers: { "Content-Type": "application/json" },
+			});
+		}
+
+		options?.onRefreshed?.(refreshResult);
+
+		const codexAccountId =
+			prov.api === "openai-codex-responses"
+				? (prov.oauthAccountId ?? extractOpenAICodexAccountId(refreshResult.apiKey))
+				: undefined;
+		const existingHeaders =
+			init?.headers ?? (typeof Request !== "undefined" && input instanceof Request ? input.headers : undefined);
+		const retryHeaders = buildUpdatedOAuthHeaders(existingHeaders, refreshResult.apiKey, codexAccountId);
+
+		// Call baseFetch directly so a second 401 NEVER triggers another refresh/retry.
+		return baseFetch(input, {
+			...init,
+			headers: retryHeaders,
+		});
+	}) as typeof fetch;
+}
+
+/**
+ * Proactively refreshes any expired or near-expiry (<= leewayMs) OAuth providers
+ * present in a loaded `PiLocalConfigSnapshot` (e.g. during `/api/pi-config/reload`).
+ * Never throws; individual refresh failures are recorded as redacted warnings on `snapshot.warnings`.
+ */
+export async function refreshExpiringPiOAuthProviders(
+	snapshot: PiLocalConfigSnapshot,
+	options?: EnsureFreshPiAuthOptions,
+): Promise<{ refreshed: string[]; failed: Array<{ providerId: string; error: string }> }> {
+	const now = options?.now ?? (() => Date.now());
+	const leewayMs = options?.leewayMs ?? DEFAULT_OAUTH_REFRESH_LEEWAY_MS;
+	const nowMs = now();
+
+	const candidates = Object.values(snapshot.providers).filter((p) => {
+		if (!p.fromPiLocal || p.authType !== "oauth" || !p.oauthRefreshToken) return false;
+		return (
+			options?.forceRefresh === true ||
+			p.oauthStatus === "refreshable" ||
+			(p.oauthExpiresAt !== undefined && p.oauthExpiresAt <= nowMs + leewayMs)
+		);
+	});
+
+	const refreshed: string[] = [];
+	const failed: Array<{ providerId: string; error: string }> = [];
+
+	await Promise.all(
+		candidates.map(async (prov) => {
+			const res = await ensureFreshPiProviderAuth(snapshot, prov.id, options);
+			if (res.refreshed) {
+				refreshed.push(prov.id);
+			} else if (res.error) {
+				failed.push({ providerId: prov.id, error: res.error });
+				snapshot.warnings.push(`OAuth refresh failed for "${prov.id}": ${res.error}`);
+			}
+		}),
+	);
+
+	return { refreshed, failed };
 }
