@@ -21,7 +21,6 @@ export const DEFAULT_SAFE_REGEX_TIMEOUT_MS = 200;
 export const DEFAULT_SAFE_REGEX_MAX_OUTPUT_LENGTH = 1_000_000;
 
 const POLYNOMIAL_SAFE_FAST_PATH_LENGTH = 1_024;
-const UNTRUSTED_FAST_PATH_LENGTH = 32;
 const REGEX_CLASSIFIER_CACHE_MAX = 512;
 const VM_REGEX_CACHE_MAX = 512;
 const VM_BATCH_LIMIT = 256;
@@ -364,7 +363,7 @@ function canUseNativeFastPath(rx: RegExp, inputLength: number, forceVm: boolean)
 	if (tier === "polynomial_safe") {
 		return inputLength <= POLYNOMIAL_SAFE_FAST_PATH_LENGTH;
 	}
-	return inputLength <= UNTRUSTED_FAST_PATH_LENGTH;
+	return false;
 }
 
 function advanceRegexIndex(str: string, index: number, unicode: boolean): number {
@@ -611,7 +610,7 @@ export function replaceSafeRegExpWithTimeout(
 	const budget: ReplaceBudget = { total: 0, max: maxOutputLength };
 	const chunks: string[] = [];
 	const global = rx.global;
-	const unicode = rx.unicode;
+	const unicode = rx.unicode || rx.unicodeSets;
 
 	const appendReplacement = (match: RegExpExecArray): void => {
 		const captures: Array<string | undefined> = [];

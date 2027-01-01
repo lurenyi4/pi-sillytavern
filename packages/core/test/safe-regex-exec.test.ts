@@ -141,7 +141,26 @@ describe("safe-regex-exec (node:vm timeout-guarded RegExp primitives)", () => {
 		expect(classifyRegexTier(/(a)\1/)).toBe("untrusted_vm");
 	});
 
-	it("aborts exponential /(a+)+b/ on 40 chars via VM watchdog (> 32-char threshold)", () => {
+	it("aborts exponential /(a+)+b/ on 32-char input via VM watchdog (untrusted_vm never uses native fast path)", () => {
+		const evil32 = `${"a".repeat(31)}!`;
+		expect(evil32.length).toBe(32);
+
+		const t0 = Date.now();
+		expect(() => testSafeRegExpWithTimeout(/(a+)+b/, evil32, 50)).toThrow(SafeRegexTimeoutError);
+		expect(Date.now() - t0).toBeLessThan(500);
+
+		const t1 = Date.now();
+		expect(() => execSafeRegExpWithTimeout(/(a+)+b/, evil32, 50)).toThrow(SafeRegexTimeoutError);
+		expect(Date.now() - t1).toBeLessThan(500);
+
+		const t2 = Date.now();
+		expect(() => replaceSafeRegExpWithTimeout(evil32, /(a+)+b/g, "X", { timeoutMs: 50 })).toThrow(
+			SafeRegexTimeoutError,
+		);
+		expect(Date.now() - t2).toBeLessThan(500);
+	});
+
+	it("aborts exponential /(a+)+b/ on 40 chars via VM watchdog", () => {
 		const evil = `${"a".repeat(40)}!`;
 		const t0 = Date.now();
 		expect(() => testSafeRegExpWithTimeout(/(a+)+b/, evil, 150)).toThrow(SafeRegexTimeoutError);
