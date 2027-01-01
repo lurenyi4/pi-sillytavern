@@ -185,6 +185,8 @@ export class DeepSeekProvider implements LLMProvider {
 			(new OpenAI({
 				apiKey: resolvedApiKey,
 				baseURL: this.baseURL,
+				organization: null,
+				project: null,
 				...(Object.keys(defaultHeaders).length > 0 ? { defaultHeaders } : {}),
 				fetch: wrappedFetch as unknown as NonNullable<ConstructorParameters<typeof OpenAI>[0]>["fetch"],
 			}) as unknown as OpenAICompatibleClientLike);

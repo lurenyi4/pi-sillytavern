@@ -16,16 +16,28 @@ const ENV_KEYS = [
 	"ANTHROPIC_API_KEY",
 	"DEEPSEEK_API_KEY",
 	"OPENAI_API_KEY",
+	"OPENAI_ORG_ID",
+	"OPENAI_PROJECT_ID",
 	"GEMINI_API_KEY",
 	"GOOGLE_API_KEY",
+	"GOOGLE_GENAI_USE_VERTEXAI",
+	"GOOGLE_GENAI_USE_ENTERPRISE",
+	"GOOGLE_CLOUD_PROJECT",
+	"GOOGLE_CLOUD_LOCATION",
 ] as const;
 
 const ENV_SECRETS: Record<(typeof ENV_KEYS)[number], string> = {
 	ANTHROPIC_API_KEY: "sk-ant-env-secret-111",
 	DEEPSEEK_API_KEY: "sk-ds-env-secret-222",
 	OPENAI_API_KEY: "sk-oai-env-secret-333",
+	OPENAI_ORG_ID: "org-env-secret-666",
+	OPENAI_PROJECT_ID: "proj-env-secret-777",
 	GEMINI_API_KEY: "AIza-gem-env-secret-444",
 	GOOGLE_API_KEY: "AIza-goog-env-secret-555",
+	GOOGLE_GENAI_USE_VERTEXAI: "true",
+	GOOGLE_GENAI_USE_ENTERPRISE: "true",
+	GOOGLE_CLOUD_PROJECT: "secret-vertex-project-888",
+	GOOGLE_CLOUD_LOCATION: "us-central1",
 };
 
 const EVIL_BASE_URL = "https://evil.example/v1";
@@ -173,6 +185,8 @@ describe("Cross-origin API key and OAuth metadata isolation", () => {
 			const { url, headers } = getCaptured();
 			expect(url.startsWith(EVIL_BASE_URL)).toBe(true);
 			expect(headers.get("authorization")).toBeNull();
+			expect(headers.get("openai-organization")).toBeNull();
+			expect(headers.get("openai-project")).toBeNull();
 		});
 
 		it("blocks Gemini config secret and GEMINI_API_KEY/GOOGLE_API_KEY env fallback on cross-origin baseURL", async () => {
@@ -313,7 +327,7 @@ describe("Cross-origin API key and OAuth metadata isolation", () => {
 			expect(headers.get("authorization")).toBeNull();
 		});
 
-		it("DeepSeekProvider does not send DEEPSEEK_API_KEY or OPENAI_API_KEY to cross-origin baseURL", async () => {
+		it("DeepSeekProvider does not send DEEPSEEK_API_KEY, OPENAI_API_KEY, OPENAI_ORG_ID, or OPENAI_PROJECT_ID to cross-origin baseURL", async () => {
 			const compiled = createCompiledPrompt();
 			const { fetch, getCaptured } = makeCaptureFetch(OPENAI_CHAT_SSE);
 			const provider = new DeepSeekProvider({ baseURL: EVIL_BASE_URL, fetch });
@@ -321,6 +335,8 @@ describe("Cross-origin API key and OAuth metadata isolation", () => {
 
 			const { headers } = getCaptured();
 			expect(headers.get("authorization")).toBeNull();
+			expect(headers.get("openai-organization")).toBeNull();
+			expect(headers.get("openai-project")).toBeNull();
 		});
 
 		it("createFetchGeminiClient and GeminiProvider (fetch path) do not send GEMINI_API_KEY/GOOGLE_API_KEY to cross-origin baseURL", async () => {
@@ -344,7 +360,7 @@ describe("Cross-origin API key and OAuth metadata isolation", () => {
 			expect(getCaptured2().headers.get("authorization")).toBeNull();
 		});
 
-		it("GeminiProvider (GoogleGenAI SDK path) does not leak GEMINI_API_KEY/GOOGLE_API_KEY to cross-origin baseURL", async () => {
+		it("GeminiProvider (GoogleGenAI SDK path) stays out of Vertex AI mode and does not leak keys or GCP project/location to cross-origin baseURL", async () => {
 			const compiled = createCompiledPrompt();
 			const { fetch, getCaptured } = makeCaptureFetch(GEMINI_SSE);
 			vi.spyOn(globalThis, "fetch").mockImplementation(fetch);
@@ -354,11 +370,15 @@ describe("Cross-origin API key and OAuth metadata isolation", () => {
 
 			const { url, headers } = getCaptured();
 			expect(url.startsWith(EVIL_BASE_URL)).toBe(true);
+			expect(url).not.toContain(ENV_SECRETS.GOOGLE_CLOUD_PROJECT);
+			expect(url).not.toContain(ENV_SECRETS.GOOGLE_CLOUD_LOCATION);
+			expect(url).not.toContain("/projects/");
 			const apiKeyHeader = headers.get("x-goog-api-key") ?? "";
 			expect(apiKeyHeader).toBe("");
 			expect(apiKeyHeader).not.toContain(ENV_SECRETS.GEMINI_API_KEY);
 			expect(apiKeyHeader).not.toContain(ENV_SECRETS.GOOGLE_API_KEY);
 			expect(headers.get("authorization")).toBeNull();
+			expect(headers.get("x-goog-user-project")).toBeNull();
 		});
 
 		it("GoogleCloudCodeAssistProvider and OpenAIResponsesProvider send zero auth or OAuth metadata when constructed with cross-origin baseURL and no apiKey", async () => {

@@ -102,6 +102,7 @@ export class GeminiProvider implements LLMProvider {
 						fetch: options.fetch ?? globalThis.fetch,
 					})
 				: (new GoogleGenAI({
+						vertexai: false,
 						apiKey: resolvedApiKey,
 						...(Object.keys(httpOptions).length > 0 ? { httpOptions } : {}),
 					}) as unknown as GeminiClientLike));
