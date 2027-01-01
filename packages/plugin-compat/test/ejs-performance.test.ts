@@ -226,4 +226,169 @@ describe("PreparedEjsSandbox reuse and AST caching", () => {
 		// Both before and after phases must run, and each must see isolated swipes length (1 -> 2 after push)
 		expect(rendered.content).toBe("[len=2]\nBODY\n[len=2]");
 	});
+
+	it("does not degrade global Promise microtask latency after creating 600 sandboxes", async () => {
+		const measureMicrotasks = async (iterations: number): Promise<number> => {
+			const start = performance.now();
+			for (let i = 0; i < iterations; i++) {
+				await Promise.resolve();
+			}
+			return performance.now() - start;
+		};
+
+		// Warm up JIT and measure baseline microtask latency
+		await measureMicrotasks(5_000);
+		const baselineMs = await measureMicrotasks(20_000);
+
+		for (let i = 0; i < 600; i++) {
+			const sandbox = createPreparedEjsSandbox({
+				variables: createScopedVariables({ chat: { idx: i } }),
+				character: makeCharacter(),
+			});
+			const res = await sandbox.evaluateEjs("<%= getvar('idx') %>");
+			expect(res.output).toBe(String(i));
+		}
+
+		const afterMs = await measureMicrotasks(20_000);
+		// Without module-level AsyncLocalStorage reuse, 600 leaked stores slow microtasks by >200x (>200ms).
+		expect(afterMs).toBeLessThan(Math.max(baselineMs * 10, 50));
+	});
+
+	it("isolates concurrent Promise.all evaluations across distinct sandboxes", async () => {
+		const sbA = createPreparedEjsSandbox({
+			variables: createScopedVariables({ global: { g: "GA" } }),
+			character: makeCharacter(),
+		});
+		const sbB = createPreparedEjsSandbox({
+			variables: createScopedVariables({ chat: { c: "CB" } }),
+			character: makeCharacter(),
+		});
+		const sbC = createPreparedEjsSandbox({
+			variables: createScopedVariables({ preset: { p: "PC" } }),
+			character: makeCharacter(),
+		});
+
+		const [resA, resB, resC] = await Promise.all([
+			sbA.evaluateEjs(
+				"<% define('id', 'A'); await Promise.resolve(); const v = getvar('g', { scope: 'global' }); %><%= id %>:<%= v %>",
+			),
+			sbB.evaluateEjs(
+				"<% define('id', 'B'); await Promise.resolve(); setvar('c', 'CB2'); %><%= id %>:<%= getvar('c') %>",
+			),
+			sbC.evaluateEjs(
+				"<% define('id', 'C'); await Promise.resolve(); injectPrompt('hello-C', { id: 'inj-sb-c' }); %><%= id %>:<%= getvar('p', { scope: 'preset' }) %>",
+			),
+		]);
+
+		expect(resA.output).toBe("A:GA");
+		expect(resA.accessedScopes).toEqual(["global"]);
+		expect(resA.mutatedScopes).toEqual([]);
+		expect(resA.injections).toEqual([]);
+		expect(resA.usedDynamicFeatures).toBe(false);
+
+		expect(resB.output).toBe("B:CB2");
+		expect(resB.mutatedScopes).toEqual(["chat"]);
+		expect(resB.injections).toEqual([]);
+		expect(resB.usedDynamicFeatures).toBe(true);
+
+		expect(resC.output).toBe("C:PC");
+		expect(resC.accessedScopes).toEqual(["preset"]);
+		expect(resC.mutatedScopes).toEqual([]);
+		expect(resC.injections.map((item) => item.id)).toEqual(["inj-sb-c"]);
+		expect(resC.usedDynamicFeatures).toBe(true);
+	});
+
+	it("restores parent frame and merges telemetry across nested evalTemplate calls within the same sandbox", async () => {
+		const sandbox = createPreparedEjsSandbox({
+			variables: createScopedVariables({
+				global: { gKey: "gVal" },
+				preset: { pKey: "pVal" },
+				chat: { count: 1 },
+			}),
+			character: makeCharacter(),
+		});
+
+		const res = await sandbox.evaluateEjs(
+			[
+				"<% define('outerOnly', 'OUTER'); %>",
+				"<% const before = getvar('gKey', { scope: 'global' }); %>",
+				'<% const inner = await evalTemplate(\'<%= outerOnly %>:<% define("innerOnly", "INNER"); setvar("count", 2); injectPrompt("child-msg", { id: "nested-1" }); %><%= getvar("pKey", { scope: "preset" }) %>\'); %>',
+				"<% injectPrompt('parent-after', { id: 'parent-2' }); %>",
+				"<%= before %>|<%= inner %>|<%= typeof innerOnly %>|<%= outerOnly %>|<%= getvar('count') %>",
+			].join(""),
+		);
+
+		expect(res.output).toBe("gVal|OUTER:pVal|undefined|OUTER|2");
+		expect(res.accessedScopes).toEqual(expect.arrayContaining(["global", "preset", "chat"]));
+		expect(res.mutatedScopes).toEqual(["chat"]);
+		expect(res.injections.map((item) => item.id)).toEqual(["nested-1", "parent-2"]);
+		expect(res.usedDynamicFeatures).toBe(true);
+	});
+
+	it("isolates nested second-sandbox evaluateEjs from host callbacks and unwinds frames on sync throw and rejection", async () => {
+		const innerSandbox = createPreparedEjsSandbox({
+			variables: createScopedVariables({ chat: { innerVal: "in-0" } }),
+			character: makeCharacter(),
+		});
+
+		let innerResultMutated: string[] = [];
+		let innerResultInjections: string[] = [];
+
+		const outerSandbox = createPreparedEjsSandbox({
+			variables: createScopedVariables({ global: { outerStatic: "ok" } }),
+			character: makeCharacter(),
+			globals: {
+				runInner: async () => {
+					const innerRes = await innerSandbox.evaluateEjs(
+						"<% setvar('innerVal', 'in-1'); injectPrompt('inner-only', { id: 'inner-inj' }); %><%= getvar('innerVal') %>",
+					);
+					innerResultMutated = innerRes.mutatedScopes;
+					innerResultInjections = innerRes.injections.map((item) => item.id);
+					return innerRes.output;
+				},
+				runInnerReject: async () => {
+					await innerSandbox.evaluateEjs("<% throw new Error('inner-boom'); %>");
+				},
+				syncThrow: () => {
+					throw new Error("sync-boom");
+				},
+			},
+		});
+
+		// 1. Nested second-sandbox call from host callback must not leak its mutations/injections into outer frame
+		const outerRes = await outerSandbox.evaluateEjs(
+			"<% define('outerTag', 'O1'); const innerOut = await runInner(); const staticVal = getvar('outerStatic', { scope: 'global' }); %><%= outerTag %>:<%= innerOut %>:<%= staticVal %>",
+		);
+		expect(outerRes.output).toBe("O1:in-1:ok");
+		expect(innerResultMutated).toEqual(["chat"]);
+		expect(innerResultInjections).toEqual(["inner-inj"]);
+		expect(outerRes.accessedScopes).toEqual(["global"]);
+		expect(outerRes.mutatedScopes).toEqual([]);
+		expect(outerRes.injections).toEqual([]);
+		expect(outerRes.usedDynamicFeatures).toBe(false);
+
+		// 2. Caught sync throw and caught inner rejection must unwind cleanly and preserve outer frame
+		const recoveredRes = await outerSandbox.evaluateEjs(
+			[
+				"<% define('kept', 'YES'); let syncErr = ''; let asyncErr = ''; %>",
+				"<% try { syncThrow(); } catch (e) { syncErr = e.message; } %>",
+				"<% try { await runInnerReject(); } catch (e) { asyncErr = e.message; } %>",
+				"<% injectPrompt('after-errors', { id: 'outer-ok' }); %>",
+				"<%= kept %>|<%= syncErr %>|<%= asyncErr %>|<%= getvar('outerStatic', { scope: 'global' }) %>",
+			].join(""),
+		);
+		expect(recoveredRes.output).toBe("YES|sync-boom|inner-boom|ok");
+		expect(recoveredRes.accessedScopes).toEqual(["global"]);
+		expect(recoveredRes.mutatedScopes).toEqual([]);
+		expect(recoveredRes.injections.map((item) => item.id)).toEqual(["outer-ok"]);
+
+		// 3. Uncaught rejection and expression throw must leave storage clean for subsequent evaluations
+		await expect(outerSandbox.evaluateEjs("<% throw new Error('uncaught-ejs'); %>")).rejects.toThrow("uncaught-ejs");
+		await expect(outerSandbox.evaluateExpression("syncThrow()")).rejects.toThrow("sync-boom");
+		const postErrorRes = await outerSandbox.evaluateEjs("<%= getvar('outerStatic', { scope: 'global' }) %>");
+		expect(postErrorRes.output).toBe("ok");
+		expect(postErrorRes.accessedScopes).toEqual(["global"]);
+		expect(postErrorRes.mutatedScopes).toEqual([]);
+		expect(postErrorRes.injections).toEqual([]);
+	});
 });

@@ -941,12 +941,15 @@ export interface PreparedEjsSandbox {
 }
 
 interface ActiveEvalFrame {
+	sandboxToken: symbol;
 	accessedScopes: Set<VariableScope>;
 	mutatedScopes: Set<VariableScope>;
 	localInjections: TemplatePromptInjection[];
 	callOverlay: Record<string, unknown>;
 	budget: ExecutionBudget;
 }
+
+const activeEvalFrameStorage = new AsyncLocalStorage<ActiveEvalFrame>();
 
 /**
  * Builds a reusable prepared EJS execution environment once for a pass over multiple
@@ -958,7 +961,11 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	const timeoutMs = context.timeoutMs ?? 2000;
 	let autoInjectCounter = 0;
 
-	const frameStorage = new AsyncLocalStorage<ActiveEvalFrame>();
+	const sandboxToken = Symbol("PreparedEjsSandbox");
+	const getActiveFrame = (): ActiveEvalFrame | undefined => {
+		const store = activeEvalFrameStorage.getStore();
+		return store?.sandboxToken === sandboxToken ? store : undefined;
+	};
 
 	const allBooks: Lorebook[] = [];
 	const seenBookIds = new Set<string>();
@@ -1030,7 +1037,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 					}
 					if (BUILTIN_GUARDED_PROTOTYPE_SET.has(inner as (...args: unknown[]) => unknown)) {
 						return (...args: unknown[]) => {
-							const activeBudget = frameStorage.getStore()?.budget;
+							const activeBudget = getActiveFrame()?.budget;
 							const onTick = activeBudget ? () => tickExecutionBudget(activeBudget, true) : undefined;
 							const getRemainingMs = activeBudget ? () => activeBudget.deadlineMs - Date.now() : undefined;
 							const guarded = withExecutionTick(
@@ -1045,7 +1052,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 										(prop === "append" || prop === "set" || prop === "delete" || prop === "sort")) ||
 									(target instanceof Date && typeof prop === "string" && prop.startsWith("set"))
 								) {
-									frameStorage.getStore()?.mutatedScopes.add(scope);
+									getActiveFrame()?.mutatedScopes.add(scope);
 								}
 								return guarded.result;
 							}
@@ -1058,7 +1065,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 						(prop === "set" || prop === "add" || prop === "delete" || prop === "clear")
 					) {
 						return (...args: unknown[]) => {
-							frameStorage.getStore()?.mutatedScopes.add(scope);
+							getActiveFrame()?.mutatedScopes.add(scope);
 							return (inner as (...a: unknown[]) => unknown).apply(target, args);
 						};
 					}
@@ -1067,15 +1074,15 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 				return wrapScopedValue(scope, inner);
 			},
 			set(target, prop, nextVal, receiver) {
-				frameStorage.getStore()?.mutatedScopes.add(scope);
+				getActiveFrame()?.mutatedScopes.add(scope);
 				return Reflect.set(target, prop, nextVal, receiver);
 			},
 			deleteProperty(target, prop) {
-				frameStorage.getStore()?.mutatedScopes.add(scope);
+				getActiveFrame()?.mutatedScopes.add(scope);
 				return Reflect.deleteProperty(target, prop);
 			},
 			defineProperty(target, prop, descriptor) {
-				frameStorage.getStore()?.mutatedScopes.add(scope);
+				getActiveFrame()?.mutatedScopes.add(scope);
 				return Reflect.defineProperty(target, prop, descriptor);
 			},
 		});
@@ -1085,7 +1092,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	};
 
 	const getvar = (path: string, options?: GetVarOptions): unknown => {
-		const frame = frameStorage.getStore();
+		const frame = getActiveFrame();
 		const rawScope = options?.scope;
 		if (rawScope !== undefined) {
 			const explicitScope = assertValidVariableScope(rawScope);
@@ -1108,14 +1115,14 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const setvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
 		const scope = assertValidVariableScope(options?.scope ?? "chat");
-		frameStorage.getStore()?.mutatedScopes.add(scope);
+		getActiveFrame()?.mutatedScopes.add(scope);
 		pathSet(variables[scope], path, value);
 		return value;
 	};
 
 	const incvar = (path: string, amount = 1, options?: SetVarOptions): number => {
 		const scope = assertValidVariableScope(options?.scope ?? "chat");
-		const frame = frameStorage.getStore();
+		const frame = getActiveFrame();
 		frame?.accessedScopes.add(scope);
 		frame?.mutatedScopes.add(scope);
 		const cur = safeToNumber(pathGet(variables[scope], path) ?? 0, "incvar");
@@ -1131,13 +1138,13 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const delvar = (path: string, options?: SetVarOptions): boolean => {
 		const scope = assertValidVariableScope(options?.scope ?? "chat");
-		frameStorage.getStore()?.mutatedScopes.add(scope);
+		getActiveFrame()?.mutatedScopes.add(scope);
 		return pathUnset(variables[scope], path);
 	};
 
 	const insvar = (path: string, value: unknown, options?: SetVarOptions): unknown => {
 		const scope = assertValidVariableScope(options?.scope ?? "chat");
-		const frame = frameStorage.getStore();
+		const frame = getActiveFrame();
 		frame?.accessedScopes.add(scope);
 		if (pathHas(variables[scope], path)) {
 			return wrapScopedValue(scope, pathGet(variables[scope], path));
@@ -1149,7 +1156,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const patchVariables = (operations: readonly JsonPatchOperation[], options?: SetVarOptions): VariableMap => {
 		const scope = assertValidVariableScope(options?.scope ?? "chat");
-		const frame = frameStorage.getStore();
+		const frame = getActiveFrame();
 		frame?.accessedScopes.add(scope);
 		frame?.mutatedScopes.add(scope);
 		const patched = jsonPatch(variables[scope], operations);
@@ -1188,7 +1195,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		{
 			get(_target, prop) {
 				if (typeof prop === "symbol") return undefined;
-				const frame = frameStorage.getStore();
+				const frame = getActiveFrame();
 				for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 					const scope = VARIABLE_SCOPE_ORDER[i];
 					if (Object.hasOwn(variables[scope], prop)) {
@@ -1201,18 +1208,18 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			},
 			set(_target, prop, value) {
 				if (typeof prop === "symbol" || FORBIDDEN_PATCH_KEYS.has(prop)) return false;
-				frameStorage.getStore()?.mutatedScopes.add("chat");
+				getActiveFrame()?.mutatedScopes.add("chat");
 				variables.chat[prop] = value;
 				return true;
 			},
 			deleteProperty(_target, prop) {
 				if (typeof prop === "symbol" || FORBIDDEN_PATCH_KEYS.has(prop)) return false;
-				frameStorage.getStore()?.mutatedScopes.add("chat");
+				getActiveFrame()?.mutatedScopes.add("chat");
 				return delete variables.chat[prop];
 			},
 			has(_target, prop) {
 				if (typeof prop === "symbol") return false;
-				const frame = frameStorage.getStore();
+				const frame = getActiveFrame();
 				for (let i = VARIABLE_SCOPE_ORDER.length - 1; i >= 0; i--) {
 					const scope = VARIABLE_SCOPE_ORDER[i];
 					if (Object.hasOwn(variables[scope], prop)) {
@@ -1223,7 +1230,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 				return false;
 			},
 			ownKeys() {
-				const frame = frameStorage.getStore();
+				const frame = getActiveFrame();
 				const keys = new Set<string>();
 				for (const scope of VARIABLE_SCOPE_ORDER) {
 					frame?.accessedScopes.add(scope);
@@ -1296,7 +1303,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			order: options?.order ?? 100,
 			tier: options?.tier ?? 2,
 		};
-		frameStorage.getStore()?.localInjections.push(injection);
+		getActiveFrame()?.localInjections.push(injection);
 		if (sharedInjections) {
 			const existingIdx = sharedInjections.findIndex((item) => item.id === injection.id);
 			if (existingIdx >= 0) {
@@ -1309,11 +1316,11 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	};
 
 	const getPromptsInjected = (): TemplatePromptInjection[] => {
-		return [...(sharedInjections ?? frameStorage.getStore()?.localInjections ?? [])];
+		return [...(sharedInjections ?? getActiveFrame()?.localInjections ?? [])];
 	};
 
 	const hasPromptsInjected = (id?: string): boolean => {
-		const list = sharedInjections ?? frameStorage.getStore()?.localInjections ?? [];
+		const list = sharedInjections ?? getActiveFrame()?.localInjections ?? [];
 		if (id === undefined) return list.length > 0;
 		return list.some((item) => item.id === id);
 	};
@@ -1486,7 +1493,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	};
 
 	const allVariablesFn = (): VariableMap => {
-		const frame = frameStorage.getStore();
+		const frame = getActiveFrame();
 		for (const scope of VARIABLE_SCOPE_ORDER) {
 			frame?.accessedScopes.add(scope);
 		}
@@ -1495,7 +1502,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const evalTemplateFn = (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
 		const promise = (async (): Promise<string> => {
-			const parentFrame = frameStorage.getStore();
+			const parentFrame = getActiveFrame();
 			if (parentFrame) {
 				parentFrame.budget.callDepth++;
 				if (parentFrame.budget.callDepth > parentFrame.budget.maxCallDepth) {
@@ -1558,7 +1565,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 
 	const sillyTavernObject = freezeReadOnlyDeep({
 		getContext: () => {
-			frameStorage.getStore()?.accessedScopes.add("chat");
+			getActiveFrame()?.accessedScopes.add("chat");
 			const chatArr = getFormattedChat();
 			if (cachedCharacters === null) {
 				cachedCharacters = freezeReadOnlyDeep(context.character ? [hostCloneDeep(context.character)] : []);
@@ -1625,7 +1632,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		hasPromptsInjected,
 		define: (name: string, value: unknown): unknown => {
 			const key = safeToString(name ?? "", "define").trim();
-			const frame = frameStorage.getStore();
+			const frame = getActiveFrame();
 			if (frame && key && !SANDBOX_FORBIDDEN_DEFINE_KEYS.has(key)) {
 				frame.callOverlay[key] = value;
 			}
@@ -1683,6 +1690,15 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		return overlay;
 	};
 
+	const createEvalFrame = (budget: ExecutionBudget, extraGlobals?: Record<string, unknown>): ActiveEvalFrame => ({
+		sandboxToken,
+		accessedScopes: new Set<VariableScope>(),
+		mutatedScopes: new Set<VariableScope>(),
+		localInjections: [],
+		callOverlay: buildCallOverlay(extraGlobals),
+		budget,
+	});
+
 	const runEjs = async (
 		template: string,
 		extraGlobals?: Record<string, unknown>,
@@ -1718,15 +1734,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 			};
 		}
 
-		const frame: ActiveEvalFrame = {
-			accessedScopes: new Set<VariableScope>(),
-			mutatedScopes: new Set<VariableScope>(),
-			localInjections: [],
-			callOverlay: buildCallOverlay(extraGlobals),
-			budget,
-		};
+		const frame = createEvalFrame(budget, extraGlobals);
 
-		const output = await frameStorage.run(frame, () =>
+		const output = await activeEvalFrameStorage.run(frame, () =>
 			evaluateSafeProgram<string>(code, baseScope, {
 				timeoutMs,
 				budget,
@@ -1756,15 +1766,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		extraGlobals?: Record<string, unknown>,
 	): Promise<ExpressionEvalResult> => {
 		const budget = createExecutionBudget({ timeoutMs });
-		const frame: ActiveEvalFrame = {
-			accessedScopes: new Set<VariableScope>(),
-			mutatedScopes: new Set<VariableScope>(),
-			localInjections: [],
-			callOverlay: buildCallOverlay(extraGlobals),
-			budget,
-		};
+		const frame = createEvalFrame(budget, extraGlobals);
 
-		const value = await frameStorage.run(frame, () =>
+		const value = await activeEvalFrameStorage.run(frame, () =>
 			evaluateSafeExpression<unknown>(expression, baseScope, {
 				timeoutMs,
 				budget,
