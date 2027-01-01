@@ -7,6 +7,7 @@ import {
 	formatVariableMacroValue,
 	generateIframeClientShim,
 	InMemoryTavernHost,
+	PromptTemplatePlugin,
 	stripDollarMetaKeys,
 	TAVERN_HELPER_VERSION,
 	TavernHelper,
@@ -1240,5 +1241,95 @@ describe("real-world character card compatibility regressions", () => {
 		const scoped = jq(".child", fakeEl);
 		expect(scoped.length).toBe(1);
 		expect(scoped[0].id).toBe("found-child");
+	});
+
+	it("clones >10k-node 260-entry character cards in EJS SillyTavern.getContext/getchar and PromptPipeline while keeping _.cloneDeep sandbox-bounded", async () => {
+		const entries = Array.from({ length: 260 }, (_, i) => ({
+			uid: String(i),
+			keys: [`key_${i}`, `alias_${i}`, `tag_${i}`],
+			secondaryKeys: [`sec_${i}`],
+			content: `Lore entry content #${i}`,
+			comment: `Entry ${i}`,
+			enabled: true,
+			constant: i % 5 === 0,
+			selective: false,
+			selectiveLogic: "AND_ANY" as const,
+			insertionOrder: 100 + i,
+			position: "before_char" as const,
+			extensions: {
+				meta: {
+					a: { b: { c: i } },
+					tags: Array.from({ length: 35 }, (__, j) => ({ k: j, v: `v_${i}_${j}` })),
+				},
+			},
+		}));
+		const largeChar = {
+			id: "kivotos-260",
+			spec: "chara_card_v2" as const,
+			specVersion: "2.0",
+			name: "Kivotos 260",
+			description: "Large card with 260 lorebook entries (>10k object graph nodes)",
+			personality: "",
+			scenario: "",
+			firstMes: "Hello",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "",
+			postHistoryInstructions: "",
+			alternateGreetings: [],
+			tags: [],
+			creator: "test",
+			characterVersion: "1.6",
+			extensions: {},
+			characterBook: {
+				id: "kivotos-book",
+				name: "Kivotos Book",
+				entries,
+			},
+		};
+
+		const res = await evaluateEjs(
+			"<%= SillyTavern.getContext().characters[0].name %>|<%= getchar().name %>|<%= getchar('name') %>",
+			{
+				character: largeChar,
+				variables: {
+					global: {},
+					preset: {},
+					character: {},
+					chat: {},
+					message: {},
+				},
+			},
+		);
+		expect(res.output).toBe("Kivotos 260|Kivotos 260|Kivotos 260");
+
+		// Untrusted guest _.cloneDeep must STILL enforce the 10,000-node sandbox limit
+		await expect(
+			evaluateEjs("<% _.cloneDeep(getchar()); %>", {
+				character: largeChar,
+				variables: { global: {}, preset: {}, character: {}, chat: {}, message: {} },
+			}),
+		).rejects.toThrow(/10000/);
+
+		// PromptTemplatePlugin.renderPreparedMessage must also handle >10k-node host messageVariables cleanly
+		const largeMsgVars: Record<string, unknown> = {
+			label: "ok",
+			items: Array.from({ length: 260 }, (_, i) => ({
+				id: i,
+				rows: Array.from({ length: 40 }, (__, j) => ({ x: j })),
+			})),
+		};
+		const pipeline = new PromptTemplatePlugin();
+		const prepared = pipeline.prepareRenderContext({
+			character: largeChar,
+			variables: { global: {}, preset: {}, character: {}, chat: {}, message: {} },
+			trustMessageTemplates: true,
+		});
+		const rendered = await pipeline.renderPreparedMessage(
+			prepared,
+			"<%= getvar('label', { scope: 'message' }) %>|<%= getchar().name %>",
+			{ messageVariables: largeMsgVars },
+		);
+		expect(rendered.content).toBe("ok|Kivotos 260");
 	});
 });

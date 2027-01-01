@@ -37,8 +37,21 @@ import {
 	type PreparedEjsSandbox,
 	type TemplatePromptInjection,
 } from "./ejs-engine.ts";
-import { cloneDeep, isPlainObject } from "./lodash-lite.ts";
+import { isPlainObject, cloneDeep as sandboxCloneDeep } from "./lodash-lite.ts";
 import { expandVariableMacros } from "./variable-macros.ts";
+
+/**
+ * Host-side deep clone for trusted host-owned variable bags. Uses native `structuredClone`
+ * to avoid hitting the 10k-node untrusted EJS sandbox cap, falling back to `sandboxCloneDeep`
+ * if non-cloneable values exist.
+ */
+function hostCloneDeep<T>(value: T): T {
+	try {
+		return structuredClone(value);
+	} catch {
+		return sandboxCloneDeep(value);
+	}
+}
 
 export type SpecialEntryKind =
 	| { kind: "initial_variables" }
@@ -153,7 +166,7 @@ function mergeMissingDeep(
 			if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
 			const existing = Object.hasOwn(target, key) ? target[key] : undefined;
 			if (existing === undefined || overwrite) {
-				target[key] = cloneDeep(value);
+				target[key] = hostCloneDeep(value);
 				changed = true;
 			} else if (isPlainObject(existing) && isPlainObject(value)) {
 				if (mergeMissingDeep(existing, value, overwrite, depth + 1, active, budget)) {
@@ -994,7 +1007,7 @@ export class PromptTemplatePlugin {
 
 		let scopedMessageVars: VariableMap | undefined;
 		if (meta.messageVariables !== undefined) {
-			scopedMessageVars = cloneDeep(meta.messageVariables);
+			scopedMessageVars = hostCloneDeep(meta.messageVariables);
 		} else if (
 			meta.messageIndex !== undefined &&
 			prepared.messages &&
@@ -1007,7 +1020,7 @@ export class PromptTemplatePlugin {
 					? targetMsg.swipes[targetMsg.swipeId]
 					: undefined;
 			const rawMsgVars = activeSwipe?.variables ?? targetMsg.variables;
-			scopedMessageVars = rawMsgVars && isPlainObject(rawMsgVars) ? cloneDeep(rawMsgVars) : {};
+			scopedMessageVars = rawMsgVars && isPlainObject(rawMsgVars) ? hostCloneDeep(rawMsgVars) : {};
 		}
 
 		const prevMessageVars = prepared.variables.message;

@@ -505,7 +505,13 @@ function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 	}
 
 	const decodedJson = decodeBase64ToUtf8(chosenPayload);
-	const raw = JSON.parse(decodedJson) as unknown;
+	let raw: unknown;
+	try {
+		raw = JSON.parse(decodedJson) as unknown;
+	} catch (err) {
+		const detail = err instanceof Error ? err.message : String(err);
+		throw new Error(`Invalid PNG character card metadata JSON: ${detail}`);
+	}
 	const { card, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
 		normalizeCardObject(raw);
 
@@ -530,7 +536,13 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 		throw new Error("Invalid .charx archive: missing card.json");
 	}
 
-	const rawCard = JSON.parse(stripUtf8Bom(textDecoder.decode(cardJsonBytes))) as unknown;
+	let rawCard: unknown;
+	try {
+		rawCard = JSON.parse(stripUtf8Bom(textDecoder.decode(cardJsonBytes))) as unknown;
+	} catch (err) {
+		const detail = err instanceof Error ? err.message : String(err);
+		throw new Error(`Invalid .charx card.json: ${detail}`);
+	}
 	const { card, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
 		normalizeCardObject(rawCard);
 
@@ -605,7 +617,13 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
  */
 export function parseCharacterCard(input: Uint8Array | string, filename?: string): ParsedCharacterBundle {
 	if (typeof input === "string") {
-		const raw = JSON.parse(stripUtf8Bom(input)) as unknown;
+		let raw: unknown;
+		try {
+			raw = JSON.parse(stripUtf8Bom(input)) as unknown;
+		} catch (err) {
+			const detail = err instanceof Error ? err.message : String(err);
+			throw new Error(`Invalid character card JSON: ${detail}`);
+		}
 		const { card, detectedSpec, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
 			normalizeCardObject(raw);
 		return {
@@ -629,9 +647,19 @@ export function parseCharacterCard(input: Uint8Array | string, filename?: string
 		return parseCharxCard(input);
 	}
 
+	if (filename?.toLowerCase().endsWith(".png")) {
+		throw new Error("Invalid PNG character card: file does not have a valid PNG signature");
+	}
+
 	// Fallback: UTF-8 JSON buffer
 	const jsonText = stripUtf8Bom(textDecoder.decode(input));
-	const raw = JSON.parse(jsonText) as unknown;
+	let raw: unknown;
+	try {
+		raw = JSON.parse(jsonText) as unknown;
+	} catch (err) {
+		const detail = err instanceof Error ? err.message : String(err);
+		throw new Error(`Invalid character card JSON: ${detail}`);
+	}
 	const { card, detectedSpec, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
 		normalizeCardObject(raw);
 	return {

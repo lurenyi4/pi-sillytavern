@@ -224,4 +224,129 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		expect(consoleErrors).toEqual([]);
 		expect(pageErrors).toEqual([]);
 	});
+
+	test("delivers iframe_events.MESSAGE_IFRAME_RENDER_STARTED and MESSAGE_IFRAME_RENDER_ENDED to Tavern Helper listeners", async ({
+		page,
+		appServer,
+	}) => {
+		const { baseUrl } = appServer;
+		const consoleErrors: string[] = [];
+		const pageErrors: string[] = [];
+		page.on("console", (msg) => {
+			if (msg.type() === "error") consoleErrors.push(msg.text());
+		});
+		page.on("pageerror", (err) => {
+			pageErrors.push(err.message);
+		});
+
+		const eventCard = {
+			spec: "chara_card_v2",
+			spec_version: "2.0",
+			data: {
+				name: "Iframe Events E2E Card",
+				description: "Verifies iframe_events render started and ended emissions.",
+				personality: "",
+				scenario: "",
+				first_mes: "Greeting 1 plain text (waits for script runner subscription).",
+				alternate_greetings: [
+					[
+						"Greeting 2 with widget:",
+						"```html",
+						"<!DOCTYPE html><html><body><div id='iframe-events-widget'>Widget Ready</div></body></html>",
+						"```",
+					].join("\n"),
+				],
+				mes_example: "",
+				creator_notes: "",
+				system_prompt: "",
+				post_history_instructions: "",
+				tags: [],
+				creator: "e2e",
+				character_version: "1.0",
+				extensions: {
+					tavern_helper: {
+						scripts: [
+							{
+								id: "iframe-events-listener",
+								name: "Iframe Events Listener",
+								enabled: true,
+								content: [
+									"const seen = { started: [], ended: [] };",
+									"const syncBadge = () => {",
+									"  const doc = window.parent.document;",
+									"  let el = doc.getElementById('iframe-events-badge');",
+									"  if (!el) {",
+									"    el = doc.createElement('div');",
+									"    el.id = 'iframe-events-badge';",
+									"    doc.body.appendChild(el);",
+									"  }",
+									"  el.textContent = JSON.stringify(seen);",
+									"};",
+									"window.eventOn(window.iframe_events.MESSAGE_IFRAME_RENDER_STARTED, (blockId) => {",
+									"  seen.started.push(String(blockId));",
+									"  syncBadge();",
+									"});",
+									"window.eventOn(window.iframe_events.MESSAGE_IFRAME_RENDER_ENDED, (blockId) => {",
+									"  seen.ended.push(String(blockId));",
+									"  syncBadge();",
+									"});",
+									"syncBadge();",
+								].join("\n"),
+							},
+						],
+					},
+				},
+			},
+		};
+
+		const charRes = await page.request.post(`${baseUrl}/api/import`, {
+			headers: {
+				"content-type": "application/json",
+				"x-filename": encodeURIComponent("iframe-events-card.json"),
+			},
+			data: Buffer.from(JSON.stringify(eventCard), "utf-8"),
+		});
+		expect(charRes.status()).toBe(201);
+		const createdChar = (await charRes.json()) as { id: string };
+
+		const chatRes = await page.request.post(`${baseUrl}/api/chats`, {
+			data: { characterId: createdChar.id, title: "Iframe Events E2E Chat" },
+		});
+		expect(chatRes.ok()).toBe(true);
+
+		await page.goto(baseUrl);
+		const chatRow = page.locator("#chat-list .item-row", { hasText: "Iframe Events E2E Chat" });
+		await expect(chatRow).toBeVisible();
+		await chatRow.locator(".item-name-btn").click();
+
+		// Wait until the Tavern Helper script runner has subscribed to iframe_events
+		const badge = page.locator("#iframe-events-badge");
+		await expect(badge).toBeVisible({ timeout: 10000 });
+
+		// Swipe to Greeting 2, which mounts a message iframe widget
+		await page.locator('[data-testid="msg-swipe-next-btn"]').first().click();
+
+		const widgetIframe = page.locator("iframe.iframe-widget").first();
+		await expect(widgetIframe).toBeVisible();
+		await expect(widgetIframe.contentFrame().locator("#iframe-events-widget")).toHaveText("Widget Ready");
+
+		// Verify the listener received both MESSAGE_IFRAME_RENDER_STARTED and MESSAGE_IFRAME_RENDER_ENDED
+		await expect
+			.poll(async () => {
+				const raw = (await badge.textContent()) ?? "{}";
+				const parsed = JSON.parse(raw) as { started?: string[]; ended?: string[] };
+				return (parsed.started?.length ?? 0) > 0 && (parsed.ended?.length ?? 0) > 0;
+			})
+			.toBe(true);
+
+		const finalReport = JSON.parse((await badge.textContent()) ?? "{}") as {
+			started: string[];
+			ended: string[];
+		};
+		expect(finalReport.started.length).toBeGreaterThanOrEqual(1);
+		expect(finalReport.ended.length).toBeGreaterThanOrEqual(1);
+		expect(finalReport.ended).toContain(finalReport.started[0]);
+		expect(consoleErrors).toEqual([]);
+		expect(pageErrors).toEqual([]);
+	});
 });

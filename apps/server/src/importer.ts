@@ -16,6 +16,27 @@ import {
 } from "@pi-sillytavern/risu-compat";
 import { type FileDataStore, type StoredModule, sanitizeId } from "./store.ts";
 
+export class ImportValidationError extends Error {
+	readonly statusCode = 400;
+
+	constructor(message: string, options?: { cause?: unknown }) {
+		super(message, options);
+		this.name = "ImportValidationError";
+	}
+}
+
+function runImportParser<T>(fn: () => T, fallbackMessage: string): T {
+	try {
+		return fn();
+	} catch (err) {
+		if (err instanceof ImportValidationError) {
+			throw err;
+		}
+		const detail = err instanceof Error && err.message.trim().length > 0 ? err.message : fallbackMessage;
+		throw new ImportValidationError(detail, { cause: err });
+	}
+}
+
 export interface ImportResult {
 	kind: "character" | "preset" | "lorebook" | "module";
 	format: string;
@@ -364,19 +385,22 @@ export async function importArtifact(
 
 	// 1. `.risum` binary (or plaintext JSON) module
 	if (ext === ".risum" || isRisumBuffer(bytes)) {
-		const parsed = parseRisumOrModuleJson(bytes);
+		const parsed = runImportParser(() => parseRisumOrModuleJson(bytes), "Invalid RisuM module file");
 		return saveParsedRisumModule(store, parsed, isRisumBuffer(bytes) ? "risum" : "risum-json");
 	}
 
 	// 2. `.risup` / `.risupreset` encrypted/compressed preset
 	if (ext === ".risup" || ext === ".risupreset") {
-		const parsed = parsePreset(bytes, filename || undefined);
+		const parsed = runImportParser(() => parsePreset(bytes, filename || undefined), "Invalid RisuP preset file");
 		return saveImportedPreset(store, parsed);
 	}
 
 	// 3. `.png` or `.charx` (ZIP / JPEG polyglot) character cards
 	if (ext === ".png" || ext === ".charx" || isPngBuffer(bytes) || isZipBuffer(bytes) || hasZipEocd(bytes)) {
-		const bundle = parseCharacterCard(bytes, filename || undefined);
+		const bundle = runImportParser(
+			() => parseCharacterCard(bytes, filename || undefined),
+			"Invalid character card file",
+		);
 		return saveParsedCharacterBundle(store, bundle);
 	}
 
@@ -389,31 +413,36 @@ export async function importArtifact(
 		const cleanText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
 		try {
 			jsonObj = JSON.parse(cleanText) as unknown;
-		} catch {
-			throw new Error(
+		} catch (err) {
+			throw new ImportValidationError(
 				"Invalid or unsupported import file: expected a PNG/CharX character card, RisuM module, RisuP preset, or valid JSON file",
+				{ cause: err },
 			);
 		}
 	}
 	const record = asRecord(jsonObj);
 	if (!record) {
-		throw new Error("Unsupported import payload: expected binary card/module/preset or JSON object");
+		throw new ImportValidationError("Unsupported import payload: expected binary card/module/preset or JSON object");
 	}
 
 	if (looksLikeRisuModuleJson(record)) {
-		const parsed = parseRisumOrModuleJson(record);
+		const parsed = runImportParser(() => parseRisumOrModuleJson(record), "Invalid RisuM module JSON");
 		return saveParsedRisumModule(store, parsed, "risum-json");
 	}
 
 	if (looksLikePresetJson(record)) {
-		const parsed = parsePreset(bytes, filename || undefined);
+		const parsed = runImportParser(() => parsePreset(bytes, filename || undefined), "Invalid preset JSON");
 		return saveImportedPreset(store, parsed);
 	}
 
 	if (looksLikeLorebookJson(record)) {
-		const parsed = parseLorebook(record, {
-			name: filename ? filename.replace(/\.json$/i, "") : undefined,
-		});
+		const parsed = runImportParser(
+			() =>
+				parseLorebook(record, {
+					name: filename ? filename.replace(/\.json$/i, "") : undefined,
+				}),
+			"Invalid lorebook JSON",
+		);
 		const saved = await store.saveLorebook(parsed);
 		return {
 			kind: "lorebook",
@@ -428,6 +457,6 @@ export async function importArtifact(
 	}
 
 	// Default JSON fallback: Character Card V1/V2/V3
-	const bundle = parseCharacterCard(bytes, filename || undefined);
+	const bundle = runImportParser(() => parseCharacterCard(bytes, filename || undefined), "Invalid character card JSON");
 	return saveParsedCharacterBundle(store, bundle);
 }
