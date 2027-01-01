@@ -244,6 +244,15 @@ export function findPiProviderConfig(
 	return undefined;
 }
 
+export function isSameOriginUrl(urlA: string | undefined, urlB: string | undefined): boolean {
+	if (!urlA || !urlB) return true;
+	try {
+		return new URL(urlA).origin.toLowerCase() === new URL(urlB).origin.toLowerCase();
+	} catch {
+		return urlA.trim().replace(/\/+$/, "").toLowerCase() === urlB.trim().replace(/\/+$/, "").toLowerCase();
+	}
+}
+
 export function parseExpiryMs(raw: unknown): number | undefined {
 	if (typeof raw === "number" && Number.isFinite(raw)) {
 		return raw > 0 && raw < 1e12 ? raw * 1000 : raw;

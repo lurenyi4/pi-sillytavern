@@ -1,4 +1,4 @@
-import type { CharacterCard } from "@pi-sillytavern/core";
+import type { CharacterCard, ChatMessage, Lorebook } from "@pi-sillytavern/core";
 import { PromptCompiler } from "@pi-sillytavern/prompt-engine";
 import { describe, expect, it, vi } from "vitest";
 import { AnthropicProvider } from "../src/index.ts";
@@ -184,5 +184,142 @@ describe("AnthropicProvider auth headers, SSE EOF flush, and negative/boundary g
 			}),
 		).rejects.toThrow(/aborted/i);
 		expect(canceled).toBe(true);
+	});
+
+	it("keeps Tier 2 depth-spliced and postHistoryInstructions system blocks in messages in wire order without mutating body.system across turns", async () => {
+		const compiler = new PromptCompiler();
+		const card: CharacterCard = {
+			id: "char-ant-cache",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "Clio",
+			description: "Archivist of the Grand Library",
+			personality: "Calm",
+			scenario: "Grand Library",
+			firstMes: "Welcome.",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "TIER0_STATIC_SYSTEM_PROMPT",
+			postHistoryInstructions: "TIER2_POST_HISTORY_V1",
+			alternateGreetings: [],
+			tags: [],
+			creator: "test",
+			characterVersion: "1.0",
+			extensions: {},
+		};
+		const lorebook: Lorebook = {
+			id: "lb-depth",
+			name: "Depth Lorebook",
+			enabled: true,
+			scanDepth: 4,
+			tokenBudget: 1024,
+			recursiveScanning: false,
+			entries: [
+				{
+					uid: "entry-depth-1",
+					keys: ["relic"],
+					secondaryKeys: [],
+					comment: "Relic Lore",
+					content: "TIER2_DEPTH1_RELIC_LORE",
+					enabled: true,
+					constant: false,
+					selective: false,
+					selectiveLogic: "AND_ANY",
+					insertionOrder: 10,
+					position: "at_depth",
+					depth: 1,
+					probability: 100,
+					caseSensitive: false,
+					useRegex: false,
+					matchWholeWords: false,
+				},
+			],
+		};
+		const history: ChatMessage[] = [
+			{
+				id: "m1",
+				role: "user" as const,
+				content: "Tell me about the library.",
+				swipes: [],
+				swipeId: 0,
+				createdAt: 1,
+			},
+			{
+				id: "m2",
+				role: "assistant" as const,
+				content: "<think>hidden</think>It is ancient.",
+				swipes: [],
+				swipeId: 0,
+				createdAt: 2,
+			},
+		];
+
+		const turn1 = compiler.compile({
+			character: card,
+			lorebooks: [lorebook],
+			history,
+			userInput: "Show me the relic.",
+			variables: { global: {}, character: {}, chat: { hp: 100 }, preset: {}, message: {} },
+		});
+		const turn2 = compiler.compile({
+			character: { ...card, postHistoryInstructions: "TIER2_POST_HISTORY_V2" },
+			lorebooks: [
+				{
+					...lorebook,
+					entries: [{ ...lorebook.entries[0], content: "TIER2_DEPTH1_RELIC_LORE_UPDATED" }],
+				},
+			],
+			history,
+			userInput: "Show me the relic again.",
+			variables: { global: {}, character: {}, chat: { hp: 42 }, preset: {}, message: {} },
+		});
+
+		const capturedBodies: Array<Record<string, unknown>> = [];
+		const mockFetch = vi.fn(async (_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+			capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+			return makeChunkedSseResponse([
+				'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n',
+			]);
+		});
+
+		const provider = new AnthropicProvider({ apiKey: "sk-ant-test", fetch: mockFetch as typeof fetch });
+		await provider.complete({ compiledPrompt: turn1, model: "claude-sonnet-4-20250514" });
+		await provider.complete({ compiledPrompt: turn2, model: "claude-sonnet-4-20250514" });
+
+		expect(capturedBodies).toHaveLength(2);
+		const body1 = capturedBodies[0];
+		const body2 = capturedBodies[1];
+
+		// body.system must be cached ephemeral array containing ONLY Tier 0 static system text
+		expect(Array.isArray(body1.system)).toBe(true);
+		const sys1 = body1.system as Array<{ type: string; text: string; cache_control?: { type: string } }>;
+		const sys2 = body2.system as Array<{ type: string; text: string; cache_control?: { type: string } }>;
+		expect(sys1[0]?.cache_control).toEqual({ type: "ephemeral" });
+		expect(sys1[0]?.text).toContain("TIER0_STATIC_SYSTEM_PROMPT");
+		expect(sys1[0]?.text).not.toContain("TIER2_DEPTH1_RELIC_LORE");
+		expect(sys1[0]?.text).not.toContain("TIER2_POST_HISTORY_V1");
+		expect(sys1[0]?.text).not.toContain("hp");
+
+		// body.system MUST remain byte-identical across turns when Tier 2 changes
+		expect(sys2).toEqual(sys1);
+
+		// Tier 2 depth-spliced lorebook, MVU variables, and postHistoryInstructions stay in messages in wire order
+		const msgs1 = body1.messages as Array<{ role: string; content: string }>;
+		expect(msgs1[0]?.role).toBe("user");
+		expect(msgs1[0]?.content).toContain("Tell me about the library.");
+		expect(msgs1[1]?.role).toBe("assistant");
+		expect(msgs1[1]?.content).toBe("It is ancient.");
+		expect(msgs1[1]?.content).not.toContain("<think>");
+
+		// After assistant turn (m2), postHistoryInstructions, depth-1 spliced lorebook, and user input appear in wire order
+		const tailMsg1 = msgs1[2];
+		expect(tailMsg1?.role).toBe("user");
+		const postHistIdx = tailMsg1.content.indexOf("[System Note]\nTIER2_POST_HISTORY_V1");
+		const depthIdx = tailMsg1.content.indexOf("[System Note]\nTIER2_DEPTH1_RELIC_LORE");
+		const userIdx = tailMsg1.content.indexOf("Show me the relic.");
+		expect(postHistIdx).toBeGreaterThanOrEqual(0);
+		expect(depthIdx).toBeGreaterThan(postHistIdx);
+		expect(userIdx).toBeGreaterThan(depthIdx);
+		expect(tailMsg1.content).toContain("hp");
 	});
 });

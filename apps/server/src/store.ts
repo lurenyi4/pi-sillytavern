@@ -133,6 +133,19 @@ export interface ResolvedProviderCredential {
 	compat?: Record<string, unknown>;
 }
 
+function stripAuthHeaders(headers: Record<string, string> | undefined): Record<string, string> | undefined {
+	if (!headers) return undefined;
+	const filtered: Record<string, string> = {};
+	for (const [key, value] of Object.entries(headers)) {
+		const lower = key.toLowerCase();
+		if (lower === "authorization" || lower === "x-api-key" || lower === "x-goog-api-key") {
+			continue;
+		}
+		filtered[key] = value;
+	}
+	return Object.keys(filtered).length > 0 ? filtered : undefined;
+}
+
 export function resolveProviderCredential(
 	settings: ServerSettings,
 	provider: string,
@@ -148,6 +161,7 @@ export function resolveProviderCredential(
 	const isCustomBaseUrl = isCustomEndpoint(provider, explicitBaseURL, piProvider);
 	const api: PiApiType =
 		piProvider?.api ?? (lower === "gemini" || lower === "google" ? "google-generative-ai" : "openai-completions");
+	const originScopedNonAuthHeaders = !isCustomBaseUrl ? stripAuthHeaders(piProvider?.headers) : undefined;
 
 	if (provider === "faux") {
 		return {
@@ -171,7 +185,7 @@ export function resolveProviderCredential(
 			normalizedOrigin,
 			effectiveBaseURL: explicitBaseURL,
 			isCustomBaseUrl,
-			...(piProvider?.headers ? { headers: piProvider.headers } : {}),
+			...(originScopedNonAuthHeaders ? { headers: originScopedNonAuthHeaders } : {}),
 			api,
 			...(piProvider?.compat ? { compat: piProvider.compat } : {}),
 		};
@@ -189,7 +203,7 @@ export function resolveProviderCredential(
 				normalizedOrigin,
 				effectiveBaseURL: explicitBaseURL,
 				isCustomBaseUrl,
-				...(piProvider?.headers ? { headers: piProvider.headers } : {}),
+				...(originScopedNonAuthHeaders ? { headers: originScopedNonAuthHeaders } : {}),
 				api,
 				...(piProvider?.compat ? { compat: piProvider.compat } : {}),
 			};
@@ -233,7 +247,7 @@ export function resolveProviderCredential(
 				normalizedOrigin,
 				effectiveBaseURL: explicitBaseURL ?? piProvider?.baseUrl,
 				isCustomBaseUrl: false,
-				...(piProvider?.headers ? { headers: piProvider.headers } : {}),
+				...(originScopedNonAuthHeaders ? { headers: originScopedNonAuthHeaders } : {}),
 				api,
 				...(piProvider?.compat ? { compat: piProvider.compat } : {}),
 			};
@@ -247,7 +261,7 @@ export function resolveProviderCredential(
 		normalizedOrigin,
 		effectiveBaseURL: explicitBaseURL,
 		isCustomBaseUrl,
-		...(piProvider?.headers ? { headers: piProvider.headers } : {}),
+		...(!isCustomBaseUrl && piProvider?.headers ? { headers: piProvider.headers } : {}),
 		api,
 		...(piProvider?.compat ? { compat: piProvider.compat } : {}),
 	};

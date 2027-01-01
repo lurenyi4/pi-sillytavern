@@ -1,4 +1,4 @@
-import { formatForDeepSeek } from "@pi-sillytavern/prompt-engine";
+import { type CompiledPrompt, type PromptMessage, stripReasoningTags } from "@pi-sillytavern/prompt-engine";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
 
@@ -24,28 +24,58 @@ interface AnthropicMessage {
 	content: string;
 }
 
+function resolveStablePrefixEndIndex(compiled: CompiledPrompt): number {
+	if (
+		typeof compiled.stablePrefixEndIndex === "number" &&
+		Number.isInteger(compiled.stablePrefixEndIndex) &&
+		compiled.stablePrefixEndIndex >= 0 &&
+		compiled.stablePrefixEndIndex <= compiled.allMessages.length
+	) {
+		return compiled.stablePrefixEndIndex;
+	}
+	const idx = compiled.allMessages.findIndex((m) => m.tier === 2);
+	return idx === -1 ? compiled.allMessages.length : idx;
+}
+
 function buildAnthropicPayload(request: GenerateRequest): {
 	system?: string;
 	messages: AnthropicMessage[];
 	stablePrefixHash: string;
 } {
-	const formatted = formatForDeepSeek(request.compiledPrompt);
-	const systemParts: string[] = [];
-	const rawMessages: AnthropicMessage[] = [];
+	const compiled = request.compiledPrompt;
+	const prefixEnd = resolveStablePrefixEndIndex(compiled);
+	const prefixSlice = compiled.allMessages.slice(0, prefixEnd);
+	const suffixSlice = compiled.allMessages.slice(prefixEnd);
 
-	for (const msg of formatted.messages) {
-		const text = typeof msg.content === "string" ? msg.content : "";
-		if (!text) continue;
-		if (msg.role === "system") {
-			systemParts.push(text);
+	const systemParts: string[] = [];
+	const conversationBlocks: PromptMessage[] = [];
+
+	// Only extract stable Tier 0 `role: "system"` blocks from the stable prefix into `body.system`.
+	// All post-prefix / Tier 2 `role: "system"` blocks (depth-spliced injections, dynamic lorebooks,
+	// MVU snapshots, `postHistoryInstructions`) stay in `messages` at their exact wire position so
+	// `body.system` remains KV-cache-invariant across turns and wire-order depth splicing is preserved.
+	for (const block of prefixSlice) {
+		if (block.tier === 0 && block.role === "system") {
+			if (block.content) systemParts.push(block.content);
 		} else {
-			const role: "user" | "assistant" = msg.role === "assistant" ? "assistant" : "user";
-			const last = rawMessages[rawMessages.length - 1];
-			if (last && last.role === role) {
-				last.content = `${last.content}\n\n${text}`;
-			} else {
-				rawMessages.push({ role, content: text });
-			}
+			conversationBlocks.push(block);
+		}
+	}
+	for (const block of suffixSlice) {
+		conversationBlocks.push(block);
+	}
+
+	const rawMessages: AnthropicMessage[] = [];
+	for (const msg of conversationBlocks) {
+		const rawContent = msg.role === "assistant" ? stripReasoningTags(msg.content) : msg.content;
+		if (!rawContent) continue;
+		const role: "user" | "assistant" = msg.role === "assistant" ? "assistant" : "user";
+		const text = msg.role === "system" ? `[System Note]\n${rawContent}` : rawContent;
+		const last = rawMessages[rawMessages.length - 1];
+		if (last && last.role === role) {
+			last.content = `${last.content}\n\n${text}`;
+		} else {
+			rawMessages.push({ role, content: text });
 		}
 	}
 
@@ -58,7 +88,7 @@ function buildAnthropicPayload(request: GenerateRequest): {
 	return {
 		...(systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {}),
 		messages: rawMessages,
-		stablePrefixHash: formatted.stablePrefixHash,
+		stablePrefixHash: compiled.stablePrefixHash,
 	};
 }
 

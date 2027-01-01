@@ -5,6 +5,7 @@ import {
 	BUILTIN_PI_PROVIDERS,
 	findPiProviderConfig,
 	isSafeObjectKey,
+	isSameOriginUrl,
 	type LoadPiLocalConfigOptions,
 	type PiApiType,
 	type PiAuthType,
@@ -462,10 +463,11 @@ export function createProviderFromPiConfig(
 		fetch?: typeof fetch;
 	},
 ): LLMProvider {
-	const apiKey = options?.apiKey ?? config.apiKey;
-	const authType = options?.authType ?? config.authType;
+	const sameOrigin = isSameOriginUrl(options?.baseURL, config.baseUrl);
+	const apiKey = options?.apiKey ?? (sameOrigin ? config.apiKey : undefined);
+	const authType = options?.authType ?? (sameOrigin ? config.authType : undefined);
 	const baseURL = options?.baseURL ?? config.baseUrl;
-	const headers = { ...(config.headers ?? {}), ...(options?.headers ?? {}) };
+	const headers = { ...(sameOrigin ? (config.headers ?? {}) : {}), ...(options?.headers ?? {}) };
 	const hasHeaders = Object.keys(headers).length > 0;
 
 	if (config.api === "google-generative-ai") {

@@ -335,4 +335,105 @@ describe("Server local Pi config integration", () => {
 		expect(seenAuth).toBe("Bearer oauth-ant-token-xyz");
 		expect(seenXApiKey).toBeUndefined();
 	});
+
+	it("does NOT leak piProvider.headers to a custom baseURL and prevents ambient auth headers from overriding explicit API keys", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const piOriginHeaders: Array<Record<string, string | string[] | undefined>> = [];
+		const piOriginServer: Server = createHttpServer((req, res) => {
+			piOriginHeaders.push({ ...req.headers });
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ data: [{ id: "coding-model-v1" }] }));
+		});
+		await new Promise<void>((resolve) => piOriginServer.listen(0, "127.0.0.1", () => resolve()));
+		const piOriginPort = (piOriginServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					piOriginServer.closeAllConnections?.();
+					piOriginServer.close(() => resolve());
+				}),
+		);
+
+		const customOriginHeaders: Array<Record<string, string | string[] | undefined>> = [];
+		const customOriginServer: Server = createHttpServer((req, res) => {
+			customOriginHeaders.push({ ...req.headers });
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ data: [{ id: "coding-model-v1" }] }));
+		});
+		await new Promise<void>((resolve) => customOriginServer.listen(0, "127.0.0.1", () => resolve()));
+		const customOriginPort = (customOriginServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					customOriginServer.closeAllConnections?.();
+					customOriginServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-hdr-iso-");
+		const piDir = makeTempDir("pi-st-agent-hdr-iso-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"partner-coding": {
+						baseUrl: `http://127.0.0.1:${piOriginPort}/v1`,
+						api: "openai-completions",
+						headers: {
+							"X-Partner-Secret": "pi-origin-only-secret",
+							Authorization: "Bearer ambient-pi-header-token",
+						},
+						models: [{ id: "coding-model-v1" }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({ "partner-coding": { type: "api_key", key: "pi-auth-key-999" } }),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// 1. Custom baseURL (different origin/port) MUST NOT inherit piProvider.headers
+		const customTestRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				provider: "partner-coding",
+				model: "coding-model-v1",
+				baseURL: `http://127.0.0.1:${customOriginPort}/v1`,
+				apiKey: "explicit-custom-host-key",
+			}),
+		});
+		expect(customTestRes.status).toBe(200);
+		expect(customOriginHeaders).toHaveLength(1);
+		expect(customOriginHeaders[0]?.authorization).toBe("Bearer explicit-custom-host-key");
+		expect(customOriginHeaders[0]?.["x-partner-secret"]).toBeUndefined();
+
+		// 2. Explicit API key on Pi-declared origin preserves non-auth partner headers but strips ambient auth header
+		const explicitSameOriginRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				provider: "partner-coding",
+				model: "coding-model-v1",
+				apiKey: "explicit-user-override-key",
+			}),
+		});
+		expect(explicitSameOriginRes.status).toBe(200);
+		expect(piOriginHeaders).toHaveLength(1);
+		expect(piOriginHeaders[0]?.authorization).toBe("Bearer explicit-user-override-key");
+		expect(piOriginHeaders[0]?.["x-partner-secret"]).toBe("pi-origin-only-secret");
+	});
 });
