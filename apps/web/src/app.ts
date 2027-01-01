@@ -1636,6 +1636,7 @@ function registerMessageIframes(card: HTMLElement, chatId: string, messageId: st
 			readyPromise,
 			resolveReady,
 		});
+		broadcastIframeEvent("message_iframe_render_started", [blockId]);
 	}
 }
 
@@ -5360,6 +5361,7 @@ function setupIframeRpcRelay(): void {
 			if (source) {
 				const binding = iframeBindings.get(source);
 				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					const wasReady = binding.ready;
 					binding.ready = true;
 					binding.resolveReady();
 					hydrateIframeStorage(source, binding);
@@ -5380,6 +5382,9 @@ function setupIframeRpcRelay(): void {
 						} catch {
 							// Ignore detached postMessage error
 						}
+					}
+					if (!wasReady && !binding.isScriptRunner) {
+						broadcastIframeEvent("message_iframe_render_ended", [binding.blockId]);
 					}
 				}
 			}

@@ -1,6 +1,8 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
+import { crc32Parts, writeZip } from "@pi-sillytavern/risu-compat";
 import { afterEach, describe, expect, it } from "vitest";
 import { importArtifact } from "../src/importer.js";
 import { ChatOrchestrator } from "../src/orchestrator.js";
@@ -483,6 +485,110 @@ describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", 
 			const editedOlder = (await editOlderRes.json()) as { messages: Array<{ content: string }> };
 			// Message at index 0 is now depth 1 (> maxDepth: 0), so DEPTH_TAG must remain unchanged
 			expect(editedOlder.messages[0].content).toBe("DEPTH_TAG");
+		} finally {
+			await server.stop();
+		}
+	});
+
+	it("returns a clear actionable 400 error when uploading an invalid non-card binary file", async () => {
+		const dataDir = await makeTempDir();
+		const server = createServer({ dataDir, port: 0, host: "127.0.0.1" });
+		const info = await server.start();
+		try {
+			const randomJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+			const res = await fetch(`${info.url}/api/import`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/octet-stream",
+					"x-filename": "not-a-card.jpg",
+				},
+				body: randomJpeg,
+			});
+			expect(res.status).toBe(400);
+			const body = (await res.json()) as { error?: string };
+			expect(body.error).toMatch(/Invalid or unsupported import file/i);
+			expect(body.error).not.toMatch(/Unexpected token/i);
+
+			// 1. JPEG renamed to .png must return 400 with actionable message (not raw JSON SyntaxError -> 500)
+			const fakePngRes = await fetch(`${info.url}/api/import`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/octet-stream",
+					"x-filename": "not-a-card.png",
+				},
+				body: randomJpeg,
+			});
+			expect(fakePngRes.status).toBe(400);
+			const fakePngBody = (await fakePngRes.json()) as { error?: string };
+			expect(fakePngBody.error).toMatch(/Invalid PNG character card/i);
+			expect(fakePngBody.error).not.toMatch(/Unexpected token/i);
+
+			// 2. Valid PNG with corrupt `chara` JSON chunk must return 400 with actionable message
+			const makeChunk = (type: string, data: Uint8Array): Uint8Array => {
+				const typeBytes = new Uint8Array([
+					type.charCodeAt(0),
+					type.charCodeAt(1),
+					type.charCodeAt(2),
+					type.charCodeAt(3),
+				]);
+				const crc = crc32Parts([typeBytes, data]);
+				const out = new Uint8Array(12 + data.length);
+				const view = new DataView(out.buffer);
+				view.setUint32(0, data.length, false);
+				out.set(typeBytes, 4);
+				out.set(data, 8);
+				view.setUint32(8 + data.length, crc, false);
+				return out;
+			};
+			const pngSig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+			const ihdr = new Uint8Array([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]);
+			const idat = new Uint8Array(deflateSync(new Uint8Array([0, 255, 0, 0, 255])));
+			const corruptCharaB64 = Buffer.from("{not-valid-json", "utf-8").toString("base64");
+			const charaKey = Buffer.from("chara", "latin1");
+			const charaVal = Buffer.from(corruptCharaB64, "latin1");
+			const charaData = new Uint8Array(charaKey.length + 1 + charaVal.length);
+			charaData.set(charaKey, 0);
+			charaData[charaKey.length] = 0;
+			charaData.set(charaVal, charaKey.length + 1);
+			const parts = [
+				pngSig,
+				makeChunk("IHDR", ihdr),
+				makeChunk("IDAT", idat),
+				makeChunk("tEXt", charaData),
+				makeChunk("IEND", new Uint8Array(0)),
+			];
+			const corruptCharaPng = new Uint8Array(parts.reduce((acc, p) => acc + p.length, 0));
+			let offset = 0;
+			for (const p of parts) {
+				corruptCharaPng.set(p, offset);
+				offset += p.length;
+			}
+
+			const corruptPngRes = await fetch(`${info.url}/api/import`, {
+				method: "POST",
+				headers: {
+					"content-type": "image/png",
+					"x-filename": "corrupt-chara.png",
+				},
+				body: corruptCharaPng,
+			});
+			expect(corruptPngRes.status).toBe(400);
+			const corruptPngBody = (await corruptPngRes.json()) as { error?: string };
+			expect(corruptPngBody.error).toMatch(/Invalid PNG character card metadata JSON/i);
+
+			// 3. `.charx` archive with corrupt `card.json` must return 400 with actionable message
+			const corruptCharx = writeZip([{ name: "card.json", data: new TextEncoder().encode("{broken-charx-json") }]);
+			const corruptCharxRes = await fetch(`${info.url}/api/import`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/octet-stream",
+					"x-filename": "corrupt.charx",
+				},
+				body: Buffer.from(corruptCharx),
+			});
+			expect(corruptCharxRes.status).toBe(400);
+			const corruptCharxBody = (await corruptCharxRes.json()) as { error?: string };
+			expect(corruptCharxBody.error).toMatch(/Invalid \.charx card\.json/i);
 		} finally {
 			await server.stop();
 		}

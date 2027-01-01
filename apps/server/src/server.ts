@@ -26,7 +26,7 @@ import {
 	isBuiltInPresetId,
 	isReservedBuiltInPresetId,
 } from "./builtin-presets.ts";
-import { importArtifact } from "./importer.ts";
+import { ImportValidationError, importArtifact } from "./importer.ts";
 import {
 	ChatOrchestrator,
 	type GenerateOptions,
@@ -2082,15 +2082,17 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				const status =
 					error instanceof BadRequestError
 						? error.statusCode
-						: error instanceof ProviderUrlValidationError
+						: error instanceof ImportValidationError
 							? error.statusCode
-							: error instanceof SettlementValidationError
+							: error instanceof ProviderUrlValidationError
 								? error.statusCode
-								: message.includes("not found")
-									? 404
-									: message.includes("Invalid")
-										? 400
-										: 500;
+								: error instanceof SettlementValidationError
+									? error.statusCode
+									: message.includes("not found")
+										? 404
+										: message.includes("Invalid")
+											? 400
+											: 500;
 				sendError(res, status, message, code);
 			} else if (!res.writableEnded) {
 				res.end();
