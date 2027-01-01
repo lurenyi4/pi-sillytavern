@@ -139,10 +139,21 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 	const analyzer = new PromptCacheAnalyzer();
 	const history: ChatMessage[] = [];
 	let prevCompiled: CompiledPrompt | undefined;
+	let previousCheckpointIndex = 0;
 
 	output.write(`\npi-sillytavern CLI Chat — ${card.name} (${providerName}/${model})\n`);
 	output.write(`Type /exit or /quit to leave.\n\n`);
-	if (card.firstMes) {
+	if (card.firstMes.trim()) {
+		const greetingNow = Date.now();
+		history.push({
+			id: randomUUID(),
+			role: "assistant",
+			name: card.name,
+			content: card.firstMes,
+			swipes: [{ id: randomUUID(), content: card.firstMes, createdAt: greetingNow }],
+			swipeId: 0,
+			createdAt: greetingNow,
+		});
 		output.write(`${card.name}: ${card.firstMes}\n\n`);
 	}
 
@@ -168,7 +179,10 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 				lorebooks,
 				history,
 				userInput: line,
-				...(maxContextTokens ? { options: { maxContextTokens } } : {}),
+				options: {
+					previousCheckpointIndex,
+					...(maxContextTokens ? { maxContextTokens } : {}),
+				},
 			});
 			const report = prevCompiled ? analyzer.compare(prevCompiled, compiled) : undefined;
 
@@ -247,6 +261,7 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 				},
 			);
 			prevCompiled = compiled;
+			previousCheckpointIndex = compiled.tier1.checkpointIndex;
 		}
 	} finally {
 		rl.close();

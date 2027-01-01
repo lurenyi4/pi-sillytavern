@@ -1,12 +1,17 @@
+import type { LorebookEntry } from "@pi-sillytavern/core";
 import {
-	type CharacterCard,
-	type ChatMessage,
-	flattenScopedVariables,
-	type Lorebook,
-	type LorebookEntry,
-	type MessageRole,
-	type ScopedVariables,
-} from "@pi-sillytavern/core";
+	buildCharacterDefinitionText,
+	collectActiveLorebooks,
+	type DepthInjectionItem,
+	detectStaticLeaks,
+	formatVariablesSnapshot,
+	getActiveMessageContent,
+	insertAtDepthMessages,
+	parseCharacterDepthPrompt,
+	partitionLorebookEntries,
+	resolvePresetBlockDepth,
+	stripReasoningTags,
+} from "./compiler-helpers.ts";
 import {
 	canonicalizeMessages,
 	defaultTokenEstimator,
@@ -25,136 +30,7 @@ import type {
 	TokenEstimator,
 } from "./types.ts";
 
-const REASONING_TAG_RE = /<think>[\s\S]*?<\/think>\s*/gi;
-const VOLATILE_LEAK_PATTERNS: ReadonlyArray<{ pattern: RegExp; label: string }> = [
-	{ pattern: /\{\{\s*(?:time|date|weekday|isotime|isodate|random|roll)\b[^}]*\}\}/i, label: "time/random macro" },
-	{ pattern: /\{\{\s*(?:getvar|setvar|getglobalvar|setglobalvar)\b[^}]*\}\}/i, label: "mutable variable macro" },
-];
-
-export function stripReasoningTags(text: string): string {
-	return text.replace(REASONING_TAG_RE, "").trim();
-}
-
-function getActiveMessageContent(message: ChatMessage, stripReasoning: boolean): string {
-	const activeSwipe =
-		message.swipes.length > 0 && message.swipeId >= 0 && message.swipeId < message.swipes.length
-			? message.swipes[message.swipeId]
-			: undefined;
-	const raw = activeSwipe ? activeSwipe.content : message.content;
-	const cleaned = stripReasoning && message.role === "assistant" ? stripReasoningTags(raw) : raw;
-	return normalizeText(cleaned);
-}
-
-function buildCharacterDefinitionText(character: CharacterCard, includeExampleDialogue: boolean): string {
-	const sections: string[] = [];
-	const displayName = character.nickname || character.name;
-	sections.push(`# Character: ${displayName}`);
-
-	if (character.description.trim()) {
-		sections.push(`## Description\n${normalizeText(character.description)}`);
-	}
-	if (character.personality.trim()) {
-		sections.push(`## Personality\n${normalizeText(character.personality)}`);
-	}
-	if (character.scenario.trim()) {
-		sections.push(`## Scenario\n${normalizeText(character.scenario)}`);
-	}
-	if (includeExampleDialogue && character.mesExample.trim()) {
-		sections.push(`## Example Dialogue\n${normalizeText(character.mesExample)}`);
-	}
-	return sections.join("\n\n");
-}
-
-function formatVariablesSnapshot(variables: ScopedVariables, mode: "kv" | "json" | "none"): string | null {
-	if (mode === "none") return null;
-	const flat = flattenScopedVariables(variables);
-	const keys = Object.keys(flat);
-	if (keys.length === 0) return null;
-
-	if (mode === "json") {
-		return `[State Variables]\n${JSON.stringify(flat, null, 2)}`;
-	}
-
-	const lines = keys.map((key) => `${key}: ${typeof flat[key] === "string" ? flat[key] : JSON.stringify(flat[key])}`);
-	return `[State Variables]\n${lines.join("\n")}`;
-}
-
-function detectStaticLeaks(blocks: readonly PromptMessage[]): string[] {
-	const warnings: string[] = [];
-	for (const block of blocks) {
-		for (const { pattern, label } of VOLATILE_LEAK_PATTERNS) {
-			if (pattern.test(block.content)) {
-				warnings.push(
-					`Potential cache-breaking ${label} detected in Tier 0 block "${block.source ?? block.role}". Move dynamic values to Tier 2.`,
-				);
-			}
-		}
-	}
-	return warnings;
-}
-
-interface DepthInjectionItem {
-	message: PromptMessage;
-	depth: number;
-	order: number;
-}
-
-function parseCharacterDepthPrompt(
-	character: CharacterCard,
-): { prompt: string; depth: number; role: MessageRole } | null {
-	const ext = character.extensions;
-	if (!ext || typeof ext !== "object" || Array.isArray(ext)) return null;
-	const raw = (ext as Record<string, unknown>).depth_prompt;
-	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-	const rec = raw as Record<string, unknown>;
-	if (typeof rec.prompt !== "string" || !rec.prompt.trim()) return null;
-	const rawDepth = rec.depth;
-	const depth = typeof rawDepth === "number" && Number.isFinite(rawDepth) && rawDepth >= 0 ? Math.floor(rawDepth) : 4;
-	const rawRole = rec.role;
-	const role: MessageRole =
-		rawRole === "system" || rawRole === "user" || rawRole === "assistant"
-			? rawRole
-			: rawRole === 1
-				? "user"
-				: rawRole === 2
-					? "assistant"
-					: "system";
-	return { prompt: normalizeText(rec.prompt), depth, role };
-}
-
-function insertAtDepthMessages(
-	baseMessages: readonly PromptMessage[],
-	minInsertIndex: number,
-	chatMessageIndices: readonly number[],
-	depthZeroInsertIndex: number,
-	depthItems: readonly DepthInjectionItem[],
-): PromptMessage[] {
-	if (depthItems.length === 0) {
-		return [...baseMessages];
-	}
-	const result = [...baseMessages];
-	const chatCount = chatMessageIndices.length;
-	// Sort by depth descending (larger depth inserts earlier), preserving order for equal depths
-	const sorted = [...depthItems].sort((a, b) => {
-		if (a.depth !== b.depth) return b.depth - a.depth;
-		return a.order - b.order;
-	});
-	let insertedSoFar = 0;
-	for (const item of sorted) {
-		let targetBaseIdx: number;
-		if (item.depth === 0) {
-			targetBaseIdx = Math.max(minInsertIndex, depthZeroInsertIndex);
-		} else {
-			const chatPos = chatCount - item.depth;
-			targetBaseIdx = chatPos >= 0 ? chatMessageIndices[chatPos] : minInsertIndex;
-			targetBaseIdx = Math.max(minInsertIndex, targetBaseIdx);
-		}
-		const insertIdx = Math.min(result.length, targetBaseIdx + insertedSoFar);
-		result.splice(insertIdx, 0, item.message);
-		insertedSoFar++;
-	}
-	return result;
-}
+export { stripReasoningTags };
 
 /**
  * Cache-First 3-Tier Prompt Compiler.
@@ -166,8 +42,9 @@ function insertAtDepthMessages(
  *   mutated by dynamic lorebooks or variables. Optional checkpoint compaction only triggers when
  *   exceeding `maxContextTokens`.
  * - **Tier 2 (Volatile Tail Suffix)**: Dynamic keyword-triggered lorebooks, live variable snapshots,
- *   author's note, post-history instructions, dynamic injections, and current user input are placed
- *   strictly *after* Tier 0 + Tier 1 so the entire prefix stays byte-identical across turns.
+ *   author's note, dynamic injections, current user input, depth-injected preset/lorebook/character
+ *   blocks, post-history instructions, jailbreak blocks, and assistant prefill blocks are placed
+ *   strictly *after* Tier 0 + Tier 1 (or at configured depth) so the prefix stays byte-identical.
  */
 export class PromptCompiler {
 	compile(input: PromptCompileInput): CompiledPrompt {
@@ -179,27 +56,11 @@ export class PromptCompiler {
 		const transformLorebookContent = options.transformLorebookContent;
 
 		// Collect all lorebooks (character-embedded + external), skipping disabled books before deduplicating by id/ref
-		const allLorebooks: Lorebook[] = [];
-		const seenLorebookIds = new Set<string>();
-		if (
-			!options.skipEmbeddedCharacterBook &&
-			input.character.characterBook &&
-			input.character.characterBook.enabled !== false
-		) {
-			allLorebooks.push(input.character.characterBook);
-			if (input.character.characterBook.id) {
-				seenLorebookIds.add(input.character.characterBook.id);
-			}
-		}
-		if (input.lorebooks) {
-			for (const book of input.lorebooks) {
-				if (book.enabled === false) continue;
-				if (!options.skipEmbeddedCharacterBook && book === input.character.characterBook) continue;
-				if (book.id && seenLorebookIds.has(book.id)) continue;
-				if (book.id) seenLorebookIds.add(book.id);
-				allLorebooks.push(book);
-			}
-		}
+		const allLorebooks = collectActiveLorebooks(
+			input.character,
+			input.lorebooks,
+			Boolean(options.skipEmbeddedCharacterBook),
+		);
 
 		// Filter visible history messages
 		const visibleHistory = input.history.filter((msg) => !msg.isHidden);
@@ -228,53 +89,15 @@ export class PromptCompiler {
 		};
 
 		// Partition constant & dynamic entries by position while preserving deterministic insertionOrder
-		const constantBeforeChar: LorebookEntry[] = [];
-		const constantAfterChar: LorebookEntry[] = [];
-		const beforeAnEntries: Array<{ entry: LorebookEntry; isConstant: boolean }> = [];
-		const afterAnEntries: Array<{ entry: LorebookEntry; isConstant: boolean }> = [];
-		const dynamicBeforeChar: LorebookEntry[] = [];
-		const dynamicAfterChar: LorebookEntry[] = [];
-		const atDepthEntries: Array<{ entry: LorebookEntry; isConstant: boolean }> = [];
-
-		for (const entry of constantEntries) {
-			switch (entry.position) {
-				case "before_char":
-					constantBeforeChar.push(entry);
-					break;
-				case "before_an":
-					beforeAnEntries.push({ entry, isConstant: true });
-					break;
-				case "after_an":
-					afterAnEntries.push({ entry, isConstant: true });
-					break;
-				case "at_depth":
-					atDepthEntries.push({ entry, isConstant: true });
-					break;
-				default:
-					constantAfterChar.push(entry);
-					break;
-			}
-		}
-
-		for (const entry of dynamicEntries) {
-			switch (entry.position) {
-				case "before_char":
-					dynamicBeforeChar.push(entry);
-					break;
-				case "before_an":
-					beforeAnEntries.push({ entry, isConstant: false });
-					break;
-				case "after_an":
-					afterAnEntries.push({ entry, isConstant: false });
-					break;
-				case "at_depth":
-					atDepthEntries.push({ entry, isConstant: false });
-					break;
-				default:
-					dynamicAfterChar.push(entry);
-					break;
-			}
-		}
+		const {
+			constantBeforeChar,
+			constantAfterChar,
+			beforeAnEntries,
+			afterAnEntries,
+			dynamicBeforeChar,
+			dynamicAfterChar,
+			atDepthEntries,
+		} = partitionLorebookEntries(constantEntries, dynamicEntries);
 
 		// ==================== TIER 0: IMMUTABLE STATIC PREFIX ====================
 		const tier0Blocks: PromptMessage[] = [];
@@ -297,18 +120,28 @@ export class PromptCompiler {
 			});
 		}
 
-		// Static preset blocks (tier !== 2)
-		const tier2PresetBlocks: PromptMessage[] = [];
+		// Partition preset blocks: Tier 0 static vs Tier 2 (depth-injected, post-history, assistant prefill)
+		const presetDepthBlocks: Array<{ message: PromptMessage; depth: number }> = [];
+		const postHistoryPresetBlocks: PromptMessage[] = [];
+		const assistantPrefillBlocks: PromptMessage[] = [];
 		if (input.preset?.promptBlocks) {
 			for (const block of input.preset.promptBlocks) {
 				if (!block.enabled || !block.content.trim()) continue;
 				if (block.tier === 2) {
-					tier2PresetBlocks.push({
+					const promptMsg: PromptMessage = {
 						role: block.role,
 						content: normalizeText(block.content),
 						tier: 2,
 						source: `preset.block.${block.identifier}`,
-					});
+					};
+					const resolvedDepth = resolvePresetBlockDepth(block);
+					if (resolvedDepth !== undefined) {
+						presetDepthBlocks.push({ message: promptMsg, depth: resolvedDepth });
+					} else if (block.role === "assistant") {
+						assistantPrefillBlocks.push(promptMsg);
+					} else {
+						postHistoryPresetBlocks.push(promptMsg);
+					}
 				} else {
 					tier0Blocks.push({
 						role: block.role,
@@ -368,14 +201,15 @@ export class PromptCompiler {
 
 		// ==================== TIER 2: VOLATILE TAIL SUFFIX ====================
 		// Built before Tier 1 compaction so we know Tier 2's exact token budget.
-		const tier2TailBlocks: PromptMessage[] = [];
+		const tier2PreUserBlocks: PromptMessage[] = [];
+		const tier2PostUserBlocks: PromptMessage[] = [];
 		const depthInjections: DepthInjectionItem[] = [];
 		let depthOrderCounter = 0;
 
 		for (const entry of [...dynamicBeforeChar, ...dynamicAfterChar]) {
 			const content = formatEntryContent(entry);
 			if (!content) continue;
-			tier2TailBlocks.push({
+			tier2PreUserBlocks.push({
 				role: entry.role ?? "system",
 				content,
 				tier: 2,
@@ -386,7 +220,7 @@ export class PromptCompiler {
 		if (input.variables) {
 			const snapshot = formatVariablesSnapshot(input.variables, variableSnapshotMode);
 			if (snapshot) {
-				tier2TailBlocks.push({
+				tier2PreUserBlocks.push({
 					role: "system",
 					content: snapshot,
 					tier: 2,
@@ -398,7 +232,7 @@ export class PromptCompiler {
 		for (const { entry, isConstant } of beforeAnEntries) {
 			const content = formatEntryContent(entry);
 			if (!content) continue;
-			tier2TailBlocks.push({
+			tier2PreUserBlocks.push({
 				role: entry.role ?? "system",
 				content,
 				tier: 2,
@@ -407,7 +241,7 @@ export class PromptCompiler {
 		}
 
 		if (input.authorsNote?.trim()) {
-			tier2TailBlocks.push({
+			tier2PreUserBlocks.push({
 				role: "system",
 				content: normalizeText(input.authorsNote),
 				tier: 2,
@@ -418,7 +252,7 @@ export class PromptCompiler {
 		for (const { entry, isConstant } of afterAnEntries) {
 			const content = formatEntryContent(entry);
 			if (!content) continue;
-			tier2TailBlocks.push({
+			tier2PreUserBlocks.push({
 				role: entry.role ?? "system",
 				content,
 				tier: 2,
@@ -427,7 +261,7 @@ export class PromptCompiler {
 		}
 
 		if (input.sessionGuide?.trim()) {
-			tier2TailBlocks.push({
+			tier2PreUserBlocks.push({
 				role: "system",
 				content: `[Session Guide]\n${normalizeText(input.sessionGuide)}`,
 				tier: 2,
@@ -435,26 +269,11 @@ export class PromptCompiler {
 			});
 		}
 
-		tier2TailBlocks.push(...tier2PresetBlocks);
-
-		const postHistory =
-			input.postHistoryInstructions?.trim() ||
-			input.preset?.postHistoryInstructions?.trim() ||
-			input.character.postHistoryInstructions.trim();
-		if (postHistory) {
-			tier2TailBlocks.push({
-				role: "system",
-				content: normalizeText(postHistory),
-				tier: 2,
-				source: "postHistoryInstructions",
-			});
-		}
-
 		if (input.dynamicInjections) {
 			for (let i = 0; i < input.dynamicInjections.length; i++) {
 				const inj = input.dynamicInjections[i];
 				if (!inj.content.trim()) continue;
-				tier2TailBlocks.push({
+				tier2PreUserBlocks.push({
 					role: inj.role ?? "system",
 					content: normalizeText(inj.content),
 					tier: 2,
@@ -463,23 +282,42 @@ export class PromptCompiler {
 			}
 		}
 
-		if (input.userInput?.trim()) {
-			tier2TailBlocks.push({
-				role: "user",
-				content: normalizeText(input.userInput),
+		const userInputMessage: PromptMessage | undefined = input.userInput?.trim()
+			? {
+					role: "user",
+					content: normalizeText(input.userInput),
+					tier: 2,
+					source: "userInput",
+				}
+			: undefined;
+
+		// Post-history instructions, jailbreak / post-history preset blocks, retry steering, and assistant prefill
+		// belong AFTER the current user turn (not dumped before userInput).
+		const postHistory =
+			input.postHistoryInstructions?.trim() ||
+			input.preset?.postHistoryInstructions?.trim() ||
+			input.character.postHistoryInstructions.trim();
+		if (postHistory) {
+			tier2PostUserBlocks.push({
+				role: "system",
+				content: normalizeText(postHistory),
 				tier: 2,
-				source: "userInput",
+				source: "postHistoryInstructions",
 			});
 		}
 
+		tier2PostUserBlocks.push(...postHistoryPresetBlocks);
+
 		if (input.steeringInstruction?.trim()) {
-			tier2TailBlocks.push({
+			tier2PostUserBlocks.push({
 				role: "system",
 				content: `[User Steering Instruction]\n${normalizeText(input.steeringInstruction)}`,
 				tier: 2,
 				source: "retry.steering",
 			});
 		}
+
+		tier2PostUserBlocks.push(...assistantPrefillBlocks);
 
 		// Collect at_depth lorebook entries (always Tier 2 so Tier 0/1 KV-cache prefix stays immutable)
 		for (const { entry, isConstant } of atDepthEntries) {
@@ -516,6 +354,20 @@ export class PromptCompiler {
 			});
 		}
 
+		// Collect depth-injected Tier 2 preset blocks (honoring injectionDepth)
+		for (const presetDepth of presetDepthBlocks) {
+			depthInjections.push({
+				depth: presetDepth.depth,
+				order: depthOrderCounter++,
+				message: presetDepth.message,
+			});
+		}
+
+		const tier2TailBlocks: PromptMessage[] = [
+			...tier2PreUserBlocks,
+			...(userInputMessage ? [userInputMessage] : []),
+			...tier2PostUserBlocks,
+		];
 		const tier2Blocks: PromptMessage[] = [...tier2TailBlocks, ...depthInjections.map((d) => d.message)];
 		const tier2Tokens = estimateMessagesTokens(tier2Blocks, tokenEstimator);
 		const tier2: Tier2VolatileTail = {
@@ -580,21 +432,16 @@ export class PromptCompiler {
 		for (let i = 0; i < tier1Messages.length; i++) {
 			chatMessageIndices.push(tier0Blocks.length + i);
 		}
-		let userInputIndex = -1;
-		let steeringIndex = -1;
-		for (let i = tier0Blocks.length + tier1Messages.length; i < baseAllMessages.length; i++) {
-			const src = baseAllMessages[i]?.source;
-			if (src === "userInput") {
-				userInputIndex = i;
-			} else if (src === "retry.steering" && steeringIndex === -1) {
-				steeringIndex = i;
-			}
-		}
+		const userInputIndex = userInputMessage
+			? tier0Blocks.length + tier1Messages.length + tier2PreUserBlocks.length
+			: -1;
 		if (userInputIndex !== -1) {
 			chatMessageIndices.push(userInputIndex);
 		}
 		const depthZeroInsertIndex =
-			userInputIndex !== -1 ? userInputIndex + 1 : steeringIndex !== -1 ? steeringIndex : baseAllMessages.length;
+			userInputIndex !== -1
+				? userInputIndex + 1
+				: tier0Blocks.length + tier1Messages.length + tier2PreUserBlocks.length;
 		const allMessages = insertAtDepthMessages(
 			baseAllMessages,
 			tier0Blocks.length,

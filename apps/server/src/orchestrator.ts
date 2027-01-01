@@ -76,6 +76,7 @@ import {
 	type TriggerRuntimeHost,
 } from "@pi-sillytavern/risu-compat";
 import { getBuiltInPreset, getBuiltInPresets } from "./builtin-presets.ts";
+import { adjustCheckpointIndex } from "./checkpoint-utils.ts";
 import {
 	type CompatPromptSessionContext,
 	compileCompatPrompt,
@@ -886,6 +887,7 @@ export class ChatOrchestrator {
 		const chatState = this.getChatState(session.id);
 		const prevVarsJson = JSON.stringify(context.variables.chat);
 		const prevGlobalJson = JSON.stringify(context.variables.global);
+		const prevMessagesList = session.messages.slice();
 		const prevMsgs = snapshotMessages(session.messages);
 		const host = this.createTriggerHost(session, context, { disposalEpoch: effectiveEpoch });
 		const result = await chatState.triggerEngine.runTriggers(triggerType, context.triggerScripts, host, options);
@@ -917,6 +919,7 @@ export class ChatOrchestrator {
 				prevGlobalJson,
 			);
 		}
+		chatState.checkpointIndex = adjustCheckpointIndex(prevMessagesList, session.messages, chatState.checkpointIndex);
 		return result;
 	}
 
@@ -2256,10 +2259,12 @@ export class ChatOrchestrator {
 				await this.store.chatStore.deleteMessage(chatId, body.messageId);
 				const chatState = this.chatStates.get(chatId);
 				if (chatState) {
-					const remainingCount = session.messages.filter((m) => m.id !== body.messageId && !m.isHidden).length;
-					if (remainingCount < chatState.checkpointIndex) {
-						chatState.checkpointIndex = 0;
-					}
+					const remainingMessages = session.messages.filter((m) => m.id !== body.messageId);
+					chatState.checkpointIndex = adjustCheckpointIndex(
+						session.messages,
+						remainingMessages,
+						chatState.checkpointIndex,
+					);
 				}
 			} else if (body.action === "swipe") {
 				if (!body.messageId) throw new Error("swipe action requires messageId");
@@ -2288,6 +2293,7 @@ export class ChatOrchestrator {
 					helper,
 					host,
 				} = await this.createTavernRuntime(chatId, disposalEpoch);
+				const prevRuntimeMessages = runtimeSession.messages.slice();
 				const snapshot = captureRuntimeSnapshot(runtimeSession, host, character, lorebooks);
 				slashResult = await helper.triggerSlash(body.command);
 
@@ -2302,10 +2308,11 @@ export class ChatOrchestrator {
 				chatState.dynamicInjections = host.getPromptInjections();
 				await persistRuntimeMutations(this.store, chatId, runtimeSession, host, character, preset?.id, snapshot);
 
-				const visibleCount = runtimeSession.messages.filter((m) => !m.isHidden).length;
-				if (visibleCount < chatState.checkpointIndex) {
-					chatState.checkpointIndex = 0;
-				}
+				chatState.checkpointIndex = adjustCheckpointIndex(
+					prevRuntimeMessages,
+					runtimeSession.messages,
+					chatState.checkpointIndex,
+				);
 
 				if (slashResult.trim() && !this.isChatDisposedSince(chatId, disposalEpoch)) {
 					const now = Date.now();
@@ -2370,6 +2377,7 @@ export class ChatOrchestrator {
 				throw err;
 			}
 			const { session, character, preset, lorebooks, host, helper, rpcHost } = runtime;
+			const prevRpcMessages = session.messages.slice();
 			const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks);
 
 			let rpcContextMessageId: string | undefined;
@@ -2482,10 +2490,7 @@ export class ChatOrchestrator {
 			chatState.dynamicInjections = host.getPromptInjections();
 			await persistRuntimeMutations(this.store, chatId, session, host, character, preset?.id, snapshot);
 
-			const visibleCount = session.messages.filter((m) => !m.isHidden).length;
-			if (visibleCount < chatState.checkpointIndex) {
-				chatState.checkpointIndex = 0;
-			}
+			chatState.checkpointIndex = adjustCheckpointIndex(prevRpcMessages, session.messages, chatState.checkpointIndex);
 
 			if (propagatedEvents.length > 0 && !finalResponse.error) {
 				return { ...finalResponse, events: propagatedEvents };
@@ -3055,51 +3060,9 @@ export class ChatOrchestrator {
 
 			const cbsVars = toCbsVariables(ctx.variables.chat);
 
-			// 1. Apply editinput regex + Lua editInput hooks, then append user message if provided (skipped on regenerate/continue)
+			// Snapshot all 4 variable scopes and checkpoint index BEFORE Lua `editInput` hooks run
+			// so variable edits made during `editInput` are both persisted on commit and rolled back on abort.
 			let appendedUserMsgId: string | undefined;
-			let processedUserInput = isRegenerate || isContinue ? "" : (options.userInput?.trim() ?? "");
-			if (processedUserInput) {
-				processedUserInput = applyRegexScripts(processedUserInput, ctx.regexScripts, {
-					stage: "editinput",
-					cbsContext: {
-						char: ctx.character.name,
-						user: activeUserName,
-						variables: cbsVars,
-					},
-				});
-
-				if (ctx.triggerScripts.length > 0) {
-					const editInputHost = this.createTriggerHost(session, ctx, { disposalEpoch });
-					const editInputRes = await chatState.triggerEngine.runEditHooks(
-						"editInput",
-						processedUserInput,
-						ctx.triggerScripts,
-						editInputHost,
-					);
-					processedUserInput = editInputRes.text;
-					triggerWarnings.push(...editInputRes.warnings);
-				}
-
-				if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
-					yield { event: "error", data: { message: "Generation aborted" } };
-					return;
-				}
-
-				const now = Date.now();
-				const userMsg: ChatMessage = {
-					id: randomUUID(),
-					role: "user",
-					name: activeUserName,
-					content: processedUserInput,
-					swipes: [{ id: randomUUID(), content: processedUserInput, createdAt: now }],
-					swipeId: 0,
-					createdAt: now,
-				};
-				await this.store.chatStore.appendMessage(chatId, userMsg, now);
-				session.messages.push(userMsg);
-				appendedUserMsgId = userMsg.id;
-			}
-
 			const preTurnVariables = {
 				chat: structuredClone(ctx.variables.chat),
 				global: structuredClone(ctx.variables.global),
@@ -3175,6 +3138,51 @@ export class ChatOrchestrator {
 				}
 			};
 			rollbackPending = rollbackAppendedUserMessage;
+
+			// 1. Apply editinput regex + Lua editInput hooks, then append user message if provided (skipped on regenerate/continue)
+			let processedUserInput = isRegenerate || isContinue ? "" : (options.userInput?.trim() ?? "");
+			if (processedUserInput) {
+				processedUserInput = applyRegexScripts(processedUserInput, ctx.regexScripts, {
+					stage: "editinput",
+					cbsContext: {
+						char: ctx.character.name,
+						user: activeUserName,
+						variables: cbsVars,
+					},
+				});
+
+				if (ctx.triggerScripts.length > 0) {
+					const editInputHost = this.createTriggerHost(session, ctx, { disposalEpoch });
+					const editInputRes = await chatState.triggerEngine.runEditHooks(
+						"editInput",
+						processedUserInput,
+						ctx.triggerScripts,
+						editInputHost,
+					);
+					processedUserInput = editInputRes.text;
+					triggerWarnings.push(...editInputRes.warnings);
+				}
+
+				if (controller.signal.aborted || this.isChatDisposedSince(chatId, disposalEpoch)) {
+					await rollbackAppendedUserMessage();
+					yield { event: "error", data: { message: "Generation aborted" } };
+					return;
+				}
+
+				const now = Date.now();
+				const userMsg: ChatMessage = {
+					id: randomUUID(),
+					role: "user",
+					name: activeUserName,
+					content: processedUserInput,
+					swipes: [{ id: randomUUID(), content: processedUserInput, createdAt: now }],
+					swipeId: 0,
+					createdAt: now,
+				};
+				await this.store.chatStore.appendMessage(chatId, userMsg, now);
+				session.messages.push(userMsg);
+				appendedUserMsgId = userMsg.id;
+			}
 
 			// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput), staging variable mutations until turn commit
 			if (ctx.triggerScripts.length > 0 && !isRegenerate && !isContinue) {

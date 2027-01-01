@@ -146,8 +146,8 @@ describe("@pi-sillytavern/cli fail-closed provider & REPL stream counterexamples
 		});
 
 		expect(callCount).toBe(3);
-		// None of the failed turns (1 and 2) should have polluted history before turn 3!
-		expect(recordedHistoryLengths).toEqual([0, 0, 0]);
+		// History starts with the 1 opening greeting (card.firstMes); none of the failed turns (1 and 2) should have polluted history before turn 3!
+		expect(recordedHistoryLengths).toEqual([1, 1, 1]);
 		const stderrText = stderrChunks.join("");
 		expect(stderrText).toContain("simulated provider error event");
 		expect(stderrText).toContain("without a terminal done event");

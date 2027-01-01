@@ -33,7 +33,15 @@ import {
 	type TriggerEngine,
 	type TriggerRuntimeHost,
 } from "@pi-sillytavern/risu-compat";
+import {
+	applyPromptOnlyHistoryRegex,
+	applyTier2PostProcessing,
+	getActiveChatMessageText,
+	type Tier2PostProcessOptions,
+} from "./compat-prompt-helpers.ts";
 import { seedRisuDefaultVariables, toCbsVariables } from "./risu-helpers.ts";
+
+export { applyTier2PostProcessing, type Tier2PostProcessOptions };
 
 export interface CompatPromptSessionContext {
 	character: CharacterCard;
@@ -44,20 +52,6 @@ export interface CompatPromptSessionContext {
 	variables: ScopedVariables;
 	activeUserName: string;
 	activeUserPersona: string;
-}
-
-export interface Tier2PostProcessOptions {
-	blocks: PromptMessage[];
-	characterName: string;
-	activeUserName: string;
-	variables: ScopedVariables;
-	regexScripts: RegexScript[];
-	triggerScripts: TriggerScript[];
-	triggerEngine?: TriggerEngine;
-	createReadOnlyTriggerHost?: () => TriggerRuntimeHost;
-	skipEditRequestHooks?: boolean;
-	onEnterEditRequest?: () => void;
-	onExitEditRequest?: () => void;
 }
 
 export interface CompileCompatPromptInput {
@@ -89,54 +83,6 @@ export interface CompileCompatRawPromptInput {
 	skipEditRequestHooks?: boolean;
 	onEnterEditRequest?: () => void;
 	onExitEditRequest?: () => void;
-}
-
-/**
- * Applies `editprocess` regex scripts and Lua `editRequest` hooks to Tier 2 blocks only,
- * preserving Tier 0 and Tier 1 prefix immutability for KV prompt caching.
- */
-export async function applyTier2PostProcessing(options: Tier2PostProcessOptions): Promise<string[]> {
-	const triggerWarnings: string[] = [];
-
-	if (options.regexScripts.length > 0) {
-		for (const block of options.blocks) {
-			block.content = applyRegexScripts(block.content, options.regexScripts, {
-				stage: "editprocess",
-				isPrompt: true,
-				cbsContext: {
-					char: options.characterName,
-					user: options.activeUserName,
-					variables: toCbsVariables(options.variables.chat),
-				},
-			});
-		}
-	}
-
-	if (
-		!options.skipEditRequestHooks &&
-		options.triggerScripts.length > 0 &&
-		options.triggerEngine &&
-		options.createReadOnlyTriggerHost
-	) {
-		const reqHost = options.createReadOnlyTriggerHost();
-		options.onEnterEditRequest?.();
-		try {
-			for (const block of options.blocks) {
-				const editReqRes = await options.triggerEngine.runEditHooks(
-					"editRequest",
-					block.content,
-					options.triggerScripts,
-					reqHost,
-				);
-				block.content = editReqRes.text;
-				triggerWarnings.push(...editReqRes.warnings);
-			}
-		} finally {
-			options.onExitEditRequest?.();
-		}
-	}
-
-	return triggerWarnings;
 }
 
 /**
@@ -295,44 +241,21 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 		compileOptions.transformLorebookContent = transformLorebookContent;
 	}
 
-	const promptHistoryRegexScripts = context.regexScripts.filter(
-		(script) =>
-			!script.disabled &&
-			script.promptOnly &&
-			(script.placement.includes("user_input") || script.placement.includes("ai_output")),
-	);
-	const promptHistoryCbsContext = {
-		char: cbsCharacter.name,
-		user: activeUserName,
-		variables: toCbsVariables(variables.chat),
-		globalVariables: toCbsVariables(variables.global),
-	};
-	const visibleHistory = input.history.filter((m) => !m.isHidden && m.role !== "system");
-	const promptHistory =
-		promptHistoryRegexScripts.length > 0
-			? input.history.map((msg) => {
-					if (msg.isHidden || msg.role === "system") return msg;
-					const visibleIdx = visibleHistory.indexOf(msg);
-					const depth = visibleIdx >= 0 ? Math.max(0, visibleHistory.length - 1 - visibleIdx) : undefined;
-					const placement = msg.role === "user" ? "user_input" : "ai_output";
-					const regexedContent = applyRegexScripts(msg.content, promptHistoryRegexScripts, {
-						placement,
-						characterOverride: msg.name ?? cbsCharacter.name,
-						isPrompt: true,
-						isMarkdown: false,
-						depth,
-						cbsContext: promptHistoryCbsContext,
-					});
-					return regexedContent === msg.content ? msg : { ...msg, content: regexedContent };
-				})
-			: input.history;
+	const { promptHistory, promptUserInput } = applyPromptOnlyHistoryRegex({
+		history: input.history,
+		userInput: input.userInput,
+		regexScripts: context.regexScripts,
+		characterName: cbsCharacter.name,
+		activeUserName,
+		variables,
+	});
 
 	const compiled = await templatePlugin.compileWithTemplates({
 		character: cbsCharacter,
 		preset,
 		lorebooks: allLorebooks,
 		history: promptHistory,
-		userInput: input.userInput,
+		userInput: promptUserInput,
 		variables,
 		chatId: session.id,
 		runType: input.runType,
@@ -389,6 +312,15 @@ export async function compileCompatRawPrompt(input: CompileCompatRawPromptInput)
 		session.variables = { ...variables.chat };
 	}
 
+	const { promptHistory: rawPromptHistory, promptUserInput: rawPromptUserInput } = applyPromptOnlyHistoryRegex({
+		history: session.messages,
+		userInput: rawConfig.user_input,
+		regexScripts: context.regexScripts,
+		characterName: character.name,
+		activeUserName,
+		variables,
+	});
+
 	const rawBlocks: PromptMessage[] = [];
 	let includedUserInput = false;
 	if (Array.isArray(rawConfig.ordered_prompts) && rawConfig.ordered_prompts.length > 0) {
@@ -396,20 +328,21 @@ export async function compileCompatRawPrompt(input: CompileCompatRawPromptInput)
 			const item = rawConfig.ordered_prompts[idx];
 			if (typeof item === "string") {
 				if (item === "user_input") {
-					if (rawConfig.user_input?.trim()) {
+					if (rawPromptUserInput?.trim()) {
 						rawBlocks.push({
 							role: "user",
-							content: rawConfig.user_input,
+							content: rawPromptUserInput,
 							tier: 2,
 							source: "tavern-helper.generateRaw.user_input",
 						});
 						includedUserInput = true;
 					}
 				} else if (item === "chat_history") {
-					for (const msg of session.messages) {
+					for (const msg of rawPromptHistory) {
+						if (msg.isHidden) continue;
 						rawBlocks.push({
 							role: msg.role,
-							content: msg.content,
+							content: getActiveChatMessageText(msg),
 							tier: 2,
 							messageId: msg.id,
 							source: "tavern-helper.generateRaw.chat_history",
@@ -445,10 +378,10 @@ export async function compileCompatRawPrompt(input: CompileCompatRawPromptInput)
 		}
 	}
 
-	if (!includedUserInput && rawConfig.user_input?.trim()) {
+	if (!includedUserInput && rawPromptUserInput?.trim()) {
 		rawBlocks.push({
 			role: "user",
-			content: rawConfig.user_input,
+			content: rawPromptUserInput,
 			tier: 2,
 			source: "tavern-helper.generateRaw.user_input",
 		});

@@ -12,7 +12,6 @@ const MAX_SOURCE_LINES = 500;
 // Ratcheted allowlist ONLY for untouched legacy files that pre-date the <= 500 lines guard.
 // All new source files and all `packages/ai-bridge/src/**` files MUST be strictly <= 500 lines.
 const LEGACY_LINE_LIMITS = {
-	"apps/server/src/compat-prompt-pipeline.ts": 555,
 	"apps/server/src/orchestrator.ts": 3660,
 	"apps/server/src/server.ts": 2250,
 	"apps/server/src/store.ts": 1485,
@@ -32,7 +31,6 @@ const LEGACY_LINE_LIMITS = {
 	"packages/plugin-compat/src/slash-runner/iframe-bridge.ts": 2595,
 	"packages/plugin-compat/src/slash-runner/iframe-compat-helpers.ts": 1525,
 	"packages/plugin-compat/src/slash-runner/tavern-helper.ts": 1910,
-	"packages/prompt-engine/src/compiler.ts": 645,
 	"packages/risu-compat/src/card-parser.ts": 820,
 	"packages/risu-compat/src/cbs.ts": 1360,
 	"packages/risu-compat/src/lua-engine.ts": 3510,
