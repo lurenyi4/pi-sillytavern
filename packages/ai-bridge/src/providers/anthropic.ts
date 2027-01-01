@@ -1,0 +1,326 @@
+import { formatForDeepSeek } from "@pi-sillytavern/prompt-engine";
+import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
+import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
+
+export interface AnthropicProviderOptions {
+	apiKey?: string;
+	authType?: "api_key" | "oauth";
+	baseURL?: string;
+	providerName?: string;
+	headers?: Record<string, string>;
+	/** Optional Anthropic API version header (default: "2023-06-01"). */
+	anthropicVersion?: string;
+	/** Optional custom fetch implementation (e.g. SSRF-safe pinned-IP fetch). */
+	fetch?: typeof fetch;
+}
+
+const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
+const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
+export const DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS = 300;
+
+interface AnthropicMessage {
+	role: "user" | "assistant";
+	content: string;
+}
+
+function buildAnthropicPayload(request: GenerateRequest): {
+	system?: string;
+	messages: AnthropicMessage[];
+	stablePrefixHash: string;
+} {
+	const formatted = formatForDeepSeek(request.compiledPrompt);
+	const systemParts: string[] = [];
+	const rawMessages: AnthropicMessage[] = [];
+
+	for (const msg of formatted.messages) {
+		const text = typeof msg.content === "string" ? msg.content : "";
+		if (!text) continue;
+		if (msg.role === "system") {
+			systemParts.push(text);
+		} else {
+			const role: "user" | "assistant" = msg.role === "assistant" ? "assistant" : "user";
+			const last = rawMessages[rawMessages.length - 1];
+			if (last && last.role === role) {
+				last.content = `${last.content}\n\n${text}`;
+			} else {
+				rawMessages.push({ role, content: text });
+			}
+		}
+	}
+
+	if (rawMessages.length === 0) {
+		rawMessages.push({ role: "user", content: "Hello." });
+	} else if (rawMessages[0].role !== "user") {
+		rawMessages.unshift({ role: "user", content: "(conversation begins)" });
+	}
+
+	return {
+		...(systemParts.length > 0 ? { system: systemParts.join("\n\n") } : {}),
+		messages: rawMessages,
+		stablePrefixHash: formatted.stablePrefixHash,
+	};
+}
+
+function resolveMessagesEndpoint(baseURL: string): string {
+	const trimmed = baseURL.replace(/\/+$/, "");
+	if (trimmed.endsWith("/v1/messages")) return trimmed;
+	if (trimmed.endsWith("/v1")) return `${trimmed}/messages`;
+	return `${trimmed}/v1/messages`;
+}
+
+function extractErrorMessage(parsed: unknown, fallback: string): string {
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return fallback;
+	const rec = parsed as Record<string, unknown>;
+	const err = rec.error;
+	if (typeof err === "string" && err.trim()) return err.trim();
+	if (err && typeof err === "object" && !Array.isArray(err)) {
+		const msg = (err as Record<string, unknown>).message;
+		if (typeof msg === "string" && msg.trim()) return msg.trim();
+	}
+	if (typeof rec.message === "string" && rec.message.trim()) return rec.message.trim();
+	return fallback;
+}
+
+/**
+ * Native-fetch Anthropic Messages API streaming provider (`api: "anthropic-messages"`).
+ *
+ * Supports official Anthropic endpoints and Pi-configured Anthropic-compatible partner
+ * coding plan endpoints with custom `baseURL` and `headers`, prompt cache metrics
+ * (`cache_read_input_tokens` / `cache_creation_input_tokens`), and fail-closed HTTP handling.
+ */
+export class AnthropicProvider implements LLMProvider {
+	readonly name: string;
+	readonly promptCacheTtlSeconds = DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS;
+	private readonly apiKey: string;
+	private readonly authType: "api_key" | "oauth";
+	private readonly baseURL: string;
+	private readonly headers: Record<string, string>;
+	private readonly anthropicVersion: string;
+	private readonly fetchImpl: typeof fetch;
+
+	constructor(options: AnthropicProviderOptions = {}) {
+		this.name = options.providerName ?? "anthropic";
+		this.apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY ?? "";
+		this.authType = options.authType ?? "api_key";
+		this.baseURL = options.baseURL?.trim() || DEFAULT_ANTHROPIC_BASE_URL;
+		this.headers = { ...(options.headers ?? {}) };
+		this.anthropicVersion = options.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION;
+		this.fetchImpl = options.fetch ?? globalThis.fetch;
+	}
+
+	async *stream(request: GenerateRequest): AsyncGenerator<StreamEvent, void, unknown> {
+		const { system, messages, stablePrefixHash } = buildAnthropicPayload(request);
+		const cacheKey = `${request.model}:${stablePrefixHash}`;
+
+		yield {
+			type: "start",
+			provider: this.name,
+			model: request.model,
+			cacheKey,
+			explicitCacheUsed: false,
+		};
+
+		const usePromptCache = request.cache?.enabled !== false;
+		const body: Record<string, unknown> = {
+			model: request.model,
+			max_tokens: request.maxTokens ?? DEFAULT_ANTHROPIC_MAX_TOKENS,
+			stream: true,
+			messages,
+		};
+		if (system) {
+			body.system = usePromptCache ? [{ type: "text", text: system, cache_control: { type: "ephemeral" } }] : system;
+		}
+		if (request.temperature !== undefined) body.temperature = request.temperature;
+		if (request.topP !== undefined) body.top_p = request.topP;
+		if (request.topK !== undefined) body.top_k = request.topK;
+		if (request.stopSequences && request.stopSequences.length > 0) {
+			body.stop_sequences = request.stopSequences;
+		}
+
+		const headers: Record<string, string> = {
+			"content-type": "application/json",
+			"anthropic-version": this.anthropicVersion,
+			...this.headers,
+		};
+		if (
+			this.apiKey &&
+			!Object.keys(headers).some((k) => k.toLowerCase() === "x-api-key" || k.toLowerCase() === "authorization")
+		) {
+			if (this.authType === "oauth") {
+				headers.Authorization = `Bearer ${this.apiKey}`;
+			} else {
+				headers["x-api-key"] = this.apiKey;
+			}
+		}
+
+		const endpoint = resolveMessagesEndpoint(this.baseURL);
+		let content = "";
+		let reasoning = "";
+		let finishReason: string | undefined;
+		let inputTokens = 0;
+		let outputTokens = 0;
+		let cacheReadTokens = 0;
+		let cacheWriteTokens = 0;
+		let latestUsage: UsageMetrics = createEmptyUsage();
+
+		try {
+			const res = await this.fetchImpl(endpoint, {
+				method: "POST",
+				headers,
+				body: JSON.stringify(body),
+				redirect: "manual",
+				...(request.signal ? { signal: request.signal } : {}),
+			});
+
+			if (res.status >= 300 && res.status < 400) {
+				await res.body?.cancel().catch(() => {});
+				throw new Error(`Provider returned unexpected HTTP ${res.status} redirect`);
+			}
+
+			if (!res.ok) {
+				let detail = `HTTP ${res.status}`;
+				try {
+					const raw = await res.text();
+					if (raw.trim()) {
+						detail = extractErrorMessage(JSON.parse(raw), detail);
+					}
+				} catch {
+					// Keep HTTP status detail
+				}
+				throw new Error(`Anthropic provider error (${this.name}): ${detail}`);
+			}
+
+			const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+			if (!contentType.includes("text/event-stream")) {
+				await res.body?.cancel().catch(() => {});
+				throw new Error(
+					`Provider returned HTTP ${res.status} with unexpected Content-Type "${contentType || "missing"}"`,
+				);
+			}
+
+			if (!res.body) {
+				throw new Error("Provider returned an empty stream response");
+			}
+
+			const reader = res.body.getReader();
+			const decoder = new TextDecoder("utf-8");
+			let buffer = "";
+			let eventCount = 0;
+
+			const processLine = (rawLine: string): StreamEvent | undefined => {
+				const line = rawLine.trim();
+				if (!line.startsWith("data:")) return undefined;
+				const payloadStr = line.slice(5).trim();
+				if (!payloadStr || payloadStr === "[DONE]") return undefined;
+
+				let parsed: unknown;
+				try {
+					parsed = JSON.parse(payloadStr);
+				} catch {
+					return undefined;
+				}
+				if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+				eventCount++;
+
+				const evt = parsed as Record<string, unknown>;
+				const evtType = evt.type;
+				if (evtType === "error") {
+					throw new Error(extractErrorMessage(evt, "Anthropic stream returned an error event"));
+				}
+				if (evtType === "message_start" && evt.message && typeof evt.message === "object") {
+					const usageObj = (evt.message as Record<string, unknown>).usage as Record<string, unknown> | undefined;
+					if (usageObj) {
+						const baseInput = typeof usageObj.input_tokens === "number" ? usageObj.input_tokens : 0;
+						cacheReadTokens =
+							typeof usageObj.cache_read_input_tokens === "number" ? usageObj.cache_read_input_tokens : 0;
+						cacheWriteTokens =
+							typeof usageObj.cache_creation_input_tokens === "number" ? usageObj.cache_creation_input_tokens : 0;
+						inputTokens = baseInput + cacheReadTokens + cacheWriteTokens;
+						if (typeof usageObj.output_tokens === "number") {
+							outputTokens = usageObj.output_tokens;
+						}
+						latestUsage = normalizeUsage({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+						return { type: "usage", usage: latestUsage };
+					}
+				} else if (evtType === "content_block_delta" && evt.delta && typeof evt.delta === "object") {
+					const delta = evt.delta as Record<string, unknown>;
+					if (delta.type === "text_delta" && typeof delta.text === "string" && delta.text) {
+						content += delta.text;
+						return { type: "text_delta", text: delta.text };
+					}
+					if (delta.type === "thinking_delta" && typeof delta.thinking === "string" && delta.thinking) {
+						reasoning += delta.thinking;
+						return { type: "reasoning_delta", text: delta.thinking };
+					}
+				} else if (evtType === "message_delta") {
+					const delta = evt.delta as Record<string, unknown> | undefined;
+					if (delta && typeof delta.stop_reason === "string") {
+						finishReason = delta.stop_reason;
+					}
+					const usageObj = evt.usage as Record<string, unknown> | undefined;
+					if (usageObj && typeof usageObj.output_tokens === "number") {
+						outputTokens = usageObj.output_tokens;
+						latestUsage = normalizeUsage({ inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens });
+						return { type: "usage", usage: latestUsage };
+					}
+				}
+				return undefined;
+			};
+
+			try {
+				while (true) {
+					const { done, value } = await reader.read();
+					if (done) {
+						buffer += decoder.decode();
+						if (buffer.length > 0) {
+							for (const rawLine of buffer.split(/\r?\n/)) {
+								const streamEvent = processLine(rawLine);
+								if (streamEvent) yield streamEvent;
+							}
+							buffer = "";
+						}
+						break;
+					}
+					if (request.signal?.aborted) {
+						throw new Error("Generation aborted");
+					}
+					buffer += decoder.decode(value, { stream: true });
+					const lines = buffer.split(/\r?\n/);
+					buffer = lines.pop() ?? "";
+
+					for (const rawLine of lines) {
+						const streamEvent = processLine(rawLine);
+						if (streamEvent) yield streamEvent;
+					}
+				}
+			} finally {
+				await reader.cancel().catch(() => {});
+				reader.releaseLock();
+			}
+
+			if (request.signal?.aborted) {
+				throw new Error("Generation aborted");
+			}
+			if (eventCount === 0) {
+				throw new Error("Provider returned an empty stream response");
+			}
+
+			yield {
+				type: "done",
+				content,
+				...(reasoning ? { reasoning } : {}),
+				usage: latestUsage,
+				...(finishReason ? { finishReason } : {}),
+			};
+		} catch (err) {
+			const error = err instanceof Error ? err : new Error(String(err));
+			yield { type: "error", error };
+			throw error;
+		}
+	}
+
+	async complete(request: GenerateRequest): Promise<GenerateResult> {
+		return collectStreamCompletion(this.name, request.model, this.stream(request));
+	}
+}

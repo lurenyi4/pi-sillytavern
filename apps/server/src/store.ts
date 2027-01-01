@@ -2,6 +2,14 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import {
+	findPiProviderConfig,
+	maskSecret,
+	type PiApiType,
+	type PiAuthType,
+	type PiLocalConfigSnapshot,
+	type PiProviderConfig,
+} from "@pi-sillytavern/ai-bridge";
+import {
 	type CharacterCard,
 	type ChatSession,
 	type ChatSessionSummary,
@@ -53,11 +61,13 @@ export function isModuleActiveForContext(
 	return true;
 }
 
-export type ProviderKeySource = "settings" | "env" | "none";
+export type ProviderKeySource = "settings" | "pi-local" | "env" | "none";
 
 export interface ServerSettings {
-	provider: "faux" | "gemini" | "deepseek";
+	provider: string;
 	model: string;
+	/** True once the user explicitly selects/saves a provider/model override in pi-sillytavern. */
+	explicitProviderOverride?: boolean;
 	/** Legacy single apiKey field (migrated into `apiKeys` on load and cleared on save). */
 	apiKey?: string;
 	/** Per-scope API keys keyed by `${provider}::${normalizedEndpointOrigin}`. */
@@ -83,10 +93,15 @@ export interface ServerSettings {
 export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 export const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 
-export function normalizeEndpointOrigin(provider: ServerSettings["provider"], baseURL?: string): string {
+export { findPiProviderConfig };
+
+export function normalizeEndpointOrigin(provider: string, baseURL?: string, piProvider?: PiProviderConfig): string {
 	if (provider === "faux") return "default";
-	const defaultUrl = provider === "gemini" ? DEFAULT_GEMINI_BASE_URL : DEFAULT_DEEPSEEK_BASE_URL;
-	const raw = provider === "deepseek" ? baseURL?.trim() || defaultUrl : defaultUrl;
+	const lower = provider.trim().toLowerCase();
+	const defaultUrl =
+		piProvider?.baseUrl ??
+		(lower === "gemini" || lower === "google" ? DEFAULT_GEMINI_BASE_URL : DEFAULT_DEEPSEEK_BASE_URL);
+	const raw = baseURL?.trim() || defaultUrl;
 	try {
 		return new URL(raw).origin.toLowerCase();
 	} catch {
@@ -94,35 +109,45 @@ export function normalizeEndpointOrigin(provider: ServerSettings["provider"], ba
 	}
 }
 
-export function buildCredentialScopeKey(provider: ServerSettings["provider"], baseURL?: string): string {
-	return `${provider}::${normalizeEndpointOrigin(provider, baseURL)}`;
+export function buildCredentialScopeKey(provider: string, baseURL?: string, piProvider?: PiProviderConfig): string {
+	return `${provider}::${normalizeEndpointOrigin(provider, baseURL, piProvider)}`;
 }
 
-export function isCustomEndpoint(provider: ServerSettings["provider"], baseURL?: string): boolean {
+export function isCustomEndpoint(provider: string, baseURL?: string, piProvider?: PiProviderConfig): boolean {
 	if (provider === "faux") return false;
-	const defaultOrigin = normalizeEndpointOrigin(provider, undefined);
-	return normalizeEndpointOrigin(provider, baseURL) !== defaultOrigin;
+	const defaultOrigin = normalizeEndpointOrigin(provider, undefined, piProvider);
+	return normalizeEndpointOrigin(provider, baseURL, piProvider) !== defaultOrigin;
 }
 
 export interface ResolvedProviderCredential {
 	apiKey?: string;
 	keySource: ProviderKeySource;
+	authType?: PiAuthType;
+	maskedKey?: string;
 	scopeKey: string;
 	normalizedOrigin: string;
 	effectiveBaseURL?: string;
 	isCustomBaseUrl: boolean;
+	headers?: Record<string, string>;
+	api?: PiApiType;
+	compat?: Record<string, unknown>;
 }
 
 export function resolveProviderCredential(
 	settings: ServerSettings,
-	provider: ServerSettings["provider"],
+	provider: string,
 	baseURL?: string,
 	submitted?: { apiKey?: string; clearApiKey?: boolean },
+	piConfig?: PiLocalConfigSnapshot,
 ): ResolvedProviderCredential {
-	const effectiveBaseURL = provider === "deepseek" ? baseURL?.trim() || undefined : undefined;
-	const normalizedOrigin = normalizeEndpointOrigin(provider, effectiveBaseURL);
+	const piProvider = findPiProviderConfig(piConfig, provider);
+	const lower = provider.trim().toLowerCase();
+	const explicitBaseURL = lower === "faux" ? undefined : baseURL?.trim() || piProvider?.baseUrl || undefined;
+	const normalizedOrigin = normalizeEndpointOrigin(provider, explicitBaseURL, piProvider);
 	const scopeKey = `${provider}::${normalizedOrigin}`;
-	const isCustomBaseUrl = isCustomEndpoint(provider, effectiveBaseURL);
+	const isCustomBaseUrl = isCustomEndpoint(provider, explicitBaseURL, piProvider);
+	const api: PiApiType =
+		piProvider?.api ?? (lower === "gemini" || lower === "google" ? "google-generative-ai" : "openai-completions");
 
 	if (provider === "faux") {
 		return {
@@ -140,10 +165,15 @@ export function resolveProviderCredential(
 		return {
 			apiKey: submittedKey,
 			keySource: "settings",
+			authType: "api_key",
+			maskedKey: maskSecret(submittedKey),
 			scopeKey,
 			normalizedOrigin,
-			effectiveBaseURL,
+			effectiveBaseURL: explicitBaseURL,
 			isCustomBaseUrl,
+			...(piProvider?.headers ? { headers: piProvider.headers } : {}),
+			api,
+			...(piProvider?.compat ? { compat: piProvider.compat } : {}),
 		};
 	}
 
@@ -153,25 +183,59 @@ export function resolveProviderCredential(
 			return {
 				apiKey: savedScopedKey,
 				keySource: "settings",
+				authType: "api_key",
+				maskedKey: maskSecret(savedScopedKey),
 				scopeKey,
 				normalizedOrigin,
-				effectiveBaseURL,
+				effectiveBaseURL: explicitBaseURL,
 				isCustomBaseUrl,
+				...(piProvider?.headers ? { headers: piProvider.headers } : {}),
+				api,
+				...(piProvider?.compat ? { compat: piProvider.compat } : {}),
 			};
 		}
 	}
 
-	// Only fall back to server env keys for the exact provider's official default endpoint (never custom baseURLs).
+	// Precedence #2: Local Pi config (`auth.json` / `models.json`) for non-custom (or Pi-declared) endpoint
+	if (!isCustomBaseUrl && piProvider?.fromPiLocal && piProvider.apiKey) {
+		return {
+			apiKey: piProvider.apiKey,
+			keySource: "pi-local",
+			authType: piProvider.authType ?? "api_key",
+			maskedKey: maskSecret(piProvider.apiKey),
+			scopeKey,
+			normalizedOrigin,
+			effectiveBaseURL: explicitBaseURL ?? piProvider.baseUrl,
+			isCustomBaseUrl: false,
+			...(piProvider.headers ? { headers: piProvider.headers } : {}),
+			api,
+			...(piProvider.compat ? { compat: piProvider.compat } : {}),
+		};
+	}
+
+	// Precedence #3: Environment variables for the provider's official default endpoint (never custom baseURLs)
 	if (!isCustomBaseUrl) {
-		const envKey = provider === "gemini" ? process.env.GEMINI_API_KEY?.trim() : process.env.DEEPSEEK_API_KEY?.trim();
+		const envKey =
+			lower === "gemini" || lower === "google"
+				? process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim()
+				: lower === "deepseek"
+					? process.env.DEEPSEEK_API_KEY?.trim()
+					: piProvider?.source === "env"
+						? piProvider.apiKey
+						: undefined;
 		if (envKey) {
 			return {
 				apiKey: envKey,
 				keySource: "env",
+				authType: "api_key",
+				maskedKey: maskSecret(envKey),
 				scopeKey,
 				normalizedOrigin,
-				effectiveBaseURL,
+				effectiveBaseURL: explicitBaseURL ?? piProvider?.baseUrl,
 				isCustomBaseUrl: false,
+				...(piProvider?.headers ? { headers: piProvider.headers } : {}),
+				api,
+				...(piProvider?.compat ? { compat: piProvider.compat } : {}),
 			};
 		}
 	}
@@ -181,9 +245,40 @@ export function resolveProviderCredential(
 		keySource: "none",
 		scopeKey,
 		normalizedOrigin,
-		effectiveBaseURL,
+		effectiveBaseURL: explicitBaseURL,
 		isCustomBaseUrl,
+		...(piProvider?.headers ? { headers: piProvider.headers } : {}),
+		api,
+		...(piProvider?.compat ? { compat: piProvider.compat } : {}),
 	};
+}
+
+/**
+ * Applies automatic local Pi default provider/model selection when the user has NOT
+ * explicitly saved a provider override in `pi-sillytavern` settings.
+ */
+export function resolveEffectiveSettings(
+	settings: ServerSettings,
+	piConfig?: PiLocalConfigSnapshot,
+): { settings: ServerSettings; activeProviderSource: "manual" | "pi-local" | "builtin" } {
+	if (settings.explicitProviderOverride) {
+		return { settings, activeProviderSource: "manual" };
+	}
+	if (piConfig?.defaultProvider) {
+		const piProv = findPiProviderConfig(piConfig, piConfig.defaultProvider);
+		if (piProv?.configured && piProv.fromPiLocal) {
+			return {
+				settings: {
+					...settings,
+					provider: piProv.id,
+					model: piConfig.defaultModel || piProv.models[0]?.id || settings.model,
+					...(piProv.baseUrl ? { baseURL: piProv.baseUrl } : {}),
+				},
+				activeProviderSource: "pi-local",
+			};
+		}
+	}
+	return { settings, activeProviderSource: "builtin" };
 }
 
 const DEFAULT_SETTINGS: ServerSettings = {
@@ -516,10 +611,14 @@ export class FileDataStore {
 
 	async getSettings(): Promise<ServerSettings> {
 		const saved = await readJsonFile<Partial<ServerSettings>>(this.settingsPath);
-		const provider: ServerSettings["provider"] =
-			saved?.provider === "gemini" || saved?.provider === "deepseek" || saved?.provider === "faux"
-				? saved.provider
+		const provider: string =
+			typeof saved?.provider === "string" && saved.provider.trim().length > 0
+				? saved.provider.trim()
 				: DEFAULT_SETTINGS.provider;
+		const explicitProviderOverride =
+			typeof saved?.explicitProviderOverride === "boolean"
+				? saved.explicitProviderOverride
+				: Boolean(saved && typeof saved.provider === "string" && saved.provider.trim().length > 0);
 		const baseURL = typeof saved?.baseURL === "string" && saved.baseURL.trim() ? saved.baseURL.trim() : undefined;
 		const apiKeys: Record<string, string> = {};
 		if (saved?.apiKeys && typeof saved.apiKeys === "object") {
@@ -539,6 +638,7 @@ export class FileDataStore {
 		return {
 			provider,
 			model: typeof saved?.model === "string" && saved.model.trim() ? saved.model.trim() : DEFAULT_SETTINGS.model,
+			...(explicitProviderOverride ? { explicitProviderOverride: true } : {}),
 			...(baseURL ? { baseURL } : {}),
 			apiKeys,
 			geminiExplicitCache:
@@ -565,13 +665,12 @@ export class FileDataStore {
 
 	async saveSettings(
 		patch: Partial<ServerSettings> & { clearApiKey?: boolean; clearKeyOnly?: boolean },
+		piConfig?: PiLocalConfigSnapshot,
 	): Promise<ServerSettings> {
 		const current = await this.getSettings();
 		const { clearApiKey, clearKeyOnly, apiKey, apiKeys: patchApiKeys, ...rest } = patch;
-		const keyTargetProvider: ServerSettings["provider"] =
-			rest.provider === "gemini" || rest.provider === "deepseek" || rest.provider === "faux"
-				? rest.provider
-				: current.provider;
+		const keyTargetProvider: string =
+			typeof rest.provider === "string" && rest.provider.trim().length > 0 ? rest.provider.trim() : current.provider;
 
 		// When clearing a saved API key for a specific (possibly non-active) provider without changing
 		// the active model/settings, preserve the active provider/model/baseURL pairing.
@@ -583,14 +682,15 @@ export class FileDataStore {
 					rest.provider !== undefined &&
 					rest.provider !== current.provider));
 
-		const targetProvider: ServerSettings["provider"] = preserveActiveProvider ? current.provider : keyTargetProvider;
+		const targetProvider: string = preserveActiveProvider ? current.provider : keyTargetProvider;
+		const piProviderForKey = findPiProviderConfig(piConfig, keyTargetProvider);
 
 		const keyTargetBaseURL =
 			rest.baseURL !== undefined
 				? rest.baseURL.trim() || undefined
 				: keyTargetProvider === current.provider
 					? current.baseURL
-					: undefined;
+					: piProviderForKey?.baseUrl;
 
 		let nextBaseURL: string | undefined;
 		if (preserveActiveProvider) {
@@ -600,7 +700,7 @@ export class FileDataStore {
 		} else if (targetProvider === current.provider) {
 			nextBaseURL = current.baseURL;
 		} else {
-			nextBaseURL = undefined;
+			nextBaseURL = findPiProviderConfig(piConfig, targetProvider)?.baseUrl;
 		}
 
 		const nextApiKeys: Record<string, string> = { ...(current.apiKeys ?? {}) };
@@ -614,12 +714,25 @@ export class FileDataStore {
 			}
 		}
 
-		const scopeKey = buildCredentialScopeKey(keyTargetProvider, keyTargetBaseURL);
+		const scopeKey = buildCredentialScopeKey(keyTargetProvider, keyTargetBaseURL, piProviderForKey);
 		if (clearApiKey) {
 			delete nextApiKeys[scopeKey];
 		} else if (typeof apiKey === "string" && apiKey.trim().length > 0 && keyTargetProvider !== "faux") {
 			nextApiKeys[scopeKey] = apiKey.trim();
 		}
+
+		const explicitOverrideUpdated =
+			!preserveActiveProvider &&
+			(rest.provider !== undefined ||
+				rest.model !== undefined ||
+				rest.baseURL !== undefined ||
+				rest.explicitProviderOverride !== undefined);
+		const nextExplicitOverride =
+			typeof rest.explicitProviderOverride === "boolean"
+				? rest.explicitProviderOverride
+				: explicitOverrideUpdated
+					? true
+					: Boolean(current.explicitProviderOverride);
 
 		const resolveOptionalNumber = (
 			incoming: unknown,
@@ -651,6 +764,7 @@ export class FileDataStore {
 		const next: ServerSettings = {
 			provider: targetProvider,
 			model: typeof rest.model === "string" && rest.model.trim() ? rest.model.trim() : current.model,
+			explicitProviderOverride: Boolean(nextExplicitOverride),
 			...(nextBaseURL ? { baseURL: nextBaseURL } : {}),
 			apiKeys: nextApiKeys,
 			geminiExplicitCache:
