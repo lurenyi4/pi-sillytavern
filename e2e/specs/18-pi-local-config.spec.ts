@@ -109,3 +109,97 @@ test("auto-detects local Pi providers & models in Web UI, shows Pi Local badges,
 		await rm(piDir, { recursive: true, force: true });
 	}
 });
+
+test("displays google-ai-ultra OAuth provider and built-in Gemini models from auth.json without models.json", async ({
+	page,
+}) => {
+	const piDir = await mkdtemp(join(tmpdir(), "pi-st-e2e-ultra-"));
+	const accessSecret = "ya29.e2e-google-ai-ultra-access-secret-12345";
+	const refreshSecret = "1//e2e-google-ai-ultra-refresh-secret-67890";
+	const pageErrors: string[] = [];
+	page.on("pageerror", (err) => pageErrors.push(err.message));
+
+	await writeFile(
+		join(piDir, "auth.json"),
+		JSON.stringify({
+			"google-ai-ultra": {
+				type: "oauth",
+				access: accessSecret,
+				refresh: refreshSecret,
+				expires: Date.now() + 3600_000,
+			},
+			"openai-codex": {
+				type: "oauth",
+				access: "codex-e2e-access-secret",
+				refresh: "codex-e2e-refresh-secret",
+				expires: Date.now() - 60_000,
+			},
+		}),
+		"utf8",
+	);
+
+	const srv = await startIsolatedServer({ piAgentDir: piDir });
+	try {
+		await page.goto(srv.baseUrl);
+
+		// Top model switcher auto-selects google-ai-ultra and lists its built-in Gemini models
+		const switcher = page.getByTestId("header-model-switcher");
+		await expect(switcher).toHaveValue(/^google-ai-ultra::gemini-/);
+		const switcherText = await switcher.innerText();
+		expect(switcherText).toContain("google-ai-ultra · gemini-2.5-pro");
+		expect(switcherText).toContain("google-ai-ultra · gemini-2.5-flash");
+		expect(switcherText).toContain("openai-codex · ");
+		expect(switcherText).toContain("OAuth auto-refresh");
+		expect(switcherText).not.toContain(accessSecret);
+		expect(switcherText).not.toContain(refreshSecret);
+
+		// Open Settings modal and verify google-ai-ultra, OAuth status badge, and built-in model chips
+		await page.locator("#open-settings-btn").click();
+		await expect(page.getByTestId("settings-modal")).toBeVisible();
+		await expect(page.getByTestId("pi-local-banner")).toHaveClass(/detected/);
+		await expect(page.getByTestId("pi-local-status")).toContainText("2 provider");
+		await expect(page.getByTestId("setting-provider")).toHaveValue("google-ai-ultra");
+		await expect(page.getByTestId("setting-key-status")).toHaveClass(/configured/);
+		await expect(page.getByTestId("setting-key-status")).toContainText("From local Pi (OAuth)");
+		await expect(page.getByTestId("model-presets")).toContainText("gemini-2.5-pro");
+		await expect(page.getByTestId("model-presets")).toContainText("gemini-2.5-flash");
+
+		// Switch to openai-codex (expired-with-refresh) and verify auto-refresh OAuth status badge
+		await page.getByTestId("setting-provider").selectOption("openai-codex");
+		await expect(page.getByTestId("setting-key-status")).toContainText("OAuth · auto-refresh");
+
+		// Switch back to google-ai-ultra and click a built-in model preset chip
+		await page.getByTestId("setting-provider").selectOption("google-ai-ultra");
+		await page.getByTestId("model-presets").getByRole("button", { name: "gemini-2.5-flash", exact: true }).click();
+		await expect(page.locator("#setting-model")).toHaveValue("gemini-2.5-flash");
+
+		// Capture screenshot for PR visual verification
+		await page.screenshot({ path: "/tmp/pi-google-ai-ultra-settings.png", fullPage: false });
+
+		// Intercept /api/settings/test to verify UI connectivity test flow works seamlessly for google-ai-ultra
+		await page.route("**/api/settings/test", async (route) => {
+			await route.fulfill({
+				status: 200,
+				contentType: "application/json",
+				body: JSON.stringify({
+					ok: true,
+					provider: "google-ai-ultra",
+					model: "gemini-2.5-flash",
+					message: "Connected to Google Gemini API (gemini-2.5-flash).",
+				}),
+			});
+		});
+		await page.locator("#settings-test-btn").click();
+		await expect(page.locator("#settings-test-result")).toBeVisible();
+		await expect(page.locator("#settings-test-result")).toContainText("Connected to Google Gemini API");
+
+		// Verify raw OAuth secrets never appear anywhere in the DOM
+		const bodyText = await page.locator("body").innerText();
+		expect(bodyText).not.toContain(accessSecret);
+		expect(bodyText).not.toContain(refreshSecret);
+		expect(pageErrors).toEqual([]);
+	} finally {
+		await srv.cleanup();
+		await rm(piDir, { recursive: true, force: true });
+	}
+});

@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import {
 	createProviderFromPiConfig,
 	DeepSeekProvider,
+	ensureFreshPiProviderAuth,
 	FauxProvider,
 	findPiProviderConfig,
 	GeminiProvider,
@@ -105,10 +106,16 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 	} else {
 		const piConfig = loadPiLocalConfig({ agentDir: options.piAgentDir });
 		const piProv = findPiProviderConfig(piConfig, requestedProvider);
+		if (piProv?.authType === "oauth") {
+			const refreshResult = await ensureFreshPiProviderAuth(piConfig, piProv.id);
+			if (refreshResult.error && !refreshResult.apiKey) {
+				throw new Error(refreshResult.error);
+			}
+		}
 		if (piProv?.configured && piProv.apiKey) {
-			llmProvider = createProviderFromPiConfig(piProv);
 			actualProviderName = piProv.id;
 			model = options.model ?? piProv.models[0]?.id ?? "deepseek-chat";
+			llmProvider = createProviderFromPiConfig(piProv, { piConfig, model });
 		} else if (requestedProvider === "gemini") {
 			if (!process.env.GEMINI_API_KEY) {
 				throw new Error("GEMINI_API_KEY environment variable or local Pi auth is required for --provider gemini");

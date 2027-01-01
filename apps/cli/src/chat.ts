@@ -5,6 +5,7 @@ import { createInterface } from "node:readline/promises";
 import {
 	createProviderFromPiConfig,
 	DeepSeekProvider,
+	ensureFreshPiProviderAuth,
 	FauxProvider,
 	findPiProviderConfig,
 	GeminiProvider,
@@ -102,12 +103,18 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 		model = options.model ?? "faux-cli";
 	} else {
 		const piProv = findPiProviderConfig(piConfig, providerName);
+		if (piProv?.authType === "oauth") {
+			const refreshResult = await ensureFreshPiProviderAuth(piConfig, piProv.id);
+			if (refreshResult.error && !refreshResult.apiKey) {
+				throw new Error(refreshResult.error);
+			}
+		}
 		if (piProv?.configured && piProv.apiKey) {
-			provider = createProviderFromPiConfig(piProv);
 			model =
 				options.model ??
 				(inheritedPiProvider && piConfig.defaultModel ? piConfig.defaultModel : piProv.models[0]?.id) ??
 				(providerName === "gemini" ? "gemini-2.5-flash" : "deepseek-chat");
+			provider = createProviderFromPiConfig(piProv, { piConfig, model });
 		} else if (providerName === "gemini") {
 			if (!process.env.GEMINI_API_KEY) {
 				throw new Error("GEMINI_API_KEY environment variable or local Pi auth is required for --provider gemini");

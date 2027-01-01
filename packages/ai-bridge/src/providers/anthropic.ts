@@ -1,6 +1,7 @@
 import { type CompiledPrompt, type PromptMessage, stripReasoningTags } from "@pi-sillytavern/prompt-engine";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
+import { applyGithubCopilotHeaders, isGithubCopilotProvider } from "./copilot-headers.ts";
 
 export interface AnthropicProviderOptions {
 	apiKey?: string;
@@ -18,6 +19,68 @@ const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
 export const DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS = 300;
+const CLAUDE_CODE_IDENTITY_TEXT = "You are Claude Code, Anthropic's official CLI for Claude.";
+const CLAUDE_CODE_BETA = "claude-code-20250219";
+const ANTHROPIC_OAUTH_BETA = "oauth-2025-04-20";
+const DEFAULT_CLAUDE_CLI_USER_AGENT = "claude-cli/2.1.75";
+const DEFAULT_CLAUDE_CLI_X_APP = "cli";
+
+function mergeBetaFlags(headers: Record<string, string>, requiredFlags: readonly string[]): void {
+	const existingBetaKey = Object.keys(headers).find((k) => k.toLowerCase() === "anthropic-beta");
+	const existingTokens = existingBetaKey
+		? headers[existingBetaKey]
+				.split(",")
+				.map((t) => t.trim())
+				.filter(Boolean)
+		: [];
+	const merged = [...existingTokens];
+	for (const flag of requiredFlags) {
+		if (!merged.includes(flag)) {
+			merged.push(flag);
+		}
+	}
+	headers[existingBetaKey ?? "anthropic-beta"] = merged.join(",");
+}
+
+/**
+ * Applies Anthropic API-key, Anthropic OAuth (`sk-ant-oat*`), or GitHub Copilot Claude
+ * authentication & identity headers without clobbering explicit caller-supplied overrides.
+ */
+export function applyAnthropicAuthHeaders(
+	headers: Record<string, string>,
+	options: {
+		providerName: string;
+		authType: "api_key" | "oauth";
+		apiKey: string;
+		messages?: ReadonlyArray<{ role: string }>;
+	},
+): { isGithubCopilot: boolean; isAnthropicOAuth: boolean } {
+	const isGithubCopilot = isGithubCopilotProvider(options.providerName);
+	const isAnthropicOAuth = !isGithubCopilot && (options.authType === "oauth" || options.apiKey.includes("sk-ant-oat"));
+	const hasHeader = (name: string) => Object.keys(headers).some((k) => k.toLowerCase() === name);
+
+	if (options.apiKey && !hasHeader("x-api-key") && !hasHeader("authorization")) {
+		if (isAnthropicOAuth || isGithubCopilot) {
+			headers.Authorization = `Bearer ${options.apiKey}`;
+		} else {
+			headers["x-api-key"] = options.apiKey;
+		}
+	}
+
+	if (isAnthropicOAuth) {
+		mergeBetaFlags(headers, [CLAUDE_CODE_BETA, ANTHROPIC_OAUTH_BETA]);
+		if (!hasHeader("user-agent")) {
+			headers["user-agent"] = DEFAULT_CLAUDE_CLI_USER_AGENT;
+		}
+		if (!hasHeader("x-app")) {
+			headers["x-app"] = DEFAULT_CLAUDE_CLI_X_APP;
+		}
+	} else if (isGithubCopilot) {
+		applyGithubCopilotHeaders(headers, options.messages ?? [{ role: "user" }]);
+	}
+
+	return { isGithubCopilot, isAnthropicOAuth };
+}
 
 interface AnthropicMessage {
 	role: "user" | "assistant";
@@ -152,13 +215,41 @@ export class AnthropicProvider implements LLMProvider {
 		};
 
 		const usePromptCache = request.cache?.enabled !== false;
+		const headers: Record<string, string> = {
+			"content-type": "application/json",
+			"anthropic-version": this.anthropicVersion,
+			...this.headers,
+		};
+		const { isAnthropicOAuth } = applyAnthropicAuthHeaders(headers, {
+			providerName: this.name,
+			authType: this.authType,
+			apiKey: this.apiKey,
+			messages,
+		});
+
 		const body: Record<string, unknown> = {
 			model: request.model,
 			max_tokens: request.maxTokens ?? DEFAULT_ANTHROPIC_MAX_TOKENS,
 			stream: true,
 			messages,
 		};
-		if (system) {
+		if (isAnthropicOAuth) {
+			const systemBlocks: Array<Record<string, unknown>> = [
+				{
+					type: "text",
+					text: CLAUDE_CODE_IDENTITY_TEXT,
+					...(usePromptCache ? { cache_control: { type: "ephemeral" } } : {}),
+				},
+			];
+			if (system) {
+				systemBlocks.push({
+					type: "text",
+					text: system,
+					...(usePromptCache ? { cache_control: { type: "ephemeral" } } : {}),
+				});
+			}
+			body.system = systemBlocks;
+		} else if (system) {
 			body.system = usePromptCache ? [{ type: "text", text: system, cache_control: { type: "ephemeral" } }] : system;
 		}
 		if (request.temperature !== undefined) body.temperature = request.temperature;
@@ -166,22 +257,6 @@ export class AnthropicProvider implements LLMProvider {
 		if (request.topK !== undefined) body.top_k = request.topK;
 		if (request.stopSequences && request.stopSequences.length > 0) {
 			body.stop_sequences = request.stopSequences;
-		}
-
-		const headers: Record<string, string> = {
-			"content-type": "application/json",
-			"anthropic-version": this.anthropicVersion,
-			...this.headers,
-		};
-		if (
-			this.apiKey &&
-			!Object.keys(headers).some((k) => k.toLowerCase() === "x-api-key" || k.toLowerCase() === "authorization")
-		) {
-			if (this.authType === "oauth") {
-				headers.Authorization = `Bearer ${this.apiKey}`;
-			} else {
-				headers["x-api-key"] = this.apiKey;
-			}
 		}
 
 		const endpoint = resolveMessagesEndpoint(this.baseURL);

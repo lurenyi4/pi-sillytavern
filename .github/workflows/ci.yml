@@ -18,6 +18,10 @@ env:
   GIT_CONFIG_KEY_0: "core.autocrlf"
   GIT_CONFIG_VALUE_0: "false"
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
   check-and-test:
     name: Check & Test (${{ matrix.os }})

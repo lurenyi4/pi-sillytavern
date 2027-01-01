@@ -1,3 +1,5 @@
+import { isImeComposing } from "./ime.js";
+
 const FOCUSABLE_SELECTOR = [
 	'a[href]:not([tabindex="-1"])',
 	'button:not([disabled]):not([tabindex="-1"])',
@@ -100,6 +102,7 @@ export class ModalFocusManager {
 	}
 
 	private readonly handleKeyDown = (ev: KeyboardEvent): void => {
+		if (isImeComposing(ev)) return;
 		while (this.stack.length > 0 && this.stack[this.stack.length - 1].modal.classList.contains("hidden")) {
 			this.stack.pop();
 		}

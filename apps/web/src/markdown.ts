@@ -1,3 +1,5 @@
+import { maskStreamingHtmlBlocks } from "./markdown-streaming.ts";
+
 export function escapeHtml(text: string): string {
 	return text
 		.replaceAll("&", "&amp;")
@@ -99,7 +101,7 @@ export function renderRichMarkdown(text: string): string {
 	// 1. Extract fenced code blocks FIRST so Risu HTML tags inside code blocks remain inert escaped code
 	const codeBlocks: string[] = [];
 	const withFencePlaceholders = text.replace(
-		/```([a-zA-Z0-9_+-]*)\r?\n?([\s\S]*?)```/g,
+		/```[ \t]*([a-zA-Z0-9_+-]*)[ \t]*\r?\n?([\s\S]*?)```/g,
 		(_m, lang: string, body: string) => {
 			const idx = codeBlocks.length;
 			const cleanLang = lang.trim() || "text";
@@ -277,6 +279,44 @@ export function renderRichMarkdown(text: string): string {
 	for (let p = 0; p < preservedTokens.length; p++) {
 		const token = preservedTokens[p];
 		html = html.replace(risuSentinel(p), () => token);
+	}
+	return html;
+}
+
+function buildIframeLoadingPlaceholder(label: string): string {
+	return (
+		`<div class="iframe-loading-placeholder" data-testid="iframe-loading-placeholder" role="status" aria-live="polite">` +
+		`<span class="iframe-loading-spinner" aria-hidden="true"></span>` +
+		`<span class="iframe-loading-text">${escapeHtml(label)}</span>` +
+		`</div>`
+	);
+}
+
+/**
+ * Renders live-streaming assistant text while masking closed or in-progress HTML document
+ * blocks (e.g. ```` ```text\n<!-- comment -->\n<!DOCTYPE html>... ````) with a lightweight
+ * loading placeholder so users never see a jarring flash of raw HTML source before the
+ * interactive iframe mounts.
+ */
+export function renderStreamingMarkdown(text: string, loadingLabel = "Rendering interactive view..."): string {
+	const nonce = createRenderNonce(text);
+	const loadingSentinel = (idx: number) => `\uE000LOAD_${nonce}_${idx}\uE001`;
+	const loadingTokens: string[] = [];
+
+	const addPlaceholder = (): string => {
+		const idx = loadingTokens.length;
+		loadingTokens.push(buildIframeLoadingPlaceholder(loadingLabel));
+		return `\n${loadingSentinel(idx)}\n`;
+	};
+
+	const working = maskStreamingHtmlBlocks(text, addPlaceholder);
+
+	let html = renderRichMarkdown(working);
+	for (let i = 0; i < loadingTokens.length; i++) {
+		const token = loadingTokens[i];
+		html = html
+			.replace(`<p class="md-p">${loadingSentinel(i)}</p>`, () => token)
+			.replace(loadingSentinel(i), () => token);
 	}
 	return html;
 }

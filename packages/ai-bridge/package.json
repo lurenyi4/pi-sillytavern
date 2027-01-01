@@ -14,13 +14,16 @@
 		}
 	},
 	"sideEffects": false,
-	"files": ["dist"],
+	"files": [
+		"dist"
+	],
 	"scripts": {
 		"clean": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\"",
 		"build": "tsc -p tsconfig.build.json"
 	},
 	"dependencies": {
 		"@google/genai": "^1.0.0",
+		"@mariozechner/pi-ai": "^0.73.1",
 		"@pi-sillytavern/prompt-engine": "0.1.0",
 		"openai": "^4.96.0"
 	},

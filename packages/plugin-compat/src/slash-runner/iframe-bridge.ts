@@ -2236,7 +2236,7 @@ function isTagNameDelimiter(ch: string | undefined): boolean {
 function skipWhitespaceAndComments(html: string, start: number): number {
 	let pos = start;
 	while (pos < html.length) {
-		while (pos < html.length && isAsciiWhitespace(html.charCodeAt(pos))) {
+		while (pos < html.length && (isAsciiWhitespace(html.charCodeAt(pos)) || html.charCodeAt(pos) === 0xfeff)) {
 			pos++;
 		}
 		if (html.startsWith("<!--", pos)) {
@@ -2466,36 +2466,88 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		return result;
 	};
 
-	let working = replaceFencedCodeBlocks(content, (block) => {
-		if (!block.closed) {
-			return maskFence(block.fullMatch);
-		}
-		const langLower = block.infoString.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
-		const isExplicitHtml = langLower === "html" || langLower === "htm";
-		const isPlainTextFence = langLower === "text" || langLower === "txt" || langLower === "plaintext";
-		if (langLower.length > 0 && !isExplicitHtml && !isPlainTextFence) {
-			return maskFence(block.fullMatch);
-		}
-		const trimmed = block.inner.trim();
-		const isCompleteHtmlDoc = BARE_FENCE_HTML_DOC_RE.test(trimmed) && /<\/html\s*>/i.test(trimmed);
-		if (
-			isExplicitHtml
-				? !INTERACTIVE_HTML_HINT_RE.test(trimmed)
-				: isPlainTextFence
-					? !isCompleteHtmlDoc
-					: !BARE_FENCE_HTML_DOC_RE.test(trimmed)
-		) {
-			return maskFence(block.fullMatch);
-		}
-		counter++;
-		const id = `iframe-block-${counter}`;
-		blocks.push({
-			id,
-			source: "fenced_html",
-			html: trimmed,
-		});
-		return `<!--PI_ST_IFRAME:${id}-->`;
-	});
+	let working = replaceFencedCodeBlocks(
+		content,
+		(block) => {
+			const infoTrimmed = block.infoString.replace(/^\uFEFF/, "").trim();
+			let langLower = "";
+			let effectiveInner = block.inner;
+
+			const infoFirstTagPos = skipWhitespaceAndComments(infoTrimmed, 0);
+			const infoFromFirstTag = infoFirstTagPos >= 0 ? infoTrimmed.slice(infoFirstTagPos) : infoTrimmed;
+			if (infoTrimmed.startsWith("<!--") || BARE_FENCE_HTML_DOC_RE.test(infoFromFirstTag)) {
+				// Inline opening HTML or leading HTML comment right after fence markers
+				// (e.g. ```<!DOCTYPE html> or ``` <!-- comment -->\n<!DOCTYPE html>)
+				effectiveInner = effectiveInner ? `${infoTrimmed}\n${effectiveInner}` : infoTrimmed;
+			} else if (infoTrimmed.length > 0) {
+				const wsMatch = /\s+/.exec(infoTrimmed);
+				if (wsMatch) {
+					langLower = infoTrimmed.slice(0, wsMatch.index).toLowerCase();
+					const remainder = infoTrimmed.slice(wsMatch.index + wsMatch[0].length).trim();
+					if (remainder.startsWith("<")) {
+						effectiveInner = effectiveInner ? `${remainder}\n${effectiveInner}` : remainder;
+					}
+				} else {
+					langLower = infoTrimmed.toLowerCase();
+				}
+			}
+
+			const isExplicitHtml =
+				langLower === "html" || langLower === "htm" || langLower === "html5" || langLower === "text/html";
+			const isPlainTextFence =
+				langLower === "text" || langLower === "txt" || langLower === "plaintext" || langLower === "plain";
+			if (langLower.length > 0 && !isExplicitHtml && !isPlainTextFence) {
+				return maskFence(block.fullMatch);
+			}
+
+			const trimmed = effectiveInner.replace(/^\uFEFF/, "").trim();
+			const firstTagPos = skipWhitespaceAndComments(trimmed, 0);
+			const contentFromFirstTag = firstTagPos >= 0 ? trimmed.slice(firstTagPos) : trimmed;
+			const startsWithHtmlDoc = BARE_FENCE_HTML_DOC_RE.test(contentFromFirstTag);
+			const hasHtmlDocClose =
+				/<\/html\s*>/i.test(trimmed) ||
+				(/^<!doctype\s+html\b/i.test(contentFromFirstTag) && /<\/body\s*>/i.test(trimmed));
+			const isCompleteHtmlDoc = startsWithHtmlDoc && hasHtmlDocClose;
+
+			if (!block.closed) {
+				if (!isCompleteHtmlDoc) {
+					return maskFence(block.fullMatch);
+				}
+				const closeHtmlMatch = /<\/html\s*>/i.exec(trimmed);
+				const htmlDoc = closeHtmlMatch ? trimmed.slice(0, closeHtmlMatch.index + closeHtmlMatch[0].length) : trimmed;
+				const trailing = closeHtmlMatch ? trimmed.slice(closeHtmlMatch.index + closeHtmlMatch[0].length) : "";
+				counter++;
+				const id = `iframe-block-${counter}`;
+				blocks.push({
+					id,
+					source: "fenced_html",
+					html: htmlDoc,
+				});
+				return trailing.trim().length > 0
+					? `<!--PI_ST_IFRAME:${id}-->\n${trailing.trim()}`
+					: `<!--PI_ST_IFRAME:${id}-->`;
+			}
+
+			if (
+				isExplicitHtml
+					? !INTERACTIVE_HTML_HINT_RE.test(trimmed)
+					: isPlainTextFence
+						? !isCompleteHtmlDoc
+						: !startsWithHtmlDoc
+			) {
+				return maskFence(block.fullMatch);
+			}
+			counter++;
+			const id = `iframe-block-${counter}`;
+			blocks.push({
+				id,
+				source: "fenced_html",
+				html: trimmed,
+			});
+			return `<!--PI_ST_IFRAME:${id}-->`;
+		},
+		{ htmlAware: true },
+	);
 
 	const preRawBlockCount = blocks.length;
 

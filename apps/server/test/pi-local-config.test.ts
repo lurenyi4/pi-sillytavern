@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -435,5 +435,669 @@ describe("Server local Pi config integration", () => {
 		expect(piOriginHeaders).toHaveLength(1);
 		expect(piOriginHeaders[0]?.authorization).toBe("Bearer explicit-user-override-key");
 		expect(piOriginHeaders[0]?.["x-partner-secret"]).toBe("pi-origin-only-secret");
+	});
+
+	it("discovers google-ai-ultra OAuth from auth.json without models.json, auto-refreshes expired token on /api/settings/test, and uses Bearer auth", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const oldAccess = "ya29.server-expired-ultra-access-111";
+		const oldRefresh = "1//server-ultra-refresh-222";
+		const freshAccess = "ya29.server-refreshed-ultra-access-333";
+
+		let seenTokenRefresh = false;
+		let seenModelsUrl = "";
+		let seenModelsAuth = "";
+		const mockGoogleServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/token" && req.method === "POST") {
+				seenTokenRefresh = true;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: freshAccess, expires_in: 3600 }));
+				return;
+			}
+			if (req.url?.startsWith("/v1beta/models")) {
+				seenModelsUrl = req.url;
+				seenModelsAuth = String(req.headers.authorization ?? "");
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro" }] }));
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockGoogleServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockGoogleServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockGoogleServer.closeAllConnections?.();
+					mockGoogleServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-ultra-");
+		const piDir = makeTempDir("pi-st-agent-ultra-");
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: oldAccess,
+					refresh: oldRefresh,
+					expires: Date.now() - 60_000,
+					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+					clientId: "test-server-google-client-id",
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// 1. Fresh startup auto-selects google-ai-ultra with built-in Gemini models and redacts tokens
+		const settingsRes = await fetch(`${info.url}/api/settings`);
+		expect(settingsRes.status).toBe(200);
+		const settingsText = await settingsRes.text();
+		expect(settingsText).not.toContain(oldAccess);
+		expect(settingsText).not.toContain(oldRefresh);
+		const settings = JSON.parse(settingsText) as Record<string, any>;
+		expect(settings.provider).toBe("google-ai-ultra");
+		expect(settings.model).toMatch(/^gemini-/);
+		expect(settings.activeProviderSource).toBe("pi-local");
+		const ultraInfo = settings.piConfig.providers.find((p: { id: string }) => p.id === "google-ai-ultra");
+		expect(ultraInfo?.api).toBe("google-generative-ai");
+		expect(ultraInfo?.oauthStatus).toBe("refreshable");
+		expect(ultraInfo?.models.length).toBeGreaterThan(0);
+
+		// 2. /api/settings/test refreshes the expired token, persists to auth.json, and sends Authorization: Bearer without ?key=
+		const testRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				provider: "google-ai-ultra",
+				model: "gemini-2.5-pro",
+				baseURL: `http://127.0.0.1:${mockPort}`,
+			}),
+		});
+		expect(testRes.status).toBe(200);
+		const testBody = (await testRes.json()) as { ok: boolean; provider?: string; message: string };
+		// Note: custom baseURL is different origin than generativelanguage.googleapis.com so test with Pi-local baseURL override via models.json or default
+		expect(seenTokenRefresh).toBe(true);
+
+		// Verify auth.json was atomically updated with freshAccess
+		const persisted = JSON.parse(readFileSync(join(piDir, "auth.json"), "utf8")) as Record<
+			string,
+			Record<string, unknown>
+		>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(freshAccess);
+
+		// 3. With models.json pointing google-ai-ultra to our local mock server, /api/settings/test uses Bearer auth with NO ?key=
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"google-ai-ultra": {
+						baseUrl: `http://127.0.0.1:${mockPort}`,
+						api: "google-generative-ai",
+					},
+				},
+			}),
+			"utf8",
+		);
+		await fetch(`${info.url}/api/pi-config/reload`, { method: "POST" });
+		const testRes2 = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ provider: "google-ai-ultra", model: "gemini-2.5-pro" }),
+		});
+		expect(testRes2.status).toBe(200);
+		const testBody2 = (await testRes2.json()) as { ok: boolean; message: string };
+		expect(testBody2.ok).toBe(true);
+		expect(seenModelsAuth).toBe(`Bearer ${freshAccess}`);
+		expect(seenModelsUrl).not.toContain("key=");
+		expect(testBody.provider ?? "google-ai-ultra").toBe("google-ai-ultra");
+	});
+
+	it("auto-refreshes expired google-ai-ultra OAuth token and streams SSE chat replies with Bearer auth (no ?key=)", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const oldAccess = "ya29.chat-expired-ultra-access-111";
+		const oldRefresh = "1//chat-ultra-refresh-222";
+		const freshAccess = "ya29.chat-refreshed-ultra-access-333";
+
+		let refreshCalls = 0;
+		let seenGenerateUrl = "";
+		let seenGenerateAuth = "";
+		let seenGoogApiKey: string | undefined;
+
+		const mockGoogleServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/token" && req.method === "POST") {
+				refreshCalls++;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: freshAccess, expires_in: 3600 }));
+				return;
+			}
+			if (req.url?.includes(":streamGenerateContent") && req.method === "POST") {
+				seenGenerateUrl = req.url;
+				seenGenerateAuth = String(req.headers.authorization ?? "");
+				seenGoogApiKey = req.headers["x-goog-api-key"] as string | undefined;
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.end(
+					'data: {"candidates":[{"content":{"parts":[{"text":"Hello from refreshed "}]},"finishReason":null}]}\n\n' +
+						'data: {"candidates":[{"content":{"parts":[{"text":"Google AI Ultra!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6}}\n\n',
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockGoogleServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockGoogleServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockGoogleServer.closeAllConnections?.();
+					mockGoogleServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-ultra-chat-");
+		const piDir = makeTempDir("pi-st-agent-ultra-chat-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"google-ai-ultra": {
+						baseUrl: `http://127.0.0.1:${mockPort}`,
+						api: "google-generative-ai",
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: oldAccess,
+					refresh: oldRefresh,
+					expires: Date.now() - 60_000,
+					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+					clientId: "test-server-google-client-id",
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// Create a chat and stream a turn via POST /api/chats/:id/generate
+		const chatRes = await fetch(`${info.url}/api/chats`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ title: "Ultra OAuth Stream Test" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const chat = (await chatRes.json()) as { id: string };
+
+		const genRes = await fetch(`${info.url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ userMessage: "Hi Gemini Ultra!" }),
+		});
+		expect(genRes.status).toBe(200);
+		const sseBody = await genRes.text();
+		expect(sseBody).toContain("Hello from refreshed ");
+		expect(sseBody).toContain("Google AI Ultra!");
+		expect(sseBody).not.toContain(oldAccess);
+		expect(sseBody).not.toContain(oldRefresh);
+		expect(sseBody).not.toContain(freshAccess);
+
+		expect(refreshCalls).toBe(1);
+		expect(seenGenerateAuth).toBe(`Bearer ${freshAccess}`);
+		expect(seenGoogApiKey).toBeUndefined();
+		expect(seenGenerateUrl).not.toContain("key=");
+
+		// Verify atomic auth.json writeback persisted freshAccess
+		const persisted = JSON.parse(readFileSync(join(piDir, "auth.json"), "utf8")) as Record<
+			string,
+			Record<string, unknown>
+		>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(freshAccess);
+	});
+
+	it("proactively refreshes near-expiry google-ai-ultra OAuth token on POST /api/pi-config/reload", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const nearExpiryAccess = "ya29.reload-near-expiry-111";
+		const oldRefresh = "1//reload-refresh-222";
+		const freshAccess = "ya29.reload-fresh-333";
+		let refreshCalls = 0;
+
+		const mockOAuthServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/token" && req.method === "POST") {
+				refreshCalls++;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: freshAccess, expires_in: 3600 }));
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockOAuthServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockOAuthServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockOAuthServer.closeAllConnections?.();
+					mockOAuthServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-reload-oauth-");
+		const piDir = makeTempDir("pi-st-agent-reload-oauth-");
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: nearExpiryAccess,
+					refresh: oldRefresh,
+					clientId: "test-server-google-client-id",
+					// 2 minutes remaining -> within 5-minute proactive refresh safety buffer
+					expires: Date.now() + 2 * 60 * 1000,
+					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const reloadRes = await fetch(`${info.url}/api/pi-config/reload`, { method: "POST" });
+		expect(reloadRes.status).toBe(200);
+		const reloadText = await reloadRes.text();
+		expect(reloadText).not.toContain(nearExpiryAccess);
+		expect(reloadText).not.toContain(oldRefresh);
+		expect(reloadText).not.toContain(freshAccess);
+		expect(refreshCalls).toBe(1);
+
+		const persisted = JSON.parse(readFileSync(join(piDir, "auth.json"), "utf8")) as Record<
+			string,
+			Record<string, unknown>
+		>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(freshAccess);
+	});
+
+	it("handles reactive HTTP 401 retry-once on /api/settings/test and SSE chat streaming for google-ai-ultra OAuth", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const initialAccess = "ya29.active-but-revoked-111";
+		const refreshTok = "1//reactive-server-refresh-222";
+		const refreshedForTest = "ya29.refreshed-after-test-401";
+		const refreshedForChat = "ya29.refreshed-after-chat-401";
+
+		let refreshCalls = 0;
+		let modelsCalls = 0;
+		let generateCalls = 0;
+
+		const mockGoogleServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/token" && req.method === "POST") {
+				refreshCalls++;
+				const nextToken = refreshCalls === 1 ? refreshedForTest : refreshedForChat;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: nextToken, expires_in: 3600 }));
+				return;
+			}
+			if (req.url?.startsWith("/v1beta/models") && req.method === "GET") {
+				modelsCalls++;
+				if (req.headers.authorization !== `Bearer ${refreshedForTest}`) {
+					res.writeHead(401, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: { message: "Token revoked" } }));
+					return;
+				}
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro" }] }));
+				return;
+			}
+			if (req.url?.includes(":streamGenerateContent") && req.method === "POST") {
+				generateCalls++;
+				if (req.headers.authorization !== `Bearer ${refreshedForChat}`) {
+					res.writeHead(401, { "content-type": "application/json" });
+					res.end(JSON.stringify({ error: { message: "Token revoked during chat" } }));
+					return;
+				}
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.end(
+					'data: {"candidates":[{"content":{"parts":[{"text":"Recovered from 401!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4}}\n\n',
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockGoogleServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockGoogleServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockGoogleServer.closeAllConnections?.();
+					mockGoogleServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-401-retry-");
+		const piDir = makeTempDir("pi-st-agent-401-retry-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"google-ai-ultra": {
+						baseUrl: `http://127.0.0.1:${mockPort}`,
+						api: "google-generative-ai",
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: initialAccess,
+					refresh: refreshTok,
+					clientId: "test-server-google-client-id",
+					expires: Date.now() + 60 * 60 * 1000, // Not expired locally -> forces reactive 401 path
+					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// 1. /api/settings/test hits 401 -> force-refreshes once -> retries once -> succeeds
+		const testRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ provider: "google-ai-ultra", model: "gemini-2.5-pro" }),
+		});
+		expect(testRes.status).toBe(200);
+		const testBody = (await testRes.json()) as { ok: boolean };
+		expect(testBody.ok).toBe(true);
+		expect(refreshCalls).toBe(1);
+		expect(modelsCalls).toBe(2);
+
+		// 2. Chat streaming hits 401 -> force-refreshes once -> retries once -> streams reply cleanly
+		const chatRes = await fetch(`${info.url}/api/chats`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ title: "Reactive 401 Chat Test" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const chat = (await chatRes.json()) as { id: string };
+
+		const genRes = await fetch(`${info.url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ userMessage: "Test 401 recovery" }),
+		});
+		expect(genRes.status).toBe(200);
+		const sseBody = await genRes.text();
+		expect(sseBody).toContain("Recovered from 401!");
+		expect(refreshCalls).toBe(2);
+		expect(generateCalls).toBe(2);
+
+		const persisted = JSON.parse(readFileSync(join(piDir, "auth.json"), "utf8")) as Record<
+			string,
+			Record<string, unknown>
+		>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(refreshedForChat);
+	});
+
+	it("dispatches github-copilot models to DeepSeekProvider, OpenAIResponsesProvider, and AnthropicProvider in orchestrator.resolveProvider", async () => {
+		const { AnthropicProvider, DeepSeekProvider, OpenAIResponsesProvider } = await import("@pi-sillytavern/ai-bridge");
+		const dataDir = makeTempDir("pi-st-data-copilot-dispatch-");
+		const piDir = makeTempDir("pi-st-agent-copilot-dispatch-");
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"github-copilot": {
+					type: "oauth",
+					access: "tid=dispatch;proxy-ep=proxy.individual.githubcopilot.com",
+					refresh: "ghu_dispatch_refresh",
+					expires: Date.now() + 3600_000,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const { settings } = await srv.orchestrator.getEffectiveSettings();
+		expect(settings.provider).toBe("github-copilot");
+		expect(settings.model).toBe("gpt-4.1");
+
+		const pGpt41 = srv.orchestrator.resolveProvider("github-copilot", settings, "gpt-4.1");
+		const pGpt5 = srv.orchestrator.resolveProvider("github-copilot", settings, "gpt-5");
+		const pClaude = srv.orchestrator.resolveProvider("github-copilot", settings, "claude-sonnet-4");
+
+		expect(pGpt41).toBeInstanceOf(DeepSeekProvider);
+		expect(pGpt5).toBeInstanceOf(OpenAIResponsesProvider);
+		expect(pClaude).toBeInstanceOf(AnthropicProvider);
+		expect(info.url).toContain("127.0.0.1");
+	});
+
+	it("does not infinitely recurse when SDK-delegated refresh runs with createSsrfSafeFetch({ allowPrivateUrls: true })", async () => {
+		const { registerOAuthProvider, resetOAuthProviders } = await import("@mariozechner/pi-ai/oauth");
+		const { ensureFreshPiProviderAuth, loadPiLocalConfig } = await import("@pi-sillytavern/ai-bridge");
+		const { createSsrfSafeFetch } = await import("../src/url-validator.ts");
+
+		const mockServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/oauth/token" && req.method === "POST") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: "ya29.ssrf-allow-private-ok", expires_in: 3600 }));
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockServer.closeAllConnections?.();
+					mockServer.close(() => resolve());
+				}),
+		);
+
+		registerOAuthProvider({
+			id: "google-gemini-cli",
+			name: "Test Local SDK Provider",
+			login: async () => {
+				throw new Error("unused");
+			},
+			refreshToken: async (creds) => {
+				const res = await fetch(`http://127.0.0.1:${mockPort}/oauth/token`, { method: "POST" });
+				const data = (await res.json()) as { access_token: string; expires_in: number };
+				return { ...creds, access: data.access_token, expires: Date.now() + data.expires_in * 1000 };
+			},
+			getApiKey: (creds) => creds.access,
+		});
+
+		try {
+			const piDir = makeTempDir("pi-st-agent-ssrf-private-");
+			writeFileSync(
+				join(piDir, "auth.json"),
+				JSON.stringify({
+					"google-ai-ultra": {
+						type: "oauth",
+						access: "ya29.expired",
+						refresh: "1//refresh-ssrf-private",
+						expires: Date.now() - 60_000,
+					},
+				}),
+				"utf8",
+			);
+			const snap = loadPiLocalConfig({ agentDir: piDir, env: {} });
+			const res = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
+				fetch: createSsrfSafeFetch({ allowPrivateUrls: true }),
+			});
+			expect(res.refreshed).toBe(true);
+			expect(res.apiKey).toBe("ya29.ssrf-allow-private-ok");
+		} finally {
+			resetOAuthProviders();
+		}
+	});
+
+	it("invalidates providerCache when switching between models with different per-model compat flags and sends distinct wire payloads", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const capturedBodies: Array<Record<string, unknown>> = [];
+		const mockOpenAiServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/v1/chat/completions" && req.method === "POST") {
+				const chunks: Buffer[] = [];
+				req.on("data", (chunk: Buffer) => chunks.push(chunk));
+				req.on("end", () => {
+					const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+					capturedBodies.push(parsed);
+					res.writeHead(200, { "content-type": "text/event-stream" });
+					res.end(
+						'data: {"id":"cmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n' +
+							"data: [DONE]\n\n",
+					);
+				});
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockOpenAiServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockOpenAiServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockOpenAiServer.closeAllConnections?.();
+					mockOpenAiServer.close(() => resolve());
+				}),
+		);
+
+		const { DeepSeekProvider } = await import("@pi-sillytavern/ai-bridge");
+		const { PromptCompiler } = await import("@pi-sillytavern/prompt-engine");
+		const dataDir = makeTempDir("pi-st-data-compat-cache-");
+		const piDir = makeTempDir("pi-st-agent-compat-cache-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"custom-openai": {
+						baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+						api: "openai-completions",
+						apiKey: "sk-compat-cache-test-key",
+						models: [
+							{
+								id: "gpt-4o",
+								name: "GPT-4o",
+								compat: { maxTokensField: "max_tokens", supportsUsageInStreaming: true },
+							},
+							{
+								id: "o3-mini",
+								name: "o3-mini",
+								compat: {
+									maxTokensField: "max_completion_tokens",
+									supportsUsageInStreaming: false,
+									supportsStore: true,
+								},
+							},
+						],
+					},
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const { settings } = await srv.orchestrator.getEffectiveSettings();
+		const pGpt4o = srv.orchestrator.resolveProvider("custom-openai", settings, "gpt-4o");
+		const pGpt4oCached = srv.orchestrator.resolveProvider("custom-openai", settings, "gpt-4o");
+		const pO3Mini = srv.orchestrator.resolveProvider("custom-openai", settings, "o3-mini");
+		const pO3MiniCached = srv.orchestrator.resolveProvider("custom-openai", settings, "o3-mini");
+
+		expect(pGpt4o).toBeInstanceOf(DeepSeekProvider);
+		expect(pO3Mini).toBeInstanceOf(DeepSeekProvider);
+		expect(pGpt4oCached).toBe(pGpt4o);
+		expect(pO3MiniCached).toBe(pO3Mini);
+		expect(pO3Mini).not.toBe(pGpt4o);
+
+		const demoChar = await srv.orchestrator.ensureDemoCharacter();
+		const compiledPrompt = new PromptCompiler().compile({
+			character: demoChar,
+			history: [],
+			userInput: "hi",
+		});
+
+		await pGpt4o.complete({
+			compiledPrompt,
+			model: "gpt-4o",
+			maxTokens: 128,
+		});
+		await pO3Mini.complete({
+			compiledPrompt,
+			model: "o3-mini",
+			maxTokens: 256,
+		});
+
+		expect(capturedBodies).toHaveLength(2);
+		expect(capturedBodies[0].model).toBe("gpt-4o");
+		expect(capturedBodies[0].max_tokens).toBe(128);
+		expect(capturedBodies[0].max_completion_tokens).toBeUndefined();
+		expect(capturedBodies[0].stream_options).toEqual({ include_usage: true });
+		expect(capturedBodies[0].store).toBeUndefined();
+
+		expect(capturedBodies[1].model).toBe("o3-mini");
+		expect(capturedBodies[1].max_completion_tokens).toBe(256);
+		expect(capturedBodies[1].max_tokens).toBeUndefined();
+		expect(capturedBodies[1].stream_options).toBeUndefined();
+		expect(capturedBodies[1].store).toBe(false);
 	});
 });

@@ -1,59 +1,33 @@
 import { GoogleGenAI } from "@google/genai";
-import {
-	computeGeminiCacheStats,
-	formatForGemini,
-	type GeminiContent,
-	type GeminiUsageMetadataLike,
-	sha256Hex,
-} from "@pi-sillytavern/prompt-engine";
+import { computeGeminiCacheStats, formatForGemini, type GeminiContent } from "@pi-sillytavern/prompt-engine";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, normalizeUsage } from "../usage.ts";
+import {
+	computePrefixSliceHash,
+	isStaleCachedContentError,
+	mergeAlternatingContents,
+	parseExpireTimeMs,
+	sliceCachedPrefixContents,
+} from "./gemini-cache-helpers.ts";
+import {
+	createFetchGeminiClient,
+	type GeminiCachedContentLike,
+	type GeminiClientLike,
+	type GeminiStreamChunkLike,
+	type GeminiStreamPartLike,
+} from "./gemini-fetch-client.ts";
 
-export interface GeminiStreamPartLike {
-	text?: string;
-	thought?: boolean;
-}
-
-export interface GeminiStreamChunkLike {
-	text?: string;
-	candidates?: Array<{
-		finishReason?: string;
-		content?: {
-			parts?: GeminiStreamPartLike[];
-		};
-	}>;
-	usageMetadata?: GeminiUsageMetadataLike;
-}
-
-export interface GeminiCachedContentLike {
-	name?: string;
-	expireTime?: string;
-	usageMetadata?: {
-		totalTokenCount?: number;
-	};
-}
-
-/**
- * Minimal structural interface matching `@google/genai`'s `GoogleGenAI` client
- * so tests can inject a lightweight mock without hitting the network.
- */
-export interface GeminiClientLike {
-	models: {
-		generateContentStream(params: Record<string, any>): Promise<AsyncIterable<GeminiStreamChunkLike>>;
-	};
-	caches?: {
-		create(params: Record<string, any>): Promise<GeminiCachedContentLike>;
-		update(params: Record<string, any>): Promise<GeminiCachedContentLike>;
-		delete?(params: Record<string, any>): Promise<unknown>;
-	};
-}
+export type { GeminiCachedContentLike, GeminiClientLike, GeminiStreamChunkLike, GeminiStreamPartLike };
 
 export interface GeminiProviderOptions {
 	apiKey?: string;
+	authType?: "api_key" | "oauth";
 	baseURL?: string;
 	headers?: Record<string, string>;
 	providerName?: string;
 	client?: GeminiClientLike;
+	/** Optional custom fetch implementation (e.g. SSRF-safe pinned-IP fetch). */
+	fetch?: typeof fetch;
 	/** Default minimum tokens to trigger explicit `cachedContents` (default: 4096). */
 	defaultExplicitCacheMinTokens?: number;
 	/** Uncached Tier 1 token delta threshold before recreating explicit `cachedContents` (default: 4096). */
@@ -76,105 +50,6 @@ interface ExplicitCacheEntry {
 	lastCachedPartsCount: number;
 	cachedTier1Tokens: number;
 	cachedPrefixHash: string;
-}
-
-function sliceCachedPrefixContents(
-	contents: readonly GeminiContent[],
-	cachedMessageCount: number,
-	lastCachedPartsCount: number,
-): { prefix: GeminiContent[]; remainder: GeminiContent[] } | null {
-	if (cachedMessageCount === 0) {
-		return {
-			prefix: [],
-			remainder: contents.map((item) => ({ role: item.role, parts: [...item.parts] })),
-		};
-	}
-	if (contents.length < cachedMessageCount) {
-		return null;
-	}
-	const boundaryItem = contents[cachedMessageCount - 1];
-	if (boundaryItem.parts.length < lastCachedPartsCount) {
-		return null;
-	}
-
-	const prefix: GeminiContent[] = contents.slice(0, cachedMessageCount - 1).map((item) => ({
-		role: item.role,
-		parts: [...item.parts],
-	}));
-	prefix.push({
-		role: boundaryItem.role,
-		parts: boundaryItem.parts.slice(0, lastCachedPartsCount),
-	});
-
-	const remainder: GeminiContent[] = [];
-	if (boundaryItem.parts.length > lastCachedPartsCount) {
-		remainder.push({
-			role: boundaryItem.role,
-			parts: boundaryItem.parts.slice(lastCachedPartsCount),
-		});
-	}
-	for (let i = cachedMessageCount; i < contents.length; i++) {
-		remainder.push({ role: contents[i].role, parts: [...contents[i].parts] });
-	}
-	return { prefix, remainder };
-}
-
-function computePrefixSliceHash(
-	systemInstruction: GeminiContent | undefined,
-	prefixContents: readonly GeminiContent[],
-): string {
-	return sha256Hex(
-		JSON.stringify({
-			systemInstruction: systemInstruction ?? null,
-			contents: prefixContents,
-		}),
-	);
-}
-
-function mergeAlternatingContents(head: readonly GeminiContent[], tail: readonly GeminiContent[]): GeminiContent[] {
-	if (head.length === 0) {
-		return tail.map((item) => ({ role: item.role, parts: [...item.parts] }));
-	}
-	const merged: GeminiContent[] = head.map((item) => ({
-		role: item.role,
-		parts: [...item.parts],
-	}));
-	for (const item of tail) {
-		const last = merged[merged.length - 1];
-		if (last && last.role === item.role) {
-			last.parts = [...last.parts, ...item.parts];
-		} else {
-			merged.push({ role: item.role, parts: [...item.parts] });
-		}
-	}
-	return merged;
-}
-
-function parseExpireTimeMs(expireTime: string | undefined, fallbackMs: number): number {
-	if (!expireTime) return fallbackMs;
-	const parsed = Date.parse(expireTime);
-	return Number.isFinite(parsed) ? parsed : fallbackMs;
-}
-
-function isStaleCachedContentError(err: unknown): boolean {
-	if (!err || typeof err !== "object") return false;
-	const record = err as { status?: unknown; statusCode?: unknown; code?: unknown; message?: unknown };
-	const status =
-		typeof record.status === "number"
-			? record.status
-			: typeof record.statusCode === "number"
-				? record.statusCode
-				: typeof record.code === "number"
-					? record.code
-					: undefined;
-	const message = typeof record.message === "string" ? record.message : String(err);
-	if (status === 404 || status === 400 || status === 403 || status === 429) {
-		return true;
-	}
-	return (
-		/\b(404|400|403|429|NOT_FOUND|INVALID_ARGUMENT|PERMISSION_DENIED|RESOURCE_EXHAUSTED)\b/i.test(message) ||
-		/cachedContent|cached content|quota/i.test(message)
-	);
 }
 
 /**
@@ -213,10 +88,18 @@ export class GeminiProvider implements LLMProvider {
 		}
 		this.client =
 			options.client ??
-			(new GoogleGenAI({
-				apiKey: options.apiKey,
-				...(Object.keys(httpOptions).length > 0 ? { httpOptions } : {}),
-			}) as unknown as GeminiClientLike);
+			(options.fetch || options.authType === "oauth"
+				? createFetchGeminiClient({
+						apiKey: options.apiKey,
+						authType: options.authType,
+						baseURL: options.baseURL,
+						headers: options.headers,
+						fetch: options.fetch ?? globalThis.fetch,
+					})
+				: (new GoogleGenAI({
+						apiKey: options.apiKey,
+						...(Object.keys(httpOptions).length > 0 ? { httpOptions } : {}),
+					}) as unknown as GeminiClientLike));
 		this.explicitCacheMinTokens = options.defaultExplicitCacheMinTokens ?? 4096;
 		this.explicitCacheRefreshDeltaTokens = options.explicitCacheRefreshDeltaTokens ?? 4096;
 		this.defaultTtlSeconds = options.defaultTtlSeconds ?? DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS;

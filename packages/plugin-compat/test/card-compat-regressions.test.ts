@@ -1332,4 +1332,129 @@ describe("real-world character card compatibility regressions", () => {
 		);
 		expect(rendered.content).toBe("ok|Kivotos 260");
 	});
+
+	it("extracts Kivotos-style text/txt/plaintext/html/unlabeled fenced <!DOCTYPE html> across CRLF, BOM, indentation, tilde, multi-backtick, inline open/close, HTML comments, and <script> backticks without misclassifying non-HTML fences", () => {
+		const kivotosDoc = [
+			"<!DOCTYPE html>",
+			'<html lang="zh-CN">',
+			"<head>",
+			'  <meta charset="UTF-8">',
+			'  <meta name="viewport" content="width=device-width, initial-scale=1.0">',
+			"  <title>碧蓝档案大世界</title>",
+			"  <style>body{margin:0;background:#0b1220;color:#e6f0ff}</style>",
+			"</head>",
+			"<body><h1>碧蓝档案大世界</h1></body>",
+			"</html>",
+		].join("\n");
+
+		// 1. Standard ```text, ```txt, ```plaintext, ```plain, ```html5, ```text/html
+		for (const lang of ["text", "txt", "plaintext", "plain", "html", "htm", "html5", "text/html", ""]) {
+			const res = extractIframeBlocks(`\`\`\`${lang}\n${kivotosDoc}\n\`\`\``);
+			expect(res.blocks, `lang="${lang}"`).toHaveLength(1);
+			expect(res.blocks[0].source).toBe("fenced_html");
+			expect(res.blocks[0].html).toContain("<title>碧蓝档案大世界</title>");
+			expect(res.textWithPlaceholders).not.toContain("<!DOCTYPE html>");
+		}
+
+		// 2. Inline closing fence on same line as </html> (e.g. </html>```)
+		const inlineClose = `\`\`\`text\n${kivotosDoc}\`\`\``;
+		const resInlineClose = extractIframeBlocks(inlineClose);
+		expect(resInlineClose.blocks).toHaveLength(1);
+		expect(resInlineClose.blocks[0].html).toContain("</html>");
+		expect(resInlineClose.blocks[0].html).not.toContain("```");
+		expect(resInlineClose.textWithPlaceholders).not.toContain("<!DOCTYPE html>");
+
+		// 3. Inline opening fence (```<!DOCTYPE html> and ```text <!DOCTYPE html>)
+		const inlineOpenBare = `\`\`\`<!DOCTYPE html>\n<html lang="zh-CN"><body><h1>碧蓝档案大世界</h1></body></html>\n\`\`\``;
+		expect(extractIframeBlocks(inlineOpenBare).blocks).toHaveLength(1);
+		const inlineOpenText = `\`\`\`text <!DOCTYPE html>\n<html lang="zh-CN"><body><h1>碧蓝档案大世界</h1></body></html>\n\`\`\``;
+		expect(extractIframeBlocks(inlineOpenText).blocks).toHaveLength(1);
+
+		// 4. UTF-8 BOM + CRLF + 4-space indentation + tilde + 4-backtick fences
+		const bomCrlfIndented = `\uFEFF    \`\`\`text\r\n${kivotosDoc.replace(/\n/g, "\r\n")}\r\n    \`\`\``;
+		expect(extractIframeBlocks(bomCrlfIndented).blocks).toHaveLength(1);
+		const tildeText = `~~~text\n${kivotosDoc}\n~~~`;
+		expect(extractIframeBlocks(tildeText).blocks).toHaveLength(1);
+		const fourBacktickText = `\`\`\`\`text\n${kivotosDoc}\n\`\`\`\``;
+		expect(extractIframeBlocks(fourBacktickText).blocks).toHaveLength(1);
+
+		// 5. Leading HTML comment(s) + BOM before <!DOCTYPE html> inside ```text (regex_scripts[7] pattern)
+		const withComment = `\`\`\`text\n<!-- 碧蓝档案正文美化-外链版\n  version: 1.6\n  author: Kivotos\n-->\n<!-- second header comment -->\n${kivotosDoc}\n\`\`\``;
+		const resComment = extractIframeBlocks(withComment);
+		expect(resComment.blocks).toHaveLength(1);
+		expect(resComment.blocks[0].html).toContain("<title>碧蓝档案大世界</title>");
+		expect(resComment.textWithPlaceholders).not.toContain("<!DOCTYPE html>");
+
+		// 5b. Space after opening backticks (``` text and ``` html — regex_scripts[0] & regex_scripts[1] pattern)
+		for (const spacedInfo of [" text", "  text", "\ttext", " html", "  html"]) {
+			const spacedRes = extractIframeBlocks(`\`\`\`${spacedInfo}\n${kivotosDoc}\n\`\`\``);
+			expect(spacedRes.blocks, `spaced info="${spacedInfo}"`).toHaveLength(1);
+			expect(spacedRes.blocks[0].source).toBe("fenced_html");
+			expect(spacedRes.blocks[0].html).toContain("<title>碧蓝档案大世界</title>");
+			expect(spacedRes.textWithPlaceholders).not.toContain("<!DOCTYPE html>");
+		}
+
+		// 5c. Inline leading HTML comment on bare opening fence line + wrapIframeHtml BOM/comment prologue
+		const inlineCommentBare = `\`\`\` <!-- 碧蓝档案正文美化 -->\n${kivotosDoc}\n\`\`\``;
+		expect(extractIframeBlocks(inlineCommentBare).blocks).toHaveLength(1);
+		const wrappedWithBomComment = wrapIframeHtml(`\uFEFF<!-- 碧蓝档案正文美化-外链版\n  v1.6\n-->\n${kivotosDoc}`);
+		expect(wrappedWithBomComment.match(/<!DOCTYPE html>/gi)).toHaveLength(1);
+		expect(wrappedWithBomComment).toContain("window.TavernHelper");
+
+		// 6. Inner ``` line inside <script> must NOT prematurely truncate the HTML document
+		const withScriptBackticks = [
+			"```text",
+			"<!DOCTYPE html>",
+			'<html lang="zh-CN">',
+			"<head><title>碧蓝档案大世界</title></head>",
+			"<body>",
+			"<div id='app'>Ready</div>",
+			"<script>",
+			"const mdExample = `",
+			"```json",
+			'{"ok": true}',
+			"```",
+			"`;",
+			"document.getElementById('app').dataset.md = mdExample;",
+			"</script>",
+			"</body>",
+			"</html>",
+			"```",
+		].join("\n");
+		const resScriptBt = extractIframeBlocks(withScriptBackticks);
+		expect(resScriptBt.blocks).toHaveLength(1);
+		expect(resScriptBt.blocks[0].html).toContain("</html>");
+		expect(resScriptBt.blocks[0].html).toContain("const mdExample");
+		expect(resScriptBt.textWithPlaceholders).not.toContain("<!DOCTYPE html>");
+
+		// 7. HTML5 <!DOCTYPE html> inside ```text omitting </html> (closes with </body>)
+		const html5NoCloseHtml = [
+			"```text",
+			"<!DOCTYPE html>",
+			'<html lang="zh-CN"><head><title>碧蓝档案大世界</title></head><body><main>OK</main></body>',
+			"```",
+		].join("\n");
+		expect(extractIframeBlocks(html5NoCloseHtml).blocks).toHaveLength(1);
+
+		// 8. Unclosed ```text fence at EOF containing complete <!DOCTYPE html>...</html>
+		const unclosedTextHtml = `\`\`\`text\n${kivotosDoc}\nTrailing prose`;
+		const resUnclosedText = extractIframeBlocks(unclosedTextHtml);
+		expect(resUnclosedText.blocks).toHaveLength(1);
+		expect(resUnclosedText.blocks[0].html).toContain("</html>");
+		expect(resUnclosedText.textWithPlaceholders).toContain("Trailing prose");
+
+		// 9. Negative counterexamples: ordinary non-HTML code blocks MUST remain inert
+		for (const nonHtmlLang of ["js", "ts", "json", "python", "bash", "markdown"]) {
+			const inert = `\`\`\`${nonHtmlLang}\n${kivotosDoc}\n\`\`\``;
+			const res = extractIframeBlocks(inert);
+			expect(res.blocks, `non-HTML lang="${nonHtmlLang}" must stay inert`).toHaveLength(0);
+			expect(res.textWithPlaceholders).toBe(inert);
+		}
+		// Plain-text ```text fence without HTML document must stay inert
+		const plainProse = "```text\nJust ordinary text notes\nNo HTML here\n```";
+		expect(extractIframeBlocks(plainProse).blocks).toHaveLength(0);
+		// Nested ```text inside ````markdown must stay inert
+		const nestedMd = `\`\`\`\`markdown\n\`\`\`text\n${kivotosDoc}\n\`\`\`\n\`\`\`\``;
+		expect(extractIframeBlocks(nestedMd).blocks).toHaveLength(0);
+	});
 });

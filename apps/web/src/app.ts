@@ -8,9 +8,11 @@ import {
 	onLocaleChange,
 	resolveInitialLocale,
 	setLocale,
+	type TranslationKey,
 	t,
 } from "./i18n.js";
-import { escapeHtml, renderRichMarkdown } from "./markdown.js";
+import { isImeComposing } from "./ime.js";
+import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
 import { VirtualMessageList } from "./virtual-list.js";
@@ -226,6 +228,8 @@ interface PiLocalProviderPayload {
 	baseUrl?: string;
 	models: PiLocalModelPayload[];
 	authType?: "api_key" | "oauth";
+	oauthStatus?: "active" | "refreshable" | "expired";
+	oauthExpiresAt?: number;
 	source: "pi-local" | "env" | "none";
 	configured: boolean;
 	fromPiLocal: boolean;
@@ -770,6 +774,10 @@ function confirmAction(options: { title: string; description: string; confirmLab
 	return new Promise<boolean>((resolve) => {
 		pendingConfirmResolve = resolve;
 	});
+}
+
+function confirmDeleteAsset(titleKey: TranslationKey, descKey: TranslationKey, name: string): Promise<boolean> {
+	return confirmAction({ title: t(titleKey), description: t(descKey, { name }), confirmLabel: t(titleKey) });
 }
 
 function resolveConfirmModal(confirmed: boolean): void {
@@ -1647,10 +1655,17 @@ function syncHeaderModelSwitcher(): void {
 	const currentVal = `${state.settings.provider}::${state.settings.model}`;
 	select.innerHTML = "";
 
-	const allOptions: Array<{ provider: ProviderKind; model: string; piLocal?: boolean; configured?: boolean }> = [];
+	const allOptions: Array<{
+		provider: ProviderKind;
+		model: string;
+		piLocal?: boolean;
+		configured?: boolean;
+		oauthStatus?: "active" | "refreshable" | "expired";
+	}> = [];
 	const seen = new Set<string>();
 	const piBadge = t("settings.piLocalBadge");
 	const notConfiguredLabel = t("settings.keyNotConfigured");
+	const oauthRefreshableShort = t("settings.oauthRefreshableShort");
 
 	// Include auto-detected local Pi providers & models first so they are immediately selectable
 	for (const piProv of state.settings.piConfig?.providers ?? []) {
@@ -1659,7 +1674,13 @@ function syncHeaderModelSwitcher(): void {
 			const key = `${piProv.id}::${m.id}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			allOptions.push({ provider: piProv.id, model: m.id, piLocal: true, configured: piProv.configured });
+			allOptions.push({
+				provider: piProv.id,
+				model: m.id,
+				piLocal: true,
+				configured: piProv.configured,
+				oauthStatus: piProv.oauthStatus,
+			});
 		}
 	}
 
@@ -1670,7 +1691,13 @@ function syncHeaderModelSwitcher(): void {
 			const key = `${prov}::${m}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			allOptions.push({ provider: prov, model: m, piLocal: isPiLocal, configured: true });
+			allOptions.push({
+				provider: prov,
+				model: m,
+				piLocal: isPiLocal,
+				configured: true,
+				oauthStatus: piProv?.oauthStatus,
+			});
 		}
 	}
 	if (!seen.has(currentVal)) {
@@ -1680,6 +1707,7 @@ function syncHeaderModelSwitcher(): void {
 			model: state.settings.model,
 			piLocal: Boolean(piProv?.fromPiLocal),
 			configured: piProv ? piProv.configured : true,
+			oauthStatus: piProv?.oauthStatus,
 		});
 	}
 
@@ -1689,7 +1717,9 @@ function syncHeaderModelSwitcher(): void {
 		const badgeSuffix = optItem.piLocal
 			? optItem.configured === false
 				? ` [${piBadge} · ${notConfiguredLabel}]`
-				: ` [${piBadge}]`
+				: optItem.oauthStatus === "refreshable"
+					? ` [${piBadge} · ${oauthRefreshableShort}]`
+					: ` [${piBadge}]`
 			: "";
 		opt.textContent = `${optItem.provider} · ${optItem.model}${badgeSuffix}`;
 		if (opt.value === currentVal) {
@@ -2036,7 +2066,9 @@ function renderTavernScriptsList(): void {
 		delBtn.className = "btn btn-xs btn-ghost danger-text";
 		delBtn.textContent = "×";
 		delBtn.setAttribute("aria-label", `Delete script ${script.name}`);
+		delBtn.setAttribute("data-testid", `tavern-script-delete-${script.id}`);
 		delBtn.addEventListener("click", async () => {
+			if (!(await confirmDeleteAsset("confirm.deleteScriptTitle", "confirm.deleteScriptDesc", script.name))) return;
 			const charQuery =
 				script.scope === "character" && (script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId)
 					? `?characterId=${encodeURIComponent(script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId ?? "")}`
@@ -2160,6 +2192,8 @@ function renderRegexScriptsList(): void {
 			delBtn.setAttribute("aria-label", `Delete regex ${script.scriptName || script.id}`);
 			delBtn.setAttribute("data-testid", `regex-script-delete-${script.id}`);
 			delBtn.addEventListener("click", async () => {
+				const displayName = script.scriptName || script.id;
+				if (!(await confirmDeleteAsset("confirm.deleteRegexTitle", "confirm.deleteRegexDesc", displayName))) return;
 				const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? "";
 				const charQuery =
 					script.scope === "character" && activeCharId ? `?characterId=${encodeURIComponent(activeCharId)}` : "";
@@ -2520,12 +2554,7 @@ function renderSidebar(): void {
 				delBtn.setAttribute("aria-label", `${t("confirm.deletePresetTitle")} ${preset.name}`);
 				delBtn.setAttribute("data-testid", `delete-preset-${preset.id}`);
 				delBtn.addEventListener("click", async () => {
-					const confirmed = await confirmAction({
-						title: t("confirm.deletePresetTitle"),
-						description: t("confirm.deletePresetDesc", { name: preset.name }),
-						confirmLabel: t("confirm.deletePresetTitle"),
-					});
-					if (!confirmed) return;
+					if (!(await confirmDeleteAsset("confirm.deletePresetTitle", "confirm.deletePresetDesc", preset.name))) return;
 					try {
 						await apiJson(`/api/presets/${encodeURIComponent(preset.id)}`, { method: "DELETE" });
 						if (state.activePresetId === preset.id) {
@@ -2682,12 +2711,7 @@ function renderSidebar(): void {
 			delBtn.setAttribute("aria-label", `${t("confirm.deleteLorebookTitle")} ${book.name}`);
 			delBtn.setAttribute("data-testid", `delete-lorebook-${book.id}`);
 			delBtn.addEventListener("click", async () => {
-				const confirmed = await confirmAction({
-					title: t("confirm.deleteLorebookTitle"),
-					description: t("confirm.deleteLorebookDesc", { name: book.name }),
-					confirmLabel: t("confirm.deleteLorebookTitle"),
-				});
-				if (!confirmed) return;
+				if (!(await confirmDeleteAsset("confirm.deleteLorebookTitle", "confirm.deleteLorebookDesc", book.name))) return;
 				try {
 					await apiJson(`/api/lorebooks/${encodeURIComponent(book.id)}`, { method: "DELETE" });
 					showToast(t("toast.lorebookDeleted", { name: book.name }), "info");
@@ -2786,12 +2810,7 @@ function renderSidebar(): void {
 			delBtn.setAttribute("aria-label", `${t("confirm.deleteModuleTitle")} ${mod.name}`);
 			delBtn.setAttribute("data-testid", `delete-module-${mod.id}`);
 			delBtn.addEventListener("click", async () => {
-				const confirmed = await confirmAction({
-					title: t("confirm.deleteModuleTitle"),
-					description: t("confirm.deleteModuleDesc", { name: mod.name }),
-					confirmLabel: t("confirm.deleteModuleTitle"),
-				});
-				if (!confirmed) return;
+				if (!(await confirmDeleteAsset("confirm.deleteModuleTitle", "confirm.deleteModuleDesc", mod.name))) return;
 				try {
 					await apiJson(`/api/modules/${encodeURIComponent(mod.id)}`, { method: "DELETE" });
 					showToast(t("toast.moduleDeleted", { name: mod.name }), "info");
@@ -3020,6 +3039,7 @@ function buildMessageElement(
 		});
 
 		steerInput.addEventListener("keydown", (ev) => {
+			if (isImeComposing(ev)) return;
 			if (ev.key === "Escape") {
 				ev.preventDefault();
 				ev.stopPropagation();
@@ -3084,6 +3104,7 @@ function buildMessageElement(
 		};
 
 		textarea.addEventListener("keydown", (ev) => {
+			if (isImeComposing(ev)) return;
 			if (ev.key === "Escape") {
 				ev.preventDefault();
 				ev.stopPropagation();
@@ -3134,13 +3155,20 @@ function buildMessageElement(
 		for (const block of msg.iframeBlocks) {
 			const scopedBlockId = `${msg.id}::${block.id}`;
 			const iframe = document.createElement("iframe");
-			iframe.className = "iframe-widget";
+			iframe.className = "iframe-widget is-loading";
 			iframe.setAttribute(
 				"sandbox",
 				"allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads",
 			);
 			iframe.dataset.blockId = scopedBlockId;
 			iframe.dataset.messageId = msg.id;
+			iframe.addEventListener(
+				"load",
+				() => {
+					iframe.classList.remove("is-loading");
+				},
+				{ once: true },
+			);
 			const widgetNs = `${state.activeChat?.characterId || state.activeCharacterId || "global"}:${scopedBlockId}`;
 			iframe.srcdoc = injectIframeStorageBootstrap(block.wrappedHtml, widgetNs);
 			iframe.title = `Widget ${scopedBlockId}`;
@@ -3908,7 +3936,7 @@ async function streamGeneration(
 
 		const textBody = liveCard.querySelector<HTMLDivElement>(".message-body");
 		if (textBody) {
-			textBody.innerHTML = text ? renderRichMarkdown(text) : "";
+			textBody.innerHTML = text ? renderStreamingMarkdown(text, t("msg.renderingInteractiveView")) : "";
 		}
 		virtualList?.remeasureItem(targetMessageId);
 	};
@@ -4388,9 +4416,14 @@ function renderProviderSelectOptions(selectedProvider: ProviderKind): void {
 	}
 
 	const notConfiguredLabel = t("settings.keyNotConfigured");
+	const oauthRefreshableShort = t("settings.oauthRefreshableShort");
 	for (const piProv of state.settings.piConfig?.providers ?? []) {
 		if (!piProv.fromPiLocal) continue;
-		const tag = piProv.configured ? piBadge : `${piBadge} · ${notConfiguredLabel}`;
+		const tag = !piProv.configured
+			? `${piBadge} · ${notConfiguredLabel}`
+			: piProv.oauthStatus === "refreshable"
+				? `${piBadge} · ${oauthRefreshableShort}`
+				: piBadge;
 		appendOption(piProv.id, `${piProv.label} [${tag}]`);
 	}
 
@@ -4445,7 +4478,11 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 		clearKeyBtn.classList.remove("hidden");
 	} else if (keySource === "pi-local") {
 		const isOauth = piProv?.authType === "oauth";
-		keyStatus.textContent = isOauth ? t("settings.keyPiLocalOauth") : t("settings.keyPiLocal");
+		keyStatus.textContent = isOauth
+			? piProv?.oauthStatus === "refreshable"
+				? t("settings.keyPiLocalOauthRefreshable")
+				: t("settings.keyPiLocalOauth")
+			: t("settings.keyPiLocal");
 		keyStatus.className = "key-status-badge configured";
 		clearKeyBtn.classList.add("hidden");
 	} else if (keySource === "env") {
@@ -4453,7 +4490,10 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 		keyStatus.className = "key-status-badge configured";
 		clearKeyBtn.classList.add("hidden");
 	} else {
-		keyStatus.textContent = t("settings.keyNotConfigured");
+		keyStatus.textContent =
+			!customEndpoint && piProv?.fromPiLocal && piProv.authType === "oauth" && piProv.oauthStatus === "expired"
+				? t("settings.keyPiLocalOauthExpired")
+				: t("settings.keyNotConfigured");
 		keyStatus.className = "key-status-badge";
 		clearKeyBtn.classList.add("hidden");
 	}
@@ -5680,6 +5720,7 @@ function setupIframeRpcRelay(): void {
 					if (Number.isFinite(rawHeight) && rawHeight > 0) {
 						const clamped = Math.min(Math.max(Math.ceil(rawHeight) + 8, 48), 960);
 						binding.iframe.style.height = `${clamped}px`;
+						virtualList?.remeasureItem(binding.messageId);
 					}
 				}
 			}
@@ -5892,6 +5933,7 @@ function setupEvents(): void {
 		el("rename-chat-btn").classList.remove("hidden");
 	});
 	el<HTMLInputElement>("rename-chat-input").addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (ev.key === "Escape") {
 			ev.preventDefault();
 			ev.stopPropagation();
@@ -5948,6 +5990,7 @@ function setupEvents(): void {
 		el("session-guide-toggle").setAttribute("aria-expanded", "false");
 	});
 	el<HTMLTextAreaElement>("session-guide-input").addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (ev.key === "Escape") {
 			ev.preventDefault();
 			ev.stopPropagation();
@@ -6094,6 +6137,7 @@ function setupEvents(): void {
 		void sendPrompt(composerInput.value);
 	});
 	composerInput.addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (slashAutocomplete?.handleKeyDown(ev)) {
 			return;
 		}
@@ -6108,6 +6152,7 @@ function setupEvents(): void {
 
 	// Global Keyboard Shortcuts & Escape Priority (Modals > Streaming > Mobile Drawers)
 	document.addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (ev.key === "Escape") {
 			if (modalManager.hasOpenModal) {
 				ev.preventDefault();
@@ -6181,6 +6226,7 @@ function setupEvents(): void {
 		void runGlobalSearch(el<HTMLInputElement>("global-search-input").value);
 	});
 	el<HTMLInputElement>("global-search-input").addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (ev.key === "Enter") {
 			ev.preventDefault();
 			void runGlobalSearch(el<HTMLInputElement>("global-search-input").value);

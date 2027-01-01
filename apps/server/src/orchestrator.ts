@@ -2,12 +2,17 @@ import { createHash, randomUUID } from "node:crypto";
 import {
 	AIBridgeClient,
 	AnthropicProvider,
+	createPiOAuthRetryFetch,
 	DeepSeekProvider,
+	ensureFreshPiProviderAuth,
 	FauxProvider,
 	GeminiProvider,
+	GoogleCloudCodeAssistProvider,
 	type LLMProvider,
 	loadPiLocalConfig,
+	OpenAIResponsesProvider,
 	type PiLocalConfigSnapshot,
+	refreshExpiringPiOAuthProviders,
 	type UsageMetrics,
 } from "@pi-sillytavern/ai-bridge";
 import {
@@ -636,6 +641,27 @@ export class ChatOrchestrator {
 		return this.piConfig;
 	}
 
+	async reloadPiConfigWithRefresh(): Promise<PiLocalConfigSnapshot> {
+		this.piConfig = loadPiLocalConfig({ agentDir: this.piAgentDir });
+		await refreshExpiringPiOAuthProviders(this.piConfig, {
+			fetch: createSsrfSafeFetch(),
+		});
+		this.invalidateProviderCache();
+		return this.piConfig;
+	}
+
+	async ensureFreshProviderAuth(providerName: string): Promise<void> {
+		if (!providerName || providerName === "faux") return;
+		const res = await ensureFreshPiProviderAuth(this.piConfig, providerName, {
+			fetch: createSsrfSafeFetch(),
+		});
+		if (res.refreshed) {
+			this.invalidateProviderCache(providerName);
+		} else if (res.error && !res.apiKey) {
+			throw new Error(res.error);
+		}
+	}
+
 	async getEffectiveSettings(): Promise<{
 		settings: ServerSettings;
 		activeProviderSource: "manual" | "pi-local" | "builtin";
@@ -649,12 +675,12 @@ export class ChatOrchestrator {
 	 * Reuses the exact same instance when credentials/endpoint are unchanged (preserving Gemini explicit prefix caches)
 	 * and immediately rejects when a key is cleared or missing for a custom endpoint.
 	 */
-	resolveProvider(providerName: string, settings: ServerSettings): LLMProvider {
+	resolveProvider(providerName: string, settings: ServerSettings, model?: string): LLMProvider {
 		if (providerName === "faux") {
 			return this.aiClient.getProvider("faux");
 		}
 		const baseUrlForProvider = providerName === settings.provider ? settings.baseURL : undefined;
-		const cred = resolveProviderCredential(settings, providerName, baseUrlForProvider, undefined, this.piConfig);
+		const cred = resolveProviderCredential(settings, providerName, baseUrlForProvider, undefined, this.piConfig, model);
 		if (!cred.apiKey) {
 			if (this.injectedProviders.has(providerName) && !cred.isCustomBaseUrl) {
 				return this.aiClient.getProvider(providerName);
@@ -683,6 +709,9 @@ export class ChatOrchestrator {
 					authType: cred.authType ?? null,
 					api: cred.api,
 					headers: cred.headers ?? null,
+					compat: cred.compat ?? null,
+					oauthProjectId: cred.oauthProjectId ?? null,
+					oauthAccountId: cred.oauthAccountId ?? null,
 				}),
 			)
 			.digest("hex");
@@ -694,13 +723,33 @@ export class ChatOrchestrator {
 			return cached.provider;
 		}
 
+		const baseFetch = createSsrfSafeFetch();
+		const piProv = findPiProviderConfig(this.piConfig, providerName);
+		const isPiOAuth = Boolean(cred.authType === "oauth" && piProv?.fromPiLocal && !cred.isCustomBaseUrl);
+		const providerFetch = isPiOAuth
+			? createPiOAuthRetryFetch(baseFetch, this.piConfig, providerName, {
+					onRefreshed: () => this.invalidateProviderCache(providerName),
+				})
+			: baseFetch;
+
 		let provider: LLMProvider;
-		if (cred.api === "google-generative-ai" || providerName === "gemini" || providerName === "google") {
+		if (cred.api === "google-gemini-cli") {
+			provider = new GoogleCloudCodeAssistProvider({
+				providerName,
+				apiKey: cred.apiKey,
+				...(cred.oauthProjectId ? { projectId: cred.oauthProjectId } : {}),
+				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
+				...(cred.headers ? { headers: cred.headers } : {}),
+				fetch: providerFetch,
+			});
+		} else if (cred.api === "google-generative-ai" || providerName === "gemini" || providerName === "google") {
 			provider = new GeminiProvider({
 				providerName,
 				apiKey: cred.apiKey,
+				...(cred.authType ? { authType: cred.authType } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
+				fetch: providerFetch,
 			});
 		} else if (cred.api === "anthropic-messages") {
 			provider = new AnthropicProvider({
@@ -709,7 +758,17 @@ export class ChatOrchestrator {
 				...(cred.authType ? { authType: cred.authType } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
-				fetch: createSsrfSafeFetch(),
+				fetch: providerFetch,
+			});
+		} else if (cred.api === "openai-responses" || cred.api === "openai-codex-responses") {
+			provider = new OpenAIResponsesProvider({
+				providerName,
+				apiKey: cred.apiKey,
+				codexMode: cred.api === "openai-codex-responses",
+				...(cred.oauthAccountId ? { accountId: cred.oauthAccountId } : {}),
+				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
+				...(cred.headers ? { headers: cred.headers } : {}),
+				fetch: providerFetch,
 			});
 		} else {
 			provider = new DeepSeekProvider({
@@ -718,7 +777,7 @@ export class ChatOrchestrator {
 				baseURL: cred.effectiveBaseURL,
 				...(cred.headers ? { headers: cred.headers } : {}),
 				...(cred.compat ? { compat: cred.compat } : {}),
-				fetch: createSsrfSafeFetch(),
+				fetch: providerFetch,
 			});
 		}
 		this.providerCache.set(providerName, { cacheKey, provider });
@@ -2011,15 +2070,23 @@ export class ChatOrchestrator {
 				throw this.createHostDisposedError();
 			}
 			const { settings } = await this.getEffectiveSettings();
-			const cred = resolveProviderCredential(settings, settings.provider, settings.baseURL, undefined, this.piConfig);
+			await this.ensureFreshProviderAuth(settings.provider);
+			const model = resolveEffectiveModel(settings.provider, undefined, settings, this.piConfig);
+			const cred = resolveProviderCredential(
+				settings,
+				settings.provider,
+				settings.baseURL,
+				undefined,
+				this.piConfig,
+				model,
+			);
 			if (settings.provider !== "faux" && cred.effectiveBaseURL) {
 				await validateProviderBaseUrl(cred.effectiveBaseURL);
 			}
 			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
 				throw this.createHostDisposedError();
 			}
-			const provider = this.resolveProvider(settings.provider, settings);
-			const model = resolveEffectiveModel(settings.provider, undefined, settings, this.piConfig);
+			const provider = this.resolveProvider(settings.provider, settings, model);
 			const extraInjections: DynamicInjection[] = (config.injects ?? [])
 				.filter((inj) => typeof inj.content === "string" && inj.content.trim().length > 0)
 				.map((inj, idx) => ({
@@ -2598,6 +2665,7 @@ export class ChatOrchestrator {
 
 			const { settings } = await this.getEffectiveSettings();
 			const providerName = options.provider ?? settings.provider;
+			await this.ensureFreshProviderAuth(providerName);
 			const model = resolveEffectiveModel(providerName, options.model, settings, this.piConfig);
 
 			const settleCred = resolveProviderCredential(
@@ -2606,6 +2674,7 @@ export class ChatOrchestrator {
 				providerName === settings.provider ? settings.baseURL : undefined,
 				undefined,
 				this.piConfig,
+				model,
 			);
 			if (providerName !== "faux" && settleCred.effectiveBaseURL) {
 				await validateProviderBaseUrl(settleCred.effectiveBaseURL);
@@ -2613,7 +2682,7 @@ export class ChatOrchestrator {
 			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
 				throw createAbortError("Settlement aborted");
 			}
-			const provider = this.resolveProvider(providerName, settings);
+			const provider = this.resolveProvider(providerName, settings, model);
 
 			const targetIdx = session.messages.findIndex((m) => m.id === targetMsg.id);
 			const recentTurns = session.messages.slice(Math.max(0, targetIdx - 3), targetIdx + 1);
@@ -2920,17 +2989,19 @@ export class ChatOrchestrator {
 			// Validate and resolve AI provider BEFORE mutating chat history or persisting user messages
 			let provider: LLMProvider;
 			try {
+				await this.ensureFreshProviderAuth(providerName);
 				const genCred = resolveProviderCredential(
 					settings,
 					providerName,
 					providerName === settings.provider ? settings.baseURL : undefined,
 					undefined,
 					this.piConfig,
+					model,
 				);
 				if (providerName !== "faux" && genCred.effectiveBaseURL) {
 					await validateProviderBaseUrl(genCred.effectiveBaseURL);
 				}
-				provider = this.resolveProvider(providerName, settings);
+				provider = this.resolveProvider(providerName, settings, model);
 			} catch (error) {
 				yield { event: "error", data: { message: (error as Error).message } };
 				return;

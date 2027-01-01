@@ -2,6 +2,7 @@ import { computeDeepSeekCacheStats, type DeepSeekUsageLike, formatForDeepSeek } 
 import OpenAI from "openai";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
+import { applyGithubCopilotHeaders, isGithubCopilotProvider } from "./copilot-headers.ts";
 
 export interface OpenAICompatibleChunkLike {
 	choices?: Array<{
@@ -19,7 +20,7 @@ export interface OpenAICompatibleClientLike {
 		completions: {
 			create(
 				params: Record<string, any>,
-				options?: { signal?: AbortSignal },
+				options?: { signal?: AbortSignal; headers?: Record<string, string> },
 			): Promise<AsyncIterable<OpenAICompatibleChunkLike>>;
 		};
 	};
@@ -160,18 +161,22 @@ export class DeepSeekProvider implements LLMProvider {
 	readonly name: string;
 	readonly promptCacheTtlSeconds = DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS;
 	private readonly baseURL: string;
+	private readonly headers: Record<string, string>;
+	private readonly compat?: Record<string, unknown>;
 	private readonly client: OpenAICompatibleClientLike;
 
 	constructor(options: DeepSeekProviderOptions = {}) {
 		this.name = options.providerName ?? "deepseek";
 		this.baseURL = options.baseURL?.trim() || DEFAULT_DEEPSEEK_BASE_URL;
+		this.headers = { ...(options.headers ?? {}) };
+		this.compat = options.compat ? { ...options.compat } : undefined;
 		const wrappedFetch = createStrictProviderFetch(options.fetch ?? globalThis.fetch);
 		this.client =
 			options.client ??
 			(new OpenAI({
 				apiKey: options.apiKey ?? process.env.DEEPSEEK_API_KEY ?? "",
 				baseURL: this.baseURL,
-				...(options.headers && Object.keys(options.headers).length > 0 ? { defaultHeaders: options.headers } : {}),
+				...(Object.keys(this.headers).length > 0 ? { defaultHeaders: this.headers } : {}),
 				fetch: wrappedFetch as unknown as NonNullable<ConstructorParameters<typeof OpenAI>[0]>["fetch"],
 			}) as unknown as OpenAICompatibleClientLike);
 	}
@@ -192,8 +197,13 @@ export class DeepSeekProvider implements LLMProvider {
 			model: request.model,
 			messages: formatted.messages,
 			stream: true,
-			stream_options: { include_usage: true },
 		};
+		if (this.compat?.supportsUsageInStreaming !== false) {
+			params.stream_options = { include_usage: true };
+		}
+		if (this.compat?.supportsStore === true) {
+			params.store = false;
+		}
 
 		// Only official OpenAI endpoints accept `prompt_cache_key` / `prompt_cache_retention`.
 		// DeepSeek and any OpenAI-compatible provider targeting `api.deepseek.com` MUST NEVER
@@ -214,8 +224,21 @@ export class DeepSeekProvider implements LLMProvider {
 		// Note: deepseek-reasoner ignores temperature/top_p on some versions, but callers may still pass them.
 		if (request.temperature !== undefined) params.temperature = request.temperature;
 		if (request.topP !== undefined) params.top_p = request.topP;
-		if (request.maxTokens !== undefined) params.max_tokens = request.maxTokens;
+		if (request.maxTokens !== undefined) {
+			if (this.compat?.maxTokensField === "max_completion_tokens") {
+				params.max_completion_tokens = request.maxTokens;
+			} else {
+				params.max_tokens = request.maxTokens;
+			}
+		}
 		if (request.stopSequences && request.stopSequences.length > 0) params.stop = request.stopSequences;
+
+		let requestHeaders: Record<string, string> | undefined;
+		if (isGithubCopilotProvider(this.name)) {
+			const mergedHeaders: Record<string, string> = { ...this.headers };
+			applyGithubCopilotHeaders(mergedHeaders, formatted.messages);
+			requestHeaders = mergedHeaders;
+		}
 
 		let content = "";
 		let reasoning = "";
@@ -226,6 +249,7 @@ export class DeepSeekProvider implements LLMProvider {
 		try {
 			const responseStream = await this.client.chat.completions.create(params, {
 				...(request.signal ? { signal: request.signal } : {}),
+				...(requestHeaders ? { headers: requestHeaders } : {}),
 			});
 
 			for await (const chunk of responseStream) {
