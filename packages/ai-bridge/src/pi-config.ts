@@ -476,6 +476,7 @@ export function createProviderFromPiConfig(
 			apiKey,
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
+			...(options?.fetch ? { fetch: options.fetch } : {}),
 		});
 	}
 	if (config.api === "anthropic-messages") {

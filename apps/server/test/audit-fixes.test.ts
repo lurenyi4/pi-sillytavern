@@ -2,8 +2,9 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { createServer as createHttpServer, request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FauxProvider } from "@pi-sillytavern/ai-bridge";
+import { FauxProvider, GeminiProvider } from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, Lorebook } from "@pi-sillytavern/core";
+import { PromptCompiler } from "@pi-sillytavern/prompt-engine";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createServer, type PiSillyTavernServer } from "../src/index.ts";
 import { ChatOrchestrator } from "../src/orchestrator.ts";
@@ -423,6 +424,129 @@ describe("Audit P0/P1/P2 server, SSRF, orchestrator, and store fixes", () => {
 			expect(updatedSession?.variables.synced_flag).toBe("from_template");
 		} finally {
 			await rm(orchDir, { recursive: true, force: true });
+		}
+	});
+
+	it("routes server-side GeminiProvider through createSsrfSafeFetch and rejects HTTP 302 redirects to loopback/private IPs", async () => {
+		let secretHitCount = 0;
+		const redirectTargetServer = createHttpServer((req, res) => {
+			if (req.url === "/secret") {
+				secretHitCount++;
+				res.writeHead(200, { "content-type": "text/plain" });
+				res.end("LEAKED_INTERNAL_SECRET");
+				return;
+			}
+			res.writeHead(302, { location: `http://127.0.0.1:${targetPort}/secret` });
+			res.end();
+		});
+		await new Promise<void>((resolve) => redirectTargetServer.listen(0, "127.0.0.1", resolve));
+		const addr = redirectTargetServer.address();
+		const targetPort = typeof addr === "object" && addr ? addr.port : 0;
+
+		const orchDir = await mkdtemp(join(tmpdir(), "pi-st-gemini-ssrf-"));
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		try {
+			// 1. Direct GeminiProvider + createSsrfSafeFetch with pinned DNS lookup rejects 302 redirect
+			const safeFetch = createSsrfSafeFetch({
+				allowPrivateUrls: true,
+				dnsLookup: async () => [{ address: "127.0.0.1", family: 4 }],
+			});
+			const directProvider = new GeminiProvider({
+				apiKey: "test-key",
+				baseURL: `http://pinned-gemini.example:${targetPort}`,
+				fetch: safeFetch,
+			});
+			const compiler = new PromptCompiler();
+			const compiled = compiler.compile({
+				character: {
+					id: "char-ssrf-gem",
+					spec: "chara_card_v3",
+					specVersion: "3.0",
+					name: "Tester",
+					description: "Desc",
+					personality: "",
+					scenario: "",
+					firstMes: "Hi",
+					mesExample: "",
+					creatorNotes: "",
+					systemPrompt: "",
+					postHistoryInstructions: "",
+					alternateGreetings: [],
+					tags: [],
+					creator: "",
+					characterVersion: "1.0",
+					extensions: {},
+				},
+				history: [],
+				userInput: "Hello",
+			});
+
+			await expect(
+				directProvider.complete({ compiledPrompt: compiled, model: "gemini-2.5-flash", cache: { enabled: false } }),
+			).rejects.toThrow(/redirect/i);
+			expect(secretHitCount).toBe(0);
+
+			// 2. End-to-end ChatOrchestrator GeminiProvider instantiation also uses createSsrfSafeFetch and rejects 302
+			process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+			const store = new FileDataStore(orchDir);
+			await store.init();
+			await store.saveSettings({
+				provider: "gemini",
+				model: "gemini-2.5-flash",
+				explicitProviderOverride: true,
+				baseURL: `http://127.0.0.1:${targetPort}`,
+				apiKeys: {
+					gemini: "test-key",
+					[`gemini::http://127.0.0.1:${targetPort}`]: "test-key",
+				},
+				geminiExplicitCache: false,
+			});
+			const char = await store.saveCharacter({
+				id: "char-orch-ssrf",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Tester",
+				description: "Desc",
+				personality: "",
+				scenario: "",
+				firstMes: "Hi",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "1.0",
+				extensions: {},
+			});
+			const session = await store.chatStore.createSession({
+				id: "chat-ssrf-redirect",
+				characterId: char.id,
+				title: "SSRF Redirect Test",
+			});
+			const orchestrator = new ChatOrchestrator({ store });
+
+			let streamErrorMessage = "";
+			try {
+				for await (const ev of orchestrator.generateStream(session.id, { userInput: "Trigger redirect" })) {
+					if (ev.event === "error") {
+						streamErrorMessage = ev.data.message;
+					}
+				}
+			} catch (err) {
+				streamErrorMessage = err instanceof Error ? err.message : String(err);
+			}
+			expect(streamErrorMessage).toMatch(/redirect/i);
+			expect(secretHitCount).toBe(0);
+		} finally {
+			if (prevAllowPrivate === undefined) {
+				delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			} else {
+				process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+			}
+			await rm(orchDir, { recursive: true, force: true });
+			await new Promise<void>((resolve) => redirectTargetServer.close(() => resolve()));
 		}
 	});
 });

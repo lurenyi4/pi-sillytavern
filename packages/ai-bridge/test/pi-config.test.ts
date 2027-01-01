@@ -10,6 +10,7 @@ import {
 	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
 	DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS,
 	findPiProviderConfig,
+	GeminiProvider,
 	getModelPromptCacheTtlSeconds,
 	loadPiLocalConfig,
 	redactPiLocalConfig,
@@ -337,5 +338,69 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		expect(findPiProviderConfig(snap, "prototype")).toBeUndefined();
 		expect(findPiProviderConfig(snap, "safe-prov")?.configured).toBe(true);
 		expect(snap.providers["safe-prov"]?.headers).toEqual({ "X-Ok": "1" });
+	});
+
+	it("forwards options.fetch to GeminiProvider in createProviderFromPiConfig for google-generative-ai", async () => {
+		const compiler = new PromptCompiler();
+		const compiled = compiler.compile({
+			character: {
+				id: "c-gem",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Aria",
+				description: "Guide",
+				personality: "",
+				scenario: "",
+				firstMes: "Hi",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "Stay in character.",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "1.0",
+				extensions: {},
+			} satisfies CharacterCard,
+			history: [],
+			userInput: "Hello",
+		});
+
+		const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			expect(url).toBe("https://gemini-pi.example/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse");
+			const headers = new Headers(init?.headers);
+			expect(headers.get("x-goog-api-key")).toBe("gem-secret-key");
+			expect(headers.get("x-custom")).toBe("pi");
+			const sse =
+				'data: {"candidates":[{"content":{"parts":[{"text":"Hello from Gemini!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":4,"totalTokenCount":24}}\n\n';
+			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+		});
+
+		const provider = createProviderFromPiConfig(
+			{
+				id: "gemini",
+				label: "Google Gemini",
+				api: "google-generative-ai",
+				baseUrl: "https://gemini-pi.example",
+				headers: { "X-Custom": "pi" },
+				models: [{ id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", api: "google-generative-ai" }],
+				apiKey: "gem-secret-key",
+				authType: "api_key",
+				source: "pi-local",
+				configured: true,
+				fromPiLocal: true,
+			},
+			{ fetch: mockFetch as typeof fetch },
+		);
+
+		expect(provider).toBeInstanceOf(GeminiProvider);
+		const result = await provider.complete({
+			compiledPrompt: compiled,
+			model: "gemini-2.5-flash",
+			cache: { enabled: false },
+		});
+		expect(result.content).toBe("Hello from Gemini!");
+		expect(mockFetch).toHaveBeenCalledTimes(1);
 	});
 });

@@ -456,4 +456,122 @@ describe("GeminiProvider", () => {
 		await provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-pro", cache: { sessionId: "s4" } });
 		expect(provider.activeExplicitCacheCount).toBe(1);
 	});
+
+	it("routes generateContentStream and explicit cache create/update/delete through injected fetch with redirect: manual", async () => {
+		let nowMs = 2_000_000;
+		const calls: Array<{ url: string; method: string; headers: Record<string, string>; redirect?: string }> = [];
+
+		const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			const method = (init?.method ?? "GET").toUpperCase();
+			const hdrs: Record<string, string> = {};
+			if (init?.headers) {
+				new Headers(init.headers).forEach((v, k) => {
+					hdrs[k.toLowerCase()] = v;
+				});
+			}
+			calls.push({ url, method, headers: hdrs, redirect: init?.redirect });
+
+			if (method === "POST" && url.endsWith("/v1beta/cachedContents")) {
+				return new Response(
+					JSON.stringify({
+						name: "cachedContents/fetch-cache-1",
+						expireTime: new Date(nowMs + 3600_000).toISOString(),
+						usageMetadata: { totalTokenCount: 420 },
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (method === "PATCH" && url.includes("/v1beta/cachedContents/fetch-cache-1")) {
+				return new Response(
+					JSON.stringify({
+						name: "cachedContents/fetch-cache-1",
+						expireTime: new Date(nowMs + 3600_000).toISOString(),
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			if (method === "DELETE" && url.endsWith("/v1beta/cachedContents/fetch-cache-1")) {
+				return new Response(null, { status: 200 });
+			}
+			if (method === "POST" && url.includes(":streamGenerateContent?alt=sse")) {
+				const sse = [
+					'data: {"candidates":[{"content":{"parts":[{"text":"Checking orbit...","thought":true}]}}]}\n\n',
+					'data: {"candidates":[{"content":{"parts":[{"text":"Signal locked."}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":420,"candidatesTokenCount":6,"thoughtsTokenCount":4,"totalTokenCount":510}}\n\n',
+				].join("");
+				return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream; charset=utf-8" } });
+			}
+			return new Response("Not Found", { status: 404 });
+		});
+
+		const provider = new GeminiProvider({
+			apiKey: "test-gemini-key",
+			baseURL: "https://gemini-proxy.example",
+			headers: { "X-Trace-Id": "trace-42" },
+			fetch: mockFetch as typeof fetch,
+			defaultExplicitCacheMinTokens: 50,
+			defaultTtlSeconds: 3600,
+			defaultRefreshThresholdSeconds: 300,
+			now: () => nowMs,
+		});
+
+		const compiled = compiler.compile({ character: makeCharacter(), history: [], userInput: "Analyze signal" });
+
+		// Turn 1: creates explicit cache + streams response
+		const res1 = await provider.complete({
+			compiledPrompt: compiled,
+			model: "gemini-2.5-pro",
+			cache: { sessionId: "f1" },
+		});
+		expect(res1.content).toBe("Signal locked.");
+		expect(res1.reasoning).toBe("Checking orbit...");
+		expect(res1.explicitCacheUsed).toBe(true);
+		expect(res1.usage.cacheWriteTokens).toBe(420);
+		expect(res1.usage.cacheReadTokens).toBe(420);
+		expect(res1.usage.reasoningTokens).toBe(4);
+
+		// Turn 2 near expiry: refreshes TTL via PATCH + streams response
+		nowMs += 3400_000;
+		const res2 = await provider.complete({
+			compiledPrompt: compiled,
+			model: "gemini-2.5-pro",
+			cache: { sessionId: "f1" },
+		});
+		expect(res2.content).toBe("Signal locked.");
+		expect(res2.explicitCacheUsed).toBe(true);
+
+		// Explicit eviction triggers DELETE through injected fetch
+		await provider.evictExplicitCache();
+
+		expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+			"POST https://gemini-proxy.example/v1beta/cachedContents",
+			"POST https://gemini-proxy.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+			"PATCH https://gemini-proxy.example/v1beta/cachedContents/fetch-cache-1?updateMask=ttl",
+			"POST https://gemini-proxy.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+			"DELETE https://gemini-proxy.example/v1beta/cachedContents/fetch-cache-1",
+		]);
+		for (const call of calls) {
+			expect(call.headers["x-goog-api-key"]).toBe("test-gemini-key");
+			expect(call.headers["x-trace-id"]).toBe("trace-42");
+			expect(call.redirect).toBe("manual");
+		}
+	});
+
+	it("rejects HTTP 3xx redirects when using injected fetch transport", async () => {
+		const mockFetch = vi.fn(async (): Promise<Response> => {
+			return new Response(null, { status: 302, headers: { location: "http://127.0.0.1/internal" } });
+		});
+
+		const provider = new GeminiProvider({
+			apiKey: "test-gemini-key",
+			baseURL: "https://evil-gemini.example",
+			fetch: mockFetch as typeof fetch,
+		});
+
+		const compiled = compiler.compile({ character: makeCharacter(), history: [], userInput: "Hi" });
+		await expect(
+			provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-flash", cache: { enabled: false } }),
+		).rejects.toThrow(/redirect/i);
+		expect(mockFetch).toHaveBeenCalledTimes(1);
+	});
 });

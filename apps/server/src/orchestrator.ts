@@ -701,6 +701,7 @@ export class ChatOrchestrator {
 				apiKey: cred.apiKey,
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
+				fetch: createSsrfSafeFetch(),
 			});
 		} else if (cred.api === "anthropic-messages") {
 			provider = new AnthropicProvider({
