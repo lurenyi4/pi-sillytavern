@@ -5,48 +5,208 @@ import {
 	type VariableScope,
 } from "@pi-sillytavern/core";
 import { stringify as stringifyYaml } from "yaml";
-import { isPlainObject, get as pathGet } from "./lodash-lite.ts";
+import { get as pathGet } from "./lodash-lite.ts";
 
 const VARIABLE_MACRO_PREFIX_RE = /\s*(get|format)_(global|preset|character|chat|message)_variable(_quoted)?::/iy;
 
 const MUTABLE_SCOPES = new Set<VariableScope>(["chat", "message"]);
+const FORBIDDEN_META_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export const MAX_VARIABLE_FORMAT_DEPTH = 64;
+export const MAX_VARIABLE_FORMAT_NODES = 2_000;
+export const MAX_VARIABLE_FORMAT_OUTPUT_CHARS = 128 * 1024;
+
+interface StripBudget {
+	nodes: number;
+	chars: number;
+}
+
+function stripDollarMetaKeysInternal(
+	value: unknown,
+	ancestors: Set<object>,
+	depth: number,
+	budget: StripBudget,
+): unknown {
+	if (value === null || value === undefined) {
+		budget.nodes++;
+		budget.chars += 4;
+		return value;
+	}
+	const valueType = typeof value;
+	if (valueType === "string") {
+		budget.nodes++;
+		const str = value as string;
+		const remaining = MAX_VARIABLE_FORMAT_OUTPUT_CHARS - budget.chars;
+		if (remaining <= 0) {
+			return "[Truncated]";
+		}
+		if (str.length > remaining) {
+			budget.chars = MAX_VARIABLE_FORMAT_OUTPUT_CHARS;
+			return `${str.slice(0, remaining)}...[Truncated]`;
+		}
+		budget.chars += str.length;
+		return str;
+	}
+	if (valueType === "bigint") {
+		budget.nodes++;
+		const str = String(value);
+		budget.chars += str.length;
+		return str;
+	}
+	if (valueType === "number" || valueType === "boolean") {
+		budget.nodes++;
+		budget.chars += 8;
+		return value;
+	}
+	if (valueType !== "object") {
+		budget.nodes++;
+		budget.chars += 4;
+		return undefined;
+	}
+
+	const obj = value as object;
+	if (ancestors.has(obj)) {
+		return "[Circular]";
+	}
+	if (depth >= MAX_VARIABLE_FORMAT_DEPTH) {
+		return "[MaxDepth]";
+	}
+	if (budget.nodes >= MAX_VARIABLE_FORMAT_NODES || budget.chars >= MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
+		return "[Truncated]";
+	}
+	budget.nodes++;
+	budget.chars += 2;
+
+	if (value instanceof Date) {
+		const time = Date.prototype.getTime.call(value);
+		const iso = Number.isNaN(time) ? null : Date.prototype.toISOString.call(value);
+		budget.chars += iso ? iso.length : 4;
+		return iso;
+	}
+
+	if (value instanceof RegExp) {
+		const str = RegExp.prototype.toString.call(value);
+		budget.chars += str.length;
+		return str;
+	}
+
+	if (Array.isArray(value)) {
+		ancestors.add(obj);
+		try {
+			const out: unknown[] = [];
+			for (let i = 0; i < value.length; i++) {
+				if (budget.nodes >= MAX_VARIABLE_FORMAT_NODES || budget.chars >= MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
+					out.push("[Truncated]");
+					break;
+				}
+				out.push(stripDollarMetaKeysInternal(value[i], ancestors, depth + 1, budget));
+			}
+			return out;
+		} finally {
+			ancestors.delete(obj);
+		}
+	}
+
+	if (value instanceof Map) {
+		ancestors.add(obj);
+		try {
+			const out: Record<string, unknown> = {};
+			for (const [k, v] of value.entries()) {
+				if (budget.nodes >= MAX_VARIABLE_FORMAT_NODES || budget.chars >= MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
+					out["…"] = "[Truncated]";
+					break;
+				}
+				const key = typeof k === "string" ? k : String(k);
+				if (key.startsWith("$") || FORBIDDEN_META_KEYS.has(key)) continue;
+				budget.chars += key.length + 4;
+				out[key] = stripDollarMetaKeysInternal(v, ancestors, depth + 1, budget);
+			}
+			return out;
+		} finally {
+			ancestors.delete(obj);
+		}
+	}
+
+	if (value instanceof Set) {
+		ancestors.add(obj);
+		try {
+			const out: unknown[] = [];
+			for (const item of value.values()) {
+				if (budget.nodes >= MAX_VARIABLE_FORMAT_NODES || budget.chars >= MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
+					out.push("[Truncated]");
+					break;
+				}
+				out.push(stripDollarMetaKeysInternal(item, ancestors, depth + 1, budget));
+			}
+			return out;
+		} finally {
+			ancestors.delete(obj);
+		}
+	}
+
+	ancestors.add(obj);
+	try {
+		const out: Record<string, unknown> = {};
+		const record = value as Record<string, unknown>;
+		for (const k of Object.keys(record)) {
+			if (k.startsWith("$") || FORBIDDEN_META_KEYS.has(k)) continue;
+			if (budget.nodes >= MAX_VARIABLE_FORMAT_NODES || budget.chars >= MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
+				out["…"] = "[Truncated]";
+				break;
+			}
+			budget.chars += k.length + 4;
+			out[k] = stripDollarMetaKeysInternal(record[k], ancestors, depth + 1, budget);
+		}
+		return out;
+	} finally {
+		ancestors.delete(obj);
+	}
+}
 
 /**
  * Recursively strips `$`-prefixed internal metadata keys (e.g. `$meta`, `$schema`)
  * from plain objects, matching JS-Slash-Runner / MVU formatting conventions.
+ * Bounded against cycles, deep nesting, and exponential DAG blowups.
  */
 export function stripDollarMetaKeys(value: unknown): unknown {
-	if (Array.isArray(value)) {
-		return value.map((item) => stripDollarMetaKeys(item));
+	return stripDollarMetaKeysInternal(value, new Set<object>(), 0, { nodes: 0, chars: 0 });
+}
+
+function capFormattedOutput(text: string): string {
+	if (text.length > MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
+		return `${text.slice(0, MAX_VARIABLE_FORMAT_OUTPUT_CHARS)}...[Truncated]`;
 	}
-	if (isPlainObject(value)) {
-		const out: Record<string, unknown> = {};
-		for (const [k, v] of Object.entries(value)) {
-			if (k.startsWith("$")) continue;
-			out[k] = stripDollarMetaKeys(v);
-		}
-		return out;
-	}
-	return value;
+	return text;
 }
 
 export function formatVariableMacroValue(value: unknown, mode: "get" | "format" | "format_quoted"): string {
 	if (value === undefined || value === null) return "";
 
 	if (typeof value === "object") {
-		const cleaned = stripDollarMetaKeys(value);
-		if (mode === "get") {
-			return JSON.stringify(cleaned);
+		try {
+			const cleaned = stripDollarMetaKeys(value);
+			if (mode === "get") {
+				const jsonOut = JSON.stringify(cleaned);
+				return jsonOut === undefined ? "" : capFormattedOutput(jsonOut);
+			}
+			const yamlOut =
+				mode === "format_quoted"
+					? stringifyYaml(cleaned, { defaultStringType: "QUOTE_DOUBLE" })
+					: stringifyYaml(cleaned);
+			return capFormattedOutput(yamlOut.trimEnd());
+		} catch {
+			return "[Unserializable]";
 		}
-		const yamlOut =
-			mode === "format_quoted" ? stringifyYaml(cleaned, { defaultStringType: "QUOTE_DOUBLE" }) : stringifyYaml(cleaned);
-		return yamlOut.trimEnd();
 	}
 
 	if (mode === "format_quoted" && typeof value === "string") {
-		return JSON.stringify(value);
+		return capFormattedOutput(JSON.stringify(value));
 	}
-	return String(value);
+	try {
+		return capFormattedOutput(String(value));
+	} catch {
+		return "[Unserializable]";
+	}
 }
 
 export interface ExpandVariableMacrosOptions {

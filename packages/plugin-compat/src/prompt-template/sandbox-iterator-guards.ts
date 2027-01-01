@@ -8,7 +8,39 @@ import {
 	sanitizeSandboxError,
 } from "./sandbox-bounds.ts";
 
-import { captureExecutionTickContext, withExecutionTick } from "./sandbox-coercion.ts";
+import { captureExecutionTickContext, MAX_COERCION_DEPTH, withExecutionTick } from "./sandbox-coercion.ts";
+
+export const MAX_ITERATOR_CHAIN_DEPTH = MAX_COERCION_DEPTH;
+
+const HELPER_ITERATOR_CHAIN_DEPTH = new WeakMap<object, number>();
+const ITERATOR_DEPTH_LIMIT_ERRORS = new WeakSet<Error>();
+let activeIteratorStepDepth = 0;
+let activeIteratorCloseDepth = 0;
+
+function createIteratorDepthError(context: string): RangeError {
+	const err = sanitizeSandboxError(
+		new RangeError(`${context} nesting depth exceeds maximum sandbox limit (${MAX_ITERATOR_CHAIN_DEPTH})`),
+	);
+	ITERATOR_DEPTH_LIMIT_ERRORS.add(err);
+	return err;
+}
+
+function getUnderlyingChainDepth(record?: IteratorRecord): number {
+	if (!record) return 0;
+	let depth = HELPER_ITERATOR_CHAIN_DEPTH.get(record.iterator) ?? 0;
+	const nextDepth = HELPER_ITERATOR_CHAIN_DEPTH.get(record.nextMethod) ?? 0;
+	if (nextDepth > depth) depth = nextDepth;
+	try {
+		const returnMethod = record.iterator.return;
+		if (typeof returnMethod === "function") {
+			const returnDepth = HELPER_ITERATOR_CHAIN_DEPTH.get(returnMethod) ?? 0;
+			if (returnDepth > depth) depth = returnDepth;
+		}
+	} catch {
+		// Ignore getter errors while inspecting chain depth
+	}
+	return depth;
+}
 
 type BuiltinFn = (...args: unknown[]) => unknown;
 
@@ -58,11 +90,20 @@ export const ITERATOR_PROTOTYPE_FUNCTIONS: ReadonlyArray<BuiltinFn> = Array.from
 const DONE_RESULT: IteratorResult<unknown> = { value: undefined, done: true };
 
 function closeIteratorSafely(iterator: Record<PropertyKey, unknown>): void {
+	if (activeIteratorCloseDepth >= MAX_ITERATOR_CHAIN_DEPTH) {
+		throw createIteratorDepthError("Iterator.return");
+	}
+	activeIteratorCloseDepth++;
 	try {
 		const returnMethod = iterator.return;
 		if (typeof returnMethod === "function") (returnMethod as () => unknown).call(iterator);
-	} catch {
+	} catch (err) {
+		if (err instanceof Error && ITERATOR_DEPTH_LIMIT_ERRORS.has(err)) {
+			throw err;
+		}
 		// Suppress secondary error during abrupt iterator close
+	} finally {
+		activeIteratorCloseDepth--;
 	}
 }
 
@@ -86,15 +127,35 @@ function stepIterator(
 	record: IteratorRecord,
 	context: string,
 ): { done: true; value: unknown } | { done: false; value: unknown } {
-	const result = record.nextMethod.call(record.iterator);
-	if (result === null || (typeof result !== "object" && typeof result !== "function")) {
-		throw sanitizeSandboxError(new TypeError(`${context} iterator .next() did not return an object`));
+	if (activeIteratorStepDepth >= MAX_ITERATOR_CHAIN_DEPTH) {
+		throw createIteratorDepthError(context);
 	}
-	const rec = result as { done?: unknown; value?: unknown };
-	return rec.done ? { done: true, value: rec.value } : { done: false, value: rec.value };
+	activeIteratorStepDepth++;
+	try {
+		const result = record.nextMethod.call(record.iterator);
+		if (result === null || (typeof result !== "object" && typeof result !== "function")) {
+			throw sanitizeSandboxError(new TypeError(`${context} iterator .next() did not return an object`));
+		}
+		const rec = result as { done?: unknown; value?: unknown };
+		return rec.done ? { done: true, value: rec.value } : { done: false, value: rec.value };
+	} finally {
+		activeIteratorStepDepth--;
+	}
 }
 
-function makeHelperIterator(onNext: () => IteratorResult<unknown>, onClose: () => void): IterableIterator<unknown> {
+function makeHelperIterator(
+	onNext: () => IteratorResult<unknown>,
+	onClose: () => void,
+	underlyingRecord?: IteratorRecord,
+	context = "Iterator",
+): IterableIterator<unknown> {
+	const nextDepth = getUnderlyingChainDepth(underlyingRecord) + 1;
+	if (nextDepth > MAX_ITERATOR_CHAIN_DEPTH) {
+		if (underlyingRecord) {
+			closeIteratorSafely(underlyingRecord.iterator);
+		}
+		throw createIteratorDepthError(context);
+	}
 	const capturedCtx = captureExecutionTickContext();
 	let closed = false;
 	const closeOnce = () => {
@@ -104,7 +165,7 @@ function makeHelperIterator(onNext: () => IteratorResult<unknown>, onClose: () =
 		}
 	};
 	const wrapper = (ITERATOR_PROTOTYPE ? Object.create(ITERATOR_PROTOTYPE) : {}) as Record<PropertyKey, unknown>;
-	wrapper.next = () => {
+	const nextFn = () => {
 		if (closed) return DONE_RESULT;
 		try {
 			const res = withExecutionTick(capturedCtx.tick, onNext, capturedCtx.getRemainingMs);
@@ -115,13 +176,18 @@ function makeHelperIterator(onNext: () => IteratorResult<unknown>, onClose: () =
 			throw err;
 		}
 	};
-	wrapper.return = () => {
+	const returnFn = () => {
 		closeOnce();
 		return DONE_RESULT;
 	};
+	wrapper.next = nextFn;
+	wrapper.return = returnFn;
 	wrapper[Symbol.iterator] = function (this: unknown) {
 		return this;
 	};
+	HELPER_ITERATOR_CHAIN_DEPTH.set(wrapper, nextDepth);
+	HELPER_ITERATOR_CHAIN_DEPTH.set(nextFn, nextDepth);
+	HELPER_ITERATOR_CHAIN_DEPTH.set(returnFn, nextDepth);
 	return wrapper as unknown as IterableIterator<unknown>;
 }
 
@@ -162,6 +228,8 @@ export function createBoundedIterator(
 			return { value: step.value, done: false };
 		},
 		() => closeIteratorSafely(record.iterator),
+		record,
+		context,
 	);
 }
 
@@ -196,6 +264,8 @@ export function createBoundedArrayIterator(
 		() => {
 			done = true;
 		},
+		undefined,
+		"Array iterator",
 	);
 }
 
@@ -269,6 +339,8 @@ function createDropIterator(record: IteratorRecord, intLimit: number, onTick?: (
 			return { value: step.value, done: false };
 		},
 		() => closeIteratorSafely(record.iterator),
+		record,
+		"Iterator.drop",
 	);
 }
 
@@ -291,6 +363,8 @@ function createTakeIterator(record: IteratorRecord, intLimit: number, onTick?: (
 			return { value: step.value, done: false };
 		},
 		() => closeIteratorSafely(record.iterator),
+		record,
+		"Iterator.take",
 	);
 }
 
@@ -311,6 +385,8 @@ function createMapIterator(
 			return { value: mapper(step.value, counter - 1), done: false };
 		},
 		() => closeIteratorSafely(record.iterator),
+		record,
+		"Iterator.map",
 	);
 }
 
@@ -335,6 +411,8 @@ function createFilterIterator(
 			}
 		},
 		() => closeIteratorSafely(record.iterator),
+		record,
+		"Iterator.filter",
 	);
 }
 
@@ -380,6 +458,8 @@ function createFlatMapIterator(
 			}
 			closeIteratorSafely(record.iterator);
 		},
+		record,
+		"Iterator.flatMap",
 	);
 }
 

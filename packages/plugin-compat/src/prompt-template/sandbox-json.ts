@@ -234,6 +234,42 @@ export interface BoundedJsonParseOptions {
 	sanitizeError: <T extends Error>(err: T) => T;
 }
 
+function assertJsonNestingDepth(
+	text: string,
+	maxDepth: number,
+	context: string,
+	options: BoundedJsonParseOptions,
+): void {
+	let depth = 0;
+	let inString = false;
+	for (let i = 0; i < text.length; i++) {
+		if ((i & 4095) === 0) {
+			tickActiveExecution();
+		}
+		const ch = text.charCodeAt(i);
+		if (inString) {
+			if (ch === 92 /* '\\' */) {
+				i++;
+			} else if (ch === 34 /* '"' */) {
+				inString = false;
+			}
+			continue;
+		}
+		if (ch === 34 /* '"' */) {
+			inString = true;
+		} else if (ch === 91 /* '[' */ || ch === 123 /* '{' */) {
+			depth++;
+			if (depth > maxDepth) {
+				throw options.sanitizeError(new RangeError(`${context} nesting depth exceeds sandbox limit (${maxDepth})`));
+			}
+		} else if (ch === 93 /* ']' */ || ch === 125 /* '}' */) {
+			if (depth > 0) {
+				depth--;
+			}
+		}
+	}
+}
+
 export function boundedJsonParse(text: string, reviver: unknown, options: BoundedJsonParseOptions): unknown {
 	const context = options.context ?? "JSON.parse";
 	if (text.length > options.maxStringLength) {
@@ -244,6 +280,7 @@ export function boundedJsonParse(text: string, reviver: unknown, options: Bounde
 
 	const maxNodes = options.maxNodes ?? DEFAULT_MAX_JSON_NODES;
 	const maxDepth = options.maxDepth ?? MAX_JSON_DEPTH;
+	assertJsonNestingDepth(text, maxDepth, context, options);
 	let visitedNodes = 0;
 
 	const consumeNode = (): void => {

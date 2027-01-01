@@ -315,4 +315,210 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		const replaceBomb = `{{replace::${"a".repeat(2000)}::a::${"b".repeat(1000)}}}`;
 		expect(() => evaluateCbs(replaceBomb)).toThrow(/maximum output length/i);
 	});
+
+	it("handles {{trim}} sentinel stripping in linear time without ReDoS and preserves exact trimming semantics", () => {
+		// Exact semantics: single, leading, trailing, consecutive {{trim}} with whitespace between them, and non-ASCII NBSP preserved
+		expect(evaluateCbs("a   {{trim}}   b").text).toBe("ab");
+		expect(evaluateCbs("  \t\r\n{{trim}}\t\r\n  x").text).toBe("x");
+		expect(evaluateCbs("x  \t\r\n{{trim}}  \t\r\n").text).toBe("x");
+		expect(evaluateCbs("a  {{trim}}   \t\n  {{trim}}  b").text).toBe("ab");
+		expect(evaluateCbs("a  {{trim}}{{trim}}  b").text).toBe("ab");
+		expect(evaluateCbs("  keep-left  {{trim}}  mid  {{trim}}  keep-right  ").text).toBe("  keep-leftmidkeep-right  ");
+		expect(evaluateCbs("a\u00A0 {{trim}} \u00A0b").text).toBe("a\u00A0\u00A0b");
+
+		// ReDoS regression: 200k spaces after {{trim}}x must complete well under 200ms
+		const spaces = " ".repeat(200_000);
+		const start = performance.now();
+		const res = evaluateCbs(`{{trim}}x${spaces}y`);
+		const elapsed = performance.now() - start;
+		expect(res.text).toBe(`x${spaces}y`);
+		expect(elapsed).toBeLessThan(200);
+	});
+
+	it("handles repeated unclosed block tags (#if, #if_pure, #when, #each) in linear time without O(N^2) DoS", () => {
+		// Nested unclosed outer + closed inner must still evaluate the inner block
+		expect(evaluateCbs("{{#if a}}{{#if 1}}hello{{/if}}").text).toBe("{{#if a}}hello");
+		expect(evaluateCbs("{{#each a,b}}{{#if 1}}ok{{/if}}").text).toBe("{{#each a,b}}ok");
+
+		const cases: Array<{ label: string; input: string; expected: string }> = [
+			{
+				label: "unclosed #if x 20k",
+				input: "{{#if a}}".repeat(20_000),
+				expected: "{{#if a}}".repeat(20_000),
+			},
+			{
+				label: "unclosed #if x 20k + single closing tag",
+				input: `${"{{#if a}}".repeat(20_000)}ok{{/if}}`,
+				expected: `${"{{#if a}}".repeat(19_999)}ok`,
+			},
+			{
+				label: "unclosed #if_pure x 20k",
+				input: "{{#if_pure a}}".repeat(20_000),
+				expected: "{{#if_pure a}}".repeat(20_000),
+			},
+			{
+				label: "unclosed #when x 20k",
+				input: "{{#when::1::is::1}}".repeat(20_000),
+				expected: "{{#when::1::is::1}}".repeat(20_000),
+			},
+			{
+				label: "unclosed #each x 20k",
+				input: "{{#each a,b}}".repeat(20_000),
+				expected: "{{#each a,b}}".repeat(20_000),
+			},
+		];
+
+		for (const tc of cases) {
+			const start = performance.now();
+			const res = evaluateCbs(tc.input);
+			const elapsed = performance.now() - start;
+			expect(res.text, tc.label).toBe(tc.expected);
+			expect(elapsed, `${tc.label} took ${elapsed.toFixed(1)}ms`).toBeLessThan(200);
+		}
+	});
+
+	it("fails closed on {{#each}} zero-output CPU bombs via cumulative scanned-character work budget", () => {
+		const items = Array.from({ length: 10_000 }, () => "1").join(",");
+		const bigComment = `{{// ${"x".repeat(200_000)}}}`;
+		const commentBomb = `{{#each ${items}}}${bigComment}{{/each}}`;
+
+		const start1 = performance.now();
+		expect(() => evaluateCbs(commentBomb)).toThrow(/maximum work budget/i);
+		expect(performance.now() - start1).toBeLessThan(200);
+
+		// Sibling: small loop body repeatedly reading a large variable into a zero-output settempvar
+		const varBomb = `{{#each ${items}}}{{settempvar::tmp::{{getvar::big}}}}{{/each}}`;
+		const start2 = performance.now();
+		expect(() => evaluateCbs(varBomb, { variables: { big: "x".repeat(200_000) } })).toThrow(
+			/maximum (?:work budget|output length)/i,
+		);
+		expect(performance.now() - start2).toBeLessThan(200);
+	});
+
+	it("bounds {{roll::1000d6}} in deterministicMode and charges variable reads in {{#when}}, math, and {{addvar}}", () => {
+		const items = Array.from({ length: 1_000 }, () => "1").join(",");
+		const bigVal = "x".repeat(200_000);
+
+		// 6. {{roll::1000d6}} inside {{#each}} in deterministicMode must trip work budget fast
+		const rollBomb = `{{#each ${items}}}{{settempvar::r::{{roll::1000d6}}}}{{/each}}`;
+		const startRoll = performance.now();
+		expect(() => evaluateCbs(rollBomb, { deterministicMode: true, seed: "s" })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startRoll).toBeLessThan(200);
+
+		// 7a. {{#when::var::big::is::nope}} zero-output loop reading 200KB variable
+		const whenVarBomb = `{{#each ${items}}}{{#when::var::big::is::nope}}y{{/when}}{{/each}}`;
+		const startWhenVar = performance.now();
+		expect(() => evaluateCbs(whenVarBomb, { variables: { big: bigVal } })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startWhenVar).toBeLessThan(200);
+
+		// 7b. {{#when::tvar::big::is::nope}} zero-output loop reading 200KB temp variable
+		const whenTvarBomb = `{{#each ${items}}}{{#when::tvar::big::is::nope}}y{{/when}}{{/each}}`;
+		const startWhenTvar = performance.now();
+		expect(() => evaluateCbs(whenTvarBomb, { tempVariables: { big: bigVal } })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startWhenTvar).toBeLessThan(200);
+
+		// 7c. {{? big + 1}} / {{calc::big + 1}} resolveMathVar reading 200KB variable
+		const mathVarBomb = `{{#each ${items}}}{{settempvar::m::{{? big + 1}}}}{{/each}}`;
+		const startMathVar = performance.now();
+		expect(() => evaluateCbs(mathVarBomb, { variables: { big: bigVal } })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startMathVar).toBeLessThan(200);
+
+		// 7d. Sibling: {{addvar::...}} charges read length of target variable
+		const manyVars: Record<string, string> = {};
+		const addvarExprs: string[] = [];
+		for (let i = 0; i < 30; i++) {
+			manyVars[`v${i}`] = bigVal;
+			addvarExprs.push(`{{addvar::v${i}::1}}`);
+		}
+		const startAddvar = performance.now();
+		expect(() => evaluateCbs(addvarExprs.join(""), { variables: manyVars })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startAddvar).toBeLessThan(200);
+
+		// Verify normal {{roll}}, {{#when}}, and math still work accurately
+		const ok = evaluateCbs("{{roll::3d6}}|{{#when::var::hp::>::5}}ok{{/when}}|{{? hp + 2}}", {
+			deterministicMode: true,
+			seed: "test-seed",
+			variables: { hp: "10" },
+		});
+		expect(ok.text).toMatch(/^\d+\|ok\|12$/);
+	});
+
+	it("bounds {{roll}} deterministicMode SHA-256 input length and rejects absurdly long roll expressions", () => {
+		// Seat B P0 PoC: 1000d<900k digits> in deterministicMode previously hashed ~900MB via SHA-256
+		const hugeRoll = `{{roll::1000d${"9".repeat(900_000)}}}`;
+		const startHuge = performance.now();
+		expect(() => evaluateCbs(hugeRoll, { deterministicMode: true })).toThrow(/maximum work budget/i);
+		expect(performance.now() - startHuge).toBeLessThan(200);
+
+		// Sibling: large deterministic seed multiplied by 1000 dice
+		const startSeed = performance.now();
+		expect(() => evaluateCbs("{{roll::1000d6}}", { deterministicMode: true, seed: "s".repeat(100_000) })).toThrow(
+			/maximum work budget/i,
+		);
+		expect(performance.now() - startSeed).toBeLessThan(200);
+
+		// Absurdly long single-die expression returns "0" cleanly without hashing
+		const longSingle = evaluateCbs(`{{roll::1d${"9".repeat(1000)}}}`, { deterministicMode: true });
+		expect(longSingle.text).toBe("0");
+	});
+
+	it("bounds evaluateSafeMath recursion depth and token count without throwing RangeError", () => {
+		// Deeply nested parentheses (5000 levels) in both {{calc::...}} and {{?...}}
+		const nestedParens = `${"(".repeat(5000)}1${")".repeat(5000)}`;
+		expect(evaluateCbs(`{{calc::${nestedParens}}}`).text).toBe("0");
+		expect(evaluateCbs(`{{? ${nestedParens}}}`).text).toBe("0");
+
+		// Deeply chained unary operators (5000 levels)
+		expect(evaluateCbs(`{{calc::${"-".repeat(5000)}1}}`).text).toBe("0");
+		expect(evaluateCbs(`{{calc::${"+".repeat(5000)}1}}`).text).toBe("0");
+		expect(evaluateCbs(`{{calc::${"!".repeat(5000)}1}}`).text).toBe("0");
+
+		// Deeply chained right-associative power operators (5000 levels)
+		const powerChain = `${"2^".repeat(5000)}2`;
+		const doubleStarChain = `${"2**".repeat(5000)}2`;
+		expect(evaluateCbs(`{{calc::${powerChain}}}`).text).toBe("0");
+		expect(evaluateCbs(`{{calc::${doubleStarChain}}}`).text).toBe("0");
+
+		// Oversized token stream (> MAX_MATH_TOKENS) fails safely to "0"
+		const hugeSum = `${"1+".repeat(5000)}1`;
+		expect(evaluateCbs(`{{calc::${hugeSum}}}`).text).toBe("0");
+
+		// Normal nested expressions within limits still evaluate accurately
+		expect(evaluateCbs("{{calc::((2 + 3) * 4)}}").text).toBe("20");
+		expect(evaluateCbs("{{calc::-(-5)}}").text).toBe("5");
+		expect(evaluateCbs("{{calc::2^3^2}}").text).toBe("512");
+		expect(evaluateCbs("{{? 2 ** 3 ** 2}}").text).toBe("512");
+	});
+
+	it("bounds deeply nested JSON in stringifyCbsValue (dict_element) and handles object variables safely in {{getvar::...}}", () => {
+		const cyc: Record<string, unknown> = { ok: 1 };
+		cyc.self = cyc;
+
+		const nestedJson = `${'{"a":'.repeat(64)}1${"}".repeat(64)}`;
+		const start = performance.now();
+		const resCyc = evaluateCbs("{{getvar::cyc}}", {
+			variables: { cyc } as unknown as Record<string, string | number | boolean>,
+		});
+		const resDeep = evaluateCbs("{{dict_element::{{getvar::deep}}::a}}", {
+			variables: { deep: nestedJson },
+		});
+		const elapsed = performance.now() - start;
+
+		expect(elapsed).toBeLessThan(200);
+		expect(resCyc.text).toBe("[object Object]");
+		expect(resDeep.text).toContain("[MaxDepth]");
+	});
+
+	it("charges node and char budgets on null/sparse array elements in sanitizeForCbsJson (R18 P1-3)", () => {
+		const nullArrayJson = `{"a":[${Array.from({ length: 50_000 }, () => "null").join(",")}]}`;
+		const start = performance.now();
+		const res = evaluateCbs("{{dict_element::{{getvar::arr}}::a}}", {
+			variables: { arr: nullArrayJson },
+		});
+		const elapsed = performance.now() - start;
+
+		expect(elapsed).toBeLessThan(300);
+		expect(res.text).toContain("[Truncated]");
+		expect(res.text.length).toBeLessThanOrEqual(256 * 1024 + 32);
+	});
 });

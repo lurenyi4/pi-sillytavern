@@ -1,9 +1,11 @@
-import { BUILT_IN_EXTENSION_NAMES, BUILT_IN_EXTENSION_SETTINGS } from "../builtin-extensions.ts";
+import { BUILT_IN_EXTENSION_NAMES, BUILT_IN_EXTENSION_SETTINGS, TAVERN_HELPER_VERSION } from "../builtin-extensions.ts";
 import { parseDecorators } from "../prompt-template/decorators.ts";
 import {
 	extractStyledHtmlFragments,
 	generateJQueryLiteShim,
 	generateOpaqueOriginStorageShim,
+	generateZodV4Shim,
+	replaceFencedCodeBlocks,
 } from "./iframe-compat-helpers.ts";
 import { type TavernHelper, tavern_events } from "./tavern-helper.ts";
 
@@ -550,10 +552,14 @@ export class IframeRpcHost {
 }
 
 export interface IframeContextSnapshot {
+	chatId?: string;
 	characterId?: string;
 	characterName?: string;
 	userName?: string;
 	chatMessages?: Array<{ name?: string; is_user?: boolean; mes?: string }>;
+	charWorldbooks?: { primary: string | null; additional: string[] };
+	worldbookNames?: string[];
+	globalWorldbookNames?: string[];
 }
 
 export interface IframeClientShimOptions {
@@ -628,15 +634,64 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	const scriptNameJson = safeJsonForInlineScript(options.scriptName ?? "");
 	const iframeNameJson = safeJsonForInlineScript(options.iframeName ?? "");
 	const contextSnapshotJson = safeJsonForInlineScript(options.contextSnapshot ?? {});
+	const tavernHelperVersionJson = safeJsonForInlineScript(TAVERN_HELPER_VERSION);
 	const storageNamespaceJson = safeJsonForInlineScript(
 		`${options.contextSnapshot?.characterId || "global"}:${options.scriptId || options.iframeName || "iframe"}`,
 	);
 	const storageShim = generateOpaqueOriginStorageShim();
 	const jqueryShim = generateJQueryLiteShim();
+	const zodShim = generateZodV4Shim();
 
 	return `(function () {
 	if (window.__piStShimInstalled) return;
 	window.__piStShimInstalled = true;
+	// Fallback: inherit host-provided Vue 3 & Lodash runtimes when running in same-origin iframe.
+	// wrapIframeHtml and wrapTavernHelperScriptHtml also load /vendor/vue.global.prod.js synchronously
+	// in the iframe's own realm so Vue.createApp(...).mount("#selector") binds to the iframe's document.
+	if (!window.Vue) {
+		try {
+			if (window.parent && window.parent !== window && window.parent.Vue) {
+				window.Vue = window.parent.Vue;
+			}
+		} catch (_vueErr) {}
+	}
+	if (!window._) {
+		try {
+			if (window.parent && window.parent !== window && window.parent._) {
+				window._ = window.parent._;
+			}
+		} catch (_lodashErr) {}
+	}
+	// Remap deprecated "unload" listeners to "pagehide" to avoid Chromium Permissions-Policy console errors
+	if (typeof window.addEventListener === "function") {
+		var origAddEventListener = window.addEventListener.bind(window);
+		window.addEventListener = function (type, listener, options) {
+			return origAddEventListener(type === "unload" ? "pagehide" : type, listener, options);
+		};
+	}
+	if (typeof window.removeEventListener === "function") {
+		var origRemoveEventListener = window.removeEventListener.bind(window);
+		window.removeEventListener = function (type, listener, options) {
+			return origRemoveEventListener(type === "unload" ? "pagehide" : type, listener, options);
+		};
+	}
+	if (typeof HTMLElement !== "undefined" && HTMLElement.prototype && typeof HTMLElement.prototype.focus === "function") {
+		var origElemFocus = HTMLElement.prototype.focus;
+		HTMLElement.prototype.focus = function (opts) {
+			try {
+				if (
+					typeof document !== "undefined" &&
+					!document.hasFocus() &&
+					typeof navigator !== "undefined" &&
+					navigator.userActivation &&
+					!navigator.userActivation.isActive
+				) {
+					return;
+				}
+			} catch (_fErr) {}
+			return origElemFocus.apply(this, arguments);
+		};
+	}
 	var pending = new Map();
 	var listeners = new Map();
 	var reqCounter = 0;
@@ -647,6 +702,67 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var GENERATE_TIMEOUT_MS = Math.max(TIMEOUT_MS, 120000);
 	var stContextRef = null;
 	${storageShim}
+
+	function sanitizeForPostMessage(val, depth, seen, budget) {
+		var d = depth || 0;
+		var state = budget || { nodes: 0 };
+		state.nodes++;
+		if (state.nodes > 20000) return undefined;
+		if (val === null || val === undefined) return val;
+		var t = typeof val;
+		if (t === "string" || t === "number" || t === "boolean") return val;
+		if (t === "function" || t === "symbol" || t === "bigint") return undefined;
+		if (d > 12) return undefined;
+		try {
+			if (typeof val.then === "function") return undefined;
+			if (typeof Node !== "undefined" && val instanceof Node) return undefined;
+			if (val instanceof Date) return val.toISOString();
+			if (val instanceof RegExp) return val.toString();
+		} catch (_inspectErr) {
+			return undefined;
+		}
+		var ancestors = seen || new Set();
+		if (ancestors.has(val)) return undefined;
+		if (Array.isArray(val)) {
+			ancestors.add(val);
+			try {
+				var arr = [];
+				var arrLen = 0;
+				try { arrLen = val.length; } catch (_lenErr) { return []; }
+				for (var i = 0; i < arrLen; i++) {
+					if (state.nodes >= 20000) break;
+					try {
+						arr.push(sanitizeForPostMessage(val[i], d + 1, ancestors, state));
+					} catch (_arrErr) {
+						arr.push(undefined);
+					}
+				}
+				return arr;
+			} finally {
+				ancestors.delete(val);
+			}
+		}
+		if (t === "object") {
+			ancestors.add(val);
+			try {
+				var out = {};
+				var ks = [];
+				try { ks = Object.keys(val); } catch (_e) { return {}; }
+				for (var k = 0; k < ks.length; k++) {
+					if (state.nodes >= 20000) break;
+					var key = ks[k];
+					try {
+						var v = sanitizeForPostMessage(val[key], d + 1, ancestors, state);
+						if (v !== undefined) out[key] = v;
+					} catch (_e2) {}
+				}
+				return out;
+			} finally {
+				ancestors.delete(val);
+			}
+		}
+		return undefined;
+	}
 
 	function callRpc(method, args) {
 		if (disposed) {
@@ -660,7 +776,14 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				reject(new Error("TavernHelper RPC timeout for " + method));
 			}, effectiveTimeout);
 			pending.set(id, { resolve: resolve, reject: reject, timer: timer });
-			window.parent.postMessage({ __piStRpc: true, kind: "request", id: id, method: method, args: args || [] }, TARGET_ORIGIN);
+			try {
+				var safeArgs = sanitizeForPostMessage(args || [], 0);
+				window.parent.postMessage({ __piStRpc: true, kind: "request", id: id, method: method, args: safeArgs }, TARGET_ORIGIN);
+			} catch (err) {
+				clearTimeout(timer);
+				pending.delete(id);
+				reject(err);
+			}
 		});
 	}
 
@@ -736,7 +859,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			callRpc("__subscribeEvent", [event]).catch(function () {});
 		}
 		list.push({ fn: fn, once: !!once });
-		return function () { removeListener(event, fn); };
+		var unsub = function () { removeListener(event, fn); };
+		unsub.stop = unsub;
+		return unsub;
 	}
 
 	function removeListener(event, fn) {
@@ -774,10 +899,12 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				if (cancelled || !evName) return;
 				activeUnsub = addListener(evName, fn, false);
 			}).catch(function () {});
-			return function () {
+			var unsubBtn = function () {
 				cancelled = true;
 				if (activeUnsub) activeUnsub();
 			};
+			unsubBtn.stop = unsubBtn;
+			return unsubBtn;
 		},
 		errorCatched: function (fn) {
 			if (typeof fn !== "function") return fn;
@@ -826,6 +953,8 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var LOCAL_SCRIPT_ID = ${scriptIdJson};
 	var LOCAL_SCRIPT_NAME = ${scriptNameJson};
 	var LOCAL_IFRAME_NAME = ${iframeNameJson};
+	var LOCAL_TAVERN_HELPER_VERSION = ${tavernHelperVersionJson};
+	var INITIAL_CONTEXT_SNAPSHOT = ${contextSnapshotJson};
 	if (LOCAL_SCRIPT_ID) {
 		helper.getScriptId = function () { return LOCAL_SCRIPT_ID; };
 	}
@@ -834,6 +963,30 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	}
 	if (LOCAL_IFRAME_NAME) {
 		helper.getIframeName = function () { return LOCAL_IFRAME_NAME; };
+	}
+	helper.getTavernHelperVersion = function () { return LOCAL_TAVERN_HELPER_VERSION; };
+	if (INITIAL_CONTEXT_SNAPSHOT && INITIAL_CONTEXT_SNAPSHOT.charWorldbooks) {
+		helper.getCharWorldbookNames = function (target) {
+			if (!target || target === "current") {
+				return {
+					primary: INITIAL_CONTEXT_SNAPSHOT.charWorldbooks.primary || null,
+					additional: Array.isArray(INITIAL_CONTEXT_SNAPSHOT.charWorldbooks.additional)
+						? INITIAL_CONTEXT_SNAPSHOT.charWorldbooks.additional.slice()
+						: []
+				};
+			}
+			return callRpc("getCharWorldbookNames", [target]);
+		};
+	}
+	if (INITIAL_CONTEXT_SNAPSHOT && Array.isArray(INITIAL_CONTEXT_SNAPSHOT.worldbookNames)) {
+		helper.getWorldbookNames = function () {
+			return INITIAL_CONTEXT_SNAPSHOT.worldbookNames.slice();
+		};
+	}
+	if (INITIAL_CONTEXT_SNAPSHOT && Array.isArray(INITIAL_CONTEXT_SNAPSHOT.globalWorldbookNames)) {
+		helper.getGlobalWorldbookNames = function () {
+			return INITIAL_CONTEXT_SNAPSHOT.globalWorldbookNames.slice();
+		};
 	}
 
 	// ==================== initializeGlobal / waitGlobalInitialized (cross-iframe hub) ====================
@@ -893,7 +1046,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 					id: id,
 					name: globalName,
 					method: methodName,
-					args: args || []
+					args: sanitizeForPostMessage(args || [], 0)
 				}, TARGET_ORIGIN);
 			} catch (err) {
 				clearTimeout(timer);
@@ -903,33 +1056,116 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		});
 	}
 
+	function isForbiddenKey(key) {
+		return key === "__proto__" || key === "constructor" || key === "prototype";
+	}
+
+	function splitPath(path) {
+		if (Array.isArray(path)) {
+			var arrSegs = [];
+			for (var ai = 0; ai < path.length; ai++) {
+				arrSegs.push(String(path[ai]));
+			}
+			return arrSegs;
+		}
+		var str = String(path == null ? "" : path).trim();
+		if (str === "") return [];
+		var segments = [];
+		var i = 0;
+		while (i < str.length) {
+			if (str[i] === ".") {
+				i++;
+				continue;
+			}
+			if (str[i] === "[") {
+				i++;
+				var quote = str[i] === "'" || str[i] === '"' ? str[i] : null;
+				var seg = "";
+				if (quote) {
+					i++;
+					while (i < str.length && str[i] !== quote) {
+						if (str[i] === "\\\\" && i + 1 < str.length) {
+							i++;
+						}
+						seg += str[i++];
+					}
+					if (str[i] === quote) i++;
+					while (i < str.length && str[i] !== "]") i++;
+					if (str[i] === "]") i++;
+				} else {
+					while (i < str.length && str[i] !== "]") {
+						seg += str[i++];
+					}
+					if (str[i] === "]") i++;
+					seg = seg.trim();
+				}
+				if (seg.length > 0) segments.push(seg);
+			} else {
+				var plainSeg = "";
+				while (i < str.length && str[i] !== "." && str[i] !== "[") {
+					plainSeg += str[i++];
+				}
+				if (plainSeg.length > 0) segments.push(plainSeg);
+			}
+		}
+		return segments;
+	}
+
+	function hasForbiddenSegment(segments) {
+		for (var i = 0; i < segments.length; i++) {
+			if (isForbiddenKey(segments[i])) return true;
+		}
+		return false;
+	}
+
 	function localGetMvuVariable(mvuData, path, defaultOrOpts) {
 		var hasOpts = defaultOrOpts && typeof defaultOrOpts === "object" && !Array.isArray(defaultOrOpts) &&
 			(Object.prototype.hasOwnProperty.call(defaultOrOpts, "default_value") || Object.prototype.hasOwnProperty.call(defaultOrOpts, "category"));
 		var defVal = hasOpts ? defaultOrOpts.default_value : defaultOrOpts;
 		var category = hasOpts && typeof defaultOrOpts.category === "string" ? defaultOrOpts.category : null;
 		if (!mvuData || typeof mvuData !== "object" || !window._) return defVal;
-		if (category && mvuData[category] && typeof mvuData[category] === "object") {
+		var segs = splitPath(path);
+		if ((category && isForbiddenKey(category)) || hasForbiddenSegment(segs)) return defVal;
+		if (category && Object.prototype.hasOwnProperty.call(mvuData, category) && mvuData[category] && typeof mvuData[category] === "object") {
 			return window._.get(mvuData[category], path, defVal);
 		}
 		if (window._.has(mvuData, path)) {
 			return window._.get(mvuData, path, defVal);
 		}
-		if (mvuData.stat_data && typeof mvuData.stat_data === "object" && window._.has(mvuData.stat_data, path)) {
+		var firstSeg = segs.length > 0 ? segs[0] : "";
+		if (firstSeg !== "stat_data" && Object.prototype.hasOwnProperty.call(mvuData, "stat_data") && mvuData.stat_data && typeof mvuData.stat_data === "object" && window._.has(mvuData.stat_data, path)) {
 			return window._.get(mvuData.stat_data, path, defVal);
 		}
 		return defVal;
 	}
 
+	function prefixMvuPath(prefix, path) {
+		if (Array.isArray(path)) {
+			return path.length === 0 ? path : [prefix].concat(path);
+		}
+		if (typeof path === "string") {
+			var trimmed = path.trim();
+			if (!trimmed) return path;
+			var encodedPrefix = /[.\\[\\]'"\\\\]/.test(prefix) ? "[" + JSON.stringify(prefix) + "]" : prefix;
+			return trimmed.charAt(0) === "[" ? encodedPrefix + trimmed : encodedPrefix + "." + trimmed;
+		}
+		return path;
+	}
+
 	function localSetMvuVariableInPlace(mvuData, path, value, option) {
-		if (!mvuData || typeof mvuData !== "object" || !window._) return;
 		var category = option && typeof option === "object" && typeof option.category === "string" ? option.category : null;
-		if (category && mvuData[category] && typeof mvuData[category] === "object") {
+		var segs = splitPath(path);
+		if ((category && isForbiddenKey(category)) || hasForbiddenSegment(segs)) return null;
+		if (!mvuData || typeof mvuData !== "object" || !window._) return path;
+		if (category && Object.prototype.hasOwnProperty.call(mvuData, category) && mvuData[category] && typeof mvuData[category] === "object") {
 			window._.set(mvuData[category], path, value);
-		} else if (mvuData.stat_data && typeof mvuData.stat_data === "object" && !window._.has(mvuData, path)) {
+			return prefixMvuPath(category, path);
+		} else if ((segs.length === 0 || segs[0] !== "stat_data") && Object.prototype.hasOwnProperty.call(mvuData, "stat_data") && mvuData.stat_data && typeof mvuData.stat_data === "object" && !window._.has(mvuData, path)) {
 			window._.set(mvuData.stat_data, path, value);
+			return prefixMvuPath("stat_data", path);
 		} else {
 			window._.set(mvuData, path, value);
+			return path;
 		}
 	}
 
@@ -951,7 +1187,10 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				return localGetMvuVariable(mvuData, path, defaultOrOpts);
 			};
 			target.setMvuVariable = function (mvuData, path, value, option) {
-				localSetMvuVariableInPlace(mvuData, path, value, option);
+				var resolvedPath = localSetMvuVariableInPlace(mvuData, path, value, option);
+				if (resolvedPath === null) {
+					return Promise.reject(new Error("Forbidden MVU category or path segment"));
+				}
 				return callRemoteGlobalMethod(globalName, "setMvuVariable", [mvuData, path, value, option]);
 			};
 		}
@@ -1023,9 +1262,18 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 					__piStRpc: true,
 					kind: "global_invoke_result",
 					id: id,
-					result: result
+					result: sanitizeForPostMessage(result, 0)
 				}, TARGET_ORIGIN);
-			} catch (_e) {}
+			} catch (err) {
+				try {
+					window.parent.postMessage({
+						__piStRpc: true,
+						kind: "global_invoke_result",
+						id: id,
+						error: { message: err && err.message ? err.message : String(err) }
+					}, TARGET_ORIGIN);
+				} catch (_e2) {}
+			}
 		}, function (err) {
 			try {
 				window.parent.postMessage({
@@ -1169,32 +1417,55 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	// ==================== window._ (lodash-lite subset) ====================
 	if (!window._) {
-		var FORBIDDEN = { __proto__: 1, constructor: 1, prototype: 1 };
-		function splitPath(path) {
-			if (Array.isArray(path)) return path.map(String);
-			return String(path || "").replace(/\\[(\\d+|['"][^'"]+['"])\\]/g, function (_m, inner) {
-				return "." + inner.replace(/^['"]|['"]$/g, "");
-			}).split(".").filter(Boolean);
-		}
+		var MAX_LODASH_NODES = 10000;
 		function isPlain(v) {
 			return v !== null && typeof v === "object" && !Array.isArray(v);
 		}
-		function cloneDeep(v) {
+		function cloneDeepInternal(v, depth, ancestors, budget) {
+			var state = budget || { nodes: 0 };
+			if (state.nodes >= MAX_LODASH_NODES) return "[Truncated]";
+			state.nodes++;
 			if (v === null || typeof v !== "object") return v;
-			if (Array.isArray(v)) return v.map(cloneDeep);
-			var out = {};
-			var keys = Object.keys(v);
-			for (var k = 0; k < keys.length; k++) {
-				if (FORBIDDEN[keys[k]]) continue;
-				out[keys[k]] = cloneDeep(v[keys[k]]);
+			var d = depth || 0;
+			if (d >= 64) return "[MaxDepth]";
+			var seen = ancestors || new Set();
+			if (seen.has(v)) return "[Circular]";
+			seen.add(v);
+			try {
+				if (Array.isArray(v)) {
+					var arr = [];
+					for (var i = 0; i < v.length; i++) {
+						if (state.nodes >= MAX_LODASH_NODES) {
+							arr.push("[Truncated]");
+							break;
+						}
+						arr.push(cloneDeepInternal(v[i], d + 1, seen, state));
+					}
+					return arr;
+				}
+				var out = {};
+				var keys = Object.keys(v);
+				for (var k = 0; k < keys.length; k++) {
+					if (isForbiddenKey(keys[k])) continue;
+					if (state.nodes >= MAX_LODASH_NODES) {
+						out["…"] = "[Truncated]";
+						break;
+					}
+					out[keys[k]] = cloneDeepInternal(v[keys[k]], d + 1, seen, state);
+				}
+				return out;
+			} finally {
+				seen.delete(v);
 			}
-			return out;
+		}
+		function cloneDeep(v) {
+			return cloneDeepInternal(v, 0, new Set(), { nodes: 0 });
 		}
 		function lodashGet(obj, path, def) {
 			var segs = splitPath(path);
 			var cur = obj;
 			for (var s = 0; s < segs.length; s++) {
-				if (cur == null || typeof cur !== "object" || FORBIDDEN[segs[s]] || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return def;
+				if (cur == null || typeof cur !== "object" || isForbiddenKey(segs[s]) || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return def;
 				cur = cur[segs[s]];
 			}
 			return cur === undefined ? def : cur;
@@ -1204,7 +1475,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			if (segs.length === 0) return false;
 			var cur = obj;
 			for (var s = 0; s < segs.length; s++) {
-				if (cur == null || typeof cur !== "object" || FORBIDDEN[segs[s]] || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return false;
+				if (cur == null || typeof cur !== "object" || isForbiddenKey(segs[s]) || !Object.prototype.hasOwnProperty.call(cur, segs[s])) return false;
 				cur = cur[segs[s]];
 			}
 			return true;
@@ -1212,35 +1483,52 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		function lodashSet(obj, path, val) {
 			if (obj == null || typeof obj !== "object") return obj;
 			var segs = splitPath(path);
+			if (segs.length === 0 || hasForbiddenSegment(segs)) return obj;
 			var cur = obj;
 			for (var s = 0; s < segs.length - 1; s++) {
 				var seg = segs[s];
-				if (FORBIDDEN[seg]) return obj;
-				if (cur[seg] == null || typeof cur[seg] !== "object") {
+				if (!Object.prototype.hasOwnProperty.call(cur, seg) || cur[seg] == null || typeof cur[seg] !== "object") {
 					cur[seg] = /^\\d+$/.test(segs[s + 1]) ? [] : {};
 				}
 				cur = cur[seg];
 			}
 			var last = segs[segs.length - 1];
-			if (last && !FORBIDDEN[last]) cur[last] = val;
+			if (last && !isForbiddenKey(last)) cur[last] = val;
 			return obj;
 		}
-		function lodashMerge(target) {
-			for (var a = 1; a < arguments.length; a++) {
-				var src = arguments[a];
-				if (!isPlain(src)) continue;
-				var keys = Object.keys(src);
-				for (var k = 0; k < keys.length; k++) {
-					var key = keys[k];
-					if (FORBIDDEN[key] || src[key] === undefined) continue;
-					if (isPlain(src[key]) && isPlain(target[key])) {
-						lodashMerge(target[key], src[key]);
-					} else {
-						target[key] = cloneDeep(src[key]);
+		function lodashMergeInternal(target, sources, depth, ancestors, budget) {
+			if (depth >= 64 || budget.nodes >= MAX_LODASH_NODES || target == null || typeof target !== "object" || ancestors.has(target)) return target;
+			budget.nodes++;
+			ancestors.add(target);
+			try {
+				for (var a = 0; a < sources.length; a++) {
+					if (budget.nodes >= MAX_LODASH_NODES) break;
+					var src = sources[a];
+					if (!isPlain(src) || ancestors.has(src)) continue;
+					ancestors.add(src);
+					try {
+						var keys = Object.keys(src);
+						for (var k = 0; k < keys.length; k++) {
+							if (budget.nodes >= MAX_LODASH_NODES) break;
+							var key = keys[k];
+							if (isForbiddenKey(key) || src[key] === undefined) continue;
+							if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) {
+								lodashMergeInternal(target[key], [src[key]], depth + 1, ancestors, budget);
+							} else {
+								target[key] = cloneDeepInternal(src[key], depth + 1, ancestors, budget);
+							}
+						}
+					} finally {
+						ancestors.delete(src);
 					}
 				}
+				return target;
+			} finally {
+				ancestors.delete(target);
 			}
-			return target;
+		}
+		function lodashMerge(target) {
+			return lodashMergeInternal(target, Array.prototype.slice.call(arguments, 1), 0, new Set(), { nodes: 0 });
 		}
 		function lodashIsEmpty(v) {
 			if (v == null) return true;
@@ -1256,58 +1544,347 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		function lodashUniq(arr) {
 			return Array.isArray(arr) ? Array.from(new Set(arr)) : [];
 		}
-		function lodashIsEqual(a, b) {
+		function lodashIsEqualInternal(a, b, depth, seen, budget) {
+			budget.nodes++;
+			if (budget.nodes > MAX_LODASH_NODES) return false;
 			if (a === b) return true;
 			if (a !== a && b !== b) return true;
 			if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+			var d = depth || 0;
+			if (d >= 64) return false;
+			var visited = seen || new WeakMap();
+			if (visited.get(a) === b) return true;
+			visited.set(a, b);
 			if (Array.isArray(a) !== Array.isArray(b)) return false;
 			if (Array.isArray(a)) {
 				if (a.length !== b.length) return false;
-				for (var idx = 0; idx < a.length; idx++) if (!lodashIsEqual(a[idx], b[idx])) return false;
+				for (var idx = 0; idx < a.length; idx++) if (!lodashIsEqualInternal(a[idx], b[idx], d + 1, visited, budget)) return false;
 				return true;
 			}
 			var ka = Object.keys(a), kb = Object.keys(b);
 			if (ka.length !== kb.length) return false;
 			for (var idx2 = 0; idx2 < ka.length; idx2++) {
 				var kk = ka[idx2];
-				if (!Object.prototype.hasOwnProperty.call(b, kk) || !lodashIsEqual(a[kk], b[kk])) return false;
+				if (!Object.prototype.hasOwnProperty.call(b, kk) || !lodashIsEqualInternal(a[kk], b[kk], d + 1, visited, budget)) return false;
 			}
 			return true;
 		}
-		window._ = {
-			get: lodashGet, set: lodashSet, has: lodashHas, merge: lodashMerge,
-			cloneDeep: cloneDeep, isEmpty: lodashIsEmpty, clamp: lodashClamp, uniq: lodashUniq, isEqual: lodashIsEqual
+		function lodashIsEqual(a, b) {
+			return lodashIsEqualInternal(a, b, 0, new WeakMap(), { nodes: 0 });
+		}
+		var ESCAPE_HTML_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
+		var UNESCAPE_HTML_MAP = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'" };
+		function lodashEscape(str) {
+			return String(str == null ? "" : str).replace(/[&<>"']/g, function (ch) { return ESCAPE_HTML_MAP[ch] || ch; });
+		}
+		function lodashUnescape(str) {
+			return String(str == null ? "" : str).replace(/&(?:amp|lt|gt|quot|#39|#x27);/g, function (ent) { return UNESCAPE_HTML_MAP[ent] || ent; });
+		}
+		function lodashUnset(obj, path) {
+			if (obj == null || typeof obj !== "object") return true;
+			var segs = splitPath(path);
+			if (segs.length === 0) return true;
+			if (hasForbiddenSegment(segs)) return false;
+			var parent = segs.length === 1 ? obj : lodashGet(obj, segs.slice(0, -1));
+			var last = segs[segs.length - 1];
+			if (parent != null && typeof parent === "object" && !isForbiddenKey(last)) {
+				delete parent[last];
+			}
+			return true;
+		}
+		function lodashPick(obj, keys) {
+			var out = {};
+			if (obj == null || typeof obj !== "object") return out;
+			var list = Array.isArray(keys) ? keys : Array.prototype.slice.call(arguments, 1);
+			for (var i = 0; i < list.length; i++) {
+				var k = String(list[i]);
+				if (!isForbiddenKey(k) && Object.prototype.hasOwnProperty.call(obj, k)) out[k] = obj[k];
+			}
+			return out;
+		}
+		function lodashOmit(obj, keys) {
+			var out = {};
+			if (obj == null || typeof obj !== "object") return out;
+			var drop = new Set(Array.isArray(keys) ? keys.map(String) : Array.prototype.slice.call(arguments, 1).map(String));
+			var all = Object.keys(obj);
+			for (var i = 0; i < all.length; i++) {
+				if (!isForbiddenKey(all[i]) && !drop.has(all[i])) out[all[i]] = obj[all[i]];
+			}
+			return out;
+		}
+		function lodashDebounce(fn, wait) {
+			var timer = null;
+			var debounced = function () {
+				var ctx = this, args = arguments;
+				if (timer) clearTimeout(timer);
+				timer = setTimeout(function () { timer = null; fn.apply(ctx, args); }, Number(wait) || 0);
+			};
+			debounced.cancel = function () { if (timer) { clearTimeout(timer); timer = null; } };
+			return debounced;
+		}
+		function lodashThrottle(fn, wait) {
+			var last = 0, timer = null;
+			var w = Number(wait) || 0;
+			var throttled = function () {
+				var ctx = this, args = arguments, now = Date.now();
+				var rem = w - (now - last);
+				if (rem <= 0) {
+					if (timer) { clearTimeout(timer); timer = null; }
+					last = now;
+					fn.apply(ctx, args);
+				} else if (!timer) {
+					timer = setTimeout(function () { timer = null; last = Date.now(); fn.apply(ctx, args); }, rem);
+				}
+			};
+			throttled.cancel = function () { if (timer) { clearTimeout(timer); timer = null; } };
+			return throttled;
+		}
+		function lodashUpdate(obj, path, updater) {
+			if (obj == null || typeof obj !== "object") return obj;
+			var cur = lodashGet(obj, path);
+			var next = typeof updater === "function" ? updater(cur) : updater;
+			return lodashSet(obj, path, next);
+		}
+		function lodashDefaults(target) {
+			if (target == null || typeof target !== "object") return target;
+			for (var a = 1; a < arguments.length; a++) {
+				var src = arguments[a];
+				if (!src || typeof src !== "object") continue;
+				var ks = Object.keys(src);
+				for (var k = 0; k < ks.length; k++) {
+					var key = ks[k];
+					if (!isForbiddenKey(key) && (!Object.prototype.hasOwnProperty.call(target, key) || target[key] === undefined)) target[key] = src[key];
+				}
+			}
+			return target;
+		}
+		function lodashDefaultsDeepInternal(target, sources, depth, ancestors, budget) {
+			if (depth >= 64 || budget.nodes >= MAX_LODASH_NODES || target == null || typeof target !== "object" || ancestors.has(target)) return target;
+			budget.nodes++;
+			ancestors.add(target);
+			try {
+				for (var a = 0; a < sources.length; a++) {
+					if (budget.nodes >= MAX_LODASH_NODES) break;
+					var src = sources[a];
+					if (!isPlain(src) || ancestors.has(src)) continue;
+					ancestors.add(src);
+					try {
+						var ks = Object.keys(src);
+						for (var k = 0; k < ks.length; k++) {
+							if (budget.nodes >= MAX_LODASH_NODES) break;
+							var key = ks[k];
+							if (isForbiddenKey(key) || src[key] === undefined) continue;
+							if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) {
+								lodashDefaultsDeepInternal(target[key], [src[key]], depth + 1, ancestors, budget);
+							} else if (!Object.prototype.hasOwnProperty.call(target, key) || target[key] === undefined) {
+								target[key] = cloneDeepInternal(src[key], depth + 1, ancestors, budget);
+							}
+						}
+					} finally {
+						ancestors.delete(src);
+					}
+				}
+				return target;
+			} finally {
+				ancestors.delete(target);
+			}
+		}
+		function lodashDefaultsDeep(target) {
+			return lodashDefaultsDeepInternal(target, Array.prototype.slice.call(arguments, 1), 0, new Set(), { nodes: 0 });
+		}
+		var lodashMethods = {
+			get: lodashGet, set: lodashSet, has: lodashHas, unset: lodashUnset, update: lodashUpdate,
+			merge: lodashMerge, defaults: lodashDefaults, defaultsDeep: lodashDefaultsDeep,
+			assign: Object.assign, cloneDeep: cloneDeep, isEmpty: lodashIsEmpty, clamp: lodashClamp,
+			uniq: lodashUniq, isEqual: lodashIsEqual, escape: lodashEscape, unescape: lodashUnescape,
+			pick: lodashPick, omit: lodashOmit, debounce: lodashDebounce, throttle: lodashThrottle,
+			isPlainObject: isPlain,
+			isString: function (v) { return typeof v === "string"; },
+			isNumber: function (v) { return typeof v === "number"; },
+			isBoolean: function (v) { return typeof v === "boolean"; },
+			isArray: Array.isArray,
+			isObject: function (v) { return v !== null && (typeof v === "object" || typeof v === "function"); },
+			isFunction: function (v) { return typeof v === "function"; },
+			isNil: function (v) { return v === null || v === undefined; },
+			isNull: function (v) { return v === null; },
+			isUndefined: function (v) { return v === undefined; },
+			keys: function (o) { return o && typeof o === "object" ? Object.keys(o) : []; },
+			values: function (o) { return o && typeof o === "object" ? Object.values(o) : []; },
+			entries: function (o) { return o && typeof o === "object" ? Object.entries(o) : []; },
+			map: function (col, fn) {
+				var iter = typeof fn === "string" ? function (x) { return lodashGet(x, fn); } : fn;
+				if (Array.isArray(col)) return col.map(iter);
+				if (col && typeof col === "object") return Object.keys(col).map(function (k) { return iter(col[k], k, col); });
+				return [];
+			},
+			filter: function (col, fn) {
+				var iter = typeof fn === "string" ? function (x) { return Boolean(lodashGet(x, fn)); } : (typeof fn === "function" ? fn : Boolean);
+				if (Array.isArray(col)) return col.filter(iter);
+				if (col && typeof col === "object") return Object.keys(col).filter(function (k) { return iter(col[k], k, col); }).map(function (k) { return col[k]; });
+				return [];
+			},
+			find: function (col, fn) {
+				if (Array.isArray(col)) return col.find(fn);
+				if (col && typeof col === "object") {
+					var ks = Object.keys(col);
+					for (var i = 0; i < ks.length; i++) if (fn(col[ks[i]], ks[i], col)) return col[ks[i]];
+				}
+				return undefined;
+			},
+			forEach: function (col, fn) {
+				if (Array.isArray(col)) { col.forEach(fn); return col; }
+				if (col && typeof col === "object") { Object.keys(col).forEach(function (k) { fn(col[k], k, col); }); }
+				return col;
+			},
+			reduce: function (col, fn, acc) {
+				if (Array.isArray(col)) return arguments.length >= 3 ? col.reduce(fn, acc) : col.reduce(fn);
+				if (col && typeof col === "object") return Object.keys(col).reduce(function (a, k) { return fn(a, col[k], k, col); }, acc);
+				return acc;
+			},
+			some: function (col, fn) { return Array.isArray(col) ? col.some(fn) : false; },
+			every: function (col, fn) { return Array.isArray(col) ? col.every(fn) : true; },
+			includes: function (col, val) {
+				if (typeof col === "string" || Array.isArray(col)) return col.indexOf(val) !== -1;
+				if (col && typeof col === "object") return Object.values(col).indexOf(val) !== -1;
+				return false;
+			},
+			mapValues: function (o, fn) {
+				var out = {};
+				if (!o || typeof o !== "object") return out;
+				var ks = Object.keys(o);
+				for (var i = 0; i < ks.length; i++) out[ks[i]] = fn(o[ks[i]], ks[i], o);
+				return out;
+			},
+			compact: function (arr) { return Array.isArray(arr) ? arr.filter(Boolean) : []; },
+			flatten: function (arr) { return Array.isArray(arr) ? arr.flat() : []; },
+			flatMap: function (col, fn) { return Array.isArray(col) ? col.flatMap(fn) : []; },
+			first: function (arr) { return Array.isArray(arr) ? arr[0] : undefined; },
+			head: function (arr) { return Array.isArray(arr) ? arr[0] : undefined; },
+			last: function (arr) { return Array.isArray(arr) && arr.length > 0 ? arr[arr.length - 1] : undefined; },
+			uniqBy: function (arr, fn) {
+				if (!Array.isArray(arr)) return [];
+				var seen = new Set();
+				var out = [];
+				var iter = typeof fn === "string" ? function (x) { return lodashGet(x, fn); } : fn;
+				for (var i = 0; i < arr.length; i++) {
+					var key = iter(arr[i]);
+					if (!seen.has(key)) { seen.add(key); out.push(arr[i]); }
+				}
+				return out;
+			},
+			sortBy: function (arr, fn) {
+				if (!Array.isArray(arr)) return [];
+				var iter = typeof fn === "string" ? function (x) { return lodashGet(x, fn); } : (typeof fn === "function" ? fn : function (x) { return x; });
+				return arr.slice().sort(function (a, b) {
+					var ka = iter(a), kb = iter(b);
+					return ka < kb ? -1 : ka > kb ? 1 : 0;
+				});
+			},
+			noop: function () {},
+			identity: function (x) { return x; },
+			trim: function (s) { return String(s == null ? "" : s).trim(); },
+			startsWith: function (s, t) { return String(s == null ? "" : s).startsWith(String(t)); },
+			endsWith: function (s, t) { return String(s == null ? "" : s).endsWith(String(t)); }
 		};
+		function LodashWrapper(val) {
+			this.__wrapped__ = val;
+		}
+		LodashWrapper.prototype.value = function () { return this.__wrapped__; };
+		LodashWrapper.prototype.valueOf = function () { return this.__wrapped__; };
+		LodashWrapper.prototype.toJSON = function () { return this.__wrapped__; };
+		LodashWrapper.prototype.chain = function () { return this; };
+		var methodNames = Object.keys(lodashMethods);
+		for (var mi = 0; mi < methodNames.length; mi++) {
+			(function (mName) {
+				LodashWrapper.prototype[mName] = function () {
+					var args = [this.__wrapped__].concat(Array.prototype.slice.call(arguments));
+					return new LodashWrapper(lodashMethods[mName].apply(null, args));
+				};
+			})(methodNames[mi]);
+		}
+		function lodashFn(val) {
+			return val instanceof LodashWrapper ? val : new LodashWrapper(val);
+		}
+		lodashFn.chain = function (val) { return new LodashWrapper(val); };
+		Object.assign(lodashFn, lodashMethods);
+		window._ = lodashFn;
 	}
 
 	// ==================== window.YAML (lightweight parse/stringify) ====================
 	if (!window.YAML) {
-		function yamlStringify(val, indent) {
+		function yamlStringify(val, indent, ancestors, budget) {
+			var depth = indent || 0;
+			var seen = ancestors || new Set();
+			var state = budget || { nodes: 0, chars: 0 };
 			var pad = "";
-			for (var p = 0; p < (indent || 0); p++) pad += "  ";
-			if (val === null || val === undefined) return "null";
-			if (typeof val === "boolean" || typeof val === "number") return String(val);
+			for (var p = 0; p < depth; p++) pad += "  ";
+			if (val === null || val === undefined) {
+				state.nodes++;
+				state.chars += 4;
+				return "null";
+			}
+			if (typeof val === "boolean" || typeof val === "number") {
+				state.nodes++;
+				state.chars += 8;
+				return String(val);
+			}
 			if (typeof val === "string") {
-				return /[\\n:#{}\\[\\],&*!|>'"%@\`]/.test(val) || val === "" ? JSON.stringify(val) : val;
+				state.nodes++;
+				if (state.chars >= 262144) return '"[Truncated]"';
+				var encoded = /[\\n:#{}\\[\\],&*!|>'"%@\`]/.test(val) || val === "" ? JSON.stringify(val) : val;
+				state.chars += encoded.length;
+				return encoded;
 			}
-			if (Array.isArray(val)) {
-				if (val.length === 0) return "[]";
-				return val.map(function (item) {
-					if (item !== null && typeof item === "object") {
-						return pad + "-\\n" + yamlStringify(item, (indent || 0) + 1);
+			if (typeof val !== "object") {
+				state.nodes++;
+				state.chars += 4;
+				return "null";
+			}
+			if (seen.has(val)) return '"[Circular]"';
+			if (depth >= 32) return '"[MaxDepth]"';
+			if (state.nodes >= 10000 || state.chars >= 262144) return '"[Truncated]"';
+			state.nodes++;
+			seen.add(val);
+			try {
+				if (Array.isArray(val)) {
+					if (val.length === 0) return "[]";
+					var arrLines = [];
+					for (var ai = 0; ai < val.length; ai++) {
+						if (state.nodes >= 10000 || state.chars >= 262144) {
+							arrLines.push(pad + '- "[Truncated]"');
+							break;
+						}
+						state.chars += pad.length + 3;
+						var item = val[ai];
+						if (item !== null && typeof item === "object") {
+							arrLines.push(pad + "-\\n" + yamlStringify(item, depth + 1, seen, state));
+						} else {
+							arrLines.push(pad + "- " + yamlStringify(item, depth + 1, seen, state));
+						}
 					}
-					return pad + "- " + yamlStringify(item, (indent || 0) + 1);
-				}).join("\\n");
-			}
-			var keys = Object.keys(val);
-			if (keys.length === 0) return "{}";
-			return keys.map(function (k) {
-				var v = val[k];
-				if (v !== null && typeof v === "object") {
-					return pad + k + ":\\n" + yamlStringify(v, (indent || 0) + 1);
+					return arrLines.join("\\n");
 				}
-				return pad + k + ": " + yamlStringify(v, (indent || 0) + 1);
-			}).join("\\n");
+				var keys = Object.keys(val);
+				if (keys.length === 0) return "{}";
+				var objLines = [];
+				for (var ki = 0; ki < keys.length; ki++) {
+					if (state.nodes >= 10000 || state.chars >= 262144) {
+						objLines.push(pad + '…: "[Truncated]"');
+						break;
+					}
+					var k = keys[ki];
+					state.chars += pad.length + k.length + 3;
+					var v = val[k];
+					if (v !== null && typeof v === "object") {
+						objLines.push(pad + k + ":\\n" + yamlStringify(v, depth + 1, seen, state));
+					} else {
+						objLines.push(pad + k + ": " + yamlStringify(v, depth + 1, seen, state));
+					}
+				}
+				return objLines.join("\\n");
+			} finally {
+				seen.delete(val);
+			}
 		}
 		function parseYamlScalar(raw) {
 			var s = raw.trim();
@@ -1344,6 +1921,12 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				if (colon > 0) {
 					var key = content.slice(0, colon).trim();
 					var rest = content.slice(colon + 1).trim();
+					if (isForbiddenKey(key)) {
+						if (rest === "") {
+							stack.push({ indent: ind, container: {} });
+						}
+						continue;
+					}
 					if (rest === "") {
 						var nextLine = lines[li + 1] || "";
 						var nextContainer = nextLine.trim().indexOf("- ") === 0 ? [] : {};
@@ -1381,6 +1964,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			for (var o = 0; o < ops.length; o++) {
 				var op = ops[o];
 				var segs = String(op.path || "").replace(/^\\//, "").split("/").filter(Boolean).map(function (p) { return p.replace(/~1/g, "/").replace(/~0/g, "~"); });
+				if (hasForbiddenSegment(segs)) throw new Error("Forbidden JSON Patch path segment");
 				if (op.op === "add" || op.op === "replace") {
 					if (segs.length === 0) doc = window._.cloneDeep(op.value);
 					else window._.set(doc, segs, window._.cloneDeep(op.value));
@@ -1388,15 +1972,17 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 					var parent = segs.length === 1 ? doc : window._.get(doc, segs.slice(0, -1));
 					var last = segs[segs.length - 1];
 					if (Array.isArray(parent)) parent.splice(Number(last), 1);
-					else if (parent && typeof parent === "object") delete parent[last];
+					else if (parent && typeof parent === "object" && !isForbiddenKey(last)) delete parent[last];
 				} else if (op.op === "copy" && typeof op.from === "string") {
-					var fromSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean);
+					var fromSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean).map(function (p) { return p.replace(/~1/g, "/").replace(/~0/g, "~"); });
+					if (hasForbiddenSegment(fromSegs)) throw new Error("Forbidden JSON Patch path segment");
 					window._.set(doc, segs, window._.cloneDeep(window._.get(doc, fromSegs)));
 				} else if (op.op === "move" && typeof op.from === "string") {
-					var fSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean);
+					var fSegs = op.from.replace(/^\\//, "").split("/").filter(Boolean).map(function (p) { return p.replace(/~1/g, "/").replace(/~0/g, "~"); });
+					if (hasForbiddenSegment(fSegs)) throw new Error("Forbidden JSON Patch path segment");
 					var val = window._.get(doc, fSegs);
 					var fParent = fSegs.length === 1 ? doc : window._.get(doc, fSegs.slice(0, -1));
-					if (fParent && typeof fParent === "object") delete fParent[fSegs[fSegs.length - 1]];
+					if (fParent && typeof fParent === "object" && !isForbiddenKey(fSegs[fSegs.length - 1])) delete fParent[fSegs[fSegs.length - 1]];
 					window._.set(doc, segs, val);
 				} else if (op.op === "test") {
 					var actual = segs.length === 0 ? doc : window._.get(doc, segs);
@@ -1439,8 +2025,11 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				return localGetMvuVariable(mvuData, path, defaultOrOpts);
 			},
 			setMvuVariable: function (mvuData, path, value, option) {
-				localSetMvuVariableInPlace(mvuData, path, value, option);
-				return callRpc("setVariable", [path, value, option && option.type ? option : { type: "chat" }]);
+				var resolvedPath = localSetMvuVariableInPlace(mvuData, path, value, option);
+				if (resolvedPath === null) {
+					return Promise.reject(new Error("Forbidden MVU category or path segment"));
+				}
+				return callRpc("setVariable", [resolvedPath, value, option && option.type ? option : { type: "chat" }]);
 			}
 		};
 		fallbackGlobals.set("Mvu", mvuShim);
@@ -1449,52 +2038,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	// ==================== window.tavern_events & window.z ====================
 	window.tavern_events = ${eventsJson};
-	if (!window.z) {
-		function makeSchema(check) {
-			var schema = {
-				safeParse: function (val) {
-					try { return { success: true, data: check(val) }; }
-					catch (err) { return { success: false, error: { message: err && err.message ? err.message : String(err) } }; }
-				},
-				parse: function (val) { return check(val); },
-				optional: function () {
-					return makeSchema(function (v) { return v === undefined ? undefined : check(v); });
-				},
-				nullable: function () {
-					return makeSchema(function (v) { return v === null ? null : check(v); });
-				},
-				default: function (defVal) {
-					return makeSchema(function (v) { return v === undefined ? (typeof defVal === "function" ? defVal() : defVal) : check(v); });
-				}
-			};
-			return schema;
-		}
-		window.z = {
-			string: function () { return makeSchema(function (v) { if (typeof v !== "string") throw new Error("Expected string"); return v; }); },
-			number: function () { return makeSchema(function (v) { if (typeof v !== "number" || !Number.isFinite(v)) throw new Error("Expected number"); return v; }); },
-			boolean: function () { return makeSchema(function (v) { if (typeof v !== "boolean") throw new Error("Expected boolean"); return v; }); },
-			any: function () { return makeSchema(function (v) { return v; }); },
-			unknown: function () { return makeSchema(function (v) { return v; }); },
-			enum: function (values) { return makeSchema(function (v) { if (!Array.isArray(values) || values.indexOf(v) === -1) throw new Error("Invalid enum value"); return v; }); },
-			array: function (itemSchema) {
-				return makeSchema(function (v) {
-					if (!Array.isArray(v)) throw new Error("Expected array");
-					return v.map(function (item) { return itemSchema.parse(item); });
-				});
-			},
-			object: function (shape) {
-				return makeSchema(function (v) {
-					if (v === null || typeof v !== "object" || Array.isArray(v)) throw new Error("Expected object");
-					var out = {};
-					var keys = Object.keys(shape || {});
-					for (var k = 0; k < keys.length; k++) {
-						var key = keys[k];
-						out[key] = shape[key].parse(v[key]);
-					}
-					return out;
-				});
-			}
-		};
+	${zodShim}
+	if (typeof window.registerVariableSchema !== "function") {
+		window.registerVariableSchema = function () {};
 	}
 
 	${jqueryShim}
@@ -1556,14 +2102,65 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			executeSlashCommandsWithOptions: function (cmd) { return helper.triggerSlashWithResult(cmd); },
 			registerMacro: function (name, val) {
 				return helper.registerMacroLike("{{" + name + "}}", typeof val === "function" ? val : String(val == null ? "" : val));
-			}
+			},
+			unregisterMacro: function (name) {
+				return helper.unregisterMacroLike("{{" + name + "}}");
+			},
+			getCurrentChatId: function () {
+				return contextSnapshot.chatId || "current";
+			},
+			getCurrentLocale: function () {
+				return (typeof navigator !== "undefined" && navigator.language) || "en-US";
+			},
+			getRequestHeaders: function () {
+				return { "Content-Type": "application/json" };
+			},
+			getCharacterCardFields: function () {
+				return { description: "", personality: "", scenario: "", system: "", jailbreak: "", persona: "", mesExamples: "" };
+			},
+			getChatCompletionModel: function () {
+				return "";
+			},
+			chatCompletionSettings: {},
+			loadWorldInfo: function (name) {
+				return Promise.resolve(helper.getWorldbook(name)).then(function (list) {
+					var entries = {};
+					if (Array.isArray(list)) {
+						for (var i = 0; i < list.length; i++) {
+							var e = list[i];
+							if (!e) continue;
+							var uid = e.uid !== undefined ? e.uid : i;
+							entries[String(uid)] = {
+								uid: uid,
+								key: Array.isArray(e.strategy && e.strategy.keys) ? e.strategy.keys : (Array.isArray(e.keys) ? e.keys : []),
+								comment: e.name || e.comment || "",
+								content: e.content || "",
+								disable: e.enabled === false,
+								constant: Boolean(e.constant || (e.strategy && e.strategy.type === "constant")),
+								order: typeof e.insertionOrder === "number" ? e.insertionOrder : (e.position && typeof e.position.order === "number" ? e.position.order : 100)
+							};
+						}
+					}
+					return { entries: entries };
+				});
+			},
+			callGenericPopup: function () {
+				return Promise.resolve(0);
+			},
+			POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null },
+			POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4, CROP: 5 },
+			ToolManager: {
+				registerFunctionTool: function () {},
+				unregisterFunctionTool: function () {},
+				isToolCallingSupported: function () { return false; }
+			},
+			unregisterFunctionTool: function () {}
+		};
+		stContext.getContext = function () {
+			return stContext;
 		};
 		stContextRef = stContext;
-		window.SillyTavern = {
-			getContext: function () {
-				return stContext;
-			}
-		};
+		window.SillyTavern = stContext;
 	}
 
 	helper.builtin = {
@@ -1789,8 +2386,10 @@ function findPrologueHeadInsertion(html: string): { kind: "after_head" | "after_
  * Wraps an HTML document/fragment with the inline `TavernHelper` client shim `<script>`
  * so it can be safely rendered inside `<iframe sandbox="allow-scripts" srcdoc="...">`.
  */
+const VENDOR_VUE_SCRIPT_TAG = '<script src="/vendor/vue.global.prod.js"></script>';
+
 export function wrapIframeHtml(html: string, options: IframeClientShimOptions = {}): string {
-	const scriptTag = `<script>${generateIframeClientShim(options)}</script>`;
+	const scriptTag = `<script>${generateIframeClientShim(options)}</script>${VENDOR_VUE_SCRIPT_TAG}`;
 	const insertion = findPrologueHeadInsertion(html);
 	if (insertion.kind === "after_head") {
 		return `${html.slice(0, insertion.index)}\n${scriptTag}${html.slice(insertion.index)}`;
@@ -1813,9 +2412,9 @@ export interface ExtractIframeBlocksResult {
 	textWithPlaceholders: string;
 }
 
-const FENCED_HTML_RE = /```(?:html|htm)\s*\r?\n([\s\S]*?)```/gi;
 const RAW_HTML_DOC_RE = /(?:<!DOCTYPE\s+html[^>]*>\s*)?<html\b[^>]*>[\s\S]*?<\/html>/gi;
 const INTERACTIVE_HTML_HINT_RE = /<(?:!doctype|html|head|body|script|style|canvas|svg|iframe)\b/i;
+const BARE_FENCE_HTML_DOC_RE = /^\s*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i;
 
 /**
  * Detects JS-Slash-Runner `<html>...</html>`, fenced `` ```html ... ``` ``, and `@@iframe`
@@ -1842,11 +2441,41 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		};
 	}
 
-	// 2. Extract fenced ```html ... ``` blocks containing interactive/document HTML
-	let working = content.replace(FENCED_HTML_RE, (fullMatch, inner: string) => {
-		const trimmed = inner.trim();
-		if (!INTERACTIVE_HTML_HINT_RE.test(trimmed)) {
-			return fullMatch;
+	// 2. Scan fenced code blocks with a line-anchored CommonMark-style balanced scanner.
+	// Extract eligible html/htm/bare-HTML fenced blocks into iframe placeholders, and mask all
+	// remaining non-HTML (or unclosed/non-interactive) fenced blocks so Steps 3 & 4 never extract
+	// inert HTML examples inside markdown/txt/js/4-backtick fences.
+	const maskedFences: string[] = [];
+	let fenceSentinel = "\uE010PI_ST_FENCE_";
+	while (content.includes(fenceSentinel)) {
+		fenceSentinel += "_";
+	}
+	const maskFence = (raw: string): string => {
+		const idx = maskedFences.length;
+		maskedFences.push(raw);
+		return `${fenceSentinel}${idx}\uE011`;
+	};
+	const restoreMaskedFences = (value: string): string => {
+		if (maskedFences.length === 0 || !value.includes(fenceSentinel)) return value;
+		let result = value;
+		for (let i = 0; i < maskedFences.length; i++) {
+			result = result.replace(`${fenceSentinel}${i}\uE011`, () => maskedFences[i]);
+		}
+		return result;
+	};
+
+	let working = replaceFencedCodeBlocks(content, (block) => {
+		if (!block.closed) {
+			return maskFence(block.fullMatch);
+		}
+		const langLower = block.infoString.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+		const isExplicitHtml = langLower === "html" || langLower === "htm";
+		if (langLower.length > 0 && !isExplicitHtml) {
+			return maskFence(block.fullMatch);
+		}
+		const trimmed = block.inner.trim();
+		if (isExplicitHtml ? !INTERACTIVE_HTML_HINT_RE.test(trimmed) : !BARE_FENCE_HTML_DOC_RE.test(trimmed)) {
+			return maskFence(block.fullMatch);
 		}
 		counter++;
 		const id = `iframe-block-${counter}`;
@@ -1857,6 +2486,8 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		});
 		return `<!--PI_ST_IFRAME:${id}-->`;
 	});
+
+	const preRawBlockCount = blocks.length;
 
 	// 3. Extract raw <!DOCTYPE html>...</html> or <html>...</html> blocks
 	working = working.replace(RAW_HTML_DOC_RE, (fullMatch) => {
@@ -1881,6 +2512,12 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		});
 		return `<!--PI_ST_IFRAME:${id}-->`;
 	});
+
+	// Restore masked non-HTML fences in both textWithPlaceholders and any Step-3/Step-4 extracted HTML blocks.
+	working = restoreMaskedFences(working);
+	for (let i = preRawBlockCount; i < blocks.length; i++) {
+		blocks[i].html = restoreMaskedFences(blocks[i].html);
+	}
 
 	return {
 		blocks,

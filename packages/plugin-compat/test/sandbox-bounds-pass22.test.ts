@@ -191,4 +191,62 @@ describe("Prompt-template sandbox bounds — Pass 22 (node:vm timeout-guarded re
 			expect(matchKeys(`${"z".repeat(200)}Clocktower`, ["/clocktower/i"])).toBe(true);
 		});
 	});
+
+	describe("Unattached rejected Promises inside sandbox never emit unhandledRejection", () => {
+		it("disarms unawaited Promise.reject, async closure throws, new Promise reject, .then/.finally throws, and evalTemplate throws", async () => {
+			const unhandled: unknown[] = [];
+			const onUnhandled = (reason: unknown) => {
+				unhandled.push(reason);
+			};
+			process.on("unhandledRejection", onUnhandled);
+			try {
+				const cases = [
+					`<% [1].map(() => { Promise.reject(new Error("boom-reject")); }); %>ok`,
+					`<% [1].map(async () => { throw new Error("boom-async"); }); %>ok`,
+					`<% [1].map(() => { new Promise((_, rej) => rej(new Error("boom-ctor"))); }); %>ok`,
+					`<% [1].map(() => { Promise.resolve(1).then(() => { throw new Error("boom-then"); }); }); %>ok`,
+					`<% [1].map(() => { Promise.reject(new Error("boom-finally")).finally(() => {}); }); %>ok`,
+					`<% [1].map(() => { Promise.all([Promise.reject(new Error("boom-all"))]); }); %>ok`,
+					`<% [1].map(() => { Promise.race([Promise.reject(new Error("boom-race"))]); }); %>ok`,
+					`<% [1].map(() => { Promise.any([Promise.reject(new Error("boom-any"))]); }); %>ok`,
+					`<% [1].map(() => { evalTemplate("<% throw new Error('boom-nested'); %>"); }); %>ok`,
+				];
+
+				for (const tpl of cases) {
+					const res = await evaluateEjs(tpl);
+					expect(res.output).toBe("ok");
+				}
+
+				// Flush microtasks and macrotask queue so Node would have emitted unhandledRejection if any were unattached
+				await new Promise((resolve) => setTimeout(resolve, 25));
+				expect(unhandled).toEqual([]);
+			} finally {
+				process.off("unhandledRejection", onUnhandled);
+			}
+		});
+
+		it("preserves normal await rejection and .catch() handling for sandbox Promises", async () => {
+			const caughtRes = await evaluateEjs(
+				`<%
+					let msg1 = "";
+					try {
+						await Promise.reject(new Error("awaited-reject"));
+					} catch (e) {
+						msg1 = e.message;
+					}
+					const chained = [1].map(() => [
+						Promise.reject(new Error("chained-catch")).catch((e) => e.message),
+						(async () => { throw new Error("async-catch"); })().catch((e) => e.message),
+						new Promise((_, rej) => rej(new Error("ctor-catch"))).catch((e) => e.message),
+					])[0];
+					const [msg2, msg3, msg4] = await Promise.all(chained);
+				%><%= msg1 %>|<%= msg2 %>|<%= msg3 %>|<%= msg4 %>`,
+			);
+			expect(caughtRes.output).toBe("awaited-reject|chained-catch|async-catch|ctor-catch");
+
+			await expect(evaluateEjs(`<% await Promise.reject(new Error("top-level-reject")); %>`)).rejects.toThrow(
+				/top-level-reject/,
+			);
+		});
+	});
 });

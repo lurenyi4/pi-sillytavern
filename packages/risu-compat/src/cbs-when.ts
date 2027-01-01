@@ -85,18 +85,20 @@ function tokenizeWhenPart(rawPart: string, evalSegment: (s: string) => string): 
  */
 function extractKeepModifier(tokens: WhenToken[]): { tokens: WhenToken[]; keepWhitespace: boolean } {
 	let keepWhitespace = false;
-	let remaining = tokens;
+	let start = 0;
 
 	// Strip leading `keep` tokens when followed by a real expression (not comparison op, not combiner, not end)
 	while (
-		remaining.length >= 2 &&
-		isKeyword(remaining[0], "keep") &&
-		!(remaining.length >= 3 && isComparisonOp(remaining[1])) &&
-		!isBooleanCombiner(remaining[1])
+		tokens.length - start >= 2 &&
+		isKeyword(tokens[start], "keep") &&
+		!(tokens.length - start >= 3 && isComparisonOp(tokens[start + 1])) &&
+		!isBooleanCombiner(tokens[start + 1])
 	) {
 		keepWhitespace = true;
-		remaining = remaining.slice(1);
+		start++;
 	}
+
+	let remaining = start > 0 ? tokens.slice(start) : tokens;
 
 	// Support `not::keep::...` and `not::not::keep::...`
 	let notCount = 0;
@@ -277,37 +279,45 @@ function evalWhenComparison(left: string, opRaw: string, right: string, hooks: W
 
 function evalWhenClause(clause: ParsedClause, hooks: WhenEvalHooks): boolean {
 	if (clause.invalid || clause.tokens.length === 0) return false;
-	const tokens = clause.tokens;
-
-	if (tokens.length === 3 && isComparisonOp(tokens[1])) {
-		return evalWhenComparison(tokens[0].value, tokens[1].value, tokens[2].value, hooks);
-	}
-	if (isKeyword(tokens[0], "not") && tokens.length >= 2) {
-		return !evalWhenClause({ tokens: tokens.slice(1), invalid: false }, hooks);
-	}
-	if (isKeyword(tokens[0], "var") && (tokens.length === 2 || tokens.length === 4)) {
-		const varValue = hooks.getVariable(tokens[1].value);
-		if (tokens.length === 2) {
-			return hooks.isTruthy(varValue);
-		}
-		if (!isComparisonOp(tokens[2])) return false;
-		return evalWhenComparison(varValue, tokens[2].value, tokens[3].value, hooks);
-	}
-	if (
-		(isKeyword(tokens[0], "tvar") || isKeyword(tokens[0], "tempvar")) &&
-		(tokens.length === 2 || tokens.length === 4)
+	let offset = 0;
+	let negated = false;
+	while (
+		clause.tokens.length - offset >= 2 &&
+		isKeyword(clause.tokens[offset], "not") &&
+		!(clause.tokens.length - offset === 3 && isComparisonOp(clause.tokens[offset + 1]))
 	) {
-		const tempValue = hooks.getTempVariable(tokens[1].value);
-		if (tokens.length === 2) {
-			return hooks.isTruthy(tempValue);
+		negated = !negated;
+		offset++;
+	}
+
+	const len = clause.tokens.length - offset;
+	const t0 = clause.tokens[offset];
+	const t1 = clause.tokens[offset + 1];
+	const t2 = clause.tokens[offset + 2];
+	const t3 = clause.tokens[offset + 3];
+
+	let result = false;
+	if (len === 3 && isComparisonOp(t1)) {
+		result = evalWhenComparison(t0.value, t1.value, t2.value, hooks);
+	} else if (isKeyword(t0, "var") && (len === 2 || len === 4)) {
+		const varValue = hooks.getVariable(t1.value);
+		if (len === 2) {
+			result = hooks.isTruthy(varValue);
+		} else if (isComparisonOp(t2)) {
+			result = evalWhenComparison(varValue, t2.value, t3.value, hooks);
 		}
-		if (!isComparisonOp(tokens[2])) return false;
-		return evalWhenComparison(tempValue, tokens[2].value, tokens[3].value, hooks);
+	} else if ((isKeyword(t0, "tvar") || isKeyword(t0, "tempvar")) && (len === 2 || len === 4)) {
+		const tempValue = hooks.getTempVariable(t1.value);
+		if (len === 2) {
+			result = hooks.isTruthy(tempValue);
+		} else if (isComparisonOp(t2)) {
+			result = evalWhenComparison(tempValue, t2.value, t3.value, hooks);
+		}
+	} else if (len === 1) {
+		result = hooks.isTruthy(t0.value);
 	}
-	if (tokens.length === 1) {
-		return hooks.isTruthy(tokens[0].value);
-	}
-	return false;
+
+	return negated ? !result : result;
 }
 
 export function evaluateWhenCondition(rawCond: string, hooks: WhenEvalHooks): WhenEvalResult {

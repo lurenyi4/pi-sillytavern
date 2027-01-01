@@ -269,6 +269,17 @@ async function main() {
 		}
 		await appJsRes.text();
 
+		for (const vendorPath of ["/vendor/vue.global.prod.js", "/vendor/lodash.min.js"]) {
+			const vendorRes = await fetch(`${baseUrl}${vendorPath}`);
+			if (vendorRes.status !== 200) {
+				throw new Error(`Expected GET ${vendorPath} to return 200, got ${vendorRes.status}.\n${getLogs()}`);
+			}
+			const vendorBody = await vendorRes.text();
+			if (vendorBody.length === 0) {
+				throw new Error(`Expected GET ${vendorPath} to return non-empty JS body.\n${getLogs()}`);
+			}
+		}
+
 		const healthRes = await fetch(`${baseUrl}/api/health`);
 		if (healthRes.status !== 200) {
 			throw new Error(`Expected GET /api/health to return 200, got ${healthRes.status}.\n${getLogs()}`);

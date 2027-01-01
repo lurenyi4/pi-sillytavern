@@ -969,6 +969,8 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	}
 
 	const isStaticScope = (scope: VariableScope): boolean => !MUTABLE_SCOPES.has(scope);
+	const scopedProxyCache = new Map<VariableScope, WeakMap<object, object>>();
+	const proxyToMeta = new WeakMap<object, { scope: VariableScope; depth: number }>();
 
 	const wrapScopedValue = (scope: VariableScope, value: unknown): unknown => {
 		if (value === null || typeof value !== "object") {
@@ -980,10 +982,23 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		if (isStaticScope(scope)) {
 			return cloneDeep(value);
 		}
+		const existingMeta = proxyToMeta.get(value);
+		if (existingMeta && (existingMeta.scope === scope || existingMeta.depth >= 2)) {
+			return value;
+		}
+		let cacheForScope = scopedProxyCache.get(scope);
+		if (!cacheForScope) {
+			cacheForScope = new WeakMap<object, object>();
+			scopedProxyCache.set(scope, cacheForScope);
+		}
+		const cached = cacheForScope.get(value);
+		if (cached) {
+			return cached;
+		}
 		// For mutable scopes (chat/message), wrap nested objects/arrays in a recursive
 		// tracking Proxy so nested mutations (e.g. `variables.stats.hp = 50`) are always
 		// recorded in `mutatedScopes` and `usedDynamicFeatures`.
-		return new Proxy(value as Record<PropertyKey, unknown>, {
+		const proxy = new Proxy(value as Record<PropertyKey, unknown>, {
 			get(target, prop, receiver) {
 				const isInternalSlotBuiltin =
 					target instanceof Map ||
@@ -1051,6 +1066,9 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 				return Reflect.defineProperty(target, prop, descriptor);
 			},
 		});
+		cacheForScope.set(value, proxy);
+		proxyToMeta.set(proxy, { scope, depth: (existingMeta?.depth ?? 0) + 1 });
+		return proxy;
 	};
 
 	const getvar = (path: string, options?: GetVarOptions): unknown => {
@@ -1462,48 +1480,56 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		return allVariables(variables);
 	};
 
-	const evalTemplateFn = async (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
-		const parentFrame = frameStorage.getStore();
-		if (parentFrame) {
-			parentFrame.budget.callDepth++;
-			if (parentFrame.budget.callDepth > parentFrame.budget.maxCallDepth) {
-				parentFrame.budget.callDepth--;
-				throw new RangeError(`Maximum call stack size exceeded (${parentFrame.budget.maxCallDepth})`);
-			}
-		}
-		try {
-			const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+	const evalTemplateFn = (nestedTemplate: string, extraGlobals?: Record<string, unknown>): Promise<string> => {
+		const promise = (async (): Promise<string> => {
+			const parentFrame = frameStorage.getStore();
 			if (parentFrame) {
-				for (const [k, v] of boundedObjectEntries(parentFrame.callOverlay, "evalTemplate")) {
-					mergedGlobals[k] = v;
+				parentFrame.budget.callDepth++;
+				if (parentFrame.budget.callDepth > parentFrame.budget.maxCallDepth) {
+					parentFrame.budget.callDepth--;
+					throw new RangeError(`Maximum call stack size exceeded (${parentFrame.budget.maxCallDepth})`);
 				}
 			}
-			if (extraGlobals && typeof extraGlobals === "object") {
-				for (const [k, v] of boundedObjectEntries(extraGlobals, "evalTemplate")) {
-					if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+			try {
+				const mergedGlobals: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+				if (parentFrame) {
+					for (const [k, v] of boundedObjectEntries(parentFrame.callOverlay, "evalTemplate")) {
 						mergedGlobals[k] = v;
 					}
 				}
-			}
-			const res = await runEjs(safeToString(nestedTemplate ?? "", "evalTemplate"), mergedGlobals, parentFrame?.budget);
-			if (parentFrame) {
-				for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
-				for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
-				for (const inj of res.injections) {
-					const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
-					if (existingIdx >= 0) {
-						parentFrame.localInjections[existingIdx] = inj;
-					} else {
-						parentFrame.localInjections.push(inj);
+				if (extraGlobals && typeof extraGlobals === "object") {
+					for (const [k, v] of boundedObjectEntries(extraGlobals, "evalTemplate")) {
+						if (!SANDBOX_FORBIDDEN_DEFINE_KEYS.has(k)) {
+							mergedGlobals[k] = v;
+						}
 					}
 				}
+				const res = await runEjs(
+					safeToString(nestedTemplate ?? "", "evalTemplate"),
+					mergedGlobals,
+					parentFrame?.budget,
+				);
+				if (parentFrame) {
+					for (const s of res.accessedScopes) parentFrame.accessedScopes.add(s);
+					for (const s of res.mutatedScopes) parentFrame.mutatedScopes.add(s);
+					for (const inj of res.injections) {
+						const existingIdx = parentFrame.localInjections.findIndex((item) => item.id === inj.id);
+						if (existingIdx >= 0) {
+							parentFrame.localInjections[existingIdx] = inj;
+						} else {
+							parentFrame.localInjections.push(inj);
+						}
+					}
+				}
+				return res.output;
+			} finally {
+				if (parentFrame) {
+					parentFrame.budget.callDepth--;
+				}
 			}
-			return res.output;
-		} finally {
-			if (parentFrame) {
-				parentFrame.budget.callDepth--;
-			}
-		}
+		})();
+		promise.catch(() => {});
+		return promise;
 	};
 
 	const sandboxEjsTemplate = freezeReadOnlyDeep({

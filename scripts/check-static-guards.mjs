@@ -11,8 +11,7 @@ const SCAN_ROOTS = ["apps", "packages"];
 // Allow explicit `as unknown` (which forces callers to validate before property access),
 // while rejecting unvalidated casts like `(await res.json()) as Foo` or `res.json() as { ... }`.
 const UNVALIDATED_JSON_CAST_RE = /\.json\s*\(\s*\)\s*\)?\s*as\s+(?!unknown\b)/g;
-const BARE_FETCH_CALL_RE = /(?<![.\w$])fetch\s*\(/g;
-const REDIRECT_ERROR_RE = /\bredirect\s*:\s*["']error["']/;
+const REDIRECT_ERROR_RE = /\bredirect\s*:\s*["']error["']/g;
 
 function collectSourceFiles(dir, out = []) {
 	for (const entry of readdirSync(dir)) {
@@ -36,35 +35,6 @@ function lineNumberAt(text, index) {
 		if (text.charCodeAt(i) === 10) line++;
 	}
 	return line;
-}
-
-function extractCallSlice(text, openParenIndex) {
-	let depth = 0;
-	let quote = null;
-	for (let i = openParenIndex; i < text.length; i++) {
-		const ch = text[i];
-		if (quote) {
-			if (ch === "\\") {
-				i++;
-				continue;
-			}
-			if (ch === quote) quote = null;
-			continue;
-		}
-		if (ch === "'" || ch === '"' || ch === "`") {
-			quote = ch;
-			continue;
-		}
-		if (ch === "(") {
-			depth++;
-		} else if (ch === ")") {
-			depth--;
-			if (depth === 0) {
-				return text.slice(openParenIndex, i + 1);
-			}
-		}
-	}
-	return text.slice(openParenIndex);
 }
 
 const files = [];
@@ -95,16 +65,11 @@ for (const filePath of files) {
 		);
 	}
 
-	for (const match of content.matchAll(BARE_FETCH_CALL_RE)) {
-		const matchIndex = match.index ?? 0;
-		const openParenIndex = matchIndex + match[0].length - 1;
-		const callSlice = extractCallSlice(content, openParenIndex);
-		if (REDIRECT_ERROR_RE.test(callSlice)) {
-			const line = lineNumberAt(content, matchIndex);
-			violations.push(
-				`${relPath}:${line}: Bare fetch(..., { redirect: "error" }) detected; use createSsrfSafeFetch() for SSRF-safe outbound requests.`,
-			);
-		}
+	for (const match of content.matchAll(REDIRECT_ERROR_RE)) {
+		const line = lineNumberAt(content, match.index ?? 0);
+		violations.push(
+			`${relPath}:${line}: Forbidden \`redirect: "error"\` detected; use \`redirect: "manual"\` with explicit 3xx fail-closed handling (and createSsrfSafeFetch() for outbound requests).`,
+		);
 	}
 }
 

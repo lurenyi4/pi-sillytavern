@@ -66,6 +66,7 @@ export interface CbsEvalResult {
 const TRIM_SENTINEL = "\uE000TRIM\uE001";
 export const MAX_CBS_EACH_ITERATIONS = 10_000;
 export const MAX_CBS_OUTPUT_LENGTH = 1_000_000;
+export const MAX_CBS_SCANNED_CHARS = 5_000_000;
 const MAX_CBS_EVAL_DEPTH = 64;
 
 function toStringRecord(input?: Record<string, string | number | boolean>): Record<string, string> {
@@ -207,88 +208,114 @@ function isEachOpenTag(lower: string): boolean {
 	);
 }
 
-/**
- * Scans forward from `startPos` (right after `{{#if ...}}` or `{{#when ...}}`) to find the matching
- * `{{/if}}` / `{{/when}}` / `{{/}}` and optional top-level `{{:else}}` / `{{else}}`.
- */
-function findMatchingIfEnd(input: string, startPos: number): IfBlockMatch | null {
-	let nesting = 0;
-	let elseStart = -1;
-	let elseEnd = -1;
-	let i = startPos;
-
-	while (i < input.length - 1) {
-		if (input[i] === "{" && input[i + 1] === "{") {
-			const closeIdx = findMatchingClose(input, i);
-			if (closeIdx === -1) return null;
-			const rawInner = input.slice(i + 2, closeIdx).trim();
-			const lower = rawInner.toLowerCase();
-
-			if (isConditionalOpenTag(lower) || isEachOpenTag(lower)) {
-				nesting++;
-			} else if (lower === "/if" || lower === "/if_pure" || lower === "/when" || lower === "/each" || lower === "/") {
-				if (nesting === 0) {
-					if (elseStart !== -1) {
-						return {
-							trueBranch: input.slice(startPos, elseStart),
-							falseBranch: input.slice(elseEnd, i),
-							endIndex: closeIdx + 2,
-						};
-					}
-					return {
-						trueBranch: input.slice(startPos, i),
-						falseBranch: "",
-						endIndex: closeIdx + 2,
-					};
-				}
-				nesting--;
-			} else if (nesting === 0 && elseStart === -1 && (lower === ":else" || lower === "else")) {
-				elseStart = i;
-				elseEnd = closeIdx + 2;
-			}
-
-			i = closeIdx + 2;
-			continue;
-		}
-		i++;
-	}
-
-	return null;
+function isTrimWhitespaceCode(code: number): boolean {
+	return code === 32 || code === 9 || code === 10 || code === 13;
 }
 
 /**
- * Scans forward from `startPos` (right after `{{#each ...}}`) to find the matching `{{/each}}` or `{{/}}`.
+ * Strips `[ \t\r\n]*` immediately surrounding each `TRIM_SENTINEL` in strict O(N) time
+ * without regex backtracking.
  */
-function findMatchingEachEnd(input: string, startPos: number): EachBlockMatch | null {
-	let nesting = 0;
-	let i = startPos;
+function applyTrimSentinels(rawOut: string): string {
+	if (!rawOut.includes(TRIM_SENTINEL)) {
+		return rawOut;
+	}
+	const segments = rawOut.split(TRIM_SENTINEL);
+	const lastIdx = segments.length - 1;
+	for (let idx = 0; idx <= lastIdx; idx++) {
+		const seg = segments[idx];
+		let start = 0;
+		let end = seg.length;
+		if (idx > 0) {
+			while (start < end && isTrimWhitespaceCode(seg.charCodeAt(start))) {
+				start++;
+			}
+		}
+		if (idx < lastIdx) {
+			while (end > start && isTrimWhitespaceCode(seg.charCodeAt(end - 1))) {
+				end--;
+			}
+		}
+		if (start !== 0 || end !== seg.length) {
+			segments[idx] = seg.slice(start, end);
+		}
+	}
+	return segments.join("");
+}
+
+interface CbsBlockIndex {
+	ifBlocks: Map<number, IfBlockMatch>;
+	eachBlocks: Map<number, EachBlockMatch>;
+}
+
+interface OpenBlockFrame {
+	kind: "if" | "each";
+	bodyStart: number;
+	elseStart: number;
+	elseEnd: number;
+}
+
+/**
+ * Computes exact matching closing tags for all `{{#if}}`, `{{#if_pure}}`, `{{#when}}`,
+ * and `{{#each}}` blocks in `input` (from `scanStart`) in a single O(N) stack pass.
+ * Eliminates O(N^2) rescans on repeated unclosed block tags while preserving nested
+ * block matching semantics even when outer tags are unclosed.
+ */
+function buildBlockIndex(input: string, scanStart: number): CbsBlockIndex {
+	const ifBlocks = new Map<number, IfBlockMatch>();
+	const eachBlocks = new Map<number, EachBlockMatch>();
+	const stack: OpenBlockFrame[] = [];
+	let i = scanStart;
 
 	while (i < input.length - 1) {
-		if (input[i] === "{" && input[i + 1] === "{") {
-			const closeIdx = findMatchingClose(input, i);
-			if (closeIdx === -1) return null;
-			const rawInner = input.slice(i + 2, closeIdx).trim();
-			const lower = rawInner.toLowerCase();
+		const openIdx = input.indexOf("{{", i);
+		if (openIdx === -1) break;
+		const closeIdx = findMatchingClose(input, openIdx);
+		if (closeIdx === -1) break;
 
-			if (isEachOpenTag(lower) || isConditionalOpenTag(lower)) {
-				nesting++;
-			} else if (lower === "/each" || lower === "/if" || lower === "/if_pure" || lower === "/when" || lower === "/") {
-				if (nesting === 0) {
-					return {
-						body: input.slice(startPos, i),
+		const rawInner = input.slice(openIdx + 2, closeIdx).trim();
+		const lower = rawInner.toLowerCase();
+
+		if (isConditionalOpenTag(lower)) {
+			stack.push({ kind: "if", bodyStart: closeIdx + 2, elseStart: -1, elseEnd: -1 });
+		} else if (isEachOpenTag(lower)) {
+			stack.push({ kind: "each", bodyStart: closeIdx + 2, elseStart: -1, elseEnd: -1 });
+		} else if (lower === "/if" || lower === "/if_pure" || lower === "/when" || lower === "/each" || lower === "/") {
+			const frame = stack.pop();
+			if (frame) {
+				if (frame.kind === "if") {
+					if (frame.elseStart !== -1) {
+						ifBlocks.set(frame.bodyStart, {
+							trueBranch: input.slice(frame.bodyStart, frame.elseStart),
+							falseBranch: input.slice(frame.elseEnd, openIdx),
+							endIndex: closeIdx + 2,
+						});
+					} else {
+						ifBlocks.set(frame.bodyStart, {
+							trueBranch: input.slice(frame.bodyStart, openIdx),
+							falseBranch: "",
+							endIndex: closeIdx + 2,
+						});
+					}
+				} else {
+					eachBlocks.set(frame.bodyStart, {
+						body: input.slice(frame.bodyStart, openIdx),
 						endIndex: closeIdx + 2,
-					};
+					});
 				}
-				nesting--;
 			}
-
-			i = closeIdx + 2;
-			continue;
+		} else if (lower === ":else" || lower === "else") {
+			const top = stack[stack.length - 1];
+			if (top && top.kind === "if" && top.elseStart === -1) {
+				top.elseStart = openIdx;
+				top.elseEnd = closeIdx + 2;
+			}
 		}
-		i++;
+
+		i = closeIdx + 2;
 	}
 
-	return null;
+	return { ifBlocks, eachBlocks };
 }
 
 /**
@@ -386,14 +413,107 @@ function parseCbsDict(raw: string): Record<string, unknown> {
 	return {};
 }
 
+const MAX_CBS_JSON_DEPTH = 32;
+const MAX_CBS_JSON_NODES = 10_000;
+const MAX_CBS_JSON_CHARS = 256 * 1024;
+
+function sanitizeForCbsJson(
+	val: unknown,
+	ancestors: Set<object>,
+	depth: number,
+	budget: { nodes: number; chars: number },
+): unknown {
+	if (val === null || val === undefined) {
+		budget.nodes++;
+		budget.chars += 4;
+		return val;
+	}
+	const t = typeof val;
+	if (t === "string") {
+		budget.nodes++;
+		const str = val as string;
+		const remaining = MAX_CBS_JSON_CHARS - budget.chars;
+		if (remaining <= 0) return "[Truncated]";
+		if (str.length > remaining) {
+			budget.chars = MAX_CBS_JSON_CHARS;
+			return `${str.slice(0, remaining)}...[Truncated]`;
+		}
+		budget.chars += str.length;
+		return str;
+	}
+	if (t === "bigint") {
+		budget.nodes++;
+		const str = String(val);
+		budget.chars += str.length;
+		return str;
+	}
+	if (t === "number" || t === "boolean") {
+		budget.nodes++;
+		budget.chars += 8;
+		return val;
+	}
+	if (t !== "object") {
+		budget.nodes++;
+		budget.chars += 4;
+		return undefined;
+	}
+
+	const obj = val as object;
+	if (ancestors.has(obj)) return "[Circular]";
+	if (depth >= MAX_CBS_JSON_DEPTH) return "[MaxDepth]";
+	if (budget.nodes >= MAX_CBS_JSON_NODES || budget.chars >= MAX_CBS_JSON_CHARS) return "[Truncated]";
+	budget.nodes++;
+	budget.chars += 2;
+
+	ancestors.add(obj);
+	try {
+		if (Array.isArray(val)) {
+			const arr: unknown[] = [];
+			for (let i = 0; i < val.length; i++) {
+				if (budget.nodes >= MAX_CBS_JSON_NODES || budget.chars >= MAX_CBS_JSON_CHARS) {
+					arr.push("[Truncated]");
+					break;
+				}
+				arr.push(sanitizeForCbsJson(val[i], ancestors, depth + 1, budget));
+			}
+			return arr;
+		}
+		const out: Record<string, unknown> = {};
+		for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+			if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+			if (budget.nodes >= MAX_CBS_JSON_NODES || budget.chars >= MAX_CBS_JSON_CHARS) {
+				out["…"] = "[Truncated]";
+				break;
+			}
+			budget.chars += k.length + 4;
+			out[k] = sanitizeForCbsJson(v, ancestors, depth + 1, budget);
+		}
+		return out;
+	} finally {
+		ancestors.delete(obj);
+	}
+}
+
 function stringifyCbsValue(val: unknown): string {
 	if (val === undefined || val === null) return "";
 	if (typeof val === "string") return val;
 	if (typeof val === "number" || typeof val === "boolean") return String(val);
-	return JSON.stringify(val);
+	try {
+		const safe = sanitizeForCbsJson(val, new Set<object>(), 0, { nodes: 0, chars: 0 });
+		const serialized = JSON.stringify(safe);
+		if (serialized === undefined) return "";
+		return serialized.length > MAX_CBS_JSON_CHARS
+			? `${serialized.slice(0, MAX_CBS_JSON_CHARS)}...[Truncated]`
+			: serialized;
+	} catch {
+		return "[Unserializable]";
+	}
 }
 
 // ==================== SAFE MATH EXPRESSION PARSER (NO eval / Function) ====================
+
+const MAX_MATH_DEPTH = 64;
+const MAX_MATH_TOKENS = 4096;
 
 type MathToken =
 	| { type: "num"; value: number }
@@ -402,10 +522,13 @@ type MathToken =
 	| { type: "lparen" }
 	| { type: "rparen" };
 
-function tokenizeMath(expr: string): MathToken[] {
+function tokenizeMath(expr: string): MathToken[] | null {
 	const tokens: MathToken[] = [];
 	let i = 0;
 	while (i < expr.length) {
+		if (tokens.length >= MAX_MATH_TOKENS) {
+			return null;
+		}
 		const ch = expr[i];
 		if (/\s/.test(ch)) {
 			i++;
@@ -467,11 +590,25 @@ function tokenizeMath(expr: string): MathToken[] {
 
 function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): number {
 	const tokens = tokenizeMath(expr);
-	if (tokens.length === 0) return 0;
+	if (!tokens || tokens.length === 0) return 0;
 	let pos = 0;
+	let depth = 0;
+	let depthExceeded = false;
 
 	const peek = (): MathToken | undefined => tokens[pos];
 	const consume = (): MathToken | undefined => tokens[pos++];
+	const withDepth = (fn: () => number): number => {
+		if (depthExceeded || depth >= MAX_MATH_DEPTH) {
+			depthExceeded = true;
+			return 0;
+		}
+		depth++;
+		try {
+			return fn();
+		} finally {
+			depth--;
+		}
+	};
 
 	const parseOr = (): number => {
 		let left = parseAnd();
@@ -556,7 +693,7 @@ function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): n
 		const base = parseUnary();
 		if (peek()?.type === "op" && (peek() as { value: string }).value === "^") {
 			consume();
-			const exp = parsePower(); // right-associative
+			const exp = withDepth(() => parsePower()); // right-associative
 			const res = base ** exp;
 			return Number.isFinite(res) ? res : 0;
 		}
@@ -568,15 +705,15 @@ function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): n
 		if (tok?.type === "op") {
 			if (tok.value === "+") {
 				consume();
-				return parseUnary();
+				return withDepth(() => parseUnary());
 			}
 			if (tok.value === "-") {
 				consume();
-				return -parseUnary();
+				return -withDepth(() => parseUnary());
 			}
 			if (tok.value === "!") {
 				consume();
-				return parseUnary() === 0 ? 1 : 0;
+				return withDepth(() => parseUnary()) === 0 ? 1 : 0;
 			}
 		}
 		return parsePrimary();
@@ -592,7 +729,7 @@ function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): n
 			return resolveVar(tok.value);
 		}
 		if (tok.type === "lparen") {
-			const val = parseOr();
+			const val = withDepth(() => parseOr());
 			if (peek()?.type === "rparen") consume();
 			return val;
 		}
@@ -600,7 +737,7 @@ function evaluateSafeMath(expr: string, resolveVar: (name: string) => number): n
 	};
 
 	const result = parseOr();
-	return Number.isFinite(result) ? result : 0;
+	return !depthExceeded && Number.isFinite(result) ? result : 0;
 }
 
 function formatMathResult(n: number): string {
@@ -625,6 +762,7 @@ class CbsEvaluator {
 	private readonly seed: string;
 	private totalIterations = 0;
 	private totalOutputLength = 0;
+	private totalScannedChars = 0;
 	private evalDepth = 0;
 
 	constructor(ctx: CbsContext) {
@@ -652,17 +790,31 @@ class CbsEvaluator {
 
 	private resolveMathVar(name: string): number {
 		if (Object.hasOwn(this.tempVariables, name)) {
-			return toNumber(this.tempVariables[name]);
+			const val = this.tempVariables[name];
+			this.chargeScannedChars(val.length);
+			return toNumber(val);
 		}
 		if (Object.hasOwn(this.variables, name)) {
 			this.markVolatile("getvar");
-			return toNumber(this.variables[name]);
+			const val = this.variables[name];
+			this.chargeScannedChars(val.length);
+			return toNumber(val);
 		}
 		if (Object.hasOwn(this.globalVariables, name)) {
 			this.markVolatile("getglobalvar");
-			return toNumber(this.globalVariables[name]);
+			const val = this.globalVariables[name];
+			this.chargeScannedChars(val.length);
+			return toNumber(val);
 		}
 		return 0;
+	}
+
+	private chargeScannedChars(count: number): void {
+		if (count <= 0) return;
+		this.totalScannedChars += count;
+		if (this.totalScannedChars > MAX_CBS_SCANNED_CHARS) {
+			throw new RangeError(`CBS evaluation exceeded maximum work budget (${MAX_CBS_SCANNED_CHARS} scanned chars)`);
+		}
 	}
 
 	private appendBounded(current: string, chunk: string): string {
@@ -682,17 +834,21 @@ class CbsEvaluator {
 			toNumber,
 			getVariable: (name) => {
 				this.markVolatile("getvar");
-				return Object.hasOwn(this.variables, name) ? this.variables[name] : "";
+				const val = Object.hasOwn(this.variables, name) ? this.variables[name] : "";
+				this.chargeScannedChars(val.length);
+				return val;
 			},
-			getTempVariable: (name) => (Object.hasOwn(this.tempVariables, name) ? this.tempVariables[name] : ""),
+			getTempVariable: (name) => {
+				const val = Object.hasOwn(this.tempVariables, name) ? this.tempVariables[name] : "";
+				this.chargeScannedChars(val.length);
+				return val;
+			},
 		});
 	}
 
 	evaluate(input: string): CbsEvalResult {
 		const rawOut = this.evalSegment(input);
-		const text = rawOut.includes(TRIM_SENTINEL)
-			? rawOut.replace(new RegExp(`[ \\t\\r\\n]*${TRIM_SENTINEL}[ \\t\\r\\n]*`, "g"), "")
-			: rawOut;
+		const text = applyTrimSentinels(rawOut);
 
 		return {
 			text,
@@ -704,6 +860,7 @@ class CbsEvaluator {
 	}
 
 	private evalSegment(input: string): string {
+		this.chargeScannedChars(input.length);
 		this.evalDepth++;
 		if (this.evalDepth > MAX_CBS_EVAL_DEPTH) {
 			this.evalDepth--;
@@ -712,6 +869,7 @@ class CbsEvaluator {
 		try {
 			let out = "";
 			let i = 0;
+			let blockIndex: CbsBlockIndex | null = null;
 
 			while (i < input.length) {
 				const openIdx = input.indexOf("{{", i);
@@ -744,7 +902,10 @@ class CbsEvaluator {
 				if (ifPureMatch || ifMatch || whenMatch) {
 					const isPure = Boolean(ifPureMatch);
 					const condExpr = (ifPureMatch ? ifPureMatch[1] : ifMatch ? ifMatch[1] : whenMatch?.[1]) ?? "";
-					const block = findMatchingIfEnd(input, closeIdx + 2);
+					if (!blockIndex) {
+						blockIndex = buildBlockIndex(input, openIdx);
+					}
+					const block = blockIndex.ifBlocks.get(closeIdx + 2) ?? null;
 					if (block) {
 						let passed: boolean;
 						let keepWhitespace = isPure;
@@ -766,7 +927,10 @@ class CbsEvaluator {
 				// Handle iteration block {{#each <array> [itemVar]}}...{{/each}}
 				const eachMatch = /^#each((?:\s+|::)[\s\S]*)?$/i.exec(trimmedInner);
 				if (eachMatch) {
-					const block = findMatchingEachEnd(input, closeIdx + 2);
+					if (!blockIndex) {
+						blockIndex = buildBlockIndex(input, openIdx);
+					}
+					const block = blockIndex.eachBlocks.get(closeIdx + 2) ?? null;
 					if (block) {
 						const { arrayExpr, itemVar } = parseEachHeader(eachMatch[1] ?? "");
 						const evaluatedArray = this.evalSegment(arrayExpr);
@@ -806,6 +970,7 @@ class CbsEvaluator {
 				}
 
 				const macroResult = this.evalMacro(inner);
+				this.chargeScannedChars(macroResult.length);
 				const transformedMacro =
 					this.evalDepth === 1 && this.ctx.macroValueTransform && macroResult !== `{{${inner}}}`
 						? this.ctx.macroValueTransform(macroResult)
@@ -969,7 +1134,12 @@ class CbsEvaluator {
 			case "split": {
 				const str = args[0] ?? "";
 				const sep = args[1] ?? ",";
-				return JSON.stringify(str.split(sep));
+				const parts = str.split(sep);
+				const serialized = JSON.stringify(parts);
+				if (serialized.length > MAX_CBS_OUTPUT_LENGTH) {
+					throw new RangeError(`CBS split exceeded maximum output length (${MAX_CBS_OUTPUT_LENGTH} chars)`);
+				}
+				return serialized;
 			}
 			case "join": {
 				const arr = parseCbsArray(args[0] ?? "");
@@ -1038,7 +1208,9 @@ class CbsEvaluator {
 				const key = (args[0] ?? "").trim();
 				const delta = toNumber(args[1] ?? "0");
 				if (key) {
-					const current = toNumber(Object.hasOwn(this.variables, key) ? this.variables[key] : "0");
+					const rawCurrent = Object.hasOwn(this.variables, key) ? this.variables[key] : "0";
+					this.chargeScannedChars(rawCurrent.length);
+					const current = toNumber(rawCurrent);
 					this.variables[key] = String(current + delta);
 				}
 				return "";
@@ -1087,14 +1259,18 @@ class CbsEvaluator {
 				this.markVolatile("random");
 				if (args.length === 0) return "";
 				if (this.ctx.deterministicMode) {
-					const idx = deterministicIndex(this.seed, `random:${args.join("|")}`, args.length);
+					const salt = `random:${args.join("|")}`;
+					this.chargeScannedChars(500 + salt.length + this.seed.length);
+					const idx = deterministicIndex(this.seed, salt, args.length);
 					return args[idx];
 				}
 				return args[Math.floor(Math.random() * args.length)];
 			}
 			case "pick": {
 				if (args.length === 0) return "";
-				const idx = deterministicIndex(this.seed, `pick:${args.join("|")}`, args.length);
+				const salt = `pick:${args.join("|")}`;
+				this.chargeScannedChars(500 + salt.length + this.seed.length);
+				const idx = deterministicIndex(this.seed, salt, args.length);
 				return args[idx];
 			}
 			case "roll": {
@@ -1151,6 +1327,11 @@ class CbsEvaluator {
 			} else {
 				return "0";
 			}
+		}
+
+		this.chargeScannedChars(count * (this.ctx.deterministicMode ? 500 + trimmed.length + this.seed.length : 10));
+		if (trimmed.length > 64 || !Number.isFinite(sides) || !Number.isFinite(modifier)) {
+			return "0";
 		}
 
 		let total = modifier;

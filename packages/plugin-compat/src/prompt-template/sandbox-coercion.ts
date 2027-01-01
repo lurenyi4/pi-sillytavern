@@ -7,15 +7,19 @@
  * fail fast instead of traversing exponentially.
  */
 
+export const MAX_COERCION_DEPTH = 256;
+
 export interface BoundedStringCoercionOptions {
 	maxStringLength: number;
 	maxArrayLength: number;
+	maxDepth?: number;
 	sanitizeError: <T extends Error>(err: T) => T;
 }
 
 export interface StringCoercionBudget {
 	total: number;
 	nodes: number;
+	depth: number;
 }
 
 export interface ActiveCoercionState {
@@ -70,7 +74,7 @@ export function withCoercionBudget<T>(fn: (state: ActiveCoercionState) => T): T 
 		return fn(activeCoercionState);
 	}
 	const state: ActiveCoercionState = {
-		budget: { total: 0, nodes: 0 },
+		budget: { total: 0, nodes: 0, depth: 0 },
 		visited: new Set(),
 	};
 	activeCoercionState = state;
@@ -147,21 +151,23 @@ function safeToNumberWithBudget(
 		return Number(value);
 	}
 	const obj = value as Record<PropertyKey, unknown>;
-	if (typeof obj.valueOf === "function") {
-		const rawValueOf = unwrapGuardedFunction(obj.valueOf);
-		if (rawValueOf !== Object.prototype.valueOf) {
-			const knownValueOf = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
-			if (knownValueOf !== undefined) {
-				return Number(knownValueOf);
-			}
-			consumeNodeBudget(budget, context, options);
-			const prim = (obj.valueOf as () => unknown).call(value);
-			if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
-				return Number(prim);
+	return withCoercionDepth(budget, context, options, () => {
+		if (typeof obj.valueOf === "function") {
+			const rawValueOf = unwrapGuardedFunction(obj.valueOf);
+			if (rawValueOf !== Object.prototype.valueOf) {
+				const knownValueOf = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
+				if (knownValueOf !== undefined) {
+					return Number(knownValueOf);
+				}
+				consumeNodeBudget(budget, context, options);
+				const prim = (obj.valueOf as () => unknown).call(value);
+				if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
+					return Number(prim);
+				}
 			}
 		}
-	}
-	return Number(safeToStringWithBudget(value, context, budget, visited, options));
+		return Number(safeToStringWithBudget(value, context, budget, visited, options));
+	});
 }
 
 function getArrayLikeLengthLocal(
@@ -214,6 +220,25 @@ function addBudgetLength(
 	}
 }
 
+function withCoercionDepth<T>(
+	budget: StringCoercionBudget,
+	context: string,
+	options: BoundedStringCoercionOptions,
+	fn: () => T,
+): T {
+	const maxDepth = options.maxDepth ?? MAX_COERCION_DEPTH;
+	budget.depth++;
+	if (budget.depth > maxDepth) {
+		budget.depth--;
+		throw options.sanitizeError(new RangeError(`${context} nesting depth exceeds maximum sandbox limit (${maxDepth})`));
+	}
+	try {
+		return fn();
+	} finally {
+		budget.depth--;
+	}
+}
+
 export function boundedArrayJoinWithBudget(
 	target: unknown,
 	sep: string,
@@ -224,69 +249,71 @@ export function boundedArrayJoinWithBudget(
 	localeArgs: unknown[],
 	options: BoundedStringCoercionOptions,
 ): string {
-	consumeNodeBudget(budget, context, options);
-	const objRef = (typeof target === "object" || typeof target === "function") && target !== null ? target : null;
-	if (objRef) {
-		if (visited.has(objRef)) return "";
-		visited.add(objRef);
-	}
-	try {
-		const len = getArrayLikeLengthLocal(target, context, budget, visited, options);
-		assertArrayCap(len, context, options);
-		if (len > 1) addBudgetLength(budget, (len - 1) * sep.length, context, options);
-		const arrObj = target as Record<number, unknown>;
-		const parts: string[] = new Array(len);
-		for (let i = 0; i < len; i++) {
-			tickActiveExecution();
-			const el = arrObj[i];
-			if (el === null || el === undefined) {
-				parts[i] = "";
-				continue;
-			}
-			if (useLocale) {
-				const toLocaleFn = (el as { toLocaleString?: unknown }).toLocaleString;
-				const rawToLocaleFn = unwrapGuardedFunction(toLocaleFn);
-				if (Array.isArray(el) || rawToLocaleFn === Array.prototype.toLocaleString) {
-					parts[i] = boundedArrayJoinWithBudget(el, ",", context, budget, visited, true, localeArgs, options);
-				} else if (
-					typeof toLocaleFn !== "function" ||
-					rawToLocaleFn === Object.prototype.toLocaleString ||
-					rawToLocaleFn === URLSearchParams.prototype.toString ||
-					el instanceof Error ||
-					el instanceof RegExp ||
-					el instanceof URLSearchParams
-				) {
-					parts[i] = safeToStringWithBudget(el, context, budget, visited, options);
-				} else if (rawToLocaleFn === Array.prototype.toString || rawToLocaleFn === Array.prototype.join) {
-					parts[i] = boundedArrayJoinWithBudget(el, ",", context, budget, visited, false, [], options);
-				} else if (rawToLocaleFn === Error.prototype.toString && typeof el === "object") {
-					parts[i] = boundedErrorToStringWithBudget(
-						el as Record<PropertyKey, unknown>,
-						context,
-						budget,
-						visited,
-						options,
-					);
-				} else if (rawToLocaleFn === RegExp.prototype.toString && typeof el === "object") {
-					parts[i] = boundedRegExpToStringWithBudget(
-						el as Record<PropertyKey, unknown>,
-						context,
-						budget,
-						visited,
-						options,
-					);
-				} else {
-					const loc = (toLocaleFn as (...a: unknown[]) => unknown).apply(el, localeArgs);
-					parts[i] = safeToStringWithBudget(loc, context, budget, visited, options);
-				}
-			} else {
-				parts[i] = safeToStringWithBudget(el, context, budget, visited, options);
-			}
+	return withCoercionDepth(budget, context, options, () => {
+		consumeNodeBudget(budget, context, options);
+		const objRef = (typeof target === "object" || typeof target === "function") && target !== null ? target : null;
+		if (objRef) {
+			if (visited.has(objRef)) return "";
+			visited.add(objRef);
 		}
-		return parts.join(sep);
-	} finally {
-		if (objRef) visited.delete(objRef);
-	}
+		try {
+			const len = getArrayLikeLengthLocal(target, context, budget, visited, options);
+			assertArrayCap(len, context, options);
+			if (len > 1) addBudgetLength(budget, (len - 1) * sep.length, context, options);
+			const arrObj = target as Record<number, unknown>;
+			const parts: string[] = new Array(len);
+			for (let i = 0; i < len; i++) {
+				tickActiveExecution();
+				const el = arrObj[i];
+				if (el === null || el === undefined) {
+					parts[i] = "";
+					continue;
+				}
+				if (useLocale) {
+					const toLocaleFn = (el as { toLocaleString?: unknown }).toLocaleString;
+					const rawToLocaleFn = unwrapGuardedFunction(toLocaleFn);
+					if (Array.isArray(el) || rawToLocaleFn === Array.prototype.toLocaleString) {
+						parts[i] = boundedArrayJoinWithBudget(el, ",", context, budget, visited, true, localeArgs, options);
+					} else if (
+						typeof toLocaleFn !== "function" ||
+						rawToLocaleFn === Object.prototype.toLocaleString ||
+						rawToLocaleFn === URLSearchParams.prototype.toString ||
+						el instanceof Error ||
+						el instanceof RegExp ||
+						el instanceof URLSearchParams
+					) {
+						parts[i] = safeToStringWithBudget(el, context, budget, visited, options);
+					} else if (rawToLocaleFn === Array.prototype.toString || rawToLocaleFn === Array.prototype.join) {
+						parts[i] = boundedArrayJoinWithBudget(el, ",", context, budget, visited, false, [], options);
+					} else if (rawToLocaleFn === Error.prototype.toString && typeof el === "object") {
+						parts[i] = boundedErrorToStringWithBudget(
+							el as Record<PropertyKey, unknown>,
+							context,
+							budget,
+							visited,
+							options,
+						);
+					} else if (rawToLocaleFn === RegExp.prototype.toString && typeof el === "object") {
+						parts[i] = boundedRegExpToStringWithBudget(
+							el as Record<PropertyKey, unknown>,
+							context,
+							budget,
+							visited,
+							options,
+						);
+					} else {
+						const loc = (toLocaleFn as (...a: unknown[]) => unknown).apply(el, localeArgs);
+						parts[i] = safeToStringWithBudget(loc, context, budget, visited, options);
+					}
+				} else {
+					parts[i] = safeToStringWithBudget(el, context, budget, visited, options);
+				}
+			}
+			return parts.join(sep);
+		} finally {
+			if (objRef) visited.delete(objRef);
+		}
+	});
 }
 
 export function boundedErrorToStringWithBudget(
@@ -296,24 +323,26 @@ export function boundedErrorToStringWithBudget(
 	visited: Set<object>,
 	options: BoundedStringCoercionOptions,
 ): string {
-	consumeNodeBudget(budget, context, options);
-	if (visited.has(obj)) return "";
-	visited.add(obj);
-	try {
-		const rawName = obj.name;
-		const name = rawName === undefined ? "Error" : safeToStringWithBudget(rawName, context, budget, visited, options);
-		if (rawName === undefined) {
-			addBudgetLength(budget, name.length, context, options);
+	return withCoercionDepth(budget, context, options, () => {
+		consumeNodeBudget(budget, context, options);
+		if (visited.has(obj)) return "";
+		visited.add(obj);
+		try {
+			const rawName = obj.name;
+			const name = rawName === undefined ? "Error" : safeToStringWithBudget(rawName, context, budget, visited, options);
+			if (rawName === undefined) {
+				addBudgetLength(budget, name.length, context, options);
+			}
+			const rawMsg = obj.message;
+			const msg = rawMsg === undefined ? "" : safeToStringWithBudget(rawMsg, context, budget, visited, options);
+			if (name === "") return msg;
+			if (msg === "") return name;
+			addBudgetLength(budget, 2, context, options);
+			return `${name}: ${msg}`;
+		} finally {
+			visited.delete(obj);
 		}
-		const rawMsg = obj.message;
-		const msg = rawMsg === undefined ? "" : safeToStringWithBudget(rawMsg, context, budget, visited, options);
-		if (name === "") return msg;
-		if (msg === "") return name;
-		addBudgetLength(budget, 2, context, options);
-		return `${name}: ${msg}`;
-	} finally {
-		visited.delete(obj);
-	}
+	});
 }
 
 export function boundedRegExpToStringWithBudget(
@@ -323,17 +352,19 @@ export function boundedRegExpToStringWithBudget(
 	visited: Set<object>,
 	options: BoundedStringCoercionOptions,
 ): string {
-	consumeNodeBudget(budget, context, options);
-	if (visited.has(obj)) return "";
-	visited.add(obj);
-	try {
-		const source = safeToStringWithBudget(obj.source, context, budget, visited, options);
-		const flags = safeToStringWithBudget(obj.flags, context, budget, visited, options);
-		addBudgetLength(budget, 2, context, options);
-		return `/${source}/${flags}`;
-	} finally {
-		visited.delete(obj);
-	}
+	return withCoercionDepth(budget, context, options, () => {
+		consumeNodeBudget(budget, context, options);
+		if (visited.has(obj)) return "";
+		visited.add(obj);
+		try {
+			const source = safeToStringWithBudget(obj.source, context, budget, visited, options);
+			const flags = safeToStringWithBudget(obj.flags, context, budget, visited, options);
+			addBudgetLength(budget, 2, context, options);
+			return `/${source}/${flags}`;
+		} finally {
+			visited.delete(obj);
+		}
+	});
 }
 
 export function safeToStringWithBudget(
@@ -372,32 +403,19 @@ export function safeToStringWithBudget(
 		return value.toString();
 	}
 	if (typeof value === "object" || typeof value === "function") {
-		const obj = value as Record<PropertyKey, unknown>;
-		if (typeof obj.toString === "function") {
-			const rawToString = unwrapGuardedFunction(obj.toString);
-			const known = dispatchKnownCoercionMethod(rawToString, obj, context, budget, visited, options);
-			if (known !== undefined) return known;
-			consumeNodeBudget(budget, context, options);
-			if (rawToString === Object.prototype.toString) {
-				const s = Object.prototype.toString.call(value);
-				addLen(s.length);
-				return s;
-			}
-			const prim = (obj.toString as () => unknown).call(value);
-			if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
-				if (typeof prim === "symbol") {
-					throw options.sanitizeError(new TypeError("Cannot convert a Symbol value to a string"));
+		return withCoercionDepth(budget, context, options, () => {
+			const obj = value as Record<PropertyKey, unknown>;
+			if (typeof obj.toString === "function") {
+				const rawToString = unwrapGuardedFunction(obj.toString);
+				const known = dispatchKnownCoercionMethod(rawToString, obj, context, budget, visited, options);
+				if (known !== undefined) return known;
+				consumeNodeBudget(budget, context, options);
+				if (rawToString === Object.prototype.toString) {
+					const s = Object.prototype.toString.call(value);
+					addLen(s.length);
+					return s;
 				}
-				return safeToStringWithBudget(prim, context, budget, visited, options);
-			}
-		}
-		if (typeof obj.valueOf === "function") {
-			const rawValueOf = unwrapGuardedFunction(obj.valueOf);
-			const known = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
-			if (known !== undefined) return known;
-			consumeNodeBudget(budget, context, options);
-			if (rawValueOf !== Object.prototype.valueOf) {
-				const prim = (obj.valueOf as () => unknown).call(value);
+				const prim = (obj.toString as () => unknown).call(value);
 				if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
 					if (typeof prim === "symbol") {
 						throw options.sanitizeError(new TypeError("Cannot convert a Symbol value to a string"));
@@ -405,8 +423,23 @@ export function safeToStringWithBudget(
 					return safeToStringWithBudget(prim, context, budget, visited, options);
 				}
 			}
-		}
-		throw options.sanitizeError(new TypeError("Cannot convert object to primitive value"));
+			if (typeof obj.valueOf === "function") {
+				const rawValueOf = unwrapGuardedFunction(obj.valueOf);
+				const known = dispatchKnownCoercionMethod(rawValueOf, obj, context, budget, visited, options);
+				if (known !== undefined) return known;
+				consumeNodeBudget(budget, context, options);
+				if (rawValueOf !== Object.prototype.valueOf) {
+					const prim = (obj.valueOf as () => unknown).call(value);
+					if (prim === null || (typeof prim !== "object" && typeof prim !== "function")) {
+						if (typeof prim === "symbol") {
+							throw options.sanitizeError(new TypeError("Cannot convert a Symbol value to a string"));
+						}
+						return safeToStringWithBudget(prim, context, budget, visited, options);
+					}
+				}
+			}
+			throw options.sanitizeError(new TypeError("Cannot convert object to primitive value"));
+		});
 	}
 	const s = String(value);
 	addLen(s.length);

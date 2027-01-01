@@ -29,6 +29,8 @@ export interface TriggerRunOptions {
 	triggerName?: string;
 	/** Optional data payload passed to `onButtonClick(triggerId, data)` for manual triggers. */
 	data?: string;
+	/** Optional AbortSignal to cancel trigger execution promptly. */
+	signal?: AbortSignal;
 }
 
 export interface TriggerRunResult {
@@ -47,6 +49,21 @@ export interface TriggerEngineOptions {
 	maxRecursionDepth?: number;
 	/** Maximum iterations for Trigger V2 `v2Loop` / `v2LoopNTimes` to prevent infinite loops (default: 1000). */
 	maxLoopIterations?: number;
+	/** Maximum cumulative effect steps and loop iterations across a single `runTriggers` call (default: max(maxLoopIterations * 10, 10_000)). */
+	maxTotalSteps?: number;
+	/** Maximum chat messages added by `v2AddChat` / `impersonate` in a single `runTriggers` call (default: 200). */
+	maxChatAdditions?: number;
+}
+
+interface TriggerExecutionBudget {
+	totalSteps: number;
+	maxTotalSteps: number;
+	chatAdditions: number;
+	maxChatAdditions: number;
+	limitWarned: boolean;
+	abortedWarned: boolean;
+	chatAddWarned: boolean;
+	signal?: AbortSignal;
 }
 
 const VALID_TRIGGER_TYPES = new Set<TriggerScriptType>([
@@ -204,6 +221,8 @@ export class TriggerEngine {
 	private readonly luaTimeoutMs: number;
 	private readonly maxRecursionDepth: number;
 	private readonly maxLoopIterations: number;
+	private readonly maxTotalSteps: number;
+	private readonly maxChatAdditions: number;
 	private readonly luaEngines = new Map<string, RisuLuaEngine>();
 	private readonly loadingLuaEngines = new Map<string, Promise<RisuLuaEngine>>();
 	private readonly inFlightLuaEngines = new Set<RisuLuaEngine>();
@@ -213,6 +232,8 @@ export class TriggerEngine {
 		this.luaTimeoutMs = options.luaTimeoutMs ?? 5000;
 		this.maxRecursionDepth = options.maxRecursionDepth ?? 8;
 		this.maxLoopIterations = options.maxLoopIterations ?? 1000;
+		this.maxTotalSteps = options.maxTotalSteps ?? Math.max(this.maxLoopIterations * 10, 10_000);
+		this.maxChatAdditions = options.maxChatAdditions ?? 200;
 	}
 
 	get isDisposed(): boolean {
@@ -257,8 +278,34 @@ export class TriggerEngine {
 			return result;
 		}
 
+		const budget: TriggerExecutionBudget = {
+			totalSteps: 0,
+			maxTotalSteps: this.maxTotalSteps,
+			chatAdditions: 0,
+			maxChatAdditions: this.maxChatAdditions,
+			limitWarned: false,
+			abortedWarned: false,
+			chatAddWarned: false,
+			signal: options.signal,
+		};
+
+		if (budget.signal?.aborted) {
+			result.stopped = true;
+			budget.abortedWarned = true;
+			result.warnings.push("Trigger execution aborted via AbortSignal.");
+			return result;
+		}
+
 		for (let i = 0; i < scripts.length; i++) {
 			if (result.stopped) break;
+			if (budget.signal?.aborted) {
+				result.stopped = true;
+				if (!budget.abortedWarned) {
+					budget.abortedWarned = true;
+					result.warnings.push("Trigger execution aborted via AbortSignal.");
+				}
+				break;
+			}
 			const script = scripts[i];
 			const hasLua = scriptHasLuaEffect(script);
 
@@ -273,7 +320,7 @@ export class TriggerEngine {
 				continue;
 			}
 
-			await this.executeEffects(script, i, mode, scripts, host, options, result, 0);
+			await this.executeEffects(script, i, mode, scripts, host, options, result, 0, budget);
 		}
 
 		return result;
@@ -506,6 +553,44 @@ export class TriggerEngine {
 		return k;
 	}
 
+	private consumeStep(budget: TriggerExecutionBudget, result: TriggerRunResult, scriptLabel: string): boolean {
+		if (budget.signal?.aborted) {
+			result.stopped = true;
+			if (!budget.abortedWarned) {
+				budget.abortedWarned = true;
+				result.warnings.push(`Trigger "${scriptLabel}" aborted via AbortSignal.`);
+			}
+			return false;
+		}
+		if (budget.totalSteps >= budget.maxTotalSteps) {
+			result.stopped = true;
+			if (!budget.limitWarned) {
+				budget.limitWarned = true;
+				result.warnings.push(
+					`Trigger "${scriptLabel}" exceeded cumulative execution step cap (${budget.maxTotalSteps}).`,
+				);
+			}
+			return false;
+		}
+		budget.totalSteps++;
+		return true;
+	}
+
+	private consumeChatAddition(budget: TriggerExecutionBudget, result: TriggerRunResult, scriptLabel: string): boolean {
+		if (budget.chatAdditions >= budget.maxChatAdditions) {
+			result.stopped = true;
+			if (!budget.chatAddWarned) {
+				budget.chatAddWarned = true;
+				result.warnings.push(
+					`Trigger "${scriptLabel}" exceeded chat message addition cap (${budget.maxChatAdditions}).`,
+				);
+			}
+			return false;
+		}
+		budget.chatAdditions++;
+		return true;
+	}
+
 	private async executeEffectList(
 		effects: readonly TriggerEffect[],
 		script: TriggerScript,
@@ -516,11 +601,14 @@ export class TriggerEngine {
 		options: TriggerRunOptions,
 		result: TriggerRunResult,
 		depth: number,
+		budget: TriggerExecutionBudget,
 	): Promise<{ brokeLoop: boolean }> {
 		let lastIfPassed: boolean | undefined;
+		const scriptLabel = script.comment || `#${scriptIndex}`;
 
 		for (let j = 0; j < effects.length; j++) {
 			if (result.stopped) break;
+			if (!this.consumeStep(budget, result, scriptLabel)) break;
 			const eff = effects[j];
 			const effRec = eff as Record<string, unknown>;
 
@@ -599,6 +687,7 @@ export class TriggerEngine {
 								options,
 								result,
 								depth,
+								budget,
 							);
 							if (sub.brokeLoop) return sub;
 						} else if (Array.isArray(effRec.elseEffects)) {
@@ -612,6 +701,7 @@ export class TriggerEngine {
 								options,
 								result,
 								depth,
+								budget,
 							);
 							if (sub.brokeLoop) return sub;
 						}
@@ -678,6 +768,7 @@ export class TriggerEngine {
 					let iter = 0;
 					for (; iter < cap; iter++) {
 						if (result.stopped) break;
+						if (!this.consumeStep(budget, result, scriptLabel)) break;
 						// If conditional v2Loop (has source/condition), re-evaluate condition each iteration
 						if (!isNTimes && (effRec.condition !== undefined || effRec.source !== undefined)) {
 							if (!this.evalV2Condition(effRec, host)) break;
@@ -692,12 +783,16 @@ export class TriggerEngine {
 							options,
 							result,
 							depth,
+							budget,
 						);
 						if (sub.brokeLoop) break;
 					}
-					if ((isNTimes && requestedCount > this.maxLoopIterations) || (!isNTimes && iter >= this.maxLoopIterations)) {
+					if (
+						!result.stopped &&
+						((isNTimes && requestedCount > this.maxLoopIterations) || (!isNTimes && iter >= this.maxLoopIterations))
+					) {
 						result.warnings.push(
-							`Trigger "${script.comment || `#${scriptIndex}`}" v2Loop hit safety iteration cap (${this.maxLoopIterations}).`,
+							`Trigger "${scriptLabel}" v2Loop hit safety iteration cap (${this.maxLoopIterations}).`,
 						);
 					}
 					j = nextJ;
@@ -712,6 +807,7 @@ export class TriggerEngine {
 				}
 
 				case "v2AddChat": {
+					if (!this.consumeChatAddition(budget, result, scriptLabel)) break;
 					const role = typeof effRec.role === "string" ? effRec.role : "char";
 					const content = this.resolveV2Value(effRec.value ?? "", effRec.valueType ?? "value", host);
 					host.addChat(role, content);
@@ -745,7 +841,17 @@ export class TriggerEngine {
 					if (targetIdx !== -1) {
 						const targetScript = allScripts[targetIdx];
 						if (this.evaluateConditions(targetScript.conditions, host)) {
-							await this.executeEffects(targetScript, targetIdx, mode, allScripts, host, options, result, depth + 1);
+							await this.executeEffects(
+								targetScript,
+								targetIdx,
+								mode,
+								allScripts,
+								host,
+								options,
+								result,
+								depth + 1,
+								budget,
+							);
 						}
 					}
 					break;
@@ -802,6 +908,7 @@ export class TriggerEngine {
 				}
 
 				case "impersonate": {
+					if (!this.consumeChatAddition(budget, result, scriptLabel)) break;
 					const role = typeof eff.role === "string" ? eff.role : "char";
 					const content = evalTextWithCbs(typeof eff.value === "string" ? eff.value : "", host);
 					host.addChat(role, content);
@@ -834,7 +941,17 @@ export class TriggerEngine {
 					if (targetIdx !== -1) {
 						const targetScript = allScripts[targetIdx];
 						if (this.evaluateConditions(targetScript.conditions, host)) {
-							await this.executeEffects(targetScript, targetIdx, mode, allScripts, host, options, result, depth + 1);
+							await this.executeEffects(
+								targetScript,
+								targetIdx,
+								mode,
+								allScripts,
+								host,
+								options,
+								result,
+								depth + 1,
+								budget,
+							);
 						}
 					}
 					break;
@@ -892,7 +1009,19 @@ export class TriggerEngine {
 		options: TriggerRunOptions,
 		result: TriggerRunResult,
 		depth: number,
+		budget: TriggerExecutionBudget,
 	): Promise<void> {
-		await this.executeEffectList(script.effect, script, scriptIndex, mode, allScripts, host, options, result, depth);
+		await this.executeEffectList(
+			script.effect,
+			script,
+			scriptIndex,
+			mode,
+			allScripts,
+			host,
+			options,
+			result,
+			depth,
+			budget,
+		);
 	}
 }

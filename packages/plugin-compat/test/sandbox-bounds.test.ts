@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { evaluateEjs } from "../src/prompt-template/ejs-engine.ts";
 import {
 	evaluateSafeProgram,
 	MAX_SANDBOX_ARRAY_LENGTH,
@@ -405,5 +406,290 @@ describe("SafeInterpreter sandbox memory DoS bounds", () => {
 			replaced: "foo-123-$-foo123bar",
 			json: JSON.stringify({ a: 1, b: [true, null, undefined, "hi"] }, null, 2),
 		});
+	});
+
+	it("enforces MAX_PARSER_DEPTH on deeply chained unary and exponentiation expressions", async () => {
+		const overflowCases = [
+			{ label: "chained !", code: `return ${"!".repeat(1000)}true;` },
+			{ label: "chained -", code: `return ${"-".repeat(1000)}1;` },
+			{ label: "chained +", code: `return ${"+".repeat(1000)}1;` },
+			{ label: "chained ~", code: `return ${"~".repeat(1000)}1;` },
+			{ label: "chained typeof", code: `return ${"typeof ".repeat(1000)}1;` },
+			{ label: "chained void", code: `return ${"void ".repeat(1000)}1;` },
+			{ label: "chained await", code: `return ${"await ".repeat(1000)}1;` },
+			{ label: "chained prefix ++", code: `let x = 0; return ${"++".repeat(300)}x;` },
+			{ label: "chained **", code: `return ${"2 ** ".repeat(1000)}2;` },
+		];
+
+		for (const tc of overflowCases) {
+			await expect(evaluateSafeProgram(tc.code, {}), tc.label).rejects.toThrow(
+				/Script nesting depth exceeds maximum sandbox limit \(256\)/,
+			);
+		}
+
+		// Normal chained unary and right-associative exponentiation remain functional
+		const ok = await evaluateSafeProgram(
+			`const a = !!true;
+			const b = -(-5);
+			const c = 2 ** 3 ** 2;
+			return { a, b, c };`,
+			{},
+		);
+		expect(ok).toEqual({ a: true, b: 5, c: 512 });
+	});
+
+	it("bounds left-associative chains (12,000 ops) in Parser and Evaluator without V8 stack overflow", async () => {
+		const chainCases = [
+			{ label: "async additive +", code: `return ${"1+".repeat(12000)}1;` },
+			{ label: "sync additive + in map", code: `return [1].map(() => ${"1+".repeat(12000)}1);` },
+			{ label: "member .a chain", code: `const o = {}; o.a = o; return o${".a".repeat(12000)};` },
+			{ label: "optional member ?.a chain", code: `const o = {}; o.a = o; return o${"?.a".repeat(12000)};` },
+			{ label: "computed member [0] chain", code: `const o = []; o[0] = o; return o${"[0]".repeat(12000)};` },
+			{ label: "logical || chain", code: `return ${"0||".repeat(12000)}1;` },
+			{ label: "logical && chain", code: `return ${"1&&".repeat(12000)}1;` },
+			{ label: "nullish ?? chain", code: `return ${"null??".repeat(12000)}1;` },
+			{ label: "call () chain", code: `const f = () => f; return f${"()".repeat(12000)};` },
+			{ label: "new member chain", code: `const o = {}; o.a = o; return new o${".a".repeat(12000)}();` },
+			{ label: "multiplicative * chain", code: `return ${"1*".repeat(1000)}1;` },
+			{ label: "bitwise | chain", code: `return ${"1|".repeat(1000)}1;` },
+			{ label: "bitwise ^ chain", code: `return ${"1^".repeat(1000)}1;` },
+			{ label: "bitwise & chain", code: `return ${"1&".repeat(1000)}1;` },
+			{ label: "equality === chain", code: `return ${"1===".repeat(1000)}1;` },
+			{ label: "relational < chain", code: `return ${"1<".repeat(1000)}2;` },
+			{ label: "shift << chain", code: `return ${"1<<".repeat(1000)}0;` },
+		];
+
+		for (const tc of chainCases) {
+			await expect(evaluateSafeProgram(tc.code, {}), tc.label).rejects.toThrow(
+				/Script nesting depth exceeds maximum sandbox limit \(256\)/,
+			);
+		}
+
+		// Evaluator enforces explicit maxEvalDepth independently of Parser in both async and sync paths
+		await expect(
+			evaluateSafeProgram(`return ${"1+".repeat(40)}1;`, {}, { maxEvalDepth: 20 }),
+			"async Evaluator maxEvalDepth",
+		).rejects.toThrow(/Maximum evaluation depth exceeded \(20\)/);
+
+		await expect(
+			evaluateSafeProgram(`return [1].map(() => ${"1+".repeat(40)}1);`, {}, { maxEvalDepth: 20 }),
+			"sync Evaluator maxEvalDepth",
+		).rejects.toThrow(/Maximum evaluation depth exceeded \(20\)/);
+
+		// Deep _.cloneDeep / _.merge nesting is bounded without V8 stack overflow
+		const { cloneDeep, merge } = await import("../src/prompt-template/lodash-lite.ts");
+		let deepObj: Record<string, unknown> = { leaf: 1 };
+		for (let i = 0; i < 600; i++) {
+			deepObj = { next: deepObj };
+		}
+		expect(() => cloneDeep(deepObj)).toThrow(/_\.cloneDeep nesting depth exceeds maximum sandbox limit \(512\)/);
+		expect(() => merge({}, deepObj)).toThrow(/_\.cloneDeep nesting depth exceeds maximum sandbox limit \(512\)/);
+
+		// Legitimate moderate chains (e.g. 50 ops) remain fully functional
+		const moderate = await evaluateSafeProgram(
+			`const sum = ${"1+".repeat(50)}1;
+			const o = {}; o.a = o;
+			const mem = o${".a".repeat(50)} === o;
+			const logic = ${"0||".repeat(50)}42;
+			const f = () => f;
+			const calls = f${"()".repeat(50)} === f;
+			const syncSum = [1].map(() => ${"1+".repeat(50)}1)[0];
+			return { sum, mem, logic, calls, syncSum };`,
+			{},
+		);
+		expect(moderate).toEqual({ sum: 51, mem: true, logic: 42, calls: true, syncSum: 51 });
+	});
+
+	it("bounds 4,000-deep nested array, Error, and RegExp coercions without V8 stack overflow or host path leaks", async () => {
+		const coercionCases = [
+			{
+				label: "4000-deep String(a)",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return String(a);`,
+			},
+			{
+				label: "4000-deep a.join(',')",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a.join(",");`,
+			},
+			{
+				label: "4000-deep a.toLocaleString()",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a.toLocaleString();`,
+			},
+			{
+				label: "4000-deep a + 1",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a + 1;`,
+			},
+			{
+				label: "4000-deep a == 1",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a == 1;`,
+			},
+			{
+				label: "4000-deep a < 1",
+				code: `let a = [1]; for (let i = 0; i < 4000; i++) a = [a]; return a < 1;`,
+			},
+			{
+				label: "4000-deep Error-like toString chain",
+				code: `let e = new Error("leaf"); for (let i = 0; i < 4000; i++) e = { name: "E", message: e, toString: e.toString }; return String(e);`,
+			},
+			{
+				label: "4000-deep RegExp-like toString chain",
+				code: `let r = /a/; for (let i = 0; i < 4000; i++) r = { source: r, flags: "", toString: r.toString }; return String(r);`,
+			},
+		];
+
+		for (const tc of coercionCases) {
+			let caught: unknown;
+			try {
+				await evaluateSafeProgram(tc.code, {});
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught, tc.label).toBeInstanceOf(RangeError);
+			expect((caught as Error).message, tc.label).toMatch(/nesting depth exceeds maximum sandbox limit \(256\)/);
+			expect((caught as Error).stack ?? "", tc.label).not.toMatch(/sandbox-coercion\.ts|safe-interpreter\.ts/);
+		}
+
+		// Moderate nesting (e.g. 40 levels) remains functional
+		const moderate = await evaluateSafeProgram(
+			`let a = [42]; for (let i = 0; i < 40; i++) a = [a];
+			let e = new Error("ok"); for (let i = 0; i < 10; i++) e = { name: "E", message: e, toString: e.toString };
+			return { arr: String(a), err: String(e) };`,
+			{},
+		);
+		expect(moderate).toEqual({
+			arr: "42",
+			err: `${"E: ".repeat(10)}Error: ok`,
+		});
+	});
+
+	it("pre-scans JSON.parse nesting depth before V8 reviver internalization without falsely rejecting string brackets", async () => {
+		const deepCases = [
+			{
+				label: "4000-deep array with reviver",
+				code: `const s = "[".repeat(4000) + "1" + "]".repeat(4000); return JSON.parse(s, (k, v) => v);`,
+			},
+			{
+				label: "4000-deep object with reviver",
+				code: `const s = '{"a":'.repeat(4000) + "1" + "}".repeat(4000); return JSON.parse(s, (k, v) => v);`,
+			},
+			{
+				label: "4000-deep array without reviver",
+				code: `const s = "[".repeat(4000) + "1" + "]".repeat(4000); return JSON.parse(s);`,
+			},
+		];
+
+		for (const tc of deepCases) {
+			let caught: unknown;
+			try {
+				await evaluateSafeProgram(tc.code, {});
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught, tc.label).toBeInstanceOf(RangeError);
+			expect((caught as Error).message, tc.label).toMatch(/JSON\.parse nesting depth exceeds sandbox limit \(512\)/);
+			expect((caught as Error).stack ?? "", tc.label).not.toMatch(/sandbox-json\.ts|Maximum call stack/);
+		}
+
+		// Strings containing `[` / `{` and escaped quotes/backslashes must NOT be falsely rejected
+		const ok = await evaluateSafeProgram(
+			`const s1 = JSON.parse('"' + '['.repeat(1000) + '"', (k, v) => v);
+			const s2 = JSON.parse('{"x":"\\\\\\"\\\\\\\\' + '{'.repeat(1000) + '"}', (k, v) => v);
+			const nested = JSON.parse("[".repeat(50) + "7" + "]".repeat(50), (k, v) => (v === 7 ? 8 : v));
+			let leaf = nested;
+			for (let i = 0; i < 50; i++) leaf = leaf[0];
+			return { len1: s1.length, len2: s2.x.length, leaf };`,
+			{},
+		);
+		expect(ok).toEqual({ len1: 1000, len2: 1002, leaf: 8 });
+	});
+
+	it("bounds 4,000-deep lazy iterator helper chains (.drop, .take, .map, .filter, .flatMap, .return) with sanitized RangeError", async () => {
+		const chainCases = [
+			{
+				label: "4000-deep .drop(0).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.drop(0); return it.next();`,
+			},
+			{
+				label: "4000-deep .drop(0).toArray()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.drop(0); return it.toArray();`,
+			},
+			{
+				label: "4000-deep .take(1).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.take(1); return it.next();`,
+			},
+			{
+				label: "4000-deep .map(x => x).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.map((x) => x); return it.next();`,
+			},
+			{
+				label: "4000-deep .filter(() => true).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.filter(() => true); return it.next();`,
+			},
+			{
+				label: "4000-deep .flatMap(x => [x]).next()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.flatMap((x) => [x]); return it.next();`,
+			},
+			{
+				label: "4000-deep .drop(0).return()",
+				code: `let it = [1].values(); for (let i = 0; i < 4000; i++) it = it.drop(0); return it.return();`,
+			},
+			{
+				label: "4000-deep detached wrapper-object { next, return, drop }.drop(0)",
+				code: `const drop = [1].values().drop; let it = [1].values(); for (let i = 0; i < 4000; i++) it = { next: it.next, return: it.return, drop }.drop(0); return it.next();`,
+			},
+			{
+				label: "runtime nested flatMap inner helper chain exceeding 256",
+				code: `let it = [1].values();
+				it = it.flatMap((x) => {
+					let inner = [x].values();
+					for (let j = 0; j < 170; j++) inner = inner.drop(0);
+					return inner;
+				});
+				for (let i = 0; i < 100; i++) it = it.drop(0);
+				return it.next();`,
+			},
+		];
+
+		for (const tc of chainCases) {
+			let caught: unknown;
+			try {
+				await evaluateSafeProgram(tc.code, {});
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught, tc.label).toBeInstanceOf(RangeError);
+			expect((caught as Error).message, tc.label).toMatch(/nesting depth exceeds maximum sandbox limit \(256\)/);
+			expect((caught as Error).stack ?? "", tc.label).not.toMatch(
+				/sandbox-iterator-guards\.ts|safe-interpreter\.ts|Maximum call stack/,
+			);
+		}
+
+		// Normal chains (depth <= 16) still work cleanly
+		const normal = await evaluateSafeProgram(
+			`let it = [1, 2, 3, 4, 5].values();
+			for (let i = 0; i < 4; i++) it = it.drop(0).take(5).map((x) => x + 1).filter((x) => x > 0);
+			const arr = it.flatMap((x) => [x]).toArray();
+			const closed = [1, 2, 3].values().drop(1).take(2).map((x) => x * 10).return();
+			return { arr, closed };`,
+			{},
+		);
+		expect(normal).toEqual({
+			arr: [5, 6, 7, 8, 9],
+			closed: { value: undefined, done: true },
+		});
+	});
+
+	it("deduplicates mutable-scope Proxy wrappers in EJS templates to prevent native Proxy stack overflow", async () => {
+		const res = await evaluateEjs(
+			`<%
+				setvar("box", { count: 1 });
+				let x = getvar("box");
+				for (let i = 0; i < 2500; i++) {
+					x.self = x;
+					x = x.self;
+				}
+				x.count = 42;
+			%><%= getvar("box.count") %>`,
+		);
+		expect(res.output).toBe("42");
 	});
 });

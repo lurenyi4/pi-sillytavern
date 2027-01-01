@@ -6,7 +6,7 @@
 	"private": true,
 	"scripts": {
 		"clean": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\"",
-		"build": "tsc -p tsconfig.build.json"
+		"build": "tsc -p tsconfig.build.json && node -e \"import('node:fs').then((fs) => { fs.mkdirSync('dist/vendor', { recursive: true }); fs.copyFileSync('../../node_modules/vue/dist/vue.global.prod.js', 'dist/vendor/vue.global.prod.js'); fs.copyFileSync('../../node_modules/lodash/lodash.min.js', 'dist/vendor/lodash.min.js'); })\""
 	},
 	"engines": {
 		"node": ">=22.0.0"

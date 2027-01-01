@@ -192,10 +192,12 @@ export function wrapTavernHelperScriptHtml(
 <meta charset="utf-8">
 <style>body{margin:0;padding:8px;font-family:system-ui,-apple-system,sans-serif;color:#e5e7eb;background:transparent;}#extensions_settings:empty{display:none;}</style>
 <script>${escapeInlineScriptBody(shimCode)}</script>
+<script src="/vendor/vue.global.prod.js"></script>
 <script>${escapeInlineScriptBody(statusReporter)}</script>
 </head>
 <body>
 <div id="extensions_settings"></div>
+<select id="world_info_sort_order" style="display:none" aria-hidden="true"><option value="13">Custom</option></select>
 ${userScriptTag}
 </body>
 </html>`;

@@ -354,7 +354,7 @@
 					</div>
 				</div>
 
-				<div class="messages-stage">
+				<div id="chat" class="messages-stage">
 					<div id="messages-container" data-testid="messages-container" class="messages-container"></div>
 					<button
 						id="jump-to-bottom-btn"
@@ -931,6 +931,8 @@
 	<!-- Toast Notifications -->
 	<div id="toast-region" data-testid="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
 
+	<script src="/vendor/vue.global.prod.js"></script>
+	<script src="/vendor/lodash.min.js"></script>
 	<script type="module" src="/app.js"></script>
 </body>
 </html>

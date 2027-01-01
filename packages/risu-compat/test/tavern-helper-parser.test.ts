@@ -128,4 +128,30 @@ describe("Tavern Helper parser & Chinese character card import", () => {
 		expect(parsedA.tavernHelperScripts[0].id).toBe("th-kuro");
 		expect(parsedA.tavernHelperVariables).toEqual({ chapter: 1 });
 	});
+
+	it("handles depth-10000 nested Tavern Helper folders and cyclic folder graphs without RangeError (P1-2)", () => {
+		// Build depth-10000 nested folder JSON payload
+		const deepFolderJson =
+			`${'{"type":"folder","scripts":['.repeat(10_000)}{"type":"script","id":"too-deep","name":"Deep","content":"console.log(1)"}` +
+			`${"]}".repeat(10_000)}`;
+		const cardJson = `{"spec":"chara_card_v2","spec_version":"2.0","data":{"name":"DeepFolderCard","description":"","first_mes":"","extensions":{"tavern_helper":[["scripts",[{"type":"script","id":"shallow-ok","name":"Shallow","content":"console.log(0)"},${deepFolderJson}]]]}}}`;
+
+		const start = performance.now();
+		const parsed = parseCharacterCard(cardJson, "deep-folder.json");
+		const elapsed = performance.now() - start;
+
+		expect(elapsed).toBeLessThan(200);
+		expect(parsed.tavernHelperScripts).toHaveLength(1);
+		expect(parsed.tavernHelperScripts[0].id).toBe("shallow-ok");
+
+		// In-memory cyclic folder graph must also terminate cleanly without stack overflow
+		const cyclicFolder: Record<string, unknown> = { type: "folder", name: "Loop", scripts: [] };
+		(cyclicFolder.scripts as unknown[]).push(
+			{ type: "script", id: "inside-loop", name: "Inside", content: "console.log(2)" },
+			cyclicFolder,
+		);
+		const cyclicExtracted = extractTavernHelperData([["scripts", [cyclicFolder]]]);
+		expect(cyclicExtracted.scripts).toHaveLength(1);
+		expect(cyclicExtracted.scripts[0].id).toBe("inside-loop");
+	});
 });
