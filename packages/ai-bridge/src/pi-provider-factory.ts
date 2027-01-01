@@ -141,7 +141,8 @@ export function createProviderFromPiConfig(
 		...(options?.headers ?? {}),
 	};
 	const hasHeaders = Object.keys(headers).length > 0;
-	const compat = modelMeta?.compat ?? config.compat;
+	const compat =
+		config.compat || modelMeta?.compat ? { ...(config.compat ?? {}), ...(modelMeta?.compat ?? {}) } : undefined;
 	const effectiveFetch =
 		authType === "oauth" && options?.piConfig && sameOrigin
 			? createPiOAuthRetryFetch(options.fetch ?? globalThis.fetch, options.piConfig, config.id)

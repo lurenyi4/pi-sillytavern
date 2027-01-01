@@ -6,6 +6,7 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	type AIBridgeClient,
+	applyAnthropicAuthHeaders,
 	createPiOAuthRetryFetch,
 	ensureFreshPiProviderAuth,
 	extractOpenAICodexAccountId,
@@ -600,25 +601,11 @@ async function testProviderConnection(
 				"anthropic-version": "2023-06-01",
 				...(cred.headers ?? {}),
 			};
-			if (
-				!Object.keys(testHeaders).some((k) => k.toLowerCase() === "x-api-key" || k.toLowerCase() === "authorization")
-			) {
-				if (cred.authType === "oauth") {
-					testHeaders.Authorization = `Bearer ${apiKey}`;
-				} else {
-					testHeaders["x-api-key"] = apiKey;
-				}
-			}
-			if (cred.authType === "oauth") {
-				const existingBetaKey = Object.keys(testHeaders).find((k) => k.toLowerCase() === "anthropic-beta");
-				if (existingBetaKey) {
-					if (!testHeaders[existingBetaKey].includes("oauth-2025-04-20")) {
-						testHeaders[existingBetaKey] = `${testHeaders[existingBetaKey]},oauth-2025-04-20`;
-					}
-				} else {
-					testHeaders["anthropic-beta"] = "oauth-2025-04-20";
-				}
-			}
+			applyAnthropicAuthHeaders(testHeaders, {
+				providerName: provider,
+				authType: cred.authType ?? "api_key",
+				apiKey,
+			});
 			const res = await testFetch(modelsUrl, {
 				method: "GET",
 				headers: testHeaders,

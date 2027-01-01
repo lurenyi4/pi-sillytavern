@@ -1928,4 +1928,295 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 			totalTokens: 125,
 		});
 	});
+
+	it("AnthropicProvider sends Claude Code identity system block & headers for Anthropic OAuth (including sk-ant-oat auto-detection) without clobbering overrides", async () => {
+		const compiled: CompiledPrompt = {
+			tier0: {
+				blocks: [{ role: "system", content: "You are an archivist.", tier: 0, source: "system_prompt" }],
+				canonicalText: "You are an archivist.",
+				estimatedTokens: 5,
+				prefixHash: "t0-ant",
+			},
+			tier1: {
+				messages: [],
+				canonicalText: "",
+				historyHash: "h-ant",
+				combinedPrefixHash: "p-ant",
+				checkpointIndex: 0,
+				compacted: false,
+				estimatedTokens: 0,
+			},
+			tier2: {
+				blocks: [{ role: "user", content: "Hello Claude", tier: 2, source: "user_input" }],
+				triggeredLorebookIds: [],
+				estimatedTokens: 3,
+			},
+			allMessages: [
+				{ role: "system", content: "You are an archivist.", tier: 0, source: "system_prompt" },
+				{ role: "user", content: "Hello Claude", tier: 2, source: "user_input" },
+			],
+			stablePrefixEndIndex: 1,
+			stablePrefixCanonical: "You are an archivist.",
+			stablePrefixHash: "p-ant",
+			fullCanonical: "You are an archivist.\nHello Claude",
+			cacheablePrefixTokens: 5,
+			totalEstimatedTokens: 8,
+			warnings: [],
+		};
+
+		const makeSseResponse = () =>
+			new Response(
+				[
+					'data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}',
+					'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hi"}}',
+					'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}',
+				].join("\n\n") + "\n\n",
+				{ status: 200, headers: { "content-type": "text/event-stream" } },
+			);
+
+		// Case 1: sk-ant-oat* token even when authType is NOT explicitly set to "oauth"
+		let capturedHeaders: Record<string, string> = {};
+		let capturedBody: Record<string, unknown> = {};
+		const autoOAuthProvider = new AnthropicProvider({
+			providerName: "anthropic",
+			apiKey: "sk-ant-oat01-secret-token",
+			fetch: vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+				capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+				capturedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+				return makeSseResponse();
+			}) as typeof fetch,
+		});
+
+		const res1 = await autoOAuthProvider.complete({ compiledPrompt: compiled, model: "claude-sonnet-4-20250514" });
+		expect(res1.content).toBe("Hi");
+		expect(capturedHeaders.Authorization).toBe("Bearer sk-ant-oat01-secret-token");
+		expect(capturedHeaders["x-api-key"]).toBeUndefined();
+		expect(capturedHeaders["anthropic-beta"]).toContain("claude-code-20250219");
+		expect(capturedHeaders["anthropic-beta"]).toContain("oauth-2025-04-20");
+		expect(capturedHeaders["user-agent"]).toBe("claude-cli/2.1.75");
+		expect(capturedHeaders["x-app"]).toBe("cli");
+		expect(capturedBody.system).toEqual([
+			{
+				type: "text",
+				text: "You are Claude Code, Anthropic's official CLI for Claude.",
+				cache_control: { type: "ephemeral" },
+			},
+			{
+				type: "text",
+				text: "You are an archivist.",
+				cache_control: { type: "ephemeral" },
+			},
+		]);
+
+		// Case 2: Explicit header overrides (user-agent, x-app, anthropic-beta) are preserved
+		let overrideHeaders: Record<string, string> = {};
+		const overrideProvider = new AnthropicProvider({
+			providerName: "anthropic",
+			authType: "oauth",
+			apiKey: "sk-ant-oat01-override",
+			headers: {
+				"User-Agent": "custom-agent/9.9",
+				"X-App": "custom-app",
+				"anthropic-beta": "interleaved-thinking-2025-05-14",
+			},
+			fetch: vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+				overrideHeaders = (init?.headers ?? {}) as Record<string, string>;
+				return makeSseResponse();
+			}) as typeof fetch,
+		});
+		await overrideProvider.complete({ compiledPrompt: compiled, model: "claude-sonnet-4-20250514" });
+		expect(overrideHeaders["User-Agent"]).toBe("custom-agent/9.9");
+		expect(overrideHeaders["user-agent"]).toBeUndefined();
+		expect(overrideHeaders["X-App"]).toBe("custom-app");
+		expect(overrideHeaders["x-app"]).toBeUndefined();
+		expect(overrideHeaders["anthropic-beta"]).toBe(
+			"interleaved-thinking-2025-05-14,claude-code-20250219,oauth-2025-04-20",
+		);
+	});
+
+	it("AnthropicProvider for github-copilot omits oauth-2025-04-20 and Claude Code identity, and sets Copilot X-Initiator & Openai-Intent headers", async () => {
+		const makeCompiled = (lastRole: "user" | "assistant"): CompiledPrompt => ({
+			tier0: {
+				blocks: [{ role: "system", content: "Character card prompt.", tier: 0, source: "system_prompt" }],
+				canonicalText: "Character card prompt.",
+				estimatedTokens: 4,
+				prefixHash: "t0-cop",
+			},
+			tier1: {
+				messages: [],
+				canonicalText: "",
+				historyHash: "h-cop",
+				combinedPrefixHash: "p-cop",
+				checkpointIndex: 0,
+				compacted: false,
+				estimatedTokens: 0,
+			},
+			tier2: {
+				blocks:
+					lastRole === "user"
+						? [{ role: "user", content: "Hi", tier: 2, source: "user_input" }]
+						: [
+								{ role: "user", content: "Hi", tier: 2, source: "user_input" },
+								{ role: "assistant", content: "Continuing...", tier: 2, source: "history" },
+							],
+				triggeredLorebookIds: [],
+				estimatedTokens: 4,
+			},
+			allMessages:
+				lastRole === "user"
+					? [
+							{ role: "system", content: "Character card prompt.", tier: 0, source: "system_prompt" },
+							{ role: "user", content: "Hi", tier: 2, source: "user_input" },
+						]
+					: [
+							{ role: "system", content: "Character card prompt.", tier: 0, source: "system_prompt" },
+							{ role: "user", content: "Hi", tier: 2, source: "user_input" },
+							{ role: "assistant", content: "Continuing...", tier: 2, source: "history" },
+						],
+			stablePrefixEndIndex: 1,
+			stablePrefixCanonical: "Character card prompt.",
+			stablePrefixHash: "p-cop",
+			fullCanonical: "Character card prompt.\nHi",
+			cacheablePrefixTokens: 4,
+			totalEstimatedTokens: 8,
+			warnings: [],
+		});
+
+		const seen: Array<{ headers: Record<string, string>; body: Record<string, unknown> }> = [];
+		const copilotAnthropic = new AnthropicProvider({
+			providerName: "github-copilot",
+			authType: "oauth",
+			apiKey: "tid=copilot-oauth-token",
+			baseURL: "https://api.individual.githubcopilot.com",
+			fetch: vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+				seen.push({
+					headers: (init?.headers ?? {}) as Record<string, string>,
+					body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+				});
+				return new Response(
+					'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"OK"}}\n\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}\n\n',
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				);
+			}) as typeof fetch,
+		});
+
+		await copilotAnthropic.complete({ compiledPrompt: makeCompiled("user"), model: "claude-sonnet-4" });
+		await copilotAnthropic.complete({ compiledPrompt: makeCompiled("assistant"), model: "claude-sonnet-4" });
+
+		expect(seen).toHaveLength(2);
+		for (const call of seen) {
+			expect(call.headers.Authorization).toBe("Bearer tid=copilot-oauth-token");
+			expect(call.headers["anthropic-beta"]).toBeUndefined();
+			expect(call.headers["user-agent"]).toBeUndefined();
+			expect(call.headers["x-app"]).toBeUndefined();
+			expect(call.headers["Openai-Intent"]).toBe("conversation-edits");
+			expect(call.body.system).toEqual([
+				{
+					type: "text",
+					text: "Character card prompt.",
+					cache_control: { type: "ephemeral" },
+				},
+			]);
+		}
+		expect(seen[0]?.headers["X-Initiator"]).toBe("user");
+		expect(seen[1]?.headers["X-Initiator"]).toBe("agent");
+	});
+
+	it("DeepSeekProvider honors compat.maxTokensField, compat.supportsUsageInStreaming, compat.supportsStore, and github-copilot dynamic headers", async () => {
+		const compiled: CompiledPrompt = {
+			tier0: {
+				blocks: [{ role: "system", content: "System.", tier: 0, source: "system_prompt" }],
+				canonicalText: "System.",
+				estimatedTokens: 2,
+				prefixHash: "t0-ds",
+			},
+			tier1: {
+				messages: [],
+				canonicalText: "",
+				historyHash: "h-ds",
+				combinedPrefixHash: "p-ds",
+				checkpointIndex: 0,
+				compacted: false,
+				estimatedTokens: 0,
+			},
+			tier2: {
+				blocks: [{ role: "user", content: "Hello", tier: 2, source: "user_input" }],
+				triggeredLorebookIds: [],
+				estimatedTokens: 2,
+			},
+			allMessages: [
+				{ role: "system", content: "System.", tier: 0, source: "system_prompt" },
+				{ role: "user", content: "Hello", tier: 2, source: "user_input" },
+			],
+			stablePrefixEndIndex: 1,
+			stablePrefixCanonical: "System.",
+			stablePrefixHash: "p-ds",
+			fullCanonical: "System.\nHello",
+			cacheablePrefixTokens: 2,
+			totalEstimatedTokens: 4,
+			warnings: [],
+		};
+
+		const makeClient = () => {
+			const calls: Array<{ params: Record<string, unknown>; options?: Record<string, unknown> }> = [];
+			const client = {
+				chat: {
+					completions: {
+						create: vi.fn(async (params: Record<string, unknown>, options?: Record<string, unknown>) => {
+							calls.push({ params, options });
+							return (async function* () {
+								yield { choices: [{ delta: { content: "ok" }, finish_reason: "stop" }] };
+							})();
+						}),
+					},
+				},
+			};
+			return { client, calls };
+		};
+
+		// 1. compat.maxTokensField === "max_completion_tokens", supportsUsageInStreaming === false, supportsStore === true
+		const mock1 = makeClient();
+		const providerCompat = new DeepSeekProvider({
+			providerName: "openai",
+			apiKey: "sk-test",
+			compat: {
+				maxTokensField: "max_completion_tokens",
+				supportsUsageInStreaming: false,
+				supportsStore: true,
+			},
+			client: mock1.client,
+		});
+		await providerCompat.complete({ compiledPrompt: compiled, model: "o3-mini", maxTokens: 2048 });
+		expect(mock1.calls).toHaveLength(1);
+		expect(mock1.calls[0]?.params.max_completion_tokens).toBe(2048);
+		expect(mock1.calls[0]?.params.max_tokens).toBeUndefined();
+		expect(mock1.calls[0]?.params.stream_options).toBeUndefined();
+		expect(mock1.calls[0]?.params.store).toBe(false);
+
+		// 2. Default (no compat): emits max_tokens and stream_options.include_usage
+		const mock2 = makeClient();
+		const providerDefault = new DeepSeekProvider({
+			providerName: "deepseek",
+			apiKey: "sk-ds",
+			client: mock2.client,
+		});
+		await providerDefault.complete({ compiledPrompt: compiled, model: "deepseek-chat", maxTokens: 1024 });
+		expect(mock2.calls[0]?.params.max_tokens).toBe(1024);
+		expect(mock2.calls[0]?.params.max_completion_tokens).toBeUndefined();
+		expect(mock2.calls[0]?.params.stream_options).toEqual({ include_usage: true });
+		expect(mock2.calls[0]?.params.store).toBeUndefined();
+
+		// 3. github-copilot on openai-completions passes X-Initiator & Openai-Intent via request options.headers
+		const mock3 = makeClient();
+		const providerCopilot = new DeepSeekProvider({
+			providerName: "github-copilot",
+			apiKey: "tid=copilot-tok",
+			client: mock3.client,
+		});
+		await providerCopilot.complete({ compiledPrompt: compiled, model: "gpt-4.1", maxTokens: 512 });
+		expect(mock3.calls[0]?.options?.headers).toMatchObject({
+			"X-Initiator": "user",
+			"Openai-Intent": "conversation-edits",
+		});
+	});
 });

@@ -2,6 +2,7 @@ import { type CompiledPrompt, type PromptMessage, stripReasoningTags } from "@pi
 import { extractOpenAICodexAccountId } from "../pi-oauth.ts";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
+import { applyGithubCopilotHeaders, isGithubCopilotProvider } from "./copilot-headers.ts";
 
 export interface OpenAIResponsesProviderOptions {
 	apiKey?: string;
@@ -180,6 +181,9 @@ export class OpenAIResponsesProvider implements LLMProvider {
 			!Object.keys(headers).some((k) => k.toLowerCase() === "chatgpt-account-id")
 		) {
 			headers["chatgpt-account-id"] = this.accountId;
+		}
+		if (!this.codexMode && isGithubCopilotProvider(this.name)) {
+			applyGithubCopilotHeaders(headers, input);
 		}
 
 		const endpoint = resolveResponsesEndpoint(this.baseURL, this.codexMode);

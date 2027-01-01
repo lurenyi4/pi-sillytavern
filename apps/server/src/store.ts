@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import {
+	findPiModelMetadata,
 	findPiProviderConfig,
 	maskSecret,
 	type PiApiType,
@@ -168,6 +169,11 @@ export function resolveProviderCredential(
 	const fallbackApi: PiApiType =
 		lower === "gemini" || lower === "google" ? "google-generative-ai" : "openai-completions";
 	const api: PiApiType = resolvePiModelApi(piProvider, effectiveModel, fallbackApi) ?? fallbackApi;
+	const modelMeta = findPiModelMetadata(piProvider, effectiveModel);
+	const mergedCompat =
+		piProvider?.compat || modelMeta?.compat
+			? { ...(piProvider?.compat ?? {}), ...(modelMeta?.compat ?? {}) }
+			: undefined;
 	const originScopedNonAuthHeaders = !isCustomBaseUrl ? stripAuthHeaders(piProvider?.headers) : undefined;
 
 	if (provider === "faux") {
@@ -194,7 +200,7 @@ export function resolveProviderCredential(
 			isCustomBaseUrl,
 			...(originScopedNonAuthHeaders ? { headers: originScopedNonAuthHeaders } : {}),
 			api,
-			...(piProvider?.compat ? { compat: piProvider.compat } : {}),
+			...(mergedCompat ? { compat: mergedCompat } : {}),
 		};
 	}
 
@@ -212,7 +218,7 @@ export function resolveProviderCredential(
 				isCustomBaseUrl,
 				...(originScopedNonAuthHeaders ? { headers: originScopedNonAuthHeaders } : {}),
 				api,
-				...(piProvider?.compat ? { compat: piProvider.compat } : {}),
+				...(mergedCompat ? { compat: mergedCompat } : {}),
 			};
 		}
 	}
@@ -233,7 +239,7 @@ export function resolveProviderCredential(
 			isCustomBaseUrl: false,
 			...(piProvider.headers ? { headers: piProvider.headers } : {}),
 			api,
-			...(piProvider.compat ? { compat: piProvider.compat } : {}),
+			...(mergedCompat ? { compat: mergedCompat } : {}),
 		};
 	}
 
@@ -259,7 +265,7 @@ export function resolveProviderCredential(
 				isCustomBaseUrl: false,
 				...(originScopedNonAuthHeaders ? { headers: originScopedNonAuthHeaders } : {}),
 				api,
-				...(piProvider?.compat ? { compat: piProvider.compat } : {}),
+				...(mergedCompat ? { compat: mergedCompat } : {}),
 			};
 		}
 	}
@@ -273,7 +279,7 @@ export function resolveProviderCredential(
 		isCustomBaseUrl,
 		...(!isCustomBaseUrl && piProvider?.headers ? { headers: piProvider.headers } : {}),
 		api,
-		...(piProvider?.compat ? { compat: piProvider.compat } : {}),
+		...(mergedCompat ? { compat: mergedCompat } : {}),
 	};
 }
 

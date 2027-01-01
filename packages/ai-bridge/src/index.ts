@@ -41,6 +41,7 @@ export {
 export {
 	AnthropicProvider,
 	type AnthropicProviderOptions,
+	applyAnthropicAuthHeaders,
 	DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS,
 } from "./providers/anthropic.ts";
 export {

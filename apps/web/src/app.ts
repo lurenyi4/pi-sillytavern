@@ -11,6 +11,7 @@ import {
 	type TranslationKey,
 	t,
 } from "./i18n.js";
+import { isImeComposing } from "./ime.js";
 import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
@@ -3038,6 +3039,7 @@ function buildMessageElement(
 		});
 
 		steerInput.addEventListener("keydown", (ev) => {
+			if (isImeComposing(ev)) return;
 			if (ev.key === "Escape") {
 				ev.preventDefault();
 				ev.stopPropagation();
@@ -3102,6 +3104,7 @@ function buildMessageElement(
 		};
 
 		textarea.addEventListener("keydown", (ev) => {
+			if (isImeComposing(ev)) return;
 			if (ev.key === "Escape") {
 				ev.preventDefault();
 				ev.stopPropagation();
@@ -5930,6 +5933,7 @@ function setupEvents(): void {
 		el("rename-chat-btn").classList.remove("hidden");
 	});
 	el<HTMLInputElement>("rename-chat-input").addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (ev.key === "Escape") {
 			ev.preventDefault();
 			ev.stopPropagation();
@@ -5986,6 +5990,7 @@ function setupEvents(): void {
 		el("session-guide-toggle").setAttribute("aria-expanded", "false");
 	});
 	el<HTMLTextAreaElement>("session-guide-input").addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (ev.key === "Escape") {
 			ev.preventDefault();
 			ev.stopPropagation();
@@ -6132,6 +6137,7 @@ function setupEvents(): void {
 		void sendPrompt(composerInput.value);
 	});
 	composerInput.addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (slashAutocomplete?.handleKeyDown(ev)) {
 			return;
 		}
@@ -6146,6 +6152,7 @@ function setupEvents(): void {
 
 	// Global Keyboard Shortcuts & Escape Priority (Modals > Streaming > Mobile Drawers)
 	document.addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (ev.key === "Escape") {
 			if (modalManager.hasOpenModal) {
 				ev.preventDefault();
@@ -6219,6 +6226,7 @@ function setupEvents(): void {
 		void runGlobalSearch(el<HTMLInputElement>("global-search-input").value);
 	});
 	el<HTMLInputElement>("global-search-input").addEventListener("keydown", (ev) => {
+		if (isImeComposing(ev)) return;
 		if (ev.key === "Enter") {
 			ev.preventDefault();
 			void runGlobalSearch(el<HTMLInputElement>("global-search-input").value);

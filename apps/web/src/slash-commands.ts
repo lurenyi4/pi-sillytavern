@@ -1,4 +1,5 @@
 import { type TranslationKey, t } from "./i18n.js";
+import { isImeComposing } from "./ime.js";
 
 export interface SlashCommandSpec {
 	name: string;
@@ -149,6 +150,7 @@ export class SlashAutocompleteController {
 	}
 
 	handleKeyDown(ev: KeyboardEvent): boolean {
+		if (isImeComposing(ev)) return false;
 		if (!this.isOpen) return false;
 		if (ev.key === "ArrowDown") {
 			ev.preventDefault();
