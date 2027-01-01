@@ -74,4 +74,14 @@ describe("renderRichMarkdown — placeholder hardening & code-context isolation 
 		expect(html).toContain('class="risu-asset-img"');
 		expect(html).toContain('src="/api/assets/real.png"');
 	});
+
+	it("parses optional spaces between opening backticks and language tag cleanly", () => {
+		const payload = ["``` text", "plain text line", "```", "", "``` js", "const answer = 42;", "```"].join("\n");
+		const html = renderRichMarkdown(payload);
+		expect(html).toContain('<span class="md-code-lang">text</span>');
+		expect(html).toContain("<pre><code>plain text line</code></pre>");
+		expect(html).not.toContain("<code> text\n");
+		expect(html).toContain('<span class="md-code-lang">js</span>');
+		expect(html).toContain("<pre><code>const answer = 42;</code></pre>");
+	});
 });

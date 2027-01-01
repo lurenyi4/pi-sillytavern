@@ -99,7 +99,7 @@ export function renderRichMarkdown(text: string): string {
 	// 1. Extract fenced code blocks FIRST so Risu HTML tags inside code blocks remain inert escaped code
 	const codeBlocks: string[] = [];
 	const withFencePlaceholders = text.replace(
-		/```([a-zA-Z0-9_+-]*)\r?\n?([\s\S]*?)```/g,
+		/```[ \t]*([a-zA-Z0-9_+-]*)[ \t]*\r?\n?([\s\S]*?)```/g,
 		(_m, lang: string, body: string) => {
 			const idx = codeBlocks.length;
 			const cleanLang = lang.trim() || "text";

@@ -716,4 +716,146 @@ describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", 
 			await server.stop();
 		}
 	});
+
+	it("renders all three real Kivotos V1.6 regex_scripts paths (spaced ``` text cover & opening swipe, and leading-comment ```text story body beautifier) into iframeBlocks", async () => {
+		const dataDir = await makeTempDir();
+		const server = await createServer({ dataDir, port: 0 });
+		const info = await server.start();
+		try {
+			const kivotosV16Card = {
+				spec: "chara_card_v3",
+				spec_version: "3.0",
+				data: {
+					name: "在基沃托斯跟学生们涩涩的日子V1.6",
+					description: "碧蓝档案大世界 V1.6",
+					first_mes: "【碧蓝档案封面】",
+					alternate_greetings: ["【碧蓝档案开局】", "<ba_story>夏莱办公室的午后阳光洒在桌面上。</ba_story>"],
+					extensions: {
+						regex_scripts: [
+							{
+								id: "kivotos-rx-0-opening",
+								scriptName: "碧蓝档案开局",
+								findRegex: "/【碧蓝档案开局】/g",
+								replaceString: [
+									"``` text",
+									"<!DOCTYPE html>",
+									'<html lang="zh-CN"><head><meta charset="UTF-8"><title>碧蓝档案开局</title></head>',
+									'<body><section id="kivotos-opening">开局剧情终端已就绪</section></body></html>',
+									"```",
+								].join("\n"),
+								trimStrings: [],
+								placement: [2],
+								disabled: false,
+								markdownOnly: true,
+								promptOnly: false,
+								runOnEdit: true,
+								substituteRegex: 0,
+							},
+							{
+								id: "kivotos-rx-1-cover",
+								scriptName: "碧蓝档案封面",
+								findRegex: "/【碧蓝档案封面】/g",
+								replaceString: [
+									"``` text",
+									"<!DOCTYPE html>",
+									'<html lang="zh-CN"><head><meta charset="UTF-8"><title>碧蓝档案封面</title></head>',
+									'<body><main id="kivotos-cover">在基沃托斯跟学生们涩涩的日子V1.6</main></body></html>',
+									"```",
+								].join("\n"),
+								trimStrings: [],
+								placement: [2],
+								disabled: false,
+								markdownOnly: true,
+								promptOnly: false,
+								runOnEdit: true,
+								substituteRegex: 0,
+							},
+							{
+								id: "kivotos-rx-7-body-beautifier",
+								scriptName: "碧蓝档案正文美化-外链版",
+								findRegex: "/<ba_story>([\\s\\S]*?)<\\/ba_story>/g",
+								replaceString: [
+									"```text",
+									"<!-- 碧蓝档案正文美化-外链版",
+									"  version: 1.6",
+									"  mode: external-link",
+									"-->",
+									"<!DOCTYPE html>",
+									'<html lang="zh-CN"><head><meta charset="UTF-8"><title>正文美化</title></head>',
+									'<body><article id="kivotos-story">$1</article></body></html>',
+									"```",
+								].join("\n"),
+								trimStrings: [],
+								placement: [2],
+								disabled: false,
+								markdownOnly: true,
+								promptOnly: false,
+								runOnEdit: true,
+								substituteRegex: 0,
+							},
+						],
+					},
+				},
+			};
+
+			const importRes = await fetch(`${info.url}/api/import`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-filename": encodeURIComponent("kivotos-v16.json"),
+				},
+				body: JSON.stringify(kivotosV16Card),
+			});
+			expect(importRes.status).toBe(201);
+			const imported = (await importRes.json()) as { id: string };
+
+			// 1. Cover path (first_mes: 【碧蓝档案封面】 -> regex_scripts[1] with "``` text\n<!DOCTYPE html>")
+			const chatRes = await fetch(`${info.url}/api/chats`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ characterId: imported.id, title: "Kivotos V1.6 Full Pipeline" }),
+			});
+			expect(chatRes.status).toBe(201);
+			const chat = (await chatRes.json()) as {
+				id: string;
+				messages: Array<{
+					id: string;
+					displayContent: string;
+					iframeBlocks?: Array<{ id: string; html: string; wrappedHtml: string }>;
+				}>;
+			};
+			const msg0 = chat.messages[0];
+			expect(msg0.iframeBlocks).toHaveLength(1);
+			expect(msg0.iframeBlocks?.[0].html).toContain('id="kivotos-cover"');
+			expect(msg0.iframeBlocks?.[0].wrappedHtml.match(/<!DOCTYPE html>/gi)).toHaveLength(1);
+			expect(msg0.displayContent).not.toContain("<!DOCTYPE html>");
+
+			// 2. Opening path (alternate_greetings[0]: 【碧蓝档案开局】 -> regex_scripts[0] with "``` text\n<!DOCTYPE html>")
+			const swipeOpeningRes = await fetch(`${info.url}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ action: "swipe", messageId: msg0.id, swipeId: 1 }),
+			});
+			expect(swipeOpeningRes.status).toBe(200);
+			const swipeOpening = (await swipeOpeningRes.json()) as typeof chat;
+			expect(swipeOpening.messages[0].iframeBlocks).toHaveLength(1);
+			expect(swipeOpening.messages[0].iframeBlocks?.[0].html).toContain('id="kivotos-opening"');
+			expect(swipeOpening.messages[0].displayContent).not.toContain("<!DOCTYPE html>");
+
+			// 3. Story body beautifier path (regex_scripts[7] with "```text\n<!-- ... -->\n<!DOCTYPE html>")
+			const swipeStoryRes = await fetch(`${info.url}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ action: "swipe", messageId: msg0.id, swipeId: 2 }),
+			});
+			expect(swipeStoryRes.status).toBe(200);
+			const swipeStory = (await swipeStoryRes.json()) as typeof chat;
+			expect(swipeStory.messages[0].iframeBlocks).toHaveLength(1);
+			expect(swipeStory.messages[0].iframeBlocks?.[0].html).toContain("夏莱办公室的午后阳光洒在桌面上。");
+			expect(swipeStory.messages[0].iframeBlocks?.[0].wrappedHtml.match(/<!DOCTYPE html>/gi)).toHaveLength(1);
+			expect(swipeStory.messages[0].displayContent).not.toContain("<!DOCTYPE html>");
+		} finally {
+			await server.stop();
+		}
+	});
 });

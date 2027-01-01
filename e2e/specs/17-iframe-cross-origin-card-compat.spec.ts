@@ -488,4 +488,184 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		expect(consoleErrors).toEqual([]);
 		expect(pageErrors).toEqual([]);
 	});
+
+	test("Kivotos V1.6 regex_scripts (cover ``` text, opening ``` text, story beautifier ```text with leading HTML comments) all mount real iframes with zero raw <!DOCTYPE html> code blocks", async ({
+		page,
+		appServer,
+	}) => {
+		const { baseUrl } = appServer;
+		const consoleErrors: string[] = [];
+		const pageErrors: string[] = [];
+
+		page.on("console", (msg) => {
+			if (msg.type() === "error") consoleErrors.push(msg.text());
+		});
+		page.on("pageerror", (err) => {
+			pageErrors.push(err.message);
+		});
+
+		const kivotosV16Card = {
+			spec: "chara_card_v3",
+			spec_version: "3.0",
+			data: {
+				name: "在基沃托斯跟学生们涩涩的日子V1.6",
+				description: "碧蓝档案大世界 V1.6 真实正则路径回归测试",
+				first_mes: "【碧蓝档案封面】",
+				alternate_greetings: [
+					"【碧蓝档案开局】",
+					[
+						"<ba_story>夏莱办公桌上的终端亮起蓝光，新的日常正式开始。</ba_story>",
+						"",
+						"``` js",
+						'const inertSnippet = "<!DOCTYPE html><html><body>code only</body></html>";',
+						"```",
+					].join("\n"),
+				],
+				extensions: {
+					regex_scripts: [
+						{
+							id: "kivotos-v16-opening",
+							scriptName: "碧蓝档案开局",
+							findRegex: "/【碧蓝档案开局】/g",
+							replaceString: [
+								"``` text",
+								"<!DOCTYPE html>",
+								'<html lang="zh-CN">',
+								'<head><meta charset="UTF-8"><title>碧蓝档案开局</title>',
+								"<style>body{margin:0;padding:24px;min-height:180px;background:#0f172a;color:#e0f2fe;font-family:system-ui,sans-serif}</style>",
+								"</head>",
+								"<body>",
+								'  <h2 id="opening-heading">基沃托斯 · 开局选择</h2>',
+								'  <button type="button" id="opening-btn">选择夏莱路线</button>',
+								'  <div id="opening-state">未选择</div>',
+								"  <script>document.getElementById('opening-btn').addEventListener('click',function(){document.getElementById('opening-state').textContent='已进入夏莱路线';});</script>",
+								"</body>",
+								"</html>",
+								"```",
+							].join("\n"),
+							trimStrings: [],
+							placement: [2],
+							disabled: false,
+							markdownOnly: true,
+							promptOnly: false,
+							runOnEdit: true,
+							substituteRegex: 0,
+						},
+						{
+							id: "kivotos-v16-cover",
+							scriptName: "碧蓝档案封面",
+							findRegex: "/【碧蓝档案封面】/g",
+							replaceString: [
+								"``` text",
+								"<!DOCTYPE html>",
+								'<html lang="zh-CN">',
+								'<head><meta charset="UTF-8"><title>碧蓝档案封面</title>',
+								"<style>body{margin:0;padding:24px;min-height:200px;background:linear-gradient(135deg,#082f49,#1e3a8a);color:#f0f9ff;font-family:system-ui,sans-serif}</style>",
+								"</head>",
+								"<body>",
+								'  <h1 id="cover-title">碧蓝档案封面 · V1.6</h1>',
+								'  <p id="cover-sub">空间空格围栏 ``` text 渲染正常</p>',
+								"</body>",
+								"</html>",
+								"```",
+							].join("\n"),
+							trimStrings: [],
+							placement: [2],
+							disabled: false,
+							markdownOnly: true,
+							promptOnly: false,
+							runOnEdit: true,
+							substituteRegex: 0,
+						},
+						{
+							id: "kivotos-v16-body-beautifier",
+							scriptName: "碧蓝档案正文美化-外链版",
+							findRegex: "/<ba_story>([\\s\\S]*?)<\\/ba_story>/g",
+							replaceString: [
+								"```text",
+								"<!-- 碧蓝档案正文美化-外链版",
+								"  version: 1.6",
+								"  note: leading multiline HTML comment before DOCTYPE",
+								"-->",
+								"<!DOCTYPE html>",
+								'<html lang="zh-CN">',
+								'<head><meta charset="UTF-8"><title>正文美化</title>',
+								"<style>body{margin:0;padding:20px;min-height:180px;background:#111827;color:#f8fafc;font-family:system-ui,sans-serif}.story-box{border-left:4px solid #38bdf8;padding:12px 16px;background:#1e293b}</style>",
+								"</head>",
+								"<body>",
+								'  <div class="story-box" id="story-beautified">$1</div>',
+								"</body>",
+								"</html>",
+								"```",
+							].join("\n"),
+							trimStrings: [],
+							placement: [2],
+							disabled: false,
+							markdownOnly: true,
+							promptOnly: false,
+							runOnEdit: true,
+							substituteRegex: 0,
+						},
+					],
+				},
+			},
+		};
+
+		const importRes = await page.request.post(`${baseUrl}/api/import`, {
+			headers: {
+				"content-type": "application/json",
+				"x-filename": encodeURIComponent("kivotos-v16-real-paths.json"),
+			},
+			data: Buffer.from(JSON.stringify(kivotosV16Card), "utf-8"),
+		});
+		expect(importRes.status()).toBe(201);
+		const createdChar = (await importRes.json()) as { id: string };
+
+		const chatRes = await page.request.post(`${baseUrl}/api/chats`, {
+			data: { characterId: createdChar.id, title: "基沃托斯V1.6三路径验证" },
+		});
+		expect(chatRes.ok()).toBe(true);
+
+		await page.goto(baseUrl);
+		const chatRow = page.locator("#chat-list .item-row", { hasText: "基沃托斯V1.6三路径验证" });
+		await expect(chatRow).toBeVisible();
+		await chatRow.locator(".item-name-btn").click();
+
+		// Path 1: Cover (【碧蓝档案封面】 -> regex_scripts[1] with "``` text\n<!DOCTYPE html>")
+		const coverIframe = page.locator("iframe.iframe-widget").first();
+		await expect(coverIframe).toBeVisible({ timeout: 10000 });
+		await expect(coverIframe.contentFrame().locator("#cover-title")).toHaveText("碧蓝档案封面 · V1.6");
+		await expect.poll(async () => (await coverIframe.boundingBox())?.height ?? 0).toBeGreaterThan(150);
+		const msgBody = page.locator(".message .message-body").first();
+		await expect(msgBody.locator("pre code")).toHaveCount(0);
+		expect((await msgBody.textContent()) ?? "").not.toContain("<!DOCTYPE html>");
+
+		// Path 2: Opening swipe (【碧蓝档案开局】 -> regex_scripts[0] with "``` text\n<!DOCTYPE html>")
+		await page.locator('[data-testid="msg-swipe-next-btn"]').first().click();
+		const openingIframe = page.locator("iframe.iframe-widget").first();
+		await expect(openingIframe).toBeVisible({ timeout: 10000 });
+		const openingFrame = openingIframe.contentFrame();
+		await expect(openingFrame.locator("#opening-heading")).toHaveText("基沃托斯 · 开局选择");
+		await openingFrame.locator("#opening-btn").click();
+		await expect(openingFrame.locator("#opening-state")).toHaveText("已进入夏莱路线");
+		await expect.poll(async () => (await openingIframe.boundingBox())?.height ?? 0).toBeGreaterThan(150);
+		await expect(msgBody.locator("pre code")).toHaveCount(0);
+		expect((await msgBody.textContent()) ?? "").not.toContain("<!DOCTYPE html>");
+
+		// Path 3: Story body beautifier (regex_scripts[7] with "```text\n<!-- ... -->\n<!DOCTYPE html>")
+		await page.locator('[data-testid="msg-swipe-next-btn"]').first().click();
+		const storyIframe = page.locator("iframe.iframe-widget").first();
+		await expect(storyIframe).toBeVisible({ timeout: 10000 });
+		await expect(storyIframe.contentFrame().locator("#story-beautified")).toContainText("夏莱办公桌上的终端亮起蓝光");
+		await expect.poll(async () => (await storyIframe.boundingBox())?.height ?? 0).toBeGreaterThan(150);
+		// Ordinary "``` js" code block remains inert with clean language badge "js", while zero raw <!DOCTYPE html> HTML doc leaks
+		const jsBlock = msgBody.locator('[data-testid="md-code-block"]').first();
+		await expect(jsBlock).toBeVisible();
+		await expect(jsBlock.locator(".md-code-lang")).toHaveText("js");
+		await expect(jsBlock.locator("pre code")).toContainText("inertSnippet");
+		expect((await msgBody.textContent()) ?? "").not.toContain("碧蓝档案正文美化-外链版");
+
+		expect(consoleErrors).toEqual([]);
+		expect(pageErrors).toEqual([]);
+	});
 });

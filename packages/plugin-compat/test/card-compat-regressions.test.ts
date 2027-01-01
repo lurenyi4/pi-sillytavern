@@ -1378,9 +1378,28 @@ describe("real-world character card compatibility regressions", () => {
 		const fourBacktickText = `\`\`\`\`text\n${kivotosDoc}\n\`\`\`\``;
 		expect(extractIframeBlocks(fourBacktickText).blocks).toHaveLength(1);
 
-		// 5. Leading HTML comment before <!DOCTYPE html> inside ```text
-		const withComment = `\`\`\`text\n<!-- 碧蓝档案大世界 v2 -->\n${kivotosDoc}\n\`\`\``;
-		expect(extractIframeBlocks(withComment).blocks).toHaveLength(1);
+		// 5. Leading HTML comment(s) + BOM before <!DOCTYPE html> inside ```text (regex_scripts[7] pattern)
+		const withComment = `\`\`\`text\n<!-- 碧蓝档案正文美化-外链版\n  version: 1.6\n  author: Kivotos\n-->\n<!-- second header comment -->\n${kivotosDoc}\n\`\`\``;
+		const resComment = extractIframeBlocks(withComment);
+		expect(resComment.blocks).toHaveLength(1);
+		expect(resComment.blocks[0].html).toContain("<title>碧蓝档案大世界</title>");
+		expect(resComment.textWithPlaceholders).not.toContain("<!DOCTYPE html>");
+
+		// 5b. Space after opening backticks (``` text and ``` html — regex_scripts[0] & regex_scripts[1] pattern)
+		for (const spacedInfo of [" text", "  text", "\ttext", " html", "  html"]) {
+			const spacedRes = extractIframeBlocks(`\`\`\`${spacedInfo}\n${kivotosDoc}\n\`\`\``);
+			expect(spacedRes.blocks, `spaced info="${spacedInfo}"`).toHaveLength(1);
+			expect(spacedRes.blocks[0].source).toBe("fenced_html");
+			expect(spacedRes.blocks[0].html).toContain("<title>碧蓝档案大世界</title>");
+			expect(spacedRes.textWithPlaceholders).not.toContain("<!DOCTYPE html>");
+		}
+
+		// 5c. Inline leading HTML comment on bare opening fence line + wrapIframeHtml BOM/comment prologue
+		const inlineCommentBare = `\`\`\` <!-- 碧蓝档案正文美化 -->\n${kivotosDoc}\n\`\`\``;
+		expect(extractIframeBlocks(inlineCommentBare).blocks).toHaveLength(1);
+		const wrappedWithBomComment = wrapIframeHtml(`\uFEFF<!-- 碧蓝档案正文美化-外链版\n  v1.6\n-->\n${kivotosDoc}`);
+		expect(wrappedWithBomComment.match(/<!DOCTYPE html>/gi)).toHaveLength(1);
+		expect(wrappedWithBomComment).toContain("window.TavernHelper");
 
 		// 6. Inner ``` line inside <script> must NOT prematurely truncate the HTML document
 		const withScriptBackticks = [

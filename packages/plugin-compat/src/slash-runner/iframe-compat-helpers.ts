@@ -1247,9 +1247,9 @@ const HTML_ELIGIBLE_FENCE_LANGS = new Set([
 const HTML_INLINE_DOC_START_RE = /^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i;
 
 function isHtmlEligibleFenceInfo(infoString: string): boolean {
-	const trimmed = infoString.trim();
+	const trimmed = infoString.replace(/^\uFEFF/, "").trim();
 	if (!trimmed) return true;
-	if (HTML_INLINE_DOC_START_RE.test(trimmed)) return true;
+	if (trimmed.startsWith("<!--") || HTML_INLINE_DOC_START_RE.test(trimmed)) return true;
 	const firstToken = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
 	return HTML_ELIGIBLE_FENCE_LANGS.has(firstToken);
 }

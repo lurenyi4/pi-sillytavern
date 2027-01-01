@@ -2236,7 +2236,7 @@ function isTagNameDelimiter(ch: string | undefined): boolean {
 function skipWhitespaceAndComments(html: string, start: number): number {
 	let pos = start;
 	while (pos < html.length) {
-		while (pos < html.length && isAsciiWhitespace(html.charCodeAt(pos))) {
+		while (pos < html.length && (isAsciiWhitespace(html.charCodeAt(pos)) || html.charCodeAt(pos) === 0xfeff)) {
 			pos++;
 		}
 		if (html.startsWith("<!--", pos)) {
@@ -2469,12 +2469,15 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 	let working = replaceFencedCodeBlocks(
 		content,
 		(block) => {
-			const infoTrimmed = block.infoString.trim();
+			const infoTrimmed = block.infoString.replace(/^\uFEFF/, "").trim();
 			let langLower = "";
 			let effectiveInner = block.inner;
 
-			if (BARE_FENCE_HTML_DOC_RE.test(infoTrimmed)) {
-				// Inline opening HTML right after fence markers (e.g. ```<!DOCTYPE html>)
+			const infoFirstTagPos = skipWhitespaceAndComments(infoTrimmed, 0);
+			const infoFromFirstTag = infoFirstTagPos >= 0 ? infoTrimmed.slice(infoFirstTagPos) : infoTrimmed;
+			if (infoTrimmed.startsWith("<!--") || BARE_FENCE_HTML_DOC_RE.test(infoFromFirstTag)) {
+				// Inline opening HTML or leading HTML comment right after fence markers
+				// (e.g. ```<!DOCTYPE html> or ``` <!-- comment -->\n<!DOCTYPE html>)
 				effectiveInner = effectiveInner ? `${infoTrimmed}\n${effectiveInner}` : infoTrimmed;
 			} else if (infoTrimmed.length > 0) {
 				const wsMatch = /\s+/.exec(infoTrimmed);
