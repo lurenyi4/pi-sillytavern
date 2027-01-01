@@ -562,4 +562,119 @@ describe("Server local Pi config integration", () => {
 		expect(seenModelsUrl).not.toContain("key=");
 		expect(testBody.provider ?? "google-ai-ultra").toBe("google-ai-ultra");
 	});
+
+	it("auto-refreshes expired google-ai-ultra OAuth token and streams SSE chat replies with Bearer auth (no ?key=)", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const oldAccess = "ya29.chat-expired-ultra-access-111";
+		const oldRefresh = "1//chat-ultra-refresh-222";
+		const freshAccess = "ya29.chat-refreshed-ultra-access-333";
+
+		let refreshCalls = 0;
+		let seenGenerateUrl = "";
+		let seenGenerateAuth = "";
+		let seenGoogApiKey: string | undefined;
+
+		const mockGoogleServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/token" && req.method === "POST") {
+				refreshCalls++;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: freshAccess, expires_in: 3600 }));
+				return;
+			}
+			if (req.url?.includes(":streamGenerateContent") && req.method === "POST") {
+				seenGenerateUrl = req.url;
+				seenGenerateAuth = String(req.headers.authorization ?? "");
+				seenGoogApiKey = req.headers["x-goog-api-key"] as string | undefined;
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				res.end(
+					'data: {"candidates":[{"content":{"parts":[{"text":"Hello from refreshed "}]},"finishReason":null}]}\n\n' +
+						'data: {"candidates":[{"content":{"parts":[{"text":"Google AI Ultra!"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":12,"candidatesTokenCount":6}}\n\n',
+				);
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockGoogleServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockGoogleServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockGoogleServer.closeAllConnections?.();
+					mockGoogleServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-ultra-chat-");
+		const piDir = makeTempDir("pi-st-agent-ultra-chat-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"google-ai-ultra": {
+						baseUrl: `http://127.0.0.1:${mockPort}`,
+						api: "google-generative-ai",
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: oldAccess,
+					refresh: oldRefresh,
+					expires: Date.now() - 60_000,
+					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// Create a chat and stream a turn via POST /api/chats/:id/generate
+		const chatRes = await fetch(`${info.url}/api/chats`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ title: "Ultra OAuth Stream Test" }),
+		});
+		expect(chatRes.status).toBe(201);
+		const chat = (await chatRes.json()) as { id: string };
+
+		const genRes = await fetch(`${info.url}/api/chats/${encodeURIComponent(chat.id)}/generate`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ userMessage: "Hi Gemini Ultra!" }),
+		});
+		expect(genRes.status).toBe(200);
+		const sseBody = await genRes.text();
+		expect(sseBody).toContain("Hello from refreshed ");
+		expect(sseBody).toContain("Google AI Ultra!");
+		expect(sseBody).not.toContain(oldAccess);
+		expect(sseBody).not.toContain(oldRefresh);
+		expect(sseBody).not.toContain(freshAccess);
+
+		expect(refreshCalls).toBe(1);
+		expect(seenGenerateAuth).toBe(`Bearer ${freshAccess}`);
+		expect(seenGoogApiKey).toBeUndefined();
+		expect(seenGenerateUrl).not.toContain("key=");
+
+		// Verify atomic auth.json writeback persisted freshAccess
+		const persisted = JSON.parse(readFileSync(join(piDir, "auth.json"), "utf8")) as Record<
+			string,
+			Record<string, unknown>
+		>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(freshAccess);
+	});
 });

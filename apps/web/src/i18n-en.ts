@@ -199,6 +199,7 @@ export const EN_MESSAGES = {
 	"msg.edit": "Edit",
 	"msg.delete": "Delete",
 	"msg.thoughtProcess": "Thought Process",
+	"msg.renderingInteractiveView": "Rendering interactive view...",
 	"msg.editAria": "Edit message content",
 	"msg.editHint": "Ctrl/Cmd+Enter to save · Esc to cancel",
 	"welcome.title": "Welcome to pi-sillytavern",

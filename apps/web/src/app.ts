@@ -10,7 +10,7 @@ import {
 	setLocale,
 	t,
 } from "./i18n.js";
-import { escapeHtml, renderRichMarkdown } from "./markdown.js";
+import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
 import { VirtualMessageList } from "./virtual-list.js";
@@ -3158,13 +3158,20 @@ function buildMessageElement(
 		for (const block of msg.iframeBlocks) {
 			const scopedBlockId = `${msg.id}::${block.id}`;
 			const iframe = document.createElement("iframe");
-			iframe.className = "iframe-widget";
+			iframe.className = "iframe-widget is-loading";
 			iframe.setAttribute(
 				"sandbox",
 				"allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads",
 			);
 			iframe.dataset.blockId = scopedBlockId;
 			iframe.dataset.messageId = msg.id;
+			iframe.addEventListener(
+				"load",
+				() => {
+					iframe.classList.remove("is-loading");
+				},
+				{ once: true },
+			);
 			const widgetNs = `${state.activeChat?.characterId || state.activeCharacterId || "global"}:${scopedBlockId}`;
 			iframe.srcdoc = injectIframeStorageBootstrap(block.wrappedHtml, widgetNs);
 			iframe.title = `Widget ${scopedBlockId}`;
@@ -3932,7 +3939,7 @@ async function streamGeneration(
 
 		const textBody = liveCard.querySelector<HTMLDivElement>(".message-body");
 		if (textBody) {
-			textBody.innerHTML = text ? renderRichMarkdown(text) : "";
+			textBody.innerHTML = text ? renderStreamingMarkdown(text, t("msg.renderingInteractiveView")) : "";
 		}
 		virtualList?.remeasureItem(targetMessageId);
 	};

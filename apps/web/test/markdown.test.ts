@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { renderRichMarkdown } from "../src/markdown.ts";
+import { renderRichMarkdown, renderStreamingMarkdown } from "../src/markdown.ts";
 
 describe("renderRichMarkdown — placeholder hardening & code-context isolation (P1.2)", () => {
 	it("prevents PUA sentinel spoofing in plain text and link URLs", () => {
@@ -83,5 +83,40 @@ describe("renderRichMarkdown — placeholder hardening & code-context isolation 
 		expect(html).not.toContain("<code> text\n");
 		expect(html).toContain('<span class="md-code-lang">js</span>');
 		expect(html).toContain("<pre><code>const answer = 42;</code></pre>");
+	});
+
+	it("masks closed and in-progress HTML document fences (including leading comments) during streaming without affecting normal code blocks", () => {
+		const streamingKivotos = [
+			"Intro text",
+			"",
+			"```text",
+			"<!-- Kivotos regex_scripts[7] header -->",
+			"<!DOCTYPE html>",
+			"<html><head><title>Kivotos</title></head><body><div>Loading...",
+		].join("\n");
+		const streamingHtml = renderStreamingMarkdown(streamingKivotos, "Rendering interactive view...");
+		expect(streamingHtml).toContain("Intro text");
+		expect(streamingHtml).toContain('data-testid="iframe-loading-placeholder"');
+		expect(streamingHtml).toContain("Rendering interactive view...");
+		expect(streamingHtml).not.toContain("&lt;!DOCTYPE html&gt;");
+
+		const closedKivotos = `${streamingKivotos}</div></body></html>\n\`\`\``;
+		const closedHtml = renderStreamingMarkdown(closedKivotos, "Rendering interactive view...");
+		expect(closedHtml).toContain('data-testid="iframe-loading-placeholder"');
+		expect(closedHtml).not.toContain("&lt;!DOCTYPE html&gt;");
+
+		const normalCode = [
+			"```text",
+			"plain note without html",
+			"```",
+			"",
+			"```js",
+			'const s = "<!DOCTYPE html>";',
+			"```",
+		].join("\n");
+		const normalHtml = renderStreamingMarkdown(normalCode);
+		expect(normalHtml).not.toContain('data-testid="iframe-loading-placeholder"');
+		expect(normalHtml).toContain("plain note without html");
+		expect(normalHtml).toContain("const s = &quot;&lt;!DOCTYPE html&gt;&quot;;");
 	});
 });

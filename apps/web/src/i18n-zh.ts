@@ -201,6 +201,7 @@ export const ZH_CN_MESSAGES: Record<TranslationKey, string> = {
 	"msg.edit": "编辑",
 	"msg.delete": "删除",
 	"msg.thoughtProcess": "思考过程",
+	"msg.renderingInteractiveView": "正在渲染交互界面...",
 	"msg.editAria": "编辑消息内容",
 	"msg.editHint": "Ctrl/Cmd+Enter 保存 · Esc 取消",
 	"welcome.title": "欢迎使用 pi-sillytavern",

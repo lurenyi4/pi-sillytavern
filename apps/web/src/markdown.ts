@@ -280,3 +280,87 @@ export function renderRichMarkdown(text: string): string {
 	}
 	return html;
 }
+
+const STREAMING_HTML_DOC_START_RE =
+	/^\s*(?:\uFEFF)?(?:<!--[\s\S]*?-->\s*)*(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i;
+const STREAMING_HTML_FENCE_LANGS = new Set([
+	"",
+	"html",
+	"htm",
+	"html5",
+	"text/html",
+	"text",
+	"txt",
+	"plaintext",
+	"plain",
+]);
+
+function buildIframeLoadingPlaceholder(label: string): string {
+	return (
+		`<div class="iframe-loading-placeholder" data-testid="iframe-loading-placeholder" role="status" aria-live="polite">` +
+		`<span class="iframe-loading-spinner" aria-hidden="true"></span>` +
+		`<span class="iframe-loading-text">${escapeHtml(label)}</span>` +
+		`</div>`
+	);
+}
+
+/**
+ * Renders live-streaming assistant text while masking closed or in-progress HTML document
+ * blocks (e.g. ```` ```text\n<!-- comment -->\n<!DOCTYPE html>... ````) with a lightweight
+ * loading placeholder so users never see a jarring flash of raw HTML source before the
+ * interactive iframe mounts.
+ */
+export function renderStreamingMarkdown(text: string, loadingLabel = "Rendering interactive view..."): string {
+	const nonce = createRenderNonce(text);
+	const loadingSentinel = (idx: number) => `\uE000LOAD_${nonce}_${idx}\uE001`;
+	const loadingTokens: string[] = [];
+
+	const addPlaceholder = (): string => {
+		const idx = loadingTokens.length;
+		loadingTokens.push(buildIframeLoadingPlaceholder(loadingLabel));
+		return `\n${loadingSentinel(idx)}\n`;
+	};
+
+	// 1. Mask complete fenced HTML document blocks (including leading HTML comments before <!DOCTYPE html>)
+	let working = text.replace(
+		/```[ \t]*([a-zA-Z0-9_/+.-]*)[ \t]*\r?\n([\s\S]*?)```/g,
+		(full, rawLang: string, body: string) => {
+			const lang = rawLang.trim().toLowerCase();
+			if (STREAMING_HTML_FENCE_LANGS.has(lang) && STREAMING_HTML_DOC_START_RE.test(body)) {
+				return addPlaceholder();
+			}
+			return full;
+		},
+	);
+
+	// 2. Mask an in-progress (unclosed) fenced HTML document block at the tail of the stream
+	const unclosedFenceRe = /```[ \t]*([a-zA-Z0-9_/+.-]*)[ \t]*\r?\n([\s\S]*)$/;
+	const unclosedMatch = unclosedFenceRe.exec(working);
+	if (unclosedMatch) {
+		const lang = unclosedMatch[1].trim().toLowerCase();
+		const body = unclosedMatch[2];
+		const isExplicitHtml = lang === "html" || lang === "htm" || lang === "html5" || lang === "text/html";
+		if (
+			(isExplicitHtml && (body.trim().length === 0 || body.trimStart().startsWith("<"))) ||
+			(STREAMING_HTML_FENCE_LANGS.has(lang) && STREAMING_HTML_DOC_START_RE.test(body))
+		) {
+			working = `${working.slice(0, unclosedMatch.index)}${addPlaceholder()}`;
+		}
+	}
+
+	// 3. Mask raw unfenced <!DOCTYPE html> ... documents while streaming
+	const rawDocRe = /(?:^|\n)[ \t]*(?:<!--[\s\S]*?-->\s*)*<!doctype\s+html\b[\s\S]*$/i;
+	const rawDocMatch = rawDocRe.exec(working);
+	if (rawDocMatch && !working.slice(0, rawDocMatch.index).includes("```")) {
+		working = `${working.slice(0, rawDocMatch.index)}${addPlaceholder()}`;
+	}
+
+	let html = renderRichMarkdown(working);
+	for (let i = 0; i < loadingTokens.length; i++) {
+		const token = loadingTokens[i];
+		html = html
+			.replace(`<p class="md-p">${loadingSentinel(i)}</p>`, () => token)
+			.replace(loadingSentinel(i), () => token);
+	}
+	return html;
+}
