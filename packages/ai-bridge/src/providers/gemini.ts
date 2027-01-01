@@ -84,10 +84,9 @@ export class GeminiProvider implements LLMProvider {
 		const trimmedBaseURL = options.baseURL?.trim() || undefined;
 		const allowEnvFallback = isSameOriginUrl(trimmedBaseURL, DEFAULT_GEMINI_BASE_URL);
 		const resolvedApiKey = options.apiKey ?? (allowEnvFallback ? undefined : "");
-		const httpOptions: Record<string, unknown> = {};
-		if (trimmedBaseURL) {
-			httpOptions.baseUrl = trimmedBaseURL;
-		}
+		const httpOptions: Record<string, unknown> = {
+			baseUrl: trimmedBaseURL || DEFAULT_GEMINI_BASE_URL,
+		};
 		if (options.headers && Object.keys(options.headers).length > 0) {
 			httpOptions.headers = { ...options.headers };
 		}
@@ -104,7 +103,7 @@ export class GeminiProvider implements LLMProvider {
 				: (new GoogleGenAI({
 						vertexai: false,
 						apiKey: resolvedApiKey,
-						...(Object.keys(httpOptions).length > 0 ? { httpOptions } : {}),
+						httpOptions,
 					}) as unknown as GeminiClientLike));
 		this.explicitCacheMinTokens = options.defaultExplicitCacheMinTokens ?? 4096;
 		this.explicitCacheRefreshDeltaTokens = options.explicitCacheRefreshDeltaTokens ?? 4096;

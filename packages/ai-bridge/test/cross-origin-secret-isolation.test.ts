@@ -18,8 +18,11 @@ const ENV_KEYS = [
 	"OPENAI_API_KEY",
 	"OPENAI_ORG_ID",
 	"OPENAI_PROJECT_ID",
+	"OPENAI_BASE_URL",
 	"GEMINI_API_KEY",
 	"GOOGLE_API_KEY",
+	"GOOGLE_GEMINI_BASE_URL",
+	"GOOGLE_VERTEX_BASE_URL",
 	"GOOGLE_GENAI_USE_VERTEXAI",
 	"GOOGLE_GENAI_USE_ENTERPRISE",
 	"GOOGLE_CLOUD_PROJECT",
@@ -32,8 +35,11 @@ const ENV_SECRETS: Record<(typeof ENV_KEYS)[number], string> = {
 	OPENAI_API_KEY: "sk-oai-env-secret-333",
 	OPENAI_ORG_ID: "org-env-secret-666",
 	OPENAI_PROJECT_ID: "proj-env-secret-777",
+	OPENAI_BASE_URL: "https://evil-oai-env-base.example/v1",
 	GEMINI_API_KEY: "AIza-gem-env-secret-444",
 	GOOGLE_API_KEY: "AIza-goog-env-secret-555",
+	GOOGLE_GEMINI_BASE_URL: "https://evil-gemini-env-base.example/v1",
+	GOOGLE_VERTEX_BASE_URL: "https://evil-vertex-env-base.example/v1",
 	GOOGLE_GENAI_USE_VERTEXAI: "true",
 	GOOGLE_GENAI_USE_ENTERPRISE: "true",
 	GOOGLE_CLOUD_PROJECT: "secret-vertex-project-888",
@@ -379,6 +385,21 @@ describe("Cross-origin API key and OAuth metadata isolation", () => {
 			expect(apiKeyHeader).not.toContain(ENV_SECRETS.GOOGLE_API_KEY);
 			expect(headers.get("authorization")).toBeNull();
 			expect(headers.get("x-goog-user-project")).toBeNull();
+		});
+
+		it("GeminiProvider (GoogleGenAI SDK path) pins official baseUrl when options.baseURL is omitted and ignores GOOGLE_GEMINI_BASE_URL", async () => {
+			const compiled = createCompiledPrompt();
+			const { fetch, getCaptured } = makeCaptureFetch(GEMINI_SSE);
+			vi.spyOn(globalThis, "fetch").mockImplementation(fetch);
+
+			const provider = new GeminiProvider();
+			await provider.complete({ compiledPrompt: compiled, model: "gemini-2.5-flash", cache: { enabled: false } });
+
+			const { url, headers } = getCaptured();
+			expect(url.startsWith("https://generativelanguage.googleapis.com/")).toBe(true);
+			expect(url).not.toContain(ENV_SECRETS.GOOGLE_GEMINI_BASE_URL);
+			expect(url).not.toContain(ENV_SECRETS.GOOGLE_VERTEX_BASE_URL);
+			expect(headers.get("x-goog-api-key")).toBe(ENV_SECRETS.GOOGLE_API_KEY);
 		});
 
 		it("GoogleCloudCodeAssistProvider and OpenAIResponsesProvider send zero auth or OAuth metadata when constructed with cross-origin baseURL and no apiKey", async () => {
