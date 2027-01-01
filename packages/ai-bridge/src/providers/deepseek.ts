@@ -293,6 +293,9 @@ export class DeepSeekProvider implements LLMProvider {
 			if (chunkCount === 0) {
 				throw new Error("Provider returned an empty stream response");
 			}
+			if (finishReason === undefined) {
+				throw new Error("Provider stream ended prematurely without a terminal finish_reason");
+			}
 
 			yield {
 				type: "done",

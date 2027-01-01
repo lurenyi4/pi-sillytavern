@@ -575,6 +575,8 @@ export interface IframeClientShimOptions {
 	iframeName?: string;
 	/** Optional initial context snapshot for `SillyTavern.getContext()`. */
 	contextSnapshot?: IframeContextSnapshot;
+	/** Optional explicit host origin (e.g. `http://127.0.0.1:3000`) for loading `/vendor/vue.global.prod.js` in opaque-origin srcdoc iframes. */
+	vendorBaseUrl?: string;
 }
 
 export interface InitialIframeStorageSnapshot {
@@ -646,23 +648,6 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	return `(function () {
 	if (window.__piStShimInstalled) return;
 	window.__piStShimInstalled = true;
-	// Fallback: inherit host-provided Vue 3 & Lodash runtimes when running in same-origin iframe.
-	// wrapIframeHtml and wrapTavernHelperScriptHtml also load /vendor/vue.global.prod.js synchronously
-	// in the iframe's own realm so Vue.createApp(...).mount("#selector") binds to the iframe's document.
-	if (!window.Vue) {
-		try {
-			if (window.parent && window.parent !== window && window.parent.Vue) {
-				window.Vue = window.parent.Vue;
-			}
-		} catch (_vueErr) {}
-	}
-	if (!window._) {
-		try {
-			if (window.parent && window.parent !== window && window.parent._) {
-				window._ = window.parent._;
-			}
-		} catch (_lodashErr) {}
-	}
 	// Remap deprecated "unload" listeners to "pagehide" to avoid Chromium Permissions-Policy console errors
 	if (typeof window.addEventListener === "function") {
 		var origAddEventListener = window.addEventListener.bind(window);
@@ -2388,10 +2373,27 @@ function findPrologueHeadInsertion(html: string): { kind: "after_head" | "after_
  * Wraps an HTML document/fragment with the inline `TavernHelper` client shim `<script>`
  * so it can be safely rendered inside `<iframe sandbox="allow-scripts" srcdoc="...">`.
  */
-const VENDOR_VUE_SCRIPT_TAG = '<script src="/vendor/vue.global.prod.js"></script>';
+/**
+ * Builds the `<script>` tag that loads Vue 3 in the iframe's own realm.
+ * When `vendorBaseUrl` is a valid `http:`/`https:` origin, resolves `/vendor/vue.global.prod.js`
+ * against that origin so opaque-origin `srcdoc` iframes can load it without `allow-same-origin`.
+ */
+export function buildVendorVueScriptTag(vendorBaseUrl?: string): string {
+	if (vendorBaseUrl) {
+		try {
+			const parsed = new URL(vendorBaseUrl);
+			if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+				return `<script src="${parsed.origin}/vendor/vue.global.prod.js"></script>`;
+			}
+		} catch {
+			// Fall back to relative path when vendorBaseUrl is not a valid absolute URL
+		}
+	}
+	return '<script src="/vendor/vue.global.prod.js"></script>';
+}
 
 export function wrapIframeHtml(html: string, options: IframeClientShimOptions = {}): string {
-	const scriptTag = `<script>${generateIframeClientShim(options)}</script>${VENDOR_VUE_SCRIPT_TAG}`;
+	const scriptTag = `<script>${generateIframeClientShim(options)}</script>${buildVendorVueScriptTag(options.vendorBaseUrl)}`;
 	const insertion = findPrologueHeadInsertion(html);
 	if (insertion.kind === "after_head") {
 		return `${html.slice(0, insertion.index)}\n${scriptTag}${html.slice(insertion.index)}`;

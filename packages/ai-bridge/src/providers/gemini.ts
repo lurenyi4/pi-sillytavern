@@ -420,6 +420,9 @@ export class GeminiProvider implements LLMProvider {
 			if (chunkCount === 0) {
 				throw new Error("Provider returned an empty stream response");
 			}
+			if (finishReason === undefined) {
+				throw new Error("Gemini stream ended prematurely without a terminal finishReason");
+			}
 
 			yield {
 				type: "done",

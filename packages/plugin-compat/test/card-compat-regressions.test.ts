@@ -56,9 +56,9 @@ describe("real-world character card compatibility regressions", () => {
 			},
 		});
 
-		// Same-origin Vue 3 & Lodash 4 inheritance
-		expect(shim).toContain("window.parent.Vue");
-		expect(shim).toContain("window.parent._");
+		// Opaque-origin safety: shim must NOT attempt same-origin window.parent.Vue or window.parent._ reads
+		expect(shim).not.toContain("window.parent.Vue");
+		expect(shim).not.toContain("window.parent._");
 
 		// Direct SillyTavern.* methods (e.g. _.debounce(SillyTavern.saveChat, 1000))
 		expect(shim).toContain("window.SillyTavern = stContext;");
@@ -95,12 +95,23 @@ describe("real-world character card compatibility regressions", () => {
 		expect(html).toContain('<script src="/vendor/vue.global.prod.js"></script>');
 	});
 
-	it("loads /vendor/vue.global.prod.js synchronously in wrapIframeHtml head before card scripts", () => {
+	it("loads /vendor/vue.global.prod.js synchronously in wrapIframeHtml head before card scripts and supports explicit vendorBaseUrl", () => {
 		const wrapped = wrapIframeHtml("<div id='app'></div><script>window.Vue.createApp({}).mount('#app')</script>");
 		const vueTagIdx = wrapped.indexOf('<script src="/vendor/vue.global.prod.js"></script>');
 		const cardScriptIdx = wrapped.indexOf("window.Vue.createApp");
 		expect(vueTagIdx).toBeGreaterThan(-1);
 		expect(vueTagIdx).toBeLessThan(cardScriptIdx);
+
+		const wrappedWithOrigin = wrapIframeHtml("<div id='app'></div>", {
+			vendorBaseUrl: "http://127.0.0.1:3000/some/path",
+		});
+		expect(wrappedWithOrigin).toContain('<script src="http://127.0.0.1:3000/vendor/vue.global.prod.js"></script>');
+
+		const scriptWithOrigin = wrapTavernHelperScriptHtml(
+			{ id: "s-origin", name: "Origin Script", content: "console.log(typeof window.Vue);" },
+			{ vendorBaseUrl: "http://127.0.0.1:3000" },
+		);
+		expect(scriptWithOrigin).toContain('<script src="http://127.0.0.1:3000/vendor/vue.global.prod.js"></script>');
 	});
 
 	it("does not desynchronize fenced HTML extraction after non-HTML code blocks (P1-1)", () => {

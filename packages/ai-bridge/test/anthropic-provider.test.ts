@@ -51,6 +51,7 @@ describe("AnthropicProvider auth headers, SSE EOF flush, and negative/boundary g
 			capturedHeaders.push({ ...(init?.headers as Record<string, string>) });
 			return makeChunkedSseResponse([
 				'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n',
+				'data: {"type":"message_stop"}\n\n',
 			]);
 		});
 
@@ -137,7 +138,8 @@ describe("AnthropicProvider auth headers, SSE EOF flush, and negative/boundary g
 			makeChunkedSseResponse([
 				'data: {"type":"content_block_delta","del',
 				'ta":{"type":"text_delta","text":"Split "}}\n',
-				'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"EOF"}}',
+				'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"EOF"}}\n',
+				'data: {"type":"message_stop"}',
 			]),
 		);
 		const provider = new AnthropicProvider({ apiKey: "k", fetch: mockFetch as typeof fetch });
@@ -279,6 +281,7 @@ describe("AnthropicProvider auth headers, SSE EOF flush, and negative/boundary g
 			capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
 			return makeChunkedSseResponse([
 				'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}\n\n',
+				'data: {"type":"message_stop"}\n\n',
 			]);
 		});
 

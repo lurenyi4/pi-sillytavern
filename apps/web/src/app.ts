@@ -1131,7 +1131,13 @@ function safeJsonForInlineScript(value: unknown): string {
 }
 
 function injectIframeStorageBootstrap(html: string, namespace: string): string {
-	const cleaned = html.replace(STORAGE_BOOTSTRAP_TAG_RE, "");
+	const origin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "";
+	const cleaned = html
+		.replace(STORAGE_BOOTSTRAP_TAG_RE, "")
+		.replace(
+			/<script\s+src="(\/vendor\/[a-zA-Z0-9._-]+\.js)"><\/script>/g,
+			(_, p: string) => `<script src="${origin}${p}"></script>`,
+		);
 	const prefix = `${SCRIPT_STORAGE_PREFIX}${namespace}:`;
 	let localEntries: Record<string, string> = {};
 	let sessionEntries: Record<string, string> = {};
@@ -1362,10 +1368,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 
 		const iframe = document.createElement("iframe");
 		iframe.className = "tavern-script-runner";
-		iframe.setAttribute(
-			"sandbox",
-			"allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads",
-		);
+		iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-modals allow-popups allow-downloads");
 		iframe.dataset.scriptId = script.id;
 		iframe.dataset.scriptName = script.name;
 		iframe.title = `Tavern Helper Script: ${script.name}`;
@@ -3156,10 +3159,7 @@ function buildMessageElement(
 			const scopedBlockId = `${msg.id}::${block.id}`;
 			const iframe = document.createElement("iframe");
 			iframe.className = "iframe-widget is-loading";
-			iframe.setAttribute(
-				"sandbox",
-				"allow-scripts allow-same-origin allow-forms allow-modals allow-popups allow-downloads",
-			);
+			iframe.setAttribute("sandbox", "allow-scripts allow-forms allow-modals allow-popups allow-downloads");
 			iframe.dataset.blockId = scopedBlockId;
 			iframe.dataset.messageId = msg.id;
 			iframe.addEventListener(

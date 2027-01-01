@@ -174,8 +174,9 @@ export class GoogleCloudCodeAssistProvider implements LLMProvider {
 				let parsed: unknown;
 				try {
 					parsed = JSON.parse(payload);
-				} catch {
-					return;
+				} catch (parseErr) {
+					const detail = parseErr instanceof Error ? parseErr.message : String(parseErr);
+					throw new Error(`Google Cloud Code Assist stream returned malformed SSE JSON frame: ${detail}`);
 				}
 				const root = asRecord(parsed);
 				if (!root) return;
@@ -186,7 +187,7 @@ export class GoogleCloudCodeAssistProvider implements LLMProvider {
 				const responseObj = asRecord(root.response) ?? root;
 				const candidates = Array.isArray(responseObj.candidates) ? responseObj.candidates : [];
 				const firstCand = asRecord(candidates[0]);
-				if (typeof firstCand?.finishReason === "string") {
+				if (typeof firstCand?.finishReason === "string" && firstCand.finishReason.length > 0) {
 					finishReason = firstCand.finishReason;
 				}
 				const contentObj = asRecord(firstCand?.content);
@@ -261,6 +262,9 @@ export class GoogleCloudCodeAssistProvider implements LLMProvider {
 			}
 			if (eventCount === 0) {
 				throw new Error("Provider returned an empty stream response");
+			}
+			if (finishReason === undefined) {
+				throw new Error("Google Cloud Code Assist stream ended prematurely without a terminal finishReason");
 			}
 
 			yield {

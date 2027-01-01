@@ -48,7 +48,10 @@ describe("GeminiProvider explicit cachedContent eviction & quota/permission fall
 		});
 		const generateContentStream = vi.fn(async () =>
 			asAsyncIterable<GeminiStreamChunkLike>([
-				{ text: "OK", usageMetadata: { promptTokenCount: 350, candidatesTokenCount: 2 } },
+				{
+					candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }],
+					usageMetadata: { promptTokenCount: 350, candidatesTokenCount: 2 },
+				},
 			]),
 		);
 
@@ -100,7 +103,10 @@ describe("GeminiProvider explicit cachedContent eviction & quota/permission fall
 				.mockRejectedValueOnce(Object.assign(new Error(errCase.message), { status: errCase.status }))
 				.mockResolvedValueOnce(
 					asAsyncIterable<GeminiStreamChunkLike>([
-						{ text: "Uncached fallback succeeded", usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 4 } },
+						{
+							candidates: [{ content: { parts: [{ text: "Uncached fallback succeeded" }] }, finishReason: "STOP" }],
+							usageMetadata: { promptTokenCount: 300, candidatesTokenCount: 4 },
+						},
 					]),
 				);
 

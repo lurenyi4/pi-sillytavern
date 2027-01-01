@@ -135,7 +135,7 @@ describe("GeminiProvider", () => {
 		const generateContentStream = vi.fn(async () =>
 			asAsyncIterable<GeminiStreamChunkLike>([
 				{
-					text: "Implicit fallback reply.",
+					candidates: [{ content: { parts: [{ text: "Implicit fallback reply." }] }, finishReason: "STOP" }],
 					usageMetadata: {
 						promptTokenCount: 400,
 						cachedContentTokenCount: 300,
@@ -189,7 +189,7 @@ describe("GeminiProvider", () => {
 		const generateContentStream = vi.fn(async () =>
 			asAsyncIterable<GeminiStreamChunkLike>([
 				{
-					text: "Acknowledged.",
+					candidates: [{ content: { parts: [{ text: "Acknowledged." }] }, finishReason: "STOP" }],
 					usageMetadata: {
 						promptTokenCount: 500,
 						cachedContentTokenCount: 400,
@@ -297,7 +297,7 @@ describe("GeminiProvider", () => {
 		const generateContentStream = vi.fn(async () =>
 			asAsyncIterable<GeminiStreamChunkLike>([
 				{
-					text: "OK",
+					candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }],
 					usageMetadata: { promptTokenCount: 500, cachedContentTokenCount: 420, candidatesTokenCount: 2 },
 				},
 			]),
@@ -384,7 +384,7 @@ describe("GeminiProvider", () => {
 			expect(params.config.systemInstruction).toBeDefined();
 			return asAsyncIterable<GeminiStreamChunkLike>([
 				{
-					text: "Recovered without stale cache.",
+					candidates: [{ content: { parts: [{ text: "Recovered without stale cache." }] }, finishReason: "STOP" }],
 					usageMetadata: { promptTokenCount: 450, candidatesTokenCount: 8 },
 				},
 			]);
@@ -422,7 +422,10 @@ describe("GeminiProvider", () => {
 		}));
 		const generateContentStream = vi.fn(async () =>
 			asAsyncIterable<GeminiStreamChunkLike>([
-				{ text: "OK", usageMetadata: { promptTokenCount: 350, candidatesTokenCount: 2 } },
+				{
+					candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }],
+					usageMetadata: { promptTokenCount: 350, candidatesTokenCount: 2 },
+				},
 			]),
 		);
 

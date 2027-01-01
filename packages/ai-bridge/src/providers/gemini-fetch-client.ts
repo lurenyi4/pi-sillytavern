@@ -309,8 +309,9 @@ export function createFetchGeminiClient(options: {
 							let parsed: unknown;
 							try {
 								parsed = JSON.parse(payloadStr);
-							} catch {
-								return undefined;
+							} catch (parseErr) {
+								const detail = parseErr instanceof Error ? parseErr.message : String(parseErr);
+								throw new Error(`Gemini stream returned malformed SSE JSON frame: ${detail}`);
 							}
 							return parseGeminiStreamChunk(parsed);
 						};
