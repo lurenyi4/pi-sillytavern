@@ -5,6 +5,7 @@ import { createInterface } from "node:readline/promises";
 import {
 	createProviderFromPiConfig,
 	DeepSeekProvider,
+	ensureFreshPiProviderAuth,
 	FauxProvider,
 	findPiProviderConfig,
 	GeminiProvider,
@@ -102,6 +103,12 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 		model = options.model ?? "faux-cli";
 	} else {
 		const piProv = findPiProviderConfig(piConfig, providerName);
+		if (piProv?.authType === "oauth") {
+			const refreshResult = await ensureFreshPiProviderAuth(piConfig, piProv.id);
+			if (refreshResult.error && !refreshResult.apiKey) {
+				throw new Error(refreshResult.error);
+			}
+		}
 		if (piProv?.configured && piProv.apiKey) {
 			provider = createProviderFromPiConfig(piProv);
 			model =

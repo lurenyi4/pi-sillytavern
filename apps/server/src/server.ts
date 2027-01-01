@@ -6,6 +6,8 @@ import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
 	type AIBridgeClient,
+	ensureFreshPiProviderAuth,
+	extractOpenAICodexAccountId,
 	type FauxProvider,
 	type PiLocalConfigSnapshot,
 	redactPiLocalConfig,
@@ -415,6 +417,20 @@ async function testProviderConnection(
 		await validateProviderBaseUrl(submittedBaseURL);
 	}
 
+	if (!submitted.apiKey?.trim() && !submitted.clearApiKey && piProv?.fromPiLocal && piProv.authType === "oauth") {
+		const refreshResult = await ensureFreshPiProviderAuth(piConfig, provider, {
+			fetch: createSsrfSafeFetch(),
+		});
+		if (refreshResult.error && !refreshResult.apiKey) {
+			return {
+				ok: false,
+				provider,
+				model,
+				message: `${provider} OAuth token refresh failed: ${refreshResult.error}`,
+			};
+		}
+	}
+
 	const cred = resolveProviderCredential(
 		saved,
 		provider,
@@ -453,16 +469,85 @@ async function testProviderConnection(
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), 8000);
 	try {
+		if (cred.api === "google-gemini-cli") {
+			const ccaBase = (cred.effectiveBaseURL || "https://cloudcode-pa.googleapis.com").replace(/\/+$/, "");
+			if (cred.effectiveBaseURL) {
+				await validateProviderBaseUrl(cred.effectiveBaseURL);
+			}
+			const url = `${ccaBase}/v1internal:loadCodeAssist`;
+			const safeFetch = createSsrfSafeFetch();
+			const res = await safeFetch(url, {
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					Authorization: `Bearer ${apiKey}`,
+					...(cred.headers ?? {}),
+				},
+				body: JSON.stringify({
+					metadata: {
+						ideType: "IDE_UNSPECIFIED",
+						platform: "PLATFORM_UNSPECIFIED",
+						pluginType: "GEMINI",
+					},
+				}),
+				redirect: "manual",
+				signal: controller.signal,
+			});
+			if (res.ok) {
+				const rawText = await res.text();
+				try {
+					const parsed: unknown = JSON.parse(rawText);
+					if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+						return {
+							ok: true,
+							provider,
+							model,
+							message: `Connected to Google Cloud Code Assist (${model}).`,
+						};
+					}
+				} catch {
+					// Fall through to error
+				}
+				return {
+					ok: false,
+					provider,
+					model,
+					message: `${provider} connection failed: invalid JSON response from Cloud Code Assist`,
+				};
+			}
+			let detail = `HTTP ${res.status}`;
+			try {
+				const body = (await res.json()) as unknown;
+				const extracted = extractProviderErrorDetail(body);
+				if (extracted) detail = extracted;
+			} catch {
+				// Ignore JSON parse errors
+			}
+			return {
+				ok: false,
+				provider,
+				model,
+				message: `${provider} connection failed: ${detail}`,
+			};
+		}
+
 		if (cred.api === "google-generative-ai" || provider === "gemini" || provider === "google") {
 			const geminiBase = (cred.effectiveBaseURL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
 			if (cred.effectiveBaseURL) {
 				await validateProviderBaseUrl(cred.effectiveBaseURL);
 			}
-			const url = `${geminiBase}/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=1`;
+			const isOAuth = cred.authType === "oauth";
+			const url = isOAuth
+				? `${geminiBase}/v1beta/models?pageSize=1`
+				: `${geminiBase}/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=1`;
+			const testHeaders: Record<string, string> = { ...(cred.headers ?? {}) };
+			if (isOAuth && !Object.keys(testHeaders).some((k) => k.toLowerCase() === "authorization")) {
+				testHeaders.Authorization = `Bearer ${apiKey}`;
+			}
 			const safeFetch = createSsrfSafeFetch();
 			const res = await safeFetch(url, {
 				method: "GET",
-				headers: cred.headers,
+				headers: Object.keys(testHeaders).length > 0 ? testHeaders : undefined,
 				redirect: "manual",
 				signal: controller.signal,
 			});
@@ -519,6 +604,16 @@ async function testProviderConnection(
 					testHeaders["x-api-key"] = apiKey;
 				}
 			}
+			if (cred.authType === "oauth") {
+				const existingBetaKey = Object.keys(testHeaders).find((k) => k.toLowerCase() === "anthropic-beta");
+				if (existingBetaKey) {
+					if (!testHeaders[existingBetaKey].includes("oauth-2025-04-20")) {
+						testHeaders[existingBetaKey] = `${testHeaders[existingBetaKey]},oauth-2025-04-20`;
+					}
+				} else {
+					testHeaders["anthropic-beta"] = "oauth-2025-04-20";
+				}
+			}
 			const res = await safeFetch(modelsUrl, {
 				method: "GET",
 				headers: testHeaders,
@@ -558,19 +653,26 @@ async function testProviderConnection(
 			};
 		}
 
-		// deepseek / OpenAI-compatible
+		// deepseek / OpenAI-compatible / openai-codex-responses
 		const rawBase = cred.effectiveBaseURL || DEFAULT_DEEPSEEK_BASE_URL;
 		if (cred.effectiveBaseURL) {
 			await validateProviderBaseUrl(cred.effectiveBaseURL);
 		}
 		const baseURL = rawBase.replace(/\/+$/, "");
 		const safeFetch = createSsrfSafeFetch();
+		const openaiTestHeaders: Record<string, string> = {
+			Authorization: `Bearer ${apiKey}`,
+			...(cred.headers ?? {}),
+		};
+		if (cred.api === "openai-codex-responses") {
+			const accountId = cred.oauthAccountId ?? extractOpenAICodexAccountId(apiKey);
+			if (accountId && !Object.keys(openaiTestHeaders).some((k) => k.toLowerCase() === "chatgpt-account-id")) {
+				openaiTestHeaders["chatgpt-account-id"] = accountId;
+			}
+		}
 		const res = await safeFetch(`${baseURL}/models`, {
 			method: "GET",
-			headers: {
-				Authorization: `Bearer ${apiKey}`,
-				...(cred.headers ?? {}),
-			},
+			headers: openaiTestHeaders,
 			redirect: "manual",
 			signal: controller.signal,
 		});

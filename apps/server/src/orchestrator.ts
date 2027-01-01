@@ -3,10 +3,13 @@ import {
 	AIBridgeClient,
 	AnthropicProvider,
 	DeepSeekProvider,
+	ensureFreshPiProviderAuth,
 	FauxProvider,
 	GeminiProvider,
+	GoogleCloudCodeAssistProvider,
 	type LLMProvider,
 	loadPiLocalConfig,
+	OpenAIResponsesProvider,
 	type PiLocalConfigSnapshot,
 	type UsageMetrics,
 } from "@pi-sillytavern/ai-bridge";
@@ -636,6 +639,18 @@ export class ChatOrchestrator {
 		return this.piConfig;
 	}
 
+	async ensureFreshProviderAuth(providerName: string): Promise<void> {
+		if (!providerName || providerName === "faux") return;
+		const res = await ensureFreshPiProviderAuth(this.piConfig, providerName, {
+			fetch: createSsrfSafeFetch(),
+		});
+		if (res.refreshed) {
+			this.invalidateProviderCache(providerName);
+		} else if (res.error && !res.apiKey) {
+			throw new Error(res.error);
+		}
+	}
+
 	async getEffectiveSettings(): Promise<{
 		settings: ServerSettings;
 		activeProviderSource: "manual" | "pi-local" | "builtin";
@@ -695,10 +710,20 @@ export class ChatOrchestrator {
 		}
 
 		let provider: LLMProvider;
-		if (cred.api === "google-generative-ai" || providerName === "gemini" || providerName === "google") {
+		if (cred.api === "google-gemini-cli") {
+			provider = new GoogleCloudCodeAssistProvider({
+				providerName,
+				apiKey: cred.apiKey,
+				...(cred.oauthProjectId ? { projectId: cred.oauthProjectId } : {}),
+				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
+				...(cred.headers ? { headers: cred.headers } : {}),
+				fetch: createSsrfSafeFetch(),
+			});
+		} else if (cred.api === "google-generative-ai" || providerName === "gemini" || providerName === "google") {
 			provider = new GeminiProvider({
 				providerName,
 				apiKey: cred.apiKey,
+				...(cred.authType ? { authType: cred.authType } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
 				fetch: createSsrfSafeFetch(),
@@ -708,6 +733,16 @@ export class ChatOrchestrator {
 				providerName,
 				apiKey: cred.apiKey,
 				...(cred.authType ? { authType: cred.authType } : {}),
+				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
+				...(cred.headers ? { headers: cred.headers } : {}),
+				fetch: createSsrfSafeFetch(),
+			});
+		} else if (cred.api === "openai-responses" || cred.api === "openai-codex-responses") {
+			provider = new OpenAIResponsesProvider({
+				providerName,
+				apiKey: cred.apiKey,
+				codexMode: cred.api === "openai-codex-responses",
+				...(cred.oauthAccountId ? { accountId: cred.oauthAccountId } : {}),
 				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
 				...(cred.headers ? { headers: cred.headers } : {}),
 				fetch: createSsrfSafeFetch(),
@@ -2012,6 +2047,7 @@ export class ChatOrchestrator {
 				throw this.createHostDisposedError();
 			}
 			const { settings } = await this.getEffectiveSettings();
+			await this.ensureFreshProviderAuth(settings.provider);
 			const cred = resolveProviderCredential(settings, settings.provider, settings.baseURL, undefined, this.piConfig);
 			if (settings.provider !== "faux" && cred.effectiveBaseURL) {
 				await validateProviderBaseUrl(cred.effectiveBaseURL);
@@ -2599,6 +2635,7 @@ export class ChatOrchestrator {
 
 			const { settings } = await this.getEffectiveSettings();
 			const providerName = options.provider ?? settings.provider;
+			await this.ensureFreshProviderAuth(providerName);
 			const model = resolveEffectiveModel(providerName, options.model, settings, this.piConfig);
 
 			const settleCred = resolveProviderCredential(
@@ -2921,6 +2958,7 @@ export class ChatOrchestrator {
 			// Validate and resolve AI provider BEFORE mutating chat history or persisting user messages
 			let provider: LLMProvider;
 			try {
+				await this.ensureFreshProviderAuth(providerName);
 				const genCred = resolveProviderCredential(
 					settings,
 					providerName,

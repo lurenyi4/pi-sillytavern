@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import {
 	BUILTIN_PI_PROVIDERS,
 	findPiProviderConfig,
+	getBuiltinPiProviderSpec,
 	isSafeObjectKey,
 	isSameOriginUrl,
 	type LoadPiLocalConfigOptions,
@@ -11,11 +12,13 @@ import {
 	type PiAuthType,
 	type PiLocalConfigSnapshot,
 	type PiModelMetadata,
+	type PiOAuthStatus,
 	type PiProviderConfig,
 	parseExpiryMs,
 	type RedactedPiLocalConfigSnapshot,
 	type RedactedPiProviderInfo,
 } from "./pi-config-catalog.ts";
+import { extractGitHubCopilotBaseUrl, extractOpenAICodexAccountId } from "./pi-oauth.ts";
 import { AnthropicProvider, DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS } from "./providers/anthropic.ts";
 import {
 	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
@@ -23,6 +26,8 @@ import {
 	isDeepSeekEndpoint,
 } from "./providers/deepseek.ts";
 import { DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS, GeminiProvider } from "./providers/gemini.ts";
+import { GoogleCloudCodeAssistProvider } from "./providers/google-cloud-code-assist.ts";
+import { OpenAIResponsesProvider } from "./providers/openai-responses.ts";
 import type { LLMProvider } from "./types.ts";
 
 export type {
@@ -32,19 +37,22 @@ export type {
 	PiCredentialSource,
 	PiLocalConfigSnapshot,
 	PiModelMetadata,
+	PiOAuthStatus,
 	PiProviderConfig,
 	RedactedPiLocalConfigSnapshot,
 	RedactedPiModelMetadata,
 	RedactedPiProviderInfo,
 } from "./pi-config-catalog.ts";
-export { findPiProviderConfig };
+export { findPiProviderConfig, getBuiltinPiProviderSpec };
 
 const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]*$/;
 const VALID_API_TYPES = new Set<PiApiType>([
 	"openai-completions",
 	"openai-responses",
+	"openai-codex-responses",
 	"anthropic-messages",
 	"google-generative-ai",
+	"google-gemini-cli",
 ]);
 
 export function resolvePiAgentDir(options?: LoadPiLocalConfigOptions): string {
@@ -76,7 +84,14 @@ export function getModelPromptCacheTtlSeconds(
 ): number | undefined {
 	const p = providerId.trim().toLowerCase();
 	const m = modelId.trim().toLowerCase();
-	if (api === "google-generative-ai" || p === "gemini" || p === "google" || m.startsWith("gemini")) {
+	if (
+		api === "google-generative-ai" ||
+		api === "google-gemini-cli" ||
+		p === "gemini" ||
+		p === "google" ||
+		p.startsWith("google-") ||
+		m.startsWith("gemini")
+	) {
 		return DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS;
 	}
 	if (isDeepSeekEndpoint(p, baseUrl) || m.startsWith("deepseek")) {
@@ -85,7 +100,14 @@ export function getModelPromptCacheTtlSeconds(
 	if (api === "anthropic-messages" || p === "anthropic" || m.startsWith("claude")) {
 		return DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS;
 	}
-	if (p === "openai" || m.startsWith("gpt-") || m.startsWith("o1") || m.startsWith("o3") || m.startsWith("o4")) {
+	if (
+		p === "openai" ||
+		p === "openai-codex" ||
+		m.startsWith("gpt-") ||
+		m.startsWith("o1") ||
+		m.startsWith("o3") ||
+		m.startsWith("o4")
+	) {
 		return 300;
 	}
 	return undefined;
@@ -95,8 +117,8 @@ function normalizeApiType(raw: unknown, providerId: string): PiApiType {
 	if (typeof raw === "string" && VALID_API_TYPES.has(raw as PiApiType)) {
 		return raw as PiApiType;
 	}
-	const lower = providerId.toLowerCase();
-	return Object.hasOwn(BUILTIN_PI_PROVIDERS, lower) ? BUILTIN_PI_PROVIDERS[lower].api : "openai-completions";
+	const builtin = getBuiltinPiProviderSpec(providerId);
+	return builtin ? builtin.api : "openai-completions";
 }
 
 function sanitizeHeaders(raw: unknown): Record<string, string> | undefined {
@@ -161,34 +183,90 @@ function parseJsonSafe(
 	}
 }
 
+interface ExtractedAuthEntry {
+	apiKey?: string;
+	authType: PiAuthType;
+	oauthStatus?: PiOAuthStatus;
+	oauthExpiresAt?: number;
+	oauthRefreshToken?: string;
+	oauthProjectId?: string;
+	oauthAccountId?: string;
+	oauthEnterpriseUrl?: string;
+	oauthRawEntry?: Record<string, unknown>;
+	configured: boolean;
+}
+
 function extractAuthEntry(
 	rawEntry: unknown,
 	env: NodeJS.ProcessEnv,
 	warnings: string[],
 	providerId: string,
-): { apiKey: string; authType: PiAuthType } | null {
+): ExtractedAuthEntry | null {
 	if (typeof rawEntry === "string") {
 		const resolved = resolveSecretValue(rawEntry, env, warnings, providerId);
-		return resolved ? { apiKey: resolved, authType: "api_key" } : null;
+		return resolved ? { apiKey: resolved, authType: "api_key", configured: true } : null;
 	}
 	if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
 		return null;
 	}
 	const rec = rawEntry as Record<string, unknown>;
-	if (rec.type === "oauth" || (typeof rec.access === "string" && rec.access.trim().length > 0)) {
+	if (
+		rec.type === "oauth" ||
+		(typeof rec.access === "string" && rec.access.trim().length > 0) ||
+		(typeof rec.refresh === "string" && rec.refresh.trim().length > 0)
+	) {
 		const expiresMs = parseExpiryMs(rec.expires);
+		const access =
+			typeof rec.access === "string" ? resolveSecretValue(rec.access, env, warnings, providerId) : undefined;
+		const refresh =
+			typeof rec.refresh === "string" ? resolveSecretValue(rec.refresh, env, warnings, providerId) : undefined;
+		const projectId = typeof rec.projectId === "string" && rec.projectId.trim() ? rec.projectId.trim() : undefined;
+		const accountId =
+			(typeof rec.accountId === "string" && rec.accountId.trim() ? rec.accountId.trim() : undefined) ??
+			extractOpenAICodexAccountId(access);
+		const enterpriseUrl =
+			typeof rec.enterpriseUrl === "string" && rec.enterpriseUrl.trim() ? rec.enterpriseUrl.trim() : undefined;
+
 		if (expiresMs !== undefined && expiresMs <= Date.now()) {
+			if (refresh) {
+				// Expired access token with a refresh token -> auto-refreshable on demand
+				return {
+					...(access ? { apiKey: access } : {}),
+					authType: "oauth",
+					oauthStatus: "refreshable",
+					oauthExpiresAt: expiresMs,
+					oauthRefreshToken: refresh,
+					...(projectId ? { oauthProjectId: projectId } : {}),
+					...(accountId ? { oauthAccountId: accountId } : {}),
+					...(enterpriseUrl ? { oauthEnterpriseUrl: enterpriseUrl } : {}),
+					oauthRawEntry: { ...rec },
+					configured: true,
+				};
+			}
 			warnings.push(`OAuth token for "${providerId}" has expired; re-authenticate in Pi.`);
 			return null;
 		}
-		const access =
-			typeof rec.access === "string" ? resolveSecretValue(rec.access, env, warnings, providerId) : undefined;
-		return access ? { apiKey: access, authType: "oauth" } : null;
+
+		if (!access && !refresh) {
+			return null;
+		}
+		return {
+			...(access ? { apiKey: access } : {}),
+			authType: "oauth",
+			oauthStatus: access ? "active" : "refreshable",
+			...(expiresMs !== undefined ? { oauthExpiresAt: expiresMs } : {}),
+			...(refresh ? { oauthRefreshToken: refresh } : {}),
+			...(projectId ? { oauthProjectId: projectId } : {}),
+			...(accountId ? { oauthAccountId: accountId } : {}),
+			...(enterpriseUrl ? { oauthEnterpriseUrl: enterpriseUrl } : {}),
+			oauthRawEntry: { ...rec },
+			configured: true,
+		};
 	}
 	const rawKey = typeof rec.key === "string" ? rec.key : typeof rec.apiKey === "string" ? rec.apiKey : undefined;
 	if (rawKey) {
 		const resolved = resolveSecretValue(rawKey, env, warnings, providerId);
-		return resolved ? { apiKey: resolved, authType: "api_key" } : null;
+		return resolved ? { apiKey: resolved, authType: "api_key", configured: true } : null;
 	}
 	return null;
 }
@@ -208,6 +286,7 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 	const settingsParsed = parseJsonSafe(join(agentDir, "settings.json"), warnings);
 
 	const providers: Record<string, PiProviderConfig> = Object.create(null) as Record<string, PiProviderConfig>;
+	const explicitModelsJsonBaseUrl = new Set<string>();
 
 	const ensureProvider = (id: string, fromPiLocal: boolean): PiProviderConfig => {
 		const existing = Object.hasOwn(providers, id) ? providers[id] : undefined;
@@ -215,21 +294,36 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 			if (fromPiLocal) existing.fromPiLocal = true;
 			return existing;
 		}
-		const lower = id.toLowerCase();
-		const builtin = Object.hasOwn(BUILTIN_PI_PROVIDERS, lower) ? BUILTIN_PI_PROVIDERS[lower] : undefined;
+		const builtin = getBuiltinPiProviderSpec(id);
 		const api = builtin?.api ?? "openai-completions";
 		const baseUrl = builtin?.baseUrl;
-		const defaultModels: PiModelMetadata[] = (builtin?.defaultModels ?? []).map((modelId) => ({
-			id: modelId,
-			name: modelId,
-			api,
-			promptCacheTtlSeconds: getModelPromptCacheTtlSeconds(id, modelId, api, baseUrl),
-		}));
+		const defaultModels: PiModelMetadata[] = builtin?.modelSpecs
+			? builtin.modelSpecs.map((spec) => {
+					const mApi = spec.api ?? api;
+					return {
+						id: spec.id,
+						name: spec.name ?? spec.id,
+						api: mApi,
+						...(spec.reasoning !== undefined ? { reasoning: spec.reasoning } : {}),
+						...(spec.contextWindow !== undefined ? { contextWindow: spec.contextWindow } : {}),
+						...(spec.maxTokens !== undefined ? { maxTokens: spec.maxTokens } : {}),
+						...(spec.headers ? { headers: { ...spec.headers } } : {}),
+						...(spec.compat ? { compat: { ...spec.compat } } : {}),
+						promptCacheTtlSeconds: getModelPromptCacheTtlSeconds(id, spec.id, mApi, baseUrl),
+					};
+				})
+			: (builtin?.defaultModels ?? []).map((modelId) => ({
+					id: modelId,
+					name: modelId,
+					api,
+					promptCacheTtlSeconds: getModelPromptCacheTtlSeconds(id, modelId, api, baseUrl),
+				}));
 		const created: PiProviderConfig = {
 			id,
 			label: builtin?.label ?? id,
 			api,
 			...(baseUrl ? { baseUrl } : {}),
+			...(builtin?.headers ? { headers: { ...builtin.headers } } : {}),
 			models: defaultModels,
 			source: "none",
 			configured: false,
@@ -256,8 +350,10 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 			prov.api = normalizeApiType(cfg.api, providerId);
 			if (typeof cfg.baseUrl === "string" && cfg.baseUrl.trim()) {
 				prov.baseUrl = cfg.baseUrl.trim();
+				explicitModelsJsonBaseUrl.add(trimmedId);
 			} else if (typeof cfg.baseURL === "string" && cfg.baseURL.trim()) {
 				prov.baseUrl = cfg.baseURL.trim();
+				explicitModelsJsonBaseUrl.add(trimmedId);
 			}
 			const headers = sanitizeHeaders(cfg.headers);
 			if (headers) prov.headers = headers;
@@ -321,10 +417,29 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 			const extracted = extractAuthEntry(rawAuth, env, warnings, trimmedId);
 			if (!extracted) continue;
 			const prov = ensureProvider(trimmedId, true);
-			prov.apiKey = extracted.apiKey;
 			prov.authType = extracted.authType;
 			prov.source = "pi-local";
-			prov.configured = true;
+			prov.configured = extracted.configured;
+			if (extracted.apiKey) {
+				prov.apiKey = extracted.apiKey;
+			} else if (!extracted.configured) {
+				prov.apiKey = undefined;
+			}
+			if (extracted.oauthStatus) prov.oauthStatus = extracted.oauthStatus;
+			if (extracted.oauthExpiresAt !== undefined) prov.oauthExpiresAt = extracted.oauthExpiresAt;
+			if (extracted.oauthRefreshToken) prov.oauthRefreshToken = extracted.oauthRefreshToken;
+			if (extracted.oauthProjectId) prov.oauthProjectId = extracted.oauthProjectId;
+			if (extracted.oauthAccountId) prov.oauthAccountId = extracted.oauthAccountId;
+			if (extracted.oauthEnterpriseUrl) prov.oauthEnterpriseUrl = extracted.oauthEnterpriseUrl;
+			if (extracted.oauthRawEntry) prov.oauthRawEntry = extracted.oauthRawEntry;
+
+			if (
+				trimmedId.toLowerCase() === "github-copilot" &&
+				!explicitModelsJsonBaseUrl.has(trimmedId) &&
+				(extracted.apiKey || extracted.oauthEnterpriseUrl)
+			) {
+				prov.baseUrl = extractGitHubCopilotBaseUrl(extracted.apiKey, extracted.oauthEnterpriseUrl);
+			}
 		}
 	}
 
@@ -415,8 +530,9 @@ export function loadPiLocalConfig(options?: LoadPiLocalConfigOptions): PiLocalCo
 }
 
 /**
- * Redacts all raw secrets (API keys / OAuth tokens) from a `PiLocalConfigSnapshot`
- * so it is safe to return over HTTP APIs, render in the Web UI, or write to logs.
+ * Redacts all raw secrets (API keys / OAuth access & refresh tokens / auth headers)
+ * from a `PiLocalConfigSnapshot` so it is safe to return over HTTP APIs, render in
+ * the Web UI, or write to logs.
  */
 export function redactPiLocalConfig(snapshot: PiLocalConfigSnapshot): RedactedPiLocalConfigSnapshot {
 	const providers: RedactedPiProviderInfo[] = Object.values(snapshot.providers)
@@ -428,6 +544,8 @@ export function redactPiLocalConfig(snapshot: PiLocalConfigSnapshot): RedactedPi
 			...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
 			models: p.models.map(({ headers: _strippedHeaders, ...modelRest }) => modelRest),
 			...(p.authType ? { authType: p.authType } : {}),
+			...(p.oauthStatus ? { oauthStatus: p.oauthStatus } : {}),
+			...(p.oauthExpiresAt !== undefined ? { oauthExpiresAt: p.oauthExpiresAt } : {}),
 			source: p.source,
 			configured: p.configured,
 			fromPiLocal: p.fromPiLocal,
@@ -450,7 +568,8 @@ export function redactPiLocalConfig(snapshot: PiLocalConfigSnapshot): RedactedPi
 }
 
 /**
- * Instantiates the appropriate `LLMProvider` adapter (`GeminiProvider`, `AnthropicProvider`,
+ * Instantiates the appropriate `LLMProvider` adapter (`GeminiProvider`,
+ * `GoogleCloudCodeAssistProvider`, `AnthropicProvider`, `OpenAIResponsesProvider`,
  * or `DeepSeekProvider` for OpenAI-compatible endpoints) from a `PiProviderConfig`.
  */
 export function createProviderFromPiConfig(
@@ -474,6 +593,17 @@ export function createProviderFromPiConfig(
 		return new GeminiProvider({
 			providerName: config.id,
 			apiKey,
+			...(authType ? { authType } : {}),
+			...(baseURL ? { baseURL } : {}),
+			...(hasHeaders ? { headers } : {}),
+			...(options?.fetch ? { fetch: options.fetch } : {}),
+		});
+	}
+	if (config.api === "google-gemini-cli") {
+		return new GoogleCloudCodeAssistProvider({
+			providerName: config.id,
+			apiKey,
+			...(config.oauthProjectId ? { projectId: config.oauthProjectId } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
 			...(options?.fetch ? { fetch: options.fetch } : {}),
@@ -484,6 +614,17 @@ export function createProviderFromPiConfig(
 			providerName: config.id,
 			apiKey,
 			...(authType ? { authType } : {}),
+			...(baseURL ? { baseURL } : {}),
+			...(hasHeaders ? { headers } : {}),
+			...(options?.fetch ? { fetch: options.fetch } : {}),
+		});
+	}
+	if (config.api === "openai-responses" || config.api === "openai-codex-responses") {
+		return new OpenAIResponsesProvider({
+			providerName: config.id,
+			apiKey,
+			codexMode: config.api === "openai-codex-responses",
+			...(config.oauthAccountId ? { accountId: config.oauthAccountId } : {}),
 			...(baseURL ? { baseURL } : {}),
 			...(hasHeaders ? { headers } : {}),
 			...(options?.fetch ? { fetch: options.fetch } : {}),

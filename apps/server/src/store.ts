@@ -123,6 +123,9 @@ export interface ResolvedProviderCredential {
 	apiKey?: string;
 	keySource: ProviderKeySource;
 	authType?: PiAuthType;
+	oauthStatus?: "active" | "refreshable" | "expired";
+	oauthProjectId?: string;
+	oauthAccountId?: string;
 	maskedKey?: string;
 	scopeKey: string;
 	normalizedOrigin: string;
@@ -216,6 +219,9 @@ export function resolveProviderCredential(
 			apiKey: piProvider.apiKey,
 			keySource: "pi-local",
 			authType: piProvider.authType ?? "api_key",
+			...(piProvider.oauthStatus ? { oauthStatus: piProvider.oauthStatus } : {}),
+			...(piProvider.oauthProjectId ? { oauthProjectId: piProvider.oauthProjectId } : {}),
+			...(piProvider.oauthAccountId ? { oauthAccountId: piProvider.oauthAccountId } : {}),
 			maskedKey: maskSecret(piProvider.apiKey),
 			scopeKey,
 			normalizedOrigin,

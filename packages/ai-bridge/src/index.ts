@@ -2,6 +2,7 @@ export { AIBridgeClient } from "./client.ts";
 export {
 	createProviderFromPiConfig,
 	findPiProviderConfig,
+	getBuiltinPiProviderSpec,
 	getModelPromptCacheTtlSeconds,
 	type LoadPiLocalConfigOptions,
 	loadPiLocalConfig,
@@ -11,6 +12,7 @@ export {
 	type PiCredentialSource,
 	type PiLocalConfigSnapshot,
 	type PiModelMetadata,
+	type PiOAuthStatus,
 	type PiProviderConfig,
 	type RedactedPiLocalConfigSnapshot,
 	type RedactedPiModelMetadata,
@@ -18,6 +20,17 @@ export {
 	redactPiLocalConfig,
 	resolvePiAgentDir,
 } from "./pi-config.ts";
+export {
+	type EnsureFreshPiAuthOptions,
+	type EnsureFreshPiAuthResult,
+	ensureFreshPiProviderAuth,
+	extractGitHubCopilotBaseUrl,
+	extractOpenAICodexAccountId,
+	persistRefreshedOAuthToAuthJson,
+	type RefreshedPiOAuthCredentials,
+	type RefreshPiOAuthOptions,
+	refreshPiOAuthToken,
+} from "./pi-oauth.ts";
 export {
 	AnthropicProvider,
 	type AnthropicProviderOptions,
@@ -47,6 +60,14 @@ export {
 	type GeminiStreamChunkLike,
 	type GeminiStreamPartLike,
 } from "./providers/gemini.ts";
+export {
+	GoogleCloudCodeAssistProvider,
+	type GoogleCloudCodeAssistProviderOptions,
+} from "./providers/google-cloud-code-assist.ts";
+export {
+	OpenAIResponsesProvider,
+	type OpenAIResponsesProviderOptions,
+} from "./providers/openai-responses.ts";
 export type {
 	CacheOptions,
 	GenerateRequest,

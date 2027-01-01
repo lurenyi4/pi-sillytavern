@@ -50,6 +50,7 @@ export interface GeminiClientLike {
 
 export interface GeminiProviderOptions {
 	apiKey?: string;
+	authType?: "api_key" | "oauth";
 	baseURL?: string;
 	headers?: Record<string, string>;
 	providerName?: string;
@@ -322,12 +323,14 @@ function parseGeminiStreamChunk(raw: unknown): GeminiStreamChunkLike | undefined
 
 function createFetchGeminiClient(options: {
 	apiKey?: string;
+	authType?: "api_key" | "oauth";
 	baseURL?: string;
 	headers?: Record<string, string>;
 	fetch: typeof fetch;
 }): GeminiClientLike {
 	const apiBase = resolveGeminiApiBase(options.baseURL);
 	const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? "";
+	const authType = options.authType ?? "api_key";
 	const customHeaders = { ...(options.headers ?? {}) };
 	const fetchImpl = options.fetch;
 
@@ -340,7 +343,11 @@ function createFetchGeminiClient(options: {
 			apiKey &&
 			!Object.keys(headers).some((k) => k.toLowerCase() === "x-goog-api-key" || k.toLowerCase() === "authorization")
 		) {
-			headers["x-goog-api-key"] = apiKey;
+			if (authType === "oauth") {
+				headers.Authorization = `Bearer ${apiKey}`;
+			} else {
+				headers["x-goog-api-key"] = apiKey;
+			}
 		}
 		return headers;
 	};
@@ -572,12 +579,13 @@ export class GeminiProvider implements LLMProvider {
 		}
 		this.client =
 			options.client ??
-			(options.fetch
+			(options.fetch || options.authType === "oauth"
 				? createFetchGeminiClient({
 						apiKey: options.apiKey,
+						authType: options.authType,
 						baseURL: options.baseURL,
 						headers: options.headers,
-						fetch: options.fetch,
+						fetch: options.fetch ?? globalThis.fetch,
 					})
 				: (new GoogleGenAI({
 						apiKey: options.apiKey,

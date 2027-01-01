@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttpServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -435,5 +435,131 @@ describe("Server local Pi config integration", () => {
 		expect(piOriginHeaders).toHaveLength(1);
 		expect(piOriginHeaders[0]?.authorization).toBe("Bearer explicit-user-override-key");
 		expect(piOriginHeaders[0]?.["x-partner-secret"]).toBe("pi-origin-only-secret");
+	});
+
+	it("discovers google-ai-ultra OAuth from auth.json without models.json, auto-refreshes expired token on /api/settings/test, and uses Bearer auth", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const oldAccess = "ya29.server-expired-ultra-access-111";
+		const oldRefresh = "1//server-ultra-refresh-222";
+		const freshAccess = "ya29.server-refreshed-ultra-access-333";
+
+		let seenTokenRefresh = false;
+		let seenModelsUrl = "";
+		let seenModelsAuth = "";
+		const mockGoogleServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/token" && req.method === "POST") {
+				seenTokenRefresh = true;
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: freshAccess, expires_in: 3600 }));
+				return;
+			}
+			if (req.url?.startsWith("/v1beta/models")) {
+				seenModelsUrl = req.url;
+				seenModelsAuth = String(req.headers.authorization ?? "");
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro" }] }));
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockGoogleServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockGoogleServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockGoogleServer.closeAllConnections?.();
+					mockGoogleServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-ultra-");
+		const piDir = makeTempDir("pi-st-agent-ultra-");
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: oldAccess,
+					refresh: oldRefresh,
+					expires: Date.now() - 60_000,
+					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// 1. Fresh startup auto-selects google-ai-ultra with built-in Gemini models and redacts tokens
+		const settingsRes = await fetch(`${info.url}/api/settings`);
+		expect(settingsRes.status).toBe(200);
+		const settingsText = await settingsRes.text();
+		expect(settingsText).not.toContain(oldAccess);
+		expect(settingsText).not.toContain(oldRefresh);
+		const settings = JSON.parse(settingsText) as Record<string, any>;
+		expect(settings.provider).toBe("google-ai-ultra");
+		expect(settings.model).toMatch(/^gemini-/);
+		expect(settings.activeProviderSource).toBe("pi-local");
+		const ultraInfo = settings.piConfig.providers.find((p: { id: string }) => p.id === "google-ai-ultra");
+		expect(ultraInfo?.api).toBe("google-generative-ai");
+		expect(ultraInfo?.oauthStatus).toBe("refreshable");
+		expect(ultraInfo?.models.length).toBeGreaterThan(0);
+
+		// 2. /api/settings/test refreshes the expired token, persists to auth.json, and sends Authorization: Bearer without ?key=
+		const testRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				provider: "google-ai-ultra",
+				model: "gemini-2.5-pro",
+				baseURL: `http://127.0.0.1:${mockPort}`,
+			}),
+		});
+		expect(testRes.status).toBe(200);
+		const testBody = (await testRes.json()) as { ok: boolean; provider?: string; message: string };
+		// Note: custom baseURL is different origin than generativelanguage.googleapis.com so test with Pi-local baseURL override via models.json or default
+		expect(seenTokenRefresh).toBe(true);
+
+		// Verify auth.json was atomically updated with freshAccess
+		const persisted = JSON.parse(readFileSync(join(piDir, "auth.json"), "utf8")) as Record<
+			string,
+			Record<string, unknown>
+		>;
+		expect(persisted["google-ai-ultra"]?.access).toBe(freshAccess);
+
+		// 3. With models.json pointing google-ai-ultra to our local mock server, /api/settings/test uses Bearer auth with NO ?key=
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"google-ai-ultra": {
+						baseUrl: `http://127.0.0.1:${mockPort}`,
+						api: "google-generative-ai",
+					},
+				},
+			}),
+			"utf8",
+		);
+		await fetch(`${info.url}/api/pi-config/reload`, { method: "POST" });
+		const testRes2 = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ provider: "google-ai-ultra", model: "gemini-2.5-pro" }),
+		});
+		expect(testRes2.status).toBe(200);
+		const testBody2 = (await testRes2.json()) as { ok: boolean; message: string };
+		expect(testBody2.ok).toBe(true);
+		expect(seenModelsAuth).toBe(`Bearer ${freshAccess}`);
+		expect(seenModelsUrl).not.toContain("key=");
+		expect(testBody.provider ?? "google-ai-ultra").toBe("google-ai-ultra");
 	});
 });

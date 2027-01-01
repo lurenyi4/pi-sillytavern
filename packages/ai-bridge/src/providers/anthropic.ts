@@ -183,6 +183,17 @@ export class AnthropicProvider implements LLMProvider {
 				headers["x-api-key"] = this.apiKey;
 			}
 		}
+		if (this.authType === "oauth") {
+			const existingBetaKey = Object.keys(headers).find((k) => k.toLowerCase() === "anthropic-beta");
+			if (existingBetaKey) {
+				const currentVal = headers[existingBetaKey];
+				if (!currentVal.includes("oauth-2025-04-20")) {
+					headers[existingBetaKey] = `${currentVal},oauth-2025-04-20`;
+				}
+			} else {
+				headers["anthropic-beta"] = "oauth-2025-04-20";
+			}
+		}
 
 		const endpoint = resolveMessagesEndpoint(this.baseURL);
 		let content = "";

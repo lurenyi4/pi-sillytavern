@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import {
 	createProviderFromPiConfig,
 	DeepSeekProvider,
+	ensureFreshPiProviderAuth,
 	FauxProvider,
 	findPiProviderConfig,
 	GeminiProvider,
@@ -105,6 +106,12 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 	} else {
 		const piConfig = loadPiLocalConfig({ agentDir: options.piAgentDir });
 		const piProv = findPiProviderConfig(piConfig, requestedProvider);
+		if (piProv?.authType === "oauth") {
+			const refreshResult = await ensureFreshPiProviderAuth(piConfig, piProv.id);
+			if (refreshResult.error && !refreshResult.apiKey) {
+				throw new Error(refreshResult.error);
+			}
+		}
 		if (piProv?.configured && piProv.apiKey) {
 			llmProvider = createProviderFromPiConfig(piProv);
 			actualProviderName = piProv.id;

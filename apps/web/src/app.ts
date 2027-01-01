@@ -226,6 +226,8 @@ interface PiLocalProviderPayload {
 	baseUrl?: string;
 	models: PiLocalModelPayload[];
 	authType?: "api_key" | "oauth";
+	oauthStatus?: "active" | "refreshable" | "expired";
+	oauthExpiresAt?: number;
 	source: "pi-local" | "env" | "none";
 	configured: boolean;
 	fromPiLocal: boolean;
@@ -1647,10 +1649,17 @@ function syncHeaderModelSwitcher(): void {
 	const currentVal = `${state.settings.provider}::${state.settings.model}`;
 	select.innerHTML = "";
 
-	const allOptions: Array<{ provider: ProviderKind; model: string; piLocal?: boolean; configured?: boolean }> = [];
+	const allOptions: Array<{
+		provider: ProviderKind;
+		model: string;
+		piLocal?: boolean;
+		configured?: boolean;
+		oauthStatus?: "active" | "refreshable" | "expired";
+	}> = [];
 	const seen = new Set<string>();
 	const piBadge = t("settings.piLocalBadge");
 	const notConfiguredLabel = t("settings.keyNotConfigured");
+	const oauthRefreshableShort = t("settings.oauthRefreshableShort");
 
 	// Include auto-detected local Pi providers & models first so they are immediately selectable
 	for (const piProv of state.settings.piConfig?.providers ?? []) {
@@ -1659,7 +1668,13 @@ function syncHeaderModelSwitcher(): void {
 			const key = `${piProv.id}::${m.id}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			allOptions.push({ provider: piProv.id, model: m.id, piLocal: true, configured: piProv.configured });
+			allOptions.push({
+				provider: piProv.id,
+				model: m.id,
+				piLocal: true,
+				configured: piProv.configured,
+				oauthStatus: piProv.oauthStatus,
+			});
 		}
 	}
 
@@ -1670,7 +1685,13 @@ function syncHeaderModelSwitcher(): void {
 			const key = `${prov}::${m}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			allOptions.push({ provider: prov, model: m, piLocal: isPiLocal, configured: true });
+			allOptions.push({
+				provider: prov,
+				model: m,
+				piLocal: isPiLocal,
+				configured: true,
+				oauthStatus: piProv?.oauthStatus,
+			});
 		}
 	}
 	if (!seen.has(currentVal)) {
@@ -1680,6 +1701,7 @@ function syncHeaderModelSwitcher(): void {
 			model: state.settings.model,
 			piLocal: Boolean(piProv?.fromPiLocal),
 			configured: piProv ? piProv.configured : true,
+			oauthStatus: piProv?.oauthStatus,
 		});
 	}
 
@@ -1689,7 +1711,9 @@ function syncHeaderModelSwitcher(): void {
 		const badgeSuffix = optItem.piLocal
 			? optItem.configured === false
 				? ` [${piBadge} · ${notConfiguredLabel}]`
-				: ` [${piBadge}]`
+				: optItem.oauthStatus === "refreshable"
+					? ` [${piBadge} · ${oauthRefreshableShort}]`
+					: ` [${piBadge}]`
 			: "";
 		opt.textContent = `${optItem.provider} · ${optItem.model}${badgeSuffix}`;
 		if (opt.value === currentVal) {
@@ -4388,9 +4412,14 @@ function renderProviderSelectOptions(selectedProvider: ProviderKind): void {
 	}
 
 	const notConfiguredLabel = t("settings.keyNotConfigured");
+	const oauthRefreshableShort = t("settings.oauthRefreshableShort");
 	for (const piProv of state.settings.piConfig?.providers ?? []) {
 		if (!piProv.fromPiLocal) continue;
-		const tag = piProv.configured ? piBadge : `${piBadge} · ${notConfiguredLabel}`;
+		const tag = !piProv.configured
+			? `${piBadge} · ${notConfiguredLabel}`
+			: piProv.oauthStatus === "refreshable"
+				? `${piBadge} · ${oauthRefreshableShort}`
+				: piBadge;
 		appendOption(piProv.id, `${piProv.label} [${tag}]`);
 	}
 
@@ -4445,7 +4474,11 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 		clearKeyBtn.classList.remove("hidden");
 	} else if (keySource === "pi-local") {
 		const isOauth = piProv?.authType === "oauth";
-		keyStatus.textContent = isOauth ? t("settings.keyPiLocalOauth") : t("settings.keyPiLocal");
+		keyStatus.textContent = isOauth
+			? piProv?.oauthStatus === "refreshable"
+				? t("settings.keyPiLocalOauthRefreshable")
+				: t("settings.keyPiLocalOauth")
+			: t("settings.keyPiLocal");
 		keyStatus.className = "key-status-badge configured";
 		clearKeyBtn.classList.add("hidden");
 	} else if (keySource === "env") {
@@ -4453,7 +4486,10 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 		keyStatus.className = "key-status-badge configured";
 		clearKeyBtn.classList.add("hidden");
 	} else {
-		keyStatus.textContent = t("settings.keyNotConfigured");
+		keyStatus.textContent =
+			!customEndpoint && piProv?.fromPiLocal && piProv.authType === "oauth" && piProv.oauthStatus === "expired"
+				? t("settings.keyPiLocalOauthExpired")
+				: t("settings.keyNotConfigured");
 		keyStatus.className = "key-status-badge";
 		clearKeyBtn.classList.add("hidden");
 	}

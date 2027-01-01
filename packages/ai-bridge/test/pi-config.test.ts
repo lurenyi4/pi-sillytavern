@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CharacterCard } from "@pi-sillytavern/core";
@@ -9,10 +9,13 @@ import {
 	createProviderFromPiConfig,
 	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
 	DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS,
+	ensureFreshPiProviderAuth,
 	findPiProviderConfig,
 	GeminiProvider,
+	GoogleCloudCodeAssistProvider,
 	getModelPromptCacheTtlSeconds,
 	loadPiLocalConfig,
+	OpenAIResponsesProvider,
 	redactPiLocalConfig,
 } from "../src/index.ts";
 
@@ -402,5 +405,326 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		});
 		expect(result.content).toBe("Hello from Gemini!");
 		expect(mockFetch).toHaveBeenCalledTimes(1);
+	});
+
+	it("resolves google-ai-ultra, google-gemini-cli, google-antigravity, and openai-codex from auth.json without models.json", () => {
+		const dir = createTempPiDir();
+		const jwtPayload = Buffer.from(
+			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_codex_123" } }),
+		).toString("base64url");
+		const codexJwt = `eyJhbGciOiJSUzI1NiJ9.${jwtPayload}.sig`;
+
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: "ya29.google-ai-ultra-access-secret-111",
+					refresh: "1//google-ai-ultra-refresh-secret-222",
+					expires: Date.now() + 3600_000,
+				},
+				"google-gemini-cli": {
+					type: "oauth",
+					access: "ya29.gemini-cli-access-333",
+					refresh: "1//gemini-cli-refresh-444",
+					expires: Date.now() + 3600_000,
+					projectId: "proj-gemini-cli-99",
+				},
+				"google-antigravity": {
+					type: "oauth",
+					access: "ya29.antigravity-access-555",
+					refresh: "1//antigravity-refresh-666",
+					expires: Date.now() + 3600_000,
+					projectId: "proj-antigravity-88",
+				},
+				"openai-codex": {
+					type: "oauth",
+					access: codexJwt,
+					refresh: "rt_codex_secret_777",
+					expires: Date.now() + 3600_000,
+				},
+			}),
+			"utf8",
+		);
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		expect(snap.detected).toBe(true);
+		expect(snap.warnings).toEqual([]);
+
+		// google-ai-ultra
+		const ultra = snap.providers["google-ai-ultra"];
+		expect(ultra?.configured).toBe(true);
+		expect(ultra?.fromPiLocal).toBe(true);
+		expect(ultra?.authType).toBe("oauth");
+		expect(ultra?.oauthStatus).toBe("active");
+		expect(ultra?.api).toBe("google-generative-ai");
+		expect(ultra?.baseUrl).toBe("https://generativelanguage.googleapis.com");
+		expect(ultra?.models.length).toBeGreaterThan(0);
+		expect(ultra?.models.some((m) => m.id.startsWith("gemini-"))).toBe(true);
+
+		// google-gemini-cli
+		const cli = snap.providers["google-gemini-cli"];
+		expect(cli?.configured).toBe(true);
+		expect(cli?.api).toBe("google-gemini-cli");
+		expect(cli?.baseUrl).toBe("https://cloudcode-pa.googleapis.com");
+		expect(cli?.oauthProjectId).toBe("proj-gemini-cli-99");
+		expect(cli?.headers?.["User-Agent"]).toContain("google-cloud-sdk");
+		expect(cli?.models.length).toBeGreaterThan(0);
+
+		// google-antigravity
+		const ag = snap.providers["google-antigravity"];
+		expect(ag?.configured).toBe(true);
+		expect(ag?.api).toBe("google-gemini-cli");
+		expect(ag?.baseUrl).toBe("https://daily-cloudcode-pa.sandbox.googleapis.com");
+		expect(ag?.headers?.["User-Agent"]).toContain("antigravity/");
+		expect(ag?.models.length).toBeGreaterThan(0);
+
+		// openai-codex (from @mariozechner/pi-ai built-in catalog)
+		const codex = snap.providers["openai-codex"];
+		expect(codex?.configured).toBe(true);
+		expect(codex?.api).toBe("openai-codex-responses");
+		expect(codex?.baseUrl).toBe("https://chatgpt.com/backend-api");
+		expect(codex?.oauthAccountId).toBe("acct_codex_123");
+		expect(codex?.models.length).toBeGreaterThan(0);
+
+		// Strict secret redaction
+		const redacted = redactPiLocalConfig(snap);
+		const serialized = JSON.stringify(redacted);
+		expect(serialized).not.toContain("ya29.google-ai-ultra-access-secret-111");
+		expect(serialized).not.toContain("1//google-ai-ultra-refresh-secret-222");
+		expect(serialized).not.toContain("rt_codex_secret_777");
+		expect(serialized).not.toContain(codexJwt);
+		const redactedUltra = redacted.providers.find((p) => p.id === "google-ai-ultra");
+		expect(redactedUltra?.oauthStatus).toBe("active");
+		expect(redactedUltra?.models.length).toBeGreaterThan(0);
+	});
+
+	it("auto-refreshes expired OAuth token with refresh token, atomically persists auth.json, and redacts secrets", async () => {
+		const dir = createTempPiDir();
+		const oldAccess = "ya29.expired-ultra-token-old";
+		const oldRefresh = "1//ultra-refresh-token-initial";
+		const newAccess = "ya29.fresh-ultra-token-new-999";
+		const newRefresh = "1//ultra-refresh-token-rotated-888";
+
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify(
+				{
+					"google-ai-ultra": {
+						type: "oauth",
+						access: oldAccess,
+						refresh: oldRefresh,
+						expires: Date.now() - 120_000,
+						email: "user@example.com",
+					},
+					deepseek: {
+						type: "api_key",
+						key: "sk-unrelated-deepseek-key",
+					},
+				},
+				null,
+				2,
+			),
+			"utf8",
+		);
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		expect(snap.warnings).toEqual([]);
+		const ultra = snap.providers["google-ai-ultra"];
+		expect(ultra?.configured).toBe(true);
+		expect(ultra?.oauthStatus).toBe("refreshable");
+
+		const mockFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			expect(url).toBe("https://oauth2.googleapis.com/token");
+			expect(init?.method).toBe("POST");
+			expect(init?.redirect).toBe("manual");
+			const bodyStr = String(init?.body ?? "");
+			expect(bodyStr).toContain("grant_type=refresh_token");
+			expect(bodyStr).toContain(encodeURIComponent(oldRefresh));
+			return new Response(
+				JSON.stringify({
+					access_token: newAccess,
+					refresh_token: newRefresh,
+					expires_in: 3600,
+					token_type: "Bearer",
+				}),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		});
+
+		const refreshed = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
+			fetch: mockFetch as typeof fetch,
+		});
+		expect(refreshed.refreshed).toBe(true);
+		expect(refreshed.apiKey).toBe(newAccess);
+		expect(snap.providers["google-ai-ultra"]?.apiKey).toBe(newAccess);
+		expect(snap.providers["google-ai-ultra"]?.oauthStatus).toBe("active");
+		expect(mockFetch).toHaveBeenCalledTimes(1);
+
+		// Verify atomic write-back to auth.json preserves unrelated entries and extra fields
+		const onDisk = JSON.parse(readFileSync(join(dir, "auth.json"), "utf8")) as Record<string, Record<string, unknown>>;
+		expect(onDisk["google-ai-ultra"]?.access).toBe(newAccess);
+		expect(onDisk["google-ai-ultra"]?.refresh).toBe(newRefresh);
+		expect(onDisk["google-ai-ultra"]?.email).toBe("user@example.com");
+		expect(Number(onDisk["google-ai-ultra"]?.expires)).toBeGreaterThan(Date.now());
+		expect(onDisk.deepseek?.key).toBe("sk-unrelated-deepseek-key");
+
+		// Redaction must never leak old or new tokens
+		const redactedText = JSON.stringify(redactPiLocalConfig(snap));
+		expect(redactedText).not.toContain(oldAccess);
+		expect(redactedText).not.toContain(oldRefresh);
+		expect(redactedText).not.toContain(newAccess);
+		expect(redactedText).not.toContain(newRefresh);
+	});
+
+	it("surfaces clear warning for expired OAuth token without refresh token without crashing", () => {
+		const dir = createTempPiDir();
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({
+				"google-ai-ultra": {
+					type: "oauth",
+					access: "ya29.dead-no-refresh",
+					expires: Date.now() - 60_000,
+				},
+			}),
+			"utf8",
+		);
+
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		expect(snap.warnings.some((w) => w.includes('OAuth token for "google-ai-ultra" has expired'))).toBe(true);
+		expect(snap.providers["google-ai-ultra"]).toBeUndefined();
+	});
+
+	it("routes OAuth Bearer auth across GeminiProvider (google-ai-ultra), GoogleCloudCodeAssistProvider (google-gemini-cli), and OpenAIResponsesProvider (openai-codex)", async () => {
+		const compiler = new PromptCompiler();
+		const compiled = compiler.compile({
+			character: {
+				id: "c-oauth",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Nova",
+				description: "Assistant",
+				personality: "",
+				scenario: "",
+				firstMes: "Hello",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "Be helpful.",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "1.0",
+				extensions: {},
+			} satisfies CharacterCard,
+			history: [],
+			userInput: "Ping",
+		});
+
+		// 1. google-ai-ultra -> GeminiProvider with Authorization: Bearer (not x-goog-api-key)
+		const ultraFetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const headers = new Headers(init?.headers);
+			expect(headers.get("authorization")).toBe("Bearer ya29.ultra-bearer-tok");
+			expect(headers.get("x-goog-api-key")).toBeNull();
+			const sse =
+				'data: {"candidates":[{"content":{"parts":[{"text":"Ultra OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}\n\n';
+			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+		});
+		const ultraProv = createProviderFromPiConfig(
+			{
+				id: "google-ai-ultra",
+				label: "Google AI Ultra (OAuth)",
+				api: "google-generative-ai",
+				baseUrl: "https://generativelanguage.googleapis.com",
+				models: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", api: "google-generative-ai" }],
+				apiKey: "ya29.ultra-bearer-tok",
+				authType: "oauth",
+				source: "pi-local",
+				configured: true,
+				fromPiLocal: true,
+			},
+			{ fetch: ultraFetch as typeof fetch },
+		);
+		expect(ultraProv).toBeInstanceOf(GeminiProvider);
+		const ultraRes = await ultraProv.complete({
+			compiledPrompt: compiled,
+			model: "gemini-2.5-pro",
+			cache: { enabled: false },
+		});
+		expect(ultraRes.content).toBe("Ultra OK");
+
+		// 2. google-gemini-cli -> GoogleCloudCodeAssistProvider
+		const ccaFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			expect(url).toBe("https://cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
+			const headers = new Headers(init?.headers);
+			expect(headers.get("authorization")).toBe("Bearer ya29.cca-tok");
+			const parsedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+			expect(parsedBody.project).toBe("proj-123");
+			expect(parsedBody.model).toBe("gemini-2.5-flash");
+			const sse =
+				'data: {"response":{"candidates":[{"content":{"parts":[{"text":"CCA OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":2,"totalTokenCount":10}}}\n\n';
+			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+		});
+		const ccaProv = createProviderFromPiConfig(
+			{
+				id: "google-gemini-cli",
+				label: "Google Gemini CLI",
+				api: "google-gemini-cli",
+				baseUrl: "https://cloudcode-pa.googleapis.com",
+				models: [{ id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", api: "google-gemini-cli" }],
+				apiKey: "ya29.cca-tok",
+				authType: "oauth",
+				oauthProjectId: "proj-123",
+				source: "pi-local",
+				configured: true,
+				fromPiLocal: true,
+			},
+			{ fetch: ccaFetch as typeof fetch },
+		);
+		expect(ccaProv).toBeInstanceOf(GoogleCloudCodeAssistProvider);
+		const ccaRes = await ccaProv.complete({
+			compiledPrompt: compiled,
+			model: "gemini-2.5-flash",
+		});
+		expect(ccaRes.content).toBe("CCA OK");
+
+		// 3. openai-codex -> OpenAIResponsesProvider (codexMode)
+		const codexFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			expect(url).toBe("https://chatgpt.com/backend-api/codex/responses");
+			const headers = new Headers(init?.headers);
+			expect(headers.get("authorization")).toBe("Bearer codex-access-tok");
+			expect(headers.get("chatgpt-account-id")).toBe("acct_999");
+			const sse = [
+				'data: {"type":"response.output_text.delta","delta":"Codex OK"}',
+				'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":12,"output_tokens":3,"total_tokens":15}}}',
+			].join("\n\n");
+			return new Response(`${sse}\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+		});
+		const codexProv = createProviderFromPiConfig(
+			{
+				id: "openai-codex",
+				label: "OpenAI Codex",
+				api: "openai-codex-responses",
+				baseUrl: "https://chatgpt.com/backend-api",
+				models: [{ id: "gpt-5.1", name: "GPT-5.1", api: "openai-codex-responses" }],
+				apiKey: "codex-access-tok",
+				authType: "oauth",
+				oauthAccountId: "acct_999",
+				source: "pi-local",
+				configured: true,
+				fromPiLocal: true,
+			},
+			{ fetch: codexFetch as typeof fetch },
+		);
+		expect(codexProv).toBeInstanceOf(OpenAIResponsesProvider);
+		const codexRes = await codexProv.complete({
+			compiledPrompt: compiled,
+			model: "gpt-5.1",
+		});
+		expect(codexRes.content).toBe("Codex OK");
 	});
 });
