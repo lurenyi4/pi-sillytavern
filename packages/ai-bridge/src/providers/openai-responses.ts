@@ -1,4 +1,4 @@
-import { formatForDeepSeek } from "@pi-sillytavern/prompt-engine";
+import { type CompiledPrompt, type PromptMessage, stripReasoningTags } from "@pi-sillytavern/prompt-engine";
 import { extractOpenAICodexAccountId } from "../pi-oauth.ts";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
@@ -18,6 +18,77 @@ export interface OpenAIResponsesProviderOptions {
 
 const DEFAULT_OPENAI_RESPONSES_BASE_URL = "https://api.openai.com/v1";
 const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
+const DEFAULT_CODEX_INSTRUCTIONS = "You are a helpful assistant.";
+
+function resolveStablePrefixEndIndex(compiled: CompiledPrompt): number {
+	if (
+		typeof compiled.stablePrefixEndIndex === "number" &&
+		Number.isInteger(compiled.stablePrefixEndIndex) &&
+		compiled.stablePrefixEndIndex >= 0 &&
+		compiled.stablePrefixEndIndex <= compiled.allMessages.length
+	) {
+		return compiled.stablePrefixEndIndex;
+	}
+	const idx = compiled.allMessages.findIndex((m) => m.tier === 2);
+	return idx === -1 ? compiled.allMessages.length : idx;
+}
+
+function buildOpenAIResponsesPayload(
+	request: GenerateRequest,
+	codexMode: boolean,
+): {
+	instructions?: string;
+	input: Array<{ role: "user" | "assistant"; content: string }>;
+} {
+	const compiled = request.compiledPrompt;
+	const prefixEnd = resolveStablePrefixEndIndex(compiled);
+	const prefixSlice = compiled.allMessages.slice(0, prefixEnd);
+	const suffixSlice = compiled.allMessages.slice(prefixEnd);
+
+	const systemParts: string[] = [];
+	const inputBlocks: PromptMessage[] = [];
+
+	// Only lift stable Tier 0 `role: "system"` blocks from the stable prefix into `body.instructions`.
+	// All post-prefix / Tier 1 / Tier 2 `role: "system"` blocks (depth-spliced injections, dynamic
+	// lorebooks, MVU snapshots, `authorsNote`, `postHistoryInstructions`, `retry.steering`) remain
+	// inline in `body.input` at their exact wire position so `body.instructions` stays KV-cache-invariant
+	// across turns and wire-order depth splicing is preserved.
+	for (const block of prefixSlice) {
+		if (block.tier === 0 && block.role === "system") {
+			if (block.content) systemParts.push(block.content);
+		} else {
+			inputBlocks.push(block);
+		}
+	}
+	for (const block of suffixSlice) {
+		inputBlocks.push(block);
+	}
+
+	const inputItems: Array<{ role: "user" | "assistant"; content: string }> = [];
+	for (const msg of inputBlocks) {
+		const rawContent = msg.role === "assistant" ? stripReasoningTags(msg.content) : msg.content;
+		if (!rawContent) continue;
+		if (msg.role === "assistant") {
+			inputItems.push({ role: "assistant", content: rawContent });
+		} else if (msg.role === "system") {
+			// ChatGPT Codex `/codex/responses` only accepts `user`/`assistant` message roles in `input`
+			// (matching `@mariozechner/pi-ai` `includeSystemPrompt: false`), so serialize inline
+			// non-prefix system blocks as `[System Note]` user items at their exact wire position.
+			inputItems.push({ role: "user", content: `[System Note]\n${rawContent}` });
+		} else {
+			inputItems.push({ role: "user", content: rawContent });
+		}
+	}
+
+	const rawInstructions = systemParts.join("\n\n");
+	const instructions =
+		rawInstructions.trim().length > 0 ? rawInstructions : codexMode ? DEFAULT_CODEX_INSTRUCTIONS : undefined;
+
+	return {
+		...(instructions ? { instructions } : {}),
+		input: inputItems.length > 0 ? inputItems : [{ role: "user", content: "Hello." }],
+	};
+}
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
@@ -72,7 +143,7 @@ export class OpenAIResponsesProvider implements LLMProvider {
 	}
 
 	async *stream(request: GenerateRequest): AsyncGenerator<StreamEvent, void, unknown> {
-		const formatted = formatForDeepSeek(request.compiledPrompt);
+		const { instructions, input } = buildOpenAIResponsesPayload(request, this.codexMode);
 		const cacheKey = `${request.model}:${request.compiledPrompt.stablePrefixHash}`;
 
 		yield {
@@ -83,21 +154,11 @@ export class OpenAIResponsesProvider implements LLMProvider {
 			explicitCacheUsed: false,
 		};
 
-		const systemParts: string[] = [];
-		const inputItems: Array<{ role: "user" | "assistant"; content: string }> = [];
-		for (const msg of formatted.messages) {
-			if (msg.role === "system") {
-				if (msg.content) systemParts.push(msg.content);
-			} else if (msg.role === "user" || msg.role === "assistant") {
-				inputItems.push({ role: msg.role, content: msg.content });
-			}
-		}
-
 		const body: Record<string, unknown> = {
 			model: request.model,
 			stream: true,
-			input: inputItems.length > 0 ? inputItems : [{ role: "user", content: "Hello." }],
-			...(systemParts.length > 0 ? { instructions: systemParts.join("\n\n") } : {}),
+			input,
+			...(instructions ? { instructions } : {}),
 			...(this.codexMode ? { store: false } : {}),
 			...(request.temperature !== undefined && !this.codexMode ? { temperature: request.temperature } : {}),
 			...(request.topP !== undefined && !this.codexMode ? { top_p: request.topP } : {}),
@@ -199,7 +260,7 @@ export class OpenAIResponsesProvider implements LLMProvider {
 					yield { type: "reasoning_delta", text: ev.delta };
 					return;
 				}
-				if (evType === "response.completed" || evType === "response.incomplete") {
+				if (evType === "response.done" || evType === "response.completed" || evType === "response.incomplete") {
 					const responseRec = asRecord(ev.response);
 					if (typeof responseRec?.status === "string") {
 						finishReason = responseRec.status;

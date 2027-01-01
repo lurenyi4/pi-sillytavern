@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { registerOAuthProvider, resetOAuthProviders } from "@mariozechner/pi-ai/oauth";
 import type { CharacterCard } from "@pi-sillytavern/core";
-import { PromptCompiler } from "@pi-sillytavern/prompt-engine";
+import { type CompiledPrompt, PromptCompiler } from "@pi-sillytavern/prompt-engine";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
 	AnthropicProvider,
@@ -1668,5 +1668,264 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 			}),
 		).rejects.toThrow(/Generation aborted/i);
 		expect(oaiCancelSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("OpenAIResponsesProvider lifts only Tier 0 system prompt into instructions, preserves Tier 2 & depth-spliced system blocks inline in wire order, and keeps instructions KV-cache-invariant", async () => {
+		const compiler = new PromptCompiler();
+		const baseCharacter: CharacterCard = {
+			id: "c-resp-cache",
+			spec: "chara_card_v3",
+			specVersion: "3.0",
+			name: "Lyra",
+			description: "A careful chronicler.",
+			personality: "Calm and observant.",
+			scenario: "At the library.",
+			firstMes: "Welcome to the archive.",
+			mesExample: "",
+			creatorNotes: "",
+			systemPrompt: "STATIC_TIER0_SYSTEM_PROMPT",
+			postHistoryInstructions: "VOLATILE_POST_HISTORY_RULE",
+			alternateGreetings: [],
+			tags: [],
+			creator: "",
+			characterVersion: "1.0",
+			extensions: {
+				depth_prompt: {
+					prompt: "DEPTH_SPLICED_SYSTEM_NOTE",
+					depth: 1,
+					role: "system",
+				},
+			},
+		};
+
+		const compiledTurn1 = compiler.compile({
+			character: baseCharacter,
+			history: [
+				{ id: "h1", role: "user", content: "Turn 1 question", createdAt: 1, swipes: [], swipeId: 0 },
+				{
+					id: "h2",
+					role: "assistant",
+					content: "<think>hidden thought</think>Turn 1 answer",
+					createdAt: 2,
+					swipes: [],
+					swipeId: 0,
+				},
+				{ id: "h3", role: "user", content: "Turn 2 question", createdAt: 3, swipes: [], swipeId: 0 },
+			],
+			userInput: "Turn 3 question",
+			authorsNote: "VOLATILE_AUTHORS_NOTE_V1",
+		});
+
+		const compiledTurn2 = compiler.compile({
+			character: baseCharacter,
+			history: [
+				{ id: "h1", role: "user", content: "Turn 1 question", createdAt: 1, swipes: [], swipeId: 0 },
+				{
+					id: "h2",
+					role: "assistant",
+					content: "<think>hidden thought</think>Turn 1 answer",
+					createdAt: 2,
+					swipes: [],
+					swipeId: 0,
+				},
+				{ id: "h3", role: "user", content: "Turn 2 question", createdAt: 3, swipes: [], swipeId: 0 },
+			],
+			userInput: "Turn 3 question",
+			authorsNote: "VOLATILE_AUTHORS_NOTE_V2_MUTATED",
+		});
+
+		const capturedBodies: Array<Record<string, unknown>> = [];
+		const mockFetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			capturedBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+			const sse = [
+				'data: {"type":"response.output_text.delta","delta":"OK"}',
+				'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":20,"output_tokens":2,"total_tokens":22}}}',
+			].join("\n\n");
+			return new Response(`${sse}\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+		});
+
+		const provider = new OpenAIResponsesProvider({
+			apiKey: "codex-tok",
+			codexMode: true,
+			accountId: "acct_test",
+			fetch: mockFetch as typeof fetch,
+		});
+
+		await provider.complete({ compiledPrompt: compiledTurn1, model: "gpt-5.1" });
+		await provider.complete({ compiledPrompt: compiledTurn2, model: "gpt-5.1" });
+
+		expect(capturedBodies).toHaveLength(2);
+		const body1 = capturedBodies[0];
+		const body2 = capturedBodies[1];
+
+		// 1. Tier 0 system prompt goes into body.instructions and is byte-identical across volatile Tier 2 mutations.
+		expect(typeof body1.instructions).toBe("string");
+		expect(body1.instructions).toContain("STATIC_TIER0_SYSTEM_PROMPT");
+		expect(body1.instructions).toBe(body2.instructions);
+
+		// 2. Volatile Tier 2 / depth-spliced system blocks MUST NOT be hoisted into body.instructions.
+		expect(body1.instructions).not.toContain("DEPTH_SPLICED_SYSTEM_NOTE");
+		expect(body1.instructions).not.toContain("VOLATILE_AUTHORS_NOTE_V1");
+		expect(body1.instructions).not.toContain("VOLATILE_POST_HISTORY_RULE");
+
+		// 3. Tier 2 / depth-spliced system blocks remain inline in body.input at their exact wire position
+		//    using Codex-safe `user` role (never `system`/`developer` in input).
+		const input1 = body1.input as Array<{ role: string; content: string }>;
+		expect(Array.isArray(input1)).toBe(true);
+		expect(input1.every((item) => item.role === "user" || item.role === "assistant")).toBe(true);
+
+		const idxH1 = input1.findIndex((item) => item.role === "user" && item.content.includes("Turn 1 question"));
+		const idxH2 = input1.findIndex((item) => item.role === "assistant" && item.content.includes("Turn 1 answer"));
+		const idxDepth = input1.findIndex((item) => item.content.includes("DEPTH_SPLICED_SYSTEM_NOTE"));
+		const idxH3 = input1.findIndex((item) => item.role === "user" && item.content.includes("Turn 2 question"));
+		const idxUserInput = input1.findIndex((item) => item.role === "user" && item.content.includes("Turn 3 question"));
+		const idxAuthorsNote = input1.findIndex((item) => item.content.includes("VOLATILE_AUTHORS_NOTE_V1"));
+		const idxPostHistory = input1.findIndex((item) => item.content.includes("VOLATILE_POST_HISTORY_RULE"));
+
+		expect(idxH1).toBeGreaterThanOrEqual(0);
+		expect(idxH2).toBeGreaterThan(idxH1);
+		// Assistant `<think>` tags must be stripped in history.
+		expect(input1[idxH2].content).toBe("Turn 1 answer");
+		// Depth-spliced system note at depth 1 sits between Turn 1 answer and Turn 2 question (or before latest user input).
+		expect(idxDepth).toBeGreaterThan(idxH2);
+		expect(idxDepth).toBeLessThan(idxUserInput);
+		expect(idxH3).toBeGreaterThan(idxH2);
+		expect(idxAuthorsNote).toBeGreaterThan(idxH2);
+		expect(idxPostHistory).toBeGreaterThan(idxH2);
+	});
+
+	it("OpenAIResponsesProvider populates non-empty fallback instructions in codexMode when no Tier 0 system prompt exists", async () => {
+		const bareCompiled: CompiledPrompt = {
+			tier0: { blocks: [], canonicalText: "", estimatedTokens: 0, prefixHash: "empty-t0" },
+			tier1: {
+				messages: [],
+				canonicalText: "",
+				historyHash: "empty-h",
+				combinedPrefixHash: "empty-prefix",
+				checkpointIndex: 0,
+				compacted: false,
+				estimatedTokens: 0,
+			},
+			tier2: {
+				blocks: [{ role: "user", content: "Just a user message", tier: 2, source: "user_input" }],
+				triggeredLorebookIds: [],
+				estimatedTokens: 5,
+			},
+			allMessages: [{ role: "user", content: "Just a user message", tier: 2, source: "user_input" }],
+			stablePrefixEndIndex: 0,
+			stablePrefixCanonical: "",
+			stablePrefixHash: "empty-prefix",
+			fullCanonical: "Just a user message",
+			cacheablePrefixTokens: 0,
+			totalEstimatedTokens: 5,
+			warnings: [],
+		};
+
+		let codexBody: Record<string, unknown> | undefined;
+		const codexProvider = new OpenAIResponsesProvider({
+			apiKey: "codex-tok",
+			codexMode: true,
+			accountId: "acct_codex",
+			fetch: vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+				codexBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+				return new Response(
+					'data: {"type":"response.output_text.delta","delta":"Hi"}\n\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				);
+			}) as typeof fetch,
+		});
+		await codexProvider.complete({ compiledPrompt: bareCompiled, model: "gpt-5.1" });
+		expect(codexBody?.instructions).toBe("You are a helpful assistant.");
+
+		let standardBody: Record<string, unknown> | undefined;
+		const standardProvider = new OpenAIResponsesProvider({
+			apiKey: "sk-openai",
+			codexMode: false,
+			fetch: vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+				standardBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+				return new Response(
+					'data: {"type":"response.output_text.delta","delta":"Hi"}\n\ndata: {"type":"response.completed","response":{"status":"completed"}}\n\n',
+					{ status: 200, headers: { "content-type": "text/event-stream" } },
+				);
+			}) as typeof fetch,
+		});
+		await standardProvider.complete({ compiledPrompt: bareCompiled, model: "gpt-5.1" });
+		expect(standardBody?.instructions).toBeUndefined();
+	});
+
+	it("OpenAIResponsesProvider handles Codex response.done terminal SSE event with usage and finishReason", async () => {
+		const bareCompiled: CompiledPrompt = {
+			tier0: {
+				blocks: [{ role: "system", content: "System.", tier: 0, source: "system_prompt" }],
+				canonicalText: "System.",
+				estimatedTokens: 2,
+				prefixHash: "t0",
+			},
+			tier1: {
+				messages: [],
+				canonicalText: "",
+				historyHash: "empty-h",
+				combinedPrefixHash: "prefix-1",
+				checkpointIndex: 0,
+				compacted: false,
+				estimatedTokens: 0,
+			},
+			tier2: {
+				blocks: [{ role: "user", content: "Ping", tier: 2, source: "user_input" }],
+				triggeredLorebookIds: [],
+				estimatedTokens: 2,
+			},
+			allMessages: [
+				{ role: "system", content: "System.", tier: 0, source: "system_prompt" },
+				{ role: "user", content: "Ping", tier: 2, source: "user_input" },
+			],
+			stablePrefixEndIndex: 1,
+			stablePrefixCanonical: "System.",
+			stablePrefixHash: "prefix-1",
+			fullCanonical: "System.\nPing",
+			cacheablePrefixTokens: 2,
+			totalEstimatedTokens: 4,
+			warnings: [],
+		};
+
+		const provider = new OpenAIResponsesProvider({
+			apiKey: "codex-tok",
+			codexMode: true,
+			accountId: "acct_done",
+			fetch: vi.fn(async () => {
+				const sse = [
+					'data: {"type":"response.output_text.delta","delta":"Pong"}',
+					'data: {"type":"response.done","response":{"status":"completed","usage":{"input_tokens":100,"output_tokens":25,"total_tokens":125,"input_tokens_details":{"cached_tokens":60},"output_tokens_details":{"reasoning_tokens":10}}}}',
+				].join("\n\n");
+				return new Response(`${sse}\n\n`, { status: 200, headers: { "content-type": "text/event-stream" } });
+			}) as typeof fetch,
+		});
+
+		const events: Array<{ type: string; [key: string]: unknown }> = [];
+		for await (const ev of provider.stream({ compiledPrompt: bareCompiled, model: "gpt-5.1" })) {
+			events.push(ev as unknown as { type: string; [key: string]: unknown });
+		}
+
+		const usageEvent = events.find((e) => e.type === "usage");
+		expect(usageEvent).toBeDefined();
+		expect(usageEvent?.usage).toMatchObject({
+			inputTokens: 100,
+			outputTokens: 25,
+			cacheReadTokens: 60,
+			reasoningTokens: 10,
+			totalTokens: 125,
+		});
+
+		const doneEvent = events.find((e) => e.type === "done");
+		expect(doneEvent).toBeDefined();
+		expect(doneEvent?.content).toBe("Pong");
+		expect(doneEvent?.finishReason).toBe("completed");
+		expect(doneEvent?.usage).toMatchObject({
+			inputTokens: 100,
+			outputTokens: 25,
+			cacheReadTokens: 60,
+			reasoningTokens: 10,
+			totalTokens: 125,
+		});
 	});
 });
