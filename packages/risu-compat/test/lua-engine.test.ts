@@ -1597,4 +1597,168 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			freshEngine.dispose();
 		}
 	});
+
+	it("never invokes lua_atpanic/abort() on host C API calls at memory ceiling (runEditHooks, callLifecycle, 100-frame traceback, syntax error)", async () => {
+		const host = new InMemoryTriggerHost();
+
+		// 1. Fill Lua heap via pcall during loadScript() up to the 32 MiB default ceiling,
+		// then invoke runEditHooks and callLifecycle with ~10-15 KB string arguments.
+		const reuseEngine = new RisuLuaEngine({ timeoutMs: 3000 });
+		try {
+			await reuseEngine.loadScript(
+				`
+				_G.hogs = {}
+				local idx = 1
+				pcall(function()
+					local chunk = string.rep("X", 4096)
+					while true do
+						_G.hogs[idx] = chunk .. tostring(idx)
+						idx = idx + 1
+					end
+				end)
+				pcall(function()
+					local small = string.rep("Y", 256)
+					while true do
+						_G.hogs[idx] = small .. tostring(idx)
+						idx = idx + 1
+					end
+				end)
+				listenEdit("editOutput", function(_id, data)
+					return data
+				end)
+				function onOutput(_id, extra)
+					return extra
+				end
+				`,
+				host,
+			);
+
+			try {
+				const edited = await reuseEngine.runEditHooks("editOutput", "A".repeat(10_000), host);
+				expect(typeof edited).toBe("string");
+			} catch (err) {
+				expect(err).toBeInstanceOf(Error);
+				expect(err).not.toBeInstanceOf(WebAssembly.RuntimeError);
+				expect((err as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+				expect((err as Error).message).toMatch(/memory|ErrorMem/i);
+			}
+
+			try {
+				const called = await reuseEngine.callLifecycle("onOutput", host, "Extra arg ".repeat(1500));
+				expect(called === undefined || typeof called === "string").toBe(true);
+			} catch (err) {
+				expect(err).toBeInstanceOf(Error);
+				expect(err).not.toBeInstanceOf(WebAssembly.RuntimeError);
+				expect((err as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+				expect((err as Error).message).toMatch(/memory|ErrorMem/i);
+			}
+
+			// Syntax error at memory ceiling must also reject cleanly without abort()
+			try {
+				await reuseEngine.eval("function (@@@", host);
+				expect.unreachable("Expected syntax or memory error");
+			} catch (err) {
+				expect(err).toBeInstanceOf(Error);
+				expect(err).not.toBeInstanceOf(WebAssembly.RuntimeError);
+				expect((err as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+			}
+		} finally {
+			reuseEngine.dispose();
+		}
+
+		// 2. Throwing error("boom") from a 100-frame call stack at memory ceiling must not abort() in luaL_traceback
+		const traceEngine = new RisuLuaEngine({ timeoutMs: 3000, maxMemoryBytes: 2 * 1024 * 1024 });
+		try {
+			let caught: unknown;
+			try {
+				await traceEngine.eval(
+					`
+					_G.hogs = {}
+					local idx = 1
+					pcall(function()
+						local chunk = string.rep("Z", 1024)
+						while true do
+							_G.hogs[idx] = chunk .. tostring(idx)
+							idx = idx + 1
+						end
+					end)
+					pcall(function()
+						local tiny = string.rep("W", 64)
+						while true do
+							_G.hogs[idx] = tiny .. tostring(idx)
+							idx = idx + 1
+						end
+					end)
+					local function deep(n)
+						if n <= 0 then
+							error("boom")
+						end
+						return (deep(n - 1))
+					end
+					deep(100)
+					`,
+					host,
+				);
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught).toBeInstanceOf(Error);
+			expect(caught).not.toBeInstanceOf(WebAssembly.RuntimeError);
+			expect((caught as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+			expect((caught as Error).message).toMatch(/boom|not enough memory|ErrorMem/i);
+		} finally {
+			traceEngine.dispose();
+		}
+
+		// 3. Verify sharedLuaFactory remains completely unpoisoned
+		const freshEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			expect(await freshEngine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			freshEngine.dispose();
+		}
+	});
+
+	it("clamps small and fractional maxMemoryBytes (0.5, 1024) to a safe bounded floor without aborting or disabling the cap", async () => {
+		const host = new InMemoryTriggerHost();
+
+		for (const configuredMax of [0.5, 1024]) {
+			const engine = new RisuLuaEngine({ timeoutMs: 2000, maxMemoryBytes: configuredMax });
+			try {
+				// Basic evaluation must succeed cleanly without aborting in newThread()
+				expect(await engine.eval("return 1", host)).toBe(1);
+
+				// Memory cap must remain actively enforced (allocating ~4 MiB must fail cleanly, never succeed)
+				let caught: unknown;
+				try {
+					await engine.eval(
+						`
+						local s = "0123456789abcdef"
+						for i = 1, 18 do
+							s = s .. s
+						end
+						return #s
+						`,
+						host,
+					);
+				} catch (err) {
+					caught = err;
+				}
+				expect(caught).toBeInstanceOf(Error);
+				expect(caught).not.toBeInstanceOf(WebAssembly.RuntimeError);
+				expect((caught as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+				expect((caught as Error).message).toMatch(/not enough memory|ErrorMem|memory limit/i);
+			} finally {
+				engine.dispose();
+			}
+		}
+
+		// Fresh engine executes cleanly afterward
+		const freshEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			expect(await freshEngine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			freshEngine.dispose();
+		}
+	});
 });
