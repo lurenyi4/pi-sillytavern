@@ -1,4 +1,18 @@
-import type { ChatMessage } from "@pi-sillytavern/core";
+export interface CheckpointMessageSnapshot {
+	id: string;
+	isHidden?: boolean;
+}
+
+/**
+ * Captures an immutable snapshot of message identity and visibility (`id`, `isHidden`)
+ * so in-place mutations (such as `/hide`, `/unhide`, or iframe RPC `setChatMessages`
+ * setting `target.isHidden = patch.is_hidden`) cannot alias pre-mutation visibility state.
+ */
+export function snapshotCheckpointMessages(
+	messages: readonly CheckpointMessageSnapshot[],
+): CheckpointMessageSnapshot[] {
+	return messages.map((m) => ({ id: m.id, isHidden: m.isHidden }));
+}
 
 /**
  * Adjusts a sticky Tier 1 compaction `checkpointIndex` across message mutations
@@ -10,8 +24,8 @@ import type { ChatMessage } from "@pi-sillytavern/core";
  * live messages or breaking KV-cache prefix stability.
  */
 export function adjustCheckpointIndex(
-	previousMessages: readonly ChatMessage[],
-	nextMessages: readonly ChatMessage[],
+	previousMessages: readonly CheckpointMessageSnapshot[],
+	nextMessages: readonly CheckpointMessageSnapshot[],
 	checkpointIndex: number,
 ): number {
 	if (!Number.isFinite(checkpointIndex) || checkpointIndex <= 0) {

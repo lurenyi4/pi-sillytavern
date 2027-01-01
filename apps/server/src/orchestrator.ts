@@ -76,7 +76,7 @@ import {
 	type TriggerRuntimeHost,
 } from "@pi-sillytavern/risu-compat";
 import { getBuiltInPreset, getBuiltInPresets } from "./builtin-presets.ts";
-import { adjustCheckpointIndex } from "./checkpoint-utils.ts";
+import { adjustCheckpointIndex, snapshotCheckpointMessages } from "./checkpoint-utils.ts";
 import {
 	type CompatPromptSessionContext,
 	compileCompatPrompt,
@@ -887,7 +887,7 @@ export class ChatOrchestrator {
 		const chatState = this.getChatState(session.id);
 		const prevVarsJson = JSON.stringify(context.variables.chat);
 		const prevGlobalJson = JSON.stringify(context.variables.global);
-		const prevMessagesList = session.messages.slice();
+		const prevMessagesList = snapshotCheckpointMessages(session.messages);
 		const prevMsgs = snapshotMessages(session.messages);
 		const host = this.createTriggerHost(session, context, { disposalEpoch: effectiveEpoch });
 		const result = await chatState.triggerEngine.runTriggers(triggerType, context.triggerScripts, host, options);
@@ -2293,7 +2293,7 @@ export class ChatOrchestrator {
 					helper,
 					host,
 				} = await this.createTavernRuntime(chatId, disposalEpoch);
-				const prevRuntimeMessages = runtimeSession.messages.slice();
+				const prevRuntimeMessages = snapshotCheckpointMessages(runtimeSession.messages);
 				const snapshot = captureRuntimeSnapshot(runtimeSession, host, character, lorebooks);
 				slashResult = await helper.triggerSlash(body.command);
 
@@ -2377,7 +2377,7 @@ export class ChatOrchestrator {
 				throw err;
 			}
 			const { session, character, preset, lorebooks, host, helper, rpcHost } = runtime;
-			const prevRpcMessages = session.messages.slice();
+			const prevRpcMessages = snapshotCheckpointMessages(session.messages);
 			const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks);
 
 			let rpcContextMessageId: string | undefined;
