@@ -487,4 +487,27 @@ describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", 
 			await server.stop();
 		}
 	});
+
+	it("returns a clear actionable 400 error when uploading an invalid non-card binary file", async () => {
+		const dataDir = await makeTempDir();
+		const server = createServer({ dataDir, port: 0, host: "127.0.0.1" });
+		const info = await server.start();
+		try {
+			const randomJpeg = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+			const res = await fetch(`${info.url}/api/import`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/octet-stream",
+					"x-filename": "not-a-card.jpg",
+				},
+				body: randomJpeg,
+			});
+			expect(res.status).toBe(400);
+			const body = (await res.json()) as { error?: string };
+			expect(body.error).toMatch(/Invalid or unsupported import file/i);
+			expect(body.error).not.toMatch(/Unexpected token/i);
+		} finally {
+			await server.stop();
+		}
+	});
 });

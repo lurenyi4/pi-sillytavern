@@ -7,7 +7,7 @@ import {
 	generateZodV4Shim,
 	replaceFencedCodeBlocks,
 } from "./iframe-compat-helpers.ts";
-import { type TavernHelper, tavern_events } from "./tavern-helper.ts";
+import { iframe_events, type TavernHelper, tavern_events } from "./tavern-helper.ts";
 
 export interface IframeRpcRequest {
 	__piStRpc: true;
@@ -628,6 +628,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	const targetOrigin = safeJsonForInlineScript(options.targetOrigin ?? "*");
 	const rpcMethods = safeJsonForInlineScript(DEFAULT_ALLOWED_RPC_METHODS.filter((m) => !m.startsWith("__")));
 	const eventsJson = safeJsonForInlineScript(tavern_events);
+	const iframeEventsJson = safeJsonForInlineScript(iframe_events);
 	const extensionNamesJson = safeJsonForInlineScript(BUILT_IN_EXTENSION_NAMES);
 	const extensionSettingsJson = safeJsonForInlineScript(BUILT_IN_EXTENSION_SETTINGS);
 	const scriptIdJson = safeJsonForInlineScript(options.scriptId ?? "");
@@ -2036,8 +2037,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		window.Mvu = mvuShim;
 	}
 
-	// ==================== window.tavern_events & window.z ====================
+	// ==================== window.tavern_events, window.iframe_events & window.z ====================
 	window.tavern_events = ${eventsJson};
+	window.iframe_events = ${iframeEventsJson};
 	${zodShim}
 	if (typeof window.registerVariableSchema !== "function") {
 		window.registerVariableSchema = function () {};
@@ -2470,11 +2472,19 @@ export function extractIframeBlocks(content: string): ExtractIframeBlocksResult 
 		}
 		const langLower = block.infoString.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
 		const isExplicitHtml = langLower === "html" || langLower === "htm";
-		if (langLower.length > 0 && !isExplicitHtml) {
+		const isPlainTextFence = langLower === "text" || langLower === "txt" || langLower === "plaintext";
+		if (langLower.length > 0 && !isExplicitHtml && !isPlainTextFence) {
 			return maskFence(block.fullMatch);
 		}
 		const trimmed = block.inner.trim();
-		if (isExplicitHtml ? !INTERACTIVE_HTML_HINT_RE.test(trimmed) : !BARE_FENCE_HTML_DOC_RE.test(trimmed)) {
+		const isCompleteHtmlDoc = BARE_FENCE_HTML_DOC_RE.test(trimmed) && /<\/html\s*>/i.test(trimmed);
+		if (
+			isExplicitHtml
+				? !INTERACTIVE_HTML_HINT_RE.test(trimmed)
+				: isPlainTextFence
+					? !isCompleteHtmlDoc
+					: !BARE_FENCE_HTML_DOC_RE.test(trimmed)
+		) {
 			return maskFence(block.fullMatch);
 		}
 		counter++;

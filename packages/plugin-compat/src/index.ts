@@ -131,6 +131,7 @@ export {
 	type FormatRegexOptions,
 	type GetChatMessagesOptions,
 	type InjectPromptInput,
+	iframe_events,
 	type SetChatMessageInput,
 	type TavernChatMessage,
 	type TavernEventName,

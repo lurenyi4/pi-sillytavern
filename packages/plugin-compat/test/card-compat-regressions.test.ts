@@ -1014,4 +1014,231 @@ describe("real-world character card compatibility regressions", () => {
 		expect(lodash.isEqual(sparse, sparse2)).toBe(false);
 		expect(performance.now() - t2).toBeLessThan(200);
 	});
+
+	it("extracts complete HTML documents inside ``` text / ```text / ```txt fences while keeping partial txt fragments and markdown fences inert", () => {
+		const textFencedHtml = [
+			"``` text",
+			"<!DOCTYPE html>",
+			'<html lang="zh-CN">',
+			"<head><style>body{margin:0}</style></head>",
+			"<body><div id='cover'>Cover</div><script>console.log('ok')</script></body>",
+			"</html>",
+			"```",
+		].join("\n");
+		const extracted = extractIframeBlocks(textFencedHtml);
+		expect(extracted.blocks).toHaveLength(1);
+		expect(extracted.blocks[0].source).toBe("fenced_html");
+		expect(extracted.blocks[0].html).toContain("<!DOCTYPE html>");
+		expect(extracted.blocks[0].html).toContain("</html>");
+
+		const plainTextFence = ["```text", "<html><body><p>Hello</p></body></html>", "```"].join("\n");
+		const extractedPlain = extractIframeBlocks(plainTextFence);
+		expect(extractedPlain.blocks).toHaveLength(1);
+		expect(extractedPlain.blocks[0].source).toBe("fenced_html");
+
+		// Partial HTML fragment inside ```text / ```txt (not a complete <html>...</html> document) stays inert
+		const partialTextFence = ["```text", "<style>.x{color:red}</style><div class='x'>fragment</div>", "```"].join("\n");
+		expect(extractIframeBlocks(partialTextFence).blocks).toHaveLength(0);
+
+		// ```markdown with <!DOCTYPE html> stays inert
+		const mdFence = ["```markdown", "<!DOCTYPE html><html><body><p>doc</p></body></html>", "```"].join("\n");
+		expect(extractIframeBlocks(mdFence).blocks).toHaveLength(0);
+	});
+
+	it("clones large character cards with >250 lorebook entries (>10k object graph nodes) in TavernHelper without hitting EJS sandbox cap", () => {
+		const entries = Array.from({ length: 260 }, (_, idx) => ({
+			uid: `entry-${idx}`,
+			keys: [`key_${idx}_a`, `key_${idx}_b`, `key_${idx}_c`],
+			secondaryKeys: [`sec_${idx}_1`, `sec_${idx}_2`],
+			comment: `Lorebook Entry ${idx}`,
+			content: `Detailed lorebook entry content #${idx}`,
+			constant: idx % 10 === 0,
+			selective: true,
+			insertionOrder: 100 + idx,
+			enabled: true,
+			position: "before_char" as const,
+			caseSensitive: false,
+			useRegex: false,
+			depth: 4,
+			probability: 100,
+			extensions: {
+				position: 0,
+				exclude_recursion: false,
+				display_index: idx,
+				probability: 100,
+				useProbability: true,
+				depth: 4,
+				selectiveLogic: 0,
+				group: "",
+				group_override: false,
+				group_weight: 100,
+				prevent_recursion: false,
+				delay_until_recursion: false,
+				scan_depth: null,
+				match_whole_words: null,
+				use_group_scoring: false,
+				case_sensitive: null,
+				automation_id: "",
+				role: 0,
+				vectorized: false,
+				sticky: 0,
+				cooldown: 0,
+				delay: 0,
+				extraMeta: { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10 },
+			},
+		}));
+		const host = new InMemoryTavernHost({
+			character: {
+				id: "large-card",
+				spec: "chara_card_v3",
+				specVersion: "3.0",
+				name: "Large Lorebook Card",
+				description: "Card with 260 lorebook entries",
+				personality: "",
+				scenario: "",
+				firstMes: "Hello",
+				mesExample: "",
+				creatorNotes: "",
+				systemPrompt: "",
+				postHistoryInstructions: "",
+				alternateGreetings: [],
+				tags: [],
+				creator: "",
+				characterVersion: "1.0",
+				characterBook: {
+					id: "large-card-book",
+					name: "Large Card Book",
+					enabled: true,
+					entries,
+				},
+				extensions: { world: "large-card-book" },
+			},
+			lorebooks: [
+				{
+					id: "large-card-book",
+					name: "Large Card Book",
+					enabled: true,
+					scope: "character",
+					boundCharacterId: "large-card",
+					entries,
+				},
+			],
+		});
+		const helper = new TavernHelper(host);
+		const charCopy = helper.getCharacter();
+		expect(charCopy?.name).toBe("Large Lorebook Card");
+		expect(charCopy?.characterBook?.entries).toHaveLength(260);
+		const wbEntries = helper.getWorldbook("Large Card Book");
+		expect(wbEntries).toHaveLength(260);
+	});
+
+	it("exposes window.iframe_events and supports 2-arg $(html, props) and $(selector, context) in jQueryLite shim", () => {
+		const attrs = new Map<string, string>();
+		const classes = new Set<string>();
+		const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+		const fakeEl = {
+			nodeType: 1,
+			innerHTML: "",
+			textContent: "",
+			style: {} as Record<string, string>,
+			dataset: {} as Record<string, string>,
+			classList: {
+				add: (...cls: string[]) => {
+					for (const c of cls) classes.add(c);
+				},
+				remove: (...cls: string[]) => {
+					for (const c of cls) classes.delete(c);
+				},
+				contains: (c: string) => classes.has(c),
+			},
+			setAttribute: (k: string, v: string) => attrs.set(k, v),
+			getAttribute: (k: string) => attrs.get(k) ?? null,
+			addEventListener: (ev: string, fn: (...args: unknown[]) => void) => {
+				const list = listeners.get(ev) ?? [];
+				list.push(fn);
+				listeners.set(ev, list);
+			},
+			removeEventListener: () => {},
+			querySelectorAll: (sel: string) => (sel === ".child" ? [{ nodeType: 1, id: "found-child" }] : []),
+		};
+		const fakeDocument = {
+			nodeType: 9,
+			readyState: "complete",
+			createElement: (tag: string) => {
+				if (tag === "template") {
+					return {
+						set innerHTML(_v: string) {},
+						content: { childNodes: [fakeEl] },
+					};
+				}
+				return fakeEl;
+			},
+			querySelectorAll: () => [],
+		};
+		const sandboxWindow: Record<string, unknown> = {
+			addEventListener() {},
+			removeEventListener() {},
+			parent: { postMessage() {} },
+			document: fakeDocument,
+		};
+		sandboxWindow.window = sandboxWindow;
+		sandboxWindow.self = sandboxWindow;
+		sandboxWindow.globalThis = sandboxWindow;
+
+		const ctx = vm.createContext({
+			window: sandboxWindow,
+			self: sandboxWindow,
+			globalThis: sandboxWindow,
+			document: fakeDocument,
+			setTimeout,
+			clearTimeout,
+			Promise,
+			Set,
+			Map,
+			Object,
+			Array,
+			Symbol,
+			JSON,
+			Math,
+		});
+		vm.runInContext(generateIframeClientShim({ timeoutMs: 5000 }), ctx);
+
+		const iframeEvents = sandboxWindow.iframe_events as Record<string, string>;
+		expect(iframeEvents).toBeDefined();
+		expect(iframeEvents.MESSAGE_IFRAME_RENDER_STARTED).toBe("message_iframe_render_started");
+		expect(iframeEvents.MESSAGE_IFRAME_RENDER_ENDED).toBe("message_iframe_render_ended");
+		expect(iframeEvents.GENERATION_ENDED).toBe("js_generation_ended");
+
+		const jq = sandboxWindow.$ as (
+			input: unknown,
+			second?: unknown,
+		) => { length: number; [index: number]: Record<string, unknown> };
+		let clicked = false;
+		const btn = jq("<button>", {
+			id: "mobile-trigger-btn",
+			html: "📱",
+			title: "Open Phone",
+			class: "floating-btn primary",
+			css: { display: "flex" },
+			click: () => {
+				clicked = true;
+			},
+		});
+		expect(btn.length).toBe(1);
+		expect(attrs.get("id")).toBe("mobile-trigger-btn");
+		expect(attrs.get("title")).toBe("Open Phone");
+		expect(fakeEl.innerHTML).toBe("📱");
+		expect(classes.has("floating-btn")).toBe(true);
+		expect(classes.has("primary")).toBe(true);
+		expect(fakeEl.style.display).toBe("flex");
+		const clickFns = listeners.get("click") ?? [];
+		expect(clickFns).toHaveLength(1);
+		clickFns[0]();
+		expect(clicked).toBe(true);
+
+		// 2-arg $(selector, context) queries within context element
+		const scoped = jq(".child", fakeEl);
+		expect(scoped.length).toBe(1);
+		expect(scoped[0].id).toBe("found-child");
+	});
 });

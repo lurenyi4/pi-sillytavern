@@ -381,10 +381,20 @@ export async function importArtifact(
 	}
 
 	// 4. JSON payload (auto-detect RisuAI module vs preset vs lorebook vs card)
-	const jsonObj =
-		typeof data === "object" && !(data instanceof Uint8Array)
-			? data
-			: (JSON.parse(new TextDecoder("utf-8").decode(bytes)) as unknown);
+	let jsonObj: unknown;
+	if (typeof data === "object" && !(data instanceof Uint8Array)) {
+		jsonObj = data;
+	} else {
+		const rawText = new TextDecoder("utf-8").decode(bytes);
+		const cleanText = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+		try {
+			jsonObj = JSON.parse(cleanText) as unknown;
+		} catch {
+			throw new Error(
+				"Invalid or unsupported import file: expected a PNG/CharX character card, RisuM module, RisuP preset, or valid JSON file",
+			);
+		}
+	}
 	const record = asRecord(jsonObj);
 	if (!record) {
 		throw new Error("Unsupported import payload: expected binary card/module/preset or JSON object");

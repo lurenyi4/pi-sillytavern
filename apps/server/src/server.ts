@@ -1967,7 +1967,9 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 								? error.statusCode
 								: message.includes("not found")
 									? 404
-									: message.includes("Invalid")
+									: message.includes("Invalid") ||
+											message.includes("Unsupported") ||
+											message.includes("PNG does not contain")
 										? 400
 										: 500;
 				sendError(res, status, message, code);

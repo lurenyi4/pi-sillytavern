@@ -456,6 +456,16 @@ function normalizeCardObject(raw: unknown): {
 	return { card, detectedSpec, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts };
 }
 
+function decodeBase64ToUtf8(raw: string): string {
+	const normalized = raw.trim().replace(/-/g, "+").replace(/_/g, "/");
+	const decoded = Buffer.from(normalized, "base64").toString("utf-8");
+	return decoded.charCodeAt(0) === 0xfeff ? decoded.slice(1) : decoded;
+}
+
+function stripUtf8Bom(text: string): string {
+	return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 	const chunks = parsePngChunks(bytes);
 	let ccv3Text: string | null = null;
@@ -494,7 +504,7 @@ function parsePngCard(bytes: Uint8Array): ParsedCharacterBundle {
 		throw new Error("PNG does not contain a 'ccv3' or 'chara' character card chunk");
 	}
 
-	const decodedJson = Buffer.from(chosenPayload.trim(), "base64").toString("utf-8");
+	const decodedJson = decodeBase64ToUtf8(chosenPayload);
 	const raw = JSON.parse(decodedJson) as unknown;
 	const { card, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
 		normalizeCardObject(raw);
@@ -520,7 +530,7 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
 		throw new Error("Invalid .charx archive: missing card.json");
 	}
 
-	const rawCard = JSON.parse(textDecoder.decode(cardJsonBytes)) as unknown;
+	const rawCard = JSON.parse(stripUtf8Bom(textDecoder.decode(cardJsonBytes))) as unknown;
 	const { card, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
 		normalizeCardObject(rawCard);
 
@@ -595,7 +605,7 @@ function parseCharxCard(bytes: Uint8Array): ParsedCharacterBundle {
  */
 export function parseCharacterCard(input: Uint8Array | string, filename?: string): ParsedCharacterBundle {
 	if (typeof input === "string") {
-		const raw = JSON.parse(input) as unknown;
+		const raw = JSON.parse(stripUtf8Bom(input)) as unknown;
 		const { card, detectedSpec, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
 			normalizeCardObject(raw);
 		return {
@@ -620,7 +630,7 @@ export function parseCharacterCard(input: Uint8Array | string, filename?: string
 	}
 
 	// Fallback: UTF-8 JSON buffer
-	const jsonText = textDecoder.decode(input);
+	const jsonText = stripUtf8Bom(textDecoder.decode(input));
 	const raw = JSON.parse(jsonText) as unknown;
 	const { card, detectedSpec, lorebooks, regexScripts, tavernHelperScripts, tavernHelperVariables, triggerScripts } =
 		normalizeCardObject(raw);

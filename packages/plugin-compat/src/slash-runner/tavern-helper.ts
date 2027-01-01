@@ -22,13 +22,13 @@ import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern
 import { resolveBuiltInExtensionType, TAVERN_HELPER_VERSION } from "../builtin-extensions.ts";
 import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
 import {
-	cloneDeep,
 	isPlainObject,
 	merge,
 	type PathInput,
 	parsePath,
 	get as pathGet,
 	set as pathSet,
+	cloneDeep as sandboxCloneDeep,
 	unset,
 } from "../prompt-template/lodash-lite.ts";
 import { expandVariableMacros, formatVariableMacroValue } from "../prompt-template/variable-macros.ts";
@@ -45,6 +45,19 @@ import {
 	type TavernRuntimeHost,
 	type WorkerHandle,
 } from "./runtime.ts";
+
+/**
+ * Host-side deep clone for TavernHelper state (large character cards, lorebooks with 250+ entries,
+ * chat histories, and variables). Uses native `structuredClone` to avoid hitting the 10k-node
+ * untrusted EJS sandbox cap, falling back to `sandboxCloneDeep` if non-cloneable values exist.
+ */
+function cloneDeep<T>(value: T): T {
+	try {
+		return structuredClone(value);
+	} catch {
+		return sandboxCloneDeep(value);
+	}
+}
 
 /**
  * Standard JS-Slash-Runner / SillyTavern event constants.
@@ -72,6 +85,18 @@ export const tavern_events = Object.freeze({
 	MESSAGE_RENDERED: "message_rendered",
 	BEFORE_PROMPT_BUILD: "before_prompt_build",
 	AFTER_PROMPT_BUILD: "after_prompt_build",
+});
+
+/**
+ * Standard JS-Slash-Runner iframe lifecycle & generation event constants.
+ */
+export const iframe_events = Object.freeze({
+	MESSAGE_IFRAME_RENDER_STARTED: "message_iframe_render_started",
+	MESSAGE_IFRAME_RENDER_ENDED: "message_iframe_render_ended",
+	GENERATION_STARTED: tavern_events.JS_GENERATION_STARTED,
+	STREAM_TOKEN_RECEIVED_FULLY: tavern_events.JS_STREAM_TOKEN_RECEIVED_FULLY,
+	STREAM_TOKEN_RECEIVED_INCREMENTALLY: tavern_events.JS_STREAM_TOKEN_RECEIVED_INCREMENTALLY,
+	GENERATION_ENDED: tavern_events.JS_GENERATION_ENDED,
 });
 
 export type TavernEventName = (typeof tavern_events)[keyof typeof tavern_events] | (string & {});

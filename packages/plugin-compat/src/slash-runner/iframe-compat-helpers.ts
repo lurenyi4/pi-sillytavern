@@ -663,9 +663,51 @@ export function generateJQueryLiteShim(): string {
 				return this;
 			}
 		};
-		function jQueryLite(input) {
+		function jQueryLite(input, contextOrProps) {
 			if (typeof input === "function") {
 				return new JqCollection([document]).ready(input);
+			}
+			if (typeof input === "string") {
+				var trimmed = input.trim();
+				if (trimmed.charAt(0) === "<") {
+					var col = new JqCollection(parseHtmlNodes(trimmed));
+					if (
+						contextOrProps &&
+						typeof contextOrProps === "object" &&
+						!contextOrProps.nodeType &&
+						contextOrProps !== window &&
+						!contextOrProps.__isJqLite
+					) {
+						var propKeys = Object.keys(contextOrProps);
+						for (var pk = 0; pk < propKeys.length; pk++) {
+							var key = propKeys[pk];
+							if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+							var val = contextOrProps[key];
+							if (key === "html") col.html(val);
+							else if (key === "text") col.text(val);
+							else if (key === "val") col.val(val);
+							else if (key === "css") col.css(val);
+							else if (key === "data" && val && typeof val === "object") {
+								var dk = Object.keys(val);
+								for (var di = 0; di < dk.length; di++) col.data(dk[di], val[dk[di]]);
+							} else if (key === "class" || key === "className") col.addClass(val);
+							else if ((key === "click" || key === "change" || key === "input" || key === "submit" || key === "focus" || key === "blur") && typeof val === "function") {
+								col[key](val);
+							} else if (key === "on" && val && typeof val === "object") {
+								var ok = Object.keys(val);
+								for (var oi = 0; oi < ok.length; oi++) {
+									if (typeof val[ok[oi]] === "function") col.on(ok[oi], val[ok[oi]]);
+								}
+							} else {
+								col.attr(key, val);
+							}
+						}
+					}
+					return col;
+				}
+				if (contextOrProps) {
+					return new JqCollection(toNodes(contextOrProps)).find(trimmed);
+				}
 			}
 			return new JqCollection(toNodes(input));
 		}
