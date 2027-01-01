@@ -797,4 +797,221 @@ describe("real-world character card compatibility regressions", () => {
 		expect(out).toBe("done");
 		expect(performance.now() - t1).toBeLessThan(200);
 	});
+
+	it("scans repeated and nested plain HTML tags in O(N) linear time without quadratic re-slicing (R18 P1-1)", () => {
+		const siblingDivs = "<div></div>".repeat(8_000);
+		const t0 = performance.now();
+		const resSiblings = extractIframeBlocks(siblingDivs);
+		const elapsedSiblings = performance.now() - t0;
+		expect(resSiblings.blocks).toHaveLength(0);
+		expect(resSiblings.textWithPlaceholders).toBe(siblingDivs);
+		expect(elapsedSiblings).toBeLessThan(200);
+
+		const nestedDivs = `${"<div>".repeat(10_000)}${"</div>".repeat(10_000)}`;
+		const t1 = performance.now();
+		const resNested = extractIframeBlocks(nestedDivs);
+		const elapsedNested = performance.now() - t1;
+		expect(resNested.blocks).toHaveLength(0);
+		expect(resNested.textWithPlaceholders).toBe(nestedDivs);
+		expect(elapsedNested).toBeLessThan(200);
+	});
+
+	it("preserves raw-text <script>/<style>, unclosed inner tags, quoted attributes, and HTML comments in extractIframeBlocks (R18 P1-2)", () => {
+		const scriptWithOpenTag = '<script>if (s.startsWith("<div ")) { console.log(1); }</script>';
+		const r1 = extractIframeBlocks(scriptWithOpenTag);
+		expect(r1.blocks).toHaveLength(1);
+		expect(r1.blocks[0].html).toBe(scriptWithOpenTag);
+
+		const styleWithOpenTag = "<style>/* <div */ .a { color: red; }</style>";
+		const r2 = extractIframeBlocks(styleWithOpenTag);
+		expect(r2.blocks).toHaveLength(1);
+		expect(r2.blocks[0].html).toBe(styleWithOpenTag);
+
+		const sectionWithUnclosedDiv = '<section class="panel">a <div tag</section>';
+		const r3 = extractIframeBlocks(sectionWithUnclosedDiv);
+		expect(r3.blocks).toHaveLength(1);
+		expect(r3.blocks[0].html).toBe(sectionWithUnclosedDiv);
+
+		const quotedSelfClose = '<div class="card" title="a /> b">hello</div>';
+		const r4 = extractIframeBlocks(quotedSelfClose);
+		expect(r4.blocks).toHaveLength(1);
+		expect(r4.blocks[0].html).toBe(quotedSelfClose);
+
+		const scriptClosingDiv = '<div class="card"><script>const x = "</div>";</script><p>keep</p></div>';
+		const r5 = extractIframeBlocks(scriptClosingDiv);
+		expect(r5.blocks).toHaveLength(1);
+		expect(r5.blocks[0].html).toBe(scriptClosingDiv);
+
+		const commentClosingDiv = '<div class="card"><!-- </div> --><p>keep</p></div>';
+		const r6 = extractIframeBlocks(commentClosingDiv);
+		expect(r6.blocks).toHaveLength(1);
+		expect(r6.blocks[0].html).toBe(commentClosingDiv);
+
+		// Sibling: non-container tag with quoted closing tag in attribute
+		const spanQuotedClose = '<div class="card"><span title="</div>">hi</span><p>keep</p></div>';
+		const r7 = extractIframeBlocks(spanQuotedClose);
+		expect(r7.blocks).toHaveLength(1);
+		expect(r7.blocks[0].html).toBe(spanQuotedClose);
+
+		// Top-level HTML comment should not be extracted
+		const commentedWidget = '<!-- <div class="card">commented</div> -->';
+		const r8 = extractIframeBlocks(commentedWidget);
+		expect(r8.blocks).toHaveLength(0);
+		expect(r8.textWithPlaceholders).toBe(commentedWidget);
+	});
+
+	it("bounds sparse arrays, non-plain object DAGs, and throwing getters/proxies in variable-macros (R18 P1-3, P1-4, P1-5)", () => {
+		// P1-3: Sparse array with 2,000,000 holes
+		const sparse: unknown[] = [];
+		sparse[2_000_000] = 1;
+		const t0 = performance.now();
+		const sparseJson = formatVariableMacroValue(sparse, "get");
+		const sparseYaml = formatVariableMacroValue(sparse, "format");
+		expect(performance.now() - t0).toBeLessThan(200);
+		expect(sparseJson).toContain("[Truncated]");
+		expect(sparseJson.length).toBeLessThanOrEqual(MAX_VARIABLE_FORMAT_OUTPUT_CHARS + 32);
+		expect(sparseYaml).toContain("[Truncated]");
+
+		// P1-4: Non-plain class instance DAG (depth 20) + built-ins (Date, RegExp, Map, Set)
+		class Box {
+			a: unknown;
+			b: unknown;
+			$meta = "hidden";
+			constructor(a: unknown, b: unknown) {
+				this.a = a;
+				this.b = b;
+			}
+			toJSON(): unknown {
+				throw new Error("should not call untrusted toJSON");
+			}
+		}
+		let boxDag: unknown = new Box("leaf", "leaf");
+		for (let i = 0; i < 20; i++) {
+			boxDag = new Box(boxDag, boxDag);
+		}
+		const t1 = performance.now();
+		const boxJson = formatVariableMacroValue(boxDag, "get");
+		const boxYaml = formatVariableMacroValue(boxDag, "format");
+		expect(performance.now() - t1).toBeLessThan(200);
+		expect(boxJson).toContain("[Truncated]");
+		expect(boxJson).not.toContain("$meta");
+		expect(boxYaml).toContain("[Truncated]");
+
+		const builtins = {
+			d: new Date("2026-01-01T00:00:00.000Z"),
+			r: /abc/gi,
+			m: new Map<string, unknown>([
+				["ok", 1],
+				["$secret", 2],
+			]),
+			s: new Set([1, 2]),
+		};
+		const cleanedBuiltins = stripDollarMetaKeys(builtins) as Record<string, unknown>;
+		expect(cleanedBuiltins).toEqual({
+			d: "2026-01-01T00:00:00.000Z",
+			r: "/abc/gi",
+			m: { ok: 1 },
+			s: [1, 2],
+		});
+
+		// P1-5: Throwing getter / Proxy / toString must not throw uncaught exceptions
+		const throwingGetter = {
+			get x() {
+				throw new Error("boom");
+			},
+		};
+		expect(formatVariableMacroValue(throwingGetter, "get")).toBe("[Unserializable]");
+		expect(formatVariableMacroValue(throwingGetter, "format")).toBe("[Unserializable]");
+
+		const throwingProxy = new Proxy(
+			{},
+			{
+				ownKeys() {
+					throw new Error("proxy boom");
+				},
+			},
+		);
+		expect(formatVariableMacroValue(throwingProxy, "get")).toBe("[Unserializable]");
+
+		const throwingFnProxy = new Proxy(() => {}, {
+			get(_target, prop) {
+				if (prop === Symbol.toPrimitive || prop === "toString" || prop === "valueOf") {
+					throw new Error("toString boom");
+				}
+				return undefined;
+			},
+		});
+		expect(formatVariableMacroValue(throwingFnProxy, "get")).toBe("[Unserializable]");
+	});
+
+	it("bounds sparse arrays and depth-20 DAGs in iframe shim YAML.stringify and lodash cloneDeep/merge/defaultsDeep/isEqual (R18 P1-3, P1-6)", () => {
+		const sandboxWindow: Record<string, unknown> = {
+			addEventListener() {},
+			removeEventListener() {},
+			parent: { postMessage() {} },
+		};
+		sandboxWindow.window = sandboxWindow;
+		sandboxWindow.self = sandboxWindow;
+
+		const ctx = vm.createContext({
+			window: sandboxWindow,
+			self: sandboxWindow,
+			setTimeout,
+			clearTimeout,
+			Date,
+			RegExp,
+			Map,
+			Set,
+			WeakMap,
+			Promise,
+			Error,
+			Object,
+			Array,
+			Symbol,
+			JSON,
+			Math,
+		});
+		vm.runInContext(generateIframeClientShim({ timeoutMs: 5000 }), ctx);
+
+		const yaml = sandboxWindow.YAML as { stringify: (v: unknown) => string };
+		const lodash = sandboxWindow._ as {
+			cloneDeep: (v: unknown) => unknown;
+			merge: (t: unknown, s: unknown) => unknown;
+			defaultsDeep: (t: unknown, s: unknown) => unknown;
+			isEqual: (a: unknown, b: unknown) => boolean;
+		};
+
+		// P1-3: Sparse array in YAML.stringify must respect node/char cap (not 14 MB)
+		const sparse: unknown[] = [];
+		sparse[2_000_000] = 1;
+		const t0 = performance.now();
+		const yamlSparse = yaml.stringify(sparse);
+		expect(performance.now() - t0).toBeLessThan(200);
+		expect(yamlSparse).toContain("[Truncated]");
+		expect(yamlSparse.length).toBeLessThan(300_000);
+
+		// P1-6: Depth-22 binary DAG in cloneDeep, merge, defaultsDeep, isEqual
+		let dag: Record<string, unknown> = { leaf: 1 };
+		for (let i = 0; i < 22; i++) {
+			dag = { a: dag, b: dag };
+		}
+		const t1 = performance.now();
+		const cloned = lodash.cloneDeep(dag);
+		const merged = lodash.merge({}, dag);
+		const defaulted = lodash.defaultsDeep({}, dag);
+		const clonedSparse = lodash.cloneDeep(sparse) as unknown[];
+		expect(performance.now() - t1).toBeLessThan(300);
+		expect(JSON.stringify(cloned)).toContain("[Truncated]");
+		expect(JSON.stringify(merged)).toContain("[Truncated]");
+		expect(JSON.stringify(defaulted)).toContain("[Truncated]");
+		expect(clonedSparse[clonedSparse.length - 1]).toBe("[Truncated]");
+		expect(clonedSparse.length).toBeLessThanOrEqual(10_005);
+
+		// Sibling: lodash.isEqual on two structurally identical sparse arrays terminates fast
+		const sparse2: unknown[] = [];
+		sparse2[2_000_000] = 1;
+		const t2 = performance.now();
+		expect(lodash.isEqual(sparse, sparse2)).toBe(false);
+		expect(performance.now() - t2).toBeLessThan(200);
+	});
 });

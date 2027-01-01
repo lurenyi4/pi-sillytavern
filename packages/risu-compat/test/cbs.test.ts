@@ -508,4 +508,17 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		expect(resCyc.text).toBe("[object Object]");
 		expect(resDeep.text).toContain("[MaxDepth]");
 	});
+
+	it("charges node and char budgets on null/sparse array elements in sanitizeForCbsJson (R18 P1-3)", () => {
+		const nullArrayJson = `{"a":[${Array.from({ length: 50_000 }, () => "null").join(",")}]}`;
+		const start = performance.now();
+		const res = evaluateCbs("{{dict_element::{{getvar::arr}}::a}}", {
+			variables: { arr: nullArrayJson },
+		});
+		const elapsed = performance.now() - start;
+
+		expect(elapsed).toBeLessThan(300);
+		expect(res.text).toContain("[Truncated]");
+		expect(res.text.length).toBeLessThanOrEqual(256 * 1024 + 32);
+	});
 });

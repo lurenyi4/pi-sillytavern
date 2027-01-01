@@ -423,9 +423,14 @@ function sanitizeForCbsJson(
 	depth: number,
 	budget: { nodes: number; chars: number },
 ): unknown {
-	if (val === null || val === undefined) return val;
+	if (val === null || val === undefined) {
+		budget.nodes++;
+		budget.chars += 4;
+		return val;
+	}
 	const t = typeof val;
 	if (t === "string") {
+		budget.nodes++;
 		const str = val as string;
 		const remaining = MAX_CBS_JSON_CHARS - budget.chars;
 		if (remaining <= 0) return "[Truncated]";
@@ -437,15 +442,21 @@ function sanitizeForCbsJson(
 		return str;
 	}
 	if (t === "bigint") {
+		budget.nodes++;
 		const str = String(val);
 		budget.chars += str.length;
 		return str;
 	}
 	if (t === "number" || t === "boolean") {
+		budget.nodes++;
 		budget.chars += 8;
 		return val;
 	}
-	if (t !== "object") return undefined;
+	if (t !== "object") {
+		budget.nodes++;
+		budget.chars += 4;
+		return undefined;
+	}
 
 	const obj = val as object;
 	if (ancestors.has(obj)) return "[Circular]";

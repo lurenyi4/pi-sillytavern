@@ -703,8 +703,11 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	var stContextRef = null;
 	${storageShim}
 
-	function sanitizeForPostMessage(val, depth, seen) {
+	function sanitizeForPostMessage(val, depth, seen, budget) {
 		var d = depth || 0;
+		var state = budget || { nodes: 0 };
+		state.nodes++;
+		if (state.nodes > 20000) return undefined;
 		if (val === null || val === undefined) return val;
 		var t = typeof val;
 		if (t === "string" || t === "number" || t === "boolean") return val;
@@ -727,8 +730,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				var arrLen = 0;
 				try { arrLen = val.length; } catch (_lenErr) { return []; }
 				for (var i = 0; i < arrLen; i++) {
+					if (state.nodes >= 20000) break;
 					try {
-						arr.push(sanitizeForPostMessage(val[i], d + 1, ancestors));
+						arr.push(sanitizeForPostMessage(val[i], d + 1, ancestors, state));
 					} catch (_arrErr) {
 						arr.push(undefined);
 					}
@@ -745,9 +749,10 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 				var ks = [];
 				try { ks = Object.keys(val); } catch (_e) { return {}; }
 				for (var k = 0; k < ks.length; k++) {
+					if (state.nodes >= 20000) break;
 					var key = ks[k];
 					try {
-						var v = sanitizeForPostMessage(val[key], d + 1, ancestors);
+						var v = sanitizeForPostMessage(val[key], d + 1, ancestors, state);
 						if (v !== undefined) out[key] = v;
 					} catch (_e2) {}
 				}
@@ -1412,12 +1417,16 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	// ==================== window._ (lodash-lite subset) ====================
 	if (!window._) {
+		var MAX_LODASH_NODES = 10000;
 		function isPlain(v) {
 			return v !== null && typeof v === "object" && !Array.isArray(v);
 		}
-		function cloneDeep(v, depth, ancestors) {
-			var d = depth || 0;
+		function cloneDeepInternal(v, depth, ancestors, budget) {
+			var state = budget || { nodes: 0 };
+			if (state.nodes >= MAX_LODASH_NODES) return "[Truncated]";
+			state.nodes++;
 			if (v === null || typeof v !== "object") return v;
+			var d = depth || 0;
 			if (d >= 64) return "[MaxDepth]";
 			var seen = ancestors || new Set();
 			if (seen.has(v)) return "[Circular]";
@@ -1425,19 +1434,32 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			try {
 				if (Array.isArray(v)) {
 					var arr = [];
-					for (var i = 0; i < v.length; i++) arr.push(cloneDeep(v[i], d + 1, seen));
+					for (var i = 0; i < v.length; i++) {
+						if (state.nodes >= MAX_LODASH_NODES) {
+							arr.push("[Truncated]");
+							break;
+						}
+						arr.push(cloneDeepInternal(v[i], d + 1, seen, state));
+					}
 					return arr;
 				}
 				var out = {};
 				var keys = Object.keys(v);
 				for (var k = 0; k < keys.length; k++) {
 					if (isForbiddenKey(keys[k])) continue;
-					out[keys[k]] = cloneDeep(v[keys[k]], d + 1, seen);
+					if (state.nodes >= MAX_LODASH_NODES) {
+						out["…"] = "[Truncated]";
+						break;
+					}
+					out[keys[k]] = cloneDeepInternal(v[keys[k]], d + 1, seen, state);
 				}
 				return out;
 			} finally {
 				seen.delete(v);
 			}
+		}
+		function cloneDeep(v) {
+			return cloneDeepInternal(v, 0, new Set(), { nodes: 0 });
 		}
 		function lodashGet(obj, path, def) {
 			var segs = splitPath(path);
@@ -1474,23 +1496,26 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			if (last && !isForbiddenKey(last)) cur[last] = val;
 			return obj;
 		}
-		function lodashMergeInternal(target, sources, depth, ancestors) {
-			if (depth >= 64 || target == null || typeof target !== "object" || ancestors.has(target)) return target;
+		function lodashMergeInternal(target, sources, depth, ancestors, budget) {
+			if (depth >= 64 || budget.nodes >= MAX_LODASH_NODES || target == null || typeof target !== "object" || ancestors.has(target)) return target;
+			budget.nodes++;
 			ancestors.add(target);
 			try {
 				for (var a = 0; a < sources.length; a++) {
+					if (budget.nodes >= MAX_LODASH_NODES) break;
 					var src = sources[a];
 					if (!isPlain(src) || ancestors.has(src)) continue;
 					ancestors.add(src);
 					try {
 						var keys = Object.keys(src);
 						for (var k = 0; k < keys.length; k++) {
+							if (budget.nodes >= MAX_LODASH_NODES) break;
 							var key = keys[k];
 							if (isForbiddenKey(key) || src[key] === undefined) continue;
 							if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) {
-								lodashMergeInternal(target[key], [src[key]], depth + 1, ancestors);
+								lodashMergeInternal(target[key], [src[key]], depth + 1, ancestors, budget);
 							} else {
-								target[key] = cloneDeep(src[key], depth + 1, ancestors);
+								target[key] = cloneDeepInternal(src[key], depth + 1, ancestors, budget);
 							}
 						}
 					} finally {
@@ -1503,7 +1528,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			}
 		}
 		function lodashMerge(target) {
-			return lodashMergeInternal(target, Array.prototype.slice.call(arguments, 1), 0, new Set());
+			return lodashMergeInternal(target, Array.prototype.slice.call(arguments, 1), 0, new Set(), { nodes: 0 });
 		}
 		function lodashIsEmpty(v) {
 			if (v == null) return true;
@@ -1519,7 +1544,9 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 		function lodashUniq(arr) {
 			return Array.isArray(arr) ? Array.from(new Set(arr)) : [];
 		}
-		function lodashIsEqual(a, b, depth, seen) {
+		function lodashIsEqualInternal(a, b, depth, seen, budget) {
+			budget.nodes++;
+			if (budget.nodes > MAX_LODASH_NODES) return false;
 			if (a === b) return true;
 			if (a !== a && b !== b) return true;
 			if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
@@ -1531,16 +1558,19 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			if (Array.isArray(a) !== Array.isArray(b)) return false;
 			if (Array.isArray(a)) {
 				if (a.length !== b.length) return false;
-				for (var idx = 0; idx < a.length; idx++) if (!lodashIsEqual(a[idx], b[idx], d + 1, visited)) return false;
+				for (var idx = 0; idx < a.length; idx++) if (!lodashIsEqualInternal(a[idx], b[idx], d + 1, visited, budget)) return false;
 				return true;
 			}
 			var ka = Object.keys(a), kb = Object.keys(b);
 			if (ka.length !== kb.length) return false;
 			for (var idx2 = 0; idx2 < ka.length; idx2++) {
 				var kk = ka[idx2];
-				if (!Object.prototype.hasOwnProperty.call(b, kk) || !lodashIsEqual(a[kk], b[kk], d + 1, visited)) return false;
+				if (!Object.prototype.hasOwnProperty.call(b, kk) || !lodashIsEqualInternal(a[kk], b[kk], d + 1, visited, budget)) return false;
 			}
 			return true;
+		}
+		function lodashIsEqual(a, b) {
+			return lodashIsEqualInternal(a, b, 0, new WeakMap(), { nodes: 0 });
 		}
 		var ESCAPE_HTML_MAP = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 		var UNESCAPE_HTML_MAP = { "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&#x27;": "'" };
@@ -1628,23 +1658,26 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			}
 			return target;
 		}
-		function lodashDefaultsDeepInternal(target, sources, depth, ancestors) {
-			if (depth >= 64 || target == null || typeof target !== "object" || ancestors.has(target)) return target;
+		function lodashDefaultsDeepInternal(target, sources, depth, ancestors, budget) {
+			if (depth >= 64 || budget.nodes >= MAX_LODASH_NODES || target == null || typeof target !== "object" || ancestors.has(target)) return target;
+			budget.nodes++;
 			ancestors.add(target);
 			try {
 				for (var a = 0; a < sources.length; a++) {
+					if (budget.nodes >= MAX_LODASH_NODES) break;
 					var src = sources[a];
 					if (!isPlain(src) || ancestors.has(src)) continue;
 					ancestors.add(src);
 					try {
 						var ks = Object.keys(src);
 						for (var k = 0; k < ks.length; k++) {
+							if (budget.nodes >= MAX_LODASH_NODES) break;
 							var key = ks[k];
 							if (isForbiddenKey(key) || src[key] === undefined) continue;
 							if (isPlain(src[key]) && Object.prototype.hasOwnProperty.call(target, key) && isPlain(target[key])) {
-								lodashDefaultsDeepInternal(target[key], [src[key]], depth + 1, ancestors);
+								lodashDefaultsDeepInternal(target[key], [src[key]], depth + 1, ancestors, budget);
 							} else if (!Object.prototype.hasOwnProperty.call(target, key) || target[key] === undefined) {
-								target[key] = cloneDeep(src[key], depth + 1, ancestors);
+								target[key] = cloneDeepInternal(src[key], depth + 1, ancestors, budget);
 							}
 						}
 					} finally {
@@ -1657,7 +1690,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			}
 		}
 		function lodashDefaultsDeep(target) {
-			return lodashDefaultsDeepInternal(target, Array.prototype.slice.call(arguments, 1), 0, new Set());
+			return lodashDefaultsDeepInternal(target, Array.prototype.slice.call(arguments, 1), 0, new Set(), { nodes: 0 });
 		}
 		var lodashMethods = {
 			get: lodashGet, set: lodashSet, has: lodashHas, unset: lodashUnset, update: lodashUpdate,
@@ -1785,18 +1818,28 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			var state = budget || { nodes: 0, chars: 0 };
 			var pad = "";
 			for (var p = 0; p < depth; p++) pad += "  ";
-			if (val === null || val === undefined) return "null";
+			if (val === null || val === undefined) {
+				state.nodes++;
+				state.chars += 4;
+				return "null";
+			}
 			if (typeof val === "boolean" || typeof val === "number") {
+				state.nodes++;
 				state.chars += 8;
 				return String(val);
 			}
 			if (typeof val === "string") {
+				state.nodes++;
 				if (state.chars >= 262144) return '"[Truncated]"';
 				var encoded = /[\\n:#{}\\[\\],&*!|>'"%@\`]/.test(val) || val === "" ? JSON.stringify(val) : val;
 				state.chars += encoded.length;
 				return encoded;
 			}
-			if (typeof val !== "object") return "null";
+			if (typeof val !== "object") {
+				state.nodes++;
+				state.chars += 4;
+				return "null";
+			}
 			if (seen.has(val)) return '"[Circular]"';
 			if (depth >= 32) return '"[MaxDepth]"';
 			if (state.nodes >= 10000 || state.chars >= 262144) return '"[Truncated]"';
@@ -1811,6 +1854,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 							arrLines.push(pad + '- "[Truncated]"');
 							break;
 						}
+						state.chars += pad.length + 3;
 						var item = val[ai];
 						if (item !== null && typeof item === "object") {
 							arrLines.push(pad + "-\\n" + yamlStringify(item, depth + 1, seen, state));
@@ -1829,6 +1873,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 						break;
 					}
 					var k = keys[ki];
+					state.chars += pad.length + k.length + 3;
 					var v = val[k];
 					if (v !== null && typeof v === "object") {
 						objLines.push(pad + k + ":\\n" + yamlStringify(v, depth + 1, seen, state));

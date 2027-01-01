@@ -5,7 +5,7 @@ import {
 	type VariableScope,
 } from "@pi-sillytavern/core";
 import { stringify as stringifyYaml } from "yaml";
-import { isPlainObject, get as pathGet } from "./lodash-lite.ts";
+import { get as pathGet } from "./lodash-lite.ts";
 
 const VARIABLE_MACRO_PREFIX_RE = /\s*(get|format)_(global|preset|character|chat|message)_variable(_quoted)?::/iy;
 
@@ -27,9 +27,14 @@ function stripDollarMetaKeysInternal(
 	depth: number,
 	budget: StripBudget,
 ): unknown {
-	if (value === null || value === undefined) return value;
+	if (value === null || value === undefined) {
+		budget.nodes++;
+		budget.chars += 4;
+		return value;
+	}
 	const valueType = typeof value;
 	if (valueType === "string") {
+		budget.nodes++;
 		const str = value as string;
 		const remaining = MAX_VARIABLE_FORMAT_OUTPUT_CHARS - budget.chars;
 		if (remaining <= 0) {
@@ -43,15 +48,19 @@ function stripDollarMetaKeysInternal(
 		return str;
 	}
 	if (valueType === "bigint") {
+		budget.nodes++;
 		const str = String(value);
 		budget.chars += str.length;
 		return str;
 	}
 	if (valueType === "number" || valueType === "boolean") {
+		budget.nodes++;
 		budget.chars += 8;
 		return value;
 	}
 	if (valueType !== "object") {
+		budget.nodes++;
+		budget.chars += 4;
 		return undefined;
 	}
 
@@ -67,6 +76,19 @@ function stripDollarMetaKeysInternal(
 	}
 	budget.nodes++;
 	budget.chars += 2;
+
+	if (value instanceof Date) {
+		const time = Date.prototype.getTime.call(value);
+		const iso = Number.isNaN(time) ? null : Date.prototype.toISOString.call(value);
+		budget.chars += iso ? iso.length : 4;
+		return iso;
+	}
+
+	if (value instanceof RegExp) {
+		const str = RegExp.prototype.toString.call(value);
+		budget.chars += str.length;
+		return str;
+	}
 
 	if (Array.isArray(value)) {
 		ancestors.add(obj);
@@ -85,18 +107,19 @@ function stripDollarMetaKeysInternal(
 		}
 	}
 
-	if (isPlainObject(value)) {
+	if (value instanceof Map) {
 		ancestors.add(obj);
 		try {
 			const out: Record<string, unknown> = {};
-			for (const [k, v] of Object.entries(value)) {
-				if (k.startsWith("$") || FORBIDDEN_META_KEYS.has(k)) continue;
+			for (const [k, v] of value.entries()) {
 				if (budget.nodes >= MAX_VARIABLE_FORMAT_NODES || budget.chars >= MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
 					out["…"] = "[Truncated]";
 					break;
 				}
-				budget.chars += k.length + 4;
-				out[k] = stripDollarMetaKeysInternal(v, ancestors, depth + 1, budget);
+				const key = typeof k === "string" ? k : String(k);
+				if (key.startsWith("$") || FORBIDDEN_META_KEYS.has(key)) continue;
+				budget.chars += key.length + 4;
+				out[key] = stripDollarMetaKeysInternal(v, ancestors, depth + 1, budget);
 			}
 			return out;
 		} finally {
@@ -104,7 +127,40 @@ function stripDollarMetaKeysInternal(
 		}
 	}
 
-	return value;
+	if (value instanceof Set) {
+		ancestors.add(obj);
+		try {
+			const out: unknown[] = [];
+			for (const item of value.values()) {
+				if (budget.nodes >= MAX_VARIABLE_FORMAT_NODES || budget.chars >= MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
+					out.push("[Truncated]");
+					break;
+				}
+				out.push(stripDollarMetaKeysInternal(item, ancestors, depth + 1, budget));
+			}
+			return out;
+		} finally {
+			ancestors.delete(obj);
+		}
+	}
+
+	ancestors.add(obj);
+	try {
+		const out: Record<string, unknown> = {};
+		const record = value as Record<string, unknown>;
+		for (const k of Object.keys(record)) {
+			if (k.startsWith("$") || FORBIDDEN_META_KEYS.has(k)) continue;
+			if (budget.nodes >= MAX_VARIABLE_FORMAT_NODES || budget.chars >= MAX_VARIABLE_FORMAT_OUTPUT_CHARS) {
+				out["…"] = "[Truncated]";
+				break;
+			}
+			budget.chars += k.length + 4;
+			out[k] = stripDollarMetaKeysInternal(record[k], ancestors, depth + 1, budget);
+		}
+		return out;
+	} finally {
+		ancestors.delete(obj);
+	}
 }
 
 /**
@@ -127,8 +183,8 @@ export function formatVariableMacroValue(value: unknown, mode: "get" | "format" 
 	if (value === undefined || value === null) return "";
 
 	if (typeof value === "object") {
-		const cleaned = stripDollarMetaKeys(value);
 		try {
+			const cleaned = stripDollarMetaKeys(value);
 			if (mode === "get") {
 				const jsonOut = JSON.stringify(cleaned);
 				return jsonOut === undefined ? "" : capFormattedOutput(jsonOut);
@@ -146,7 +202,11 @@ export function formatVariableMacroValue(value: unknown, mode: "get" | "format" 
 	if (mode === "format_quoted" && typeof value === "string") {
 		return capFormattedOutput(JSON.stringify(value));
 	}
-	return capFormattedOutput(String(value));
+	try {
+		return capFormattedOutput(String(value));
+	} catch {
+		return "[Unserializable]";
+	}
 }
 
 export interface ExpandVariableMacrosOptions {

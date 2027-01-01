@@ -983,6 +983,8 @@ const RISU_PRESERVED_ONLY_RE =
 
 const OPEN_TAG_NAME_RE = /<([a-zA-Z][a-zA-Z0-9-]*)(?=[\s/>])/y;
 const CLOSE_TAG_NAME_RE = /<\/([a-zA-Z][a-zA-Z0-9-]*)(?=[\s>])/y;
+const RAW_SCRIPT_CLOSE_RE = /<\/script[\t\n\f\r ]*>/gi;
+const RAW_STYLE_CLOSE_RE = /<\/style[\t\n\f\r ]*>/gi;
 
 interface OpenTagMatch {
 	tagName: string;
@@ -990,8 +992,55 @@ interface OpenTagMatch {
 	selfClosing: boolean;
 }
 
+interface TagEndScan {
+	gt: number;
+	selfClosing: boolean;
+	noMoreGt: boolean;
+}
+
 function isHtmlWhitespaceCode(code: number): boolean {
 	return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+/**
+ * Quote-aware forward scan for the closing `>` of an HTML tag starting at `start` (right after
+ * the tag name). Stops cleanly if an unquoted `<` appears before `>` so unclosed `<div ` tags
+ * never swallow an outer closing tag's `>`.
+ */
+function findTagEnd(text: string, start: number): TagEndScan {
+	const len = text.length;
+	let quote = 0;
+	for (let i = start; i < len; i++) {
+		const ch = text.charCodeAt(i);
+		if (quote !== 0) {
+			if (ch === quote) {
+				quote = 0;
+			}
+			continue;
+		}
+		if (ch === 34 || ch === 39) {
+			// '"' or "'"
+			quote = ch;
+		} else if (ch === 60) {
+			// Unquoted '<' before '>' means this is not a closed tag
+			return { gt: -1, selfClosing: false, noMoreGt: false };
+		} else if (ch === 62) {
+			// '>'
+			return {
+				gt: i,
+				selfClosing: i > start && text.charCodeAt(i - 1) === 47, // '/'
+				noMoreGt: false,
+			};
+		}
+	}
+	return { gt: -1, selfClosing: false, noMoreGt: quote === 0 };
+}
+
+function findRawTextCloseEnd(text: string, from: number, tagName: "script" | "style"): number {
+	const re = tagName === "script" ? RAW_SCRIPT_CLOSE_RE : RAW_STYLE_CLOSE_RE;
+	re.lastIndex = from;
+	const match = re.exec(text);
+	return match ? match.index + match[0].length : -1;
 }
 
 /**
@@ -1006,15 +1055,15 @@ function matchOpenTagAt(text: string, start: number): { match: OpenTagMatch | nu
 		return { match: null, noGt: false };
 	}
 	const afterName = OPEN_TAG_NAME_RE.lastIndex;
-	const gt = text.indexOf(">", afterName);
+	const { gt, selfClosing, noMoreGt } = findTagEnd(text, afterName);
 	if (gt === -1) {
-		return { match: null, noGt: true };
+		return { match: null, noGt: noMoreGt };
 	}
 	return {
 		match: {
 			tagName: nameMatch[1].toLowerCase(),
 			openTagEnd: gt + 1,
-			selfClosing: text.charCodeAt(gt - 1) === 47, // '/'
+			selfClosing,
 		},
 		noGt: false,
 	};
@@ -1022,7 +1071,9 @@ function matchOpenTagAt(text: string, start: number): { match: OpenTagMatch | nu
 
 /**
  * Computes exact matching close-tag end offsets for all `FRAGMENT_CONTAINER_TAGS` in `text`
- * in a single O(N) pass using per-tag LIFO stacks. Eliminates O(N²) rescans on unclosed tags.
+ * in a single O(N) pass using per-tag LIFO stacks. Skips HTML comments (`<!-- ... -->`),
+ * treats `<script>` / `<style>` as HTML5 raw-text elements, and uses quote-aware tag-end
+ * scanning so unclosed tags or quoted `>`/`</div>` never corrupt container matching.
  */
 function buildContainerCloseTagIndex(text: string): Map<number, number> {
 	const closeEndByOpenEnd = new Map<number, number>();
@@ -1034,6 +1085,14 @@ function buildContainerCloseTagIndex(text: string): Map<number, number> {
 		const lt = text.indexOf("<", pos);
 		if (lt === -1) break;
 
+		// Skip HTML comments `<!-- ... -->`
+		if (text.startsWith("<!--", lt)) {
+			const commentEnd = text.indexOf("-->", lt + 4);
+			if (commentEnd === -1) break;
+			pos = commentEnd + 3;
+			continue;
+		}
+
 		if (lt + 1 < len && text.charCodeAt(lt + 1) === 47) {
 			// Potential closing tag `</tagName...>`
 			CLOSE_TAG_NAME_RE.lastIndex = lt;
@@ -1042,18 +1101,21 @@ function buildContainerCloseTagIndex(text: string): Map<number, number> {
 				pos = lt + 1;
 				continue;
 			}
-			const tagName = closeMatch[1].toLowerCase();
-			if (!FRAGMENT_CONTAINER_TAGS.has(tagName)) {
-				pos = CLOSE_TAG_NAME_RE.lastIndex;
+			const afterCloseName = CLOSE_TAG_NAME_RE.lastIndex;
+			const { gt, noMoreGt } = findTagEnd(text, afterCloseName);
+			if (gt === -1) {
+				if (noMoreGt) break;
+				pos = afterCloseName;
 				continue;
 			}
-			const gt = text.indexOf(">", CLOSE_TAG_NAME_RE.lastIndex);
-			if (gt === -1) break;
-			const stack = stacks.get(tagName);
-			if (stack && stack.length > 0) {
-				const openTagEnd = stack.pop();
-				if (openTagEnd !== undefined) {
-					closeEndByOpenEnd.set(openTagEnd, gt + 1);
+			const tagName = closeMatch[1].toLowerCase();
+			if (FRAGMENT_CONTAINER_TAGS.has(tagName)) {
+				const stack = stacks.get(tagName);
+				if (stack && stack.length > 0) {
+					const openTagEnd = stack.pop();
+					if (openTagEnd !== undefined) {
+						closeEndByOpenEnd.set(openTagEnd, gt + 1);
+					}
 				}
 			}
 			pos = gt + 1;
@@ -1067,23 +1129,34 @@ function buildContainerCloseTagIndex(text: string): Map<number, number> {
 			pos = lt + 1;
 			continue;
 		}
-		const tagName = openMatch[1].toLowerCase();
-		if (!FRAGMENT_CONTAINER_TAGS.has(tagName)) {
-			pos = OPEN_TAG_NAME_RE.lastIndex;
+		const afterOpenName = OPEN_TAG_NAME_RE.lastIndex;
+		const { gt, selfClosing, noMoreGt } = findTagEnd(text, afterOpenName);
+		if (gt === -1) {
+			if (noMoreGt) break;
+			pos = afterOpenName;
 			continue;
 		}
-		const gt = text.indexOf(">", OPEN_TAG_NAME_RE.lastIndex);
-		if (gt === -1) break;
-		const selfClosing = text.charCodeAt(gt - 1) === 47; // '/'
-		if (!selfClosing) {
+		const tagName = openMatch[1].toLowerCase();
+		const openTagEnd = gt + 1;
+
+		// HTML5 raw-text elements: scan directly to matching `</script>` or `</style>`
+		if (!selfClosing && (tagName === "script" || tagName === "style")) {
+			const closeEnd = findRawTextCloseEnd(text, openTagEnd, tagName);
+			if (closeEnd === -1) break;
+			closeEndByOpenEnd.set(openTagEnd, closeEnd);
+			pos = closeEnd;
+			continue;
+		}
+
+		if (!selfClosing && FRAGMENT_CONTAINER_TAGS.has(tagName)) {
 			let stack = stacks.get(tagName);
 			if (!stack) {
 				stack = [];
 				stacks.set(tagName, stack);
 			}
-			stack.push(gt + 1);
+			stack.push(openTagEnd);
 		}
-		pos = gt + 1;
+		pos = openTagEnd;
 	}
 
 	return closeEndByOpenEnd;
@@ -1225,6 +1298,18 @@ export function extractStyledHtmlFragments(working: string, onExtract: (html: st
 			break;
 		}
 
+		// Preserve HTML comments verbatim so commented-out tags are never extracted
+		if (protectedText.startsWith("<!--", lt)) {
+			const commentEnd = protectedText.indexOf("-->", lt + 4);
+			if (commentEnd === -1) {
+				out += protectedText.slice(pos);
+				break;
+			}
+			out += protectedText.slice(pos, commentEnd + 3);
+			pos = commentEnd + 3;
+			continue;
+		}
+
 		// Parse opening tag name without slicing `protectedText`
 		const { match: tagMatch, noGt } = matchOpenTagAt(protectedText, lt);
 		if (noGt) {
@@ -1277,8 +1362,8 @@ export function extractStyledHtmlFragments(working: string, onExtract: (html: st
 			out += onExtract(restoreFences(candidate));
 			pos = blockEnd;
 		} else {
-			out += protectedText.slice(pos, openTagEnd);
-			pos = openTagEnd;
+			out += protectedText.slice(pos, blockEnd);
+			pos = blockEnd;
 		}
 	}
 
