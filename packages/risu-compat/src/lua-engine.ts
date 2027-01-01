@@ -173,6 +173,24 @@ function sanitizeLuaValue(
 }
 
 /**
+ * Sanitizes a variadic argument list under a single shared `seen` map and `MAX_SANITIZE_ENTRIES`
+ * budget so multi-argument calls cannot multiply the complexity budget per argument.
+ */
+function sanitizeLuaArgs(args: unknown[]): unknown[] {
+	const seen = new WeakMap<object, unknown>();
+	const budget = { entries: 0 };
+	const out: unknown[] = [];
+	for (let i = 0; i < args.length; i++) {
+		budget.entries += 1;
+		if (budget.entries > MAX_SANITIZE_ENTRIES) {
+			throw new Error(`Lua value exceeds maximum allowed complexity (${MAX_SANITIZE_ENTRIES} entries)`);
+		}
+		out.push(sanitizeLuaValue(args[i], seen, budget));
+	}
+	return out;
+}
+
+/**
  * Reads a Lua stack slot into a plain JS value using ONLY raw Lua C API calls
  * (`lua_next`, `lua_type`, `lua_tolstring`, `lua_tonumberx`, `lua_toboolean`).
  * Never calls `luaL_tolstring` / `indexToString` / `wasmoon`'s `TableTypeExtension`,
@@ -899,10 +917,14 @@ do
 		_raw_error("bad argument #" .. _raw_tostring(argIdx) .. " to '" .. fnName .. "' (string expected, got " .. t .. ")", 3)
 	end
 
-	-- Block __gc finalizers in setmetatable so lua_close() on dispose() cannot run unbounded finalizers
+	-- Block __gc finalizers and _G metatable modifications in setmetatable so lua_close() cannot run
+	-- unbounded finalizers and host C API calls cannot trigger untrusted _G metamethods.
 	if _raw_setmetatable then
 		setmetatable = function(t, mt)
 			_check_timeout()
+			if t == _G then
+				_raw_error("modifying _G metatable is not allowed in sandbox", 2)
+			end
 			if mt ~= nil then
 				if _raw_type(mt) ~= "table" then
 					_raw_error("bad argument #2 to 'setmetatable' (nil or table expected)", 2)
@@ -2042,6 +2064,11 @@ do
 			strMt.__index = string
 		end
 	end
+
+	-- Lock _G's metatable at the VM level as defense-in-depth against _G.__newindex/__index hijacking
+	if _raw_setmetatable then
+		_raw_setmetatable(_G, { __metatable = "locked" })
+	end
 end
 
 __risu_edit_listeners = {
@@ -2155,7 +2182,11 @@ function toCbsVariableRecord(source: Record<string, unknown>): Record<string, st
 	return out;
 }
 
-function estimateJsPayloadBytes(value: unknown): number {
+function estimateJsPayloadBytes(
+	value: unknown,
+	utf8ByteLength: (s: string) => number,
+	stopAboveBytes = MAX_HOST_CALL_HEADROOM_BYTES,
+): number {
 	let bytes = 0;
 	const seen = new Set<object>();
 	const stack: unknown[] = [value];
@@ -2164,32 +2195,53 @@ function estimateJsPayloadBytes(value: unknown): number {
 		steps += 1;
 		const current = stack.pop();
 		if (typeof current === "string") {
-			// UTF-8 can take up to 3 bytes per UTF-16 code unit, plus Lua TString header overhead
-			bytes += current.length * 3 + 64;
+			// Every UTF-16 code unit encodes to at least 1 UTF-8 byte; short-circuit huge strings in O(1).
+			if (current.length > stopAboveBytes) {
+				return bytes + current.length + 64;
+			}
+			// Lua TString header + UTF-8 payload bytes + NUL terminator
+			bytes += utf8ByteLength(current) + 64;
 		} else if (current !== null && typeof current === "object") {
 			if (seen.has(current)) continue;
 			seen.add(current);
 			if (Array.isArray(current)) {
 				bytes += 128 + current.length * 32;
+				if (bytes > stopAboveBytes) {
+					return bytes;
+				}
 				for (let i = 0; i < current.length; i++) {
 					stack.push(current[i]);
 				}
 			} else {
 				const keys = Object.keys(current);
 				bytes += 128 + keys.length * 64;
+				if (bytes > stopAboveBytes) {
+					return bytes;
+				}
 				const rec = current as Record<string, unknown>;
 				for (let i = 0; i < keys.length; i++) {
 					const k = keys[i];
-					bytes += k.length * 3 + 64;
+					if (k.length > stopAboveBytes) {
+						return bytes + k.length + 64;
+					}
+					bytes += utf8ByteLength(k) + 64;
+					if (bytes > stopAboveBytes) {
+						return bytes;
+					}
 					stack.push(rec[k]);
 				}
 			}
 		} else {
 			bytes += 16;
 		}
-		if (bytes >= MAX_HOST_CALL_HEADROOM_BYTES) {
-			return MAX_HOST_CALL_HEADROOM_BYTES;
+		if (bytes > stopAboveBytes) {
+			return bytes;
 		}
+	}
+	if (stack.length > 0) {
+		// Fail closed when the traversal hits MAX_SANITIZE_ENTRIES with unvisited nodes remaining
+		// so unmeasured subgraphs can never bypass assertHostPayloadFits.
+		return stopAboveBytes + 1;
 	}
 	return bytes;
 }
@@ -2217,8 +2269,10 @@ function closeLuaEngine(engine: LuaEngine | null, hookPointer: number | null): v
  * Sandboxed `wasmoon` Lua 5.4 runtime implementing the RisuAI Trigger Lua API.
  */
 export class RisuLuaEngine {
+	private static readonly LUA_RIDX_GLOBALS = 2n;
 	private engine: LuaEngine | null = null;
 	private engineHookPointer: number | null = null;
+	private collectGarbageRef: number | null = null;
 	private disposed = false;
 	private currentHost: TriggerRuntimeHost | null = null;
 	private execChain: Promise<void> = Promise.resolve();
@@ -2245,8 +2299,112 @@ export class RisuLuaEngine {
 	}
 
 	/**
+	 * Captures the raw Base library `collectgarbage` C function into the Lua registry before
+	 * `SANDBOX_BOOTSTRAP_LUA` removes it from `_G`. `wasmoon` does not export `lua_gc` directly,
+	 * so host code invokes this registry reference via `lua_pcallk` to trigger full GC cycles.
+	 */
+	private captureCollectGarbageRef(engine: LuaEngine): number | null {
+		const lua = engine.global.lua;
+		const L = engine.global.address;
+		const savedTop = lua.lua_gettop(L);
+		try {
+			if (!lua.lua_checkstack(L, 4)) return null;
+			lua.lua_rawgeti(L, LUA_REGISTRYINDEX, RisuLuaEngine.LUA_RIDX_GLOBALS);
+			const globalsIdx = lua.lua_gettop(L);
+			lua.lua_pushstring(L, "collectgarbage");
+			if (lua.lua_rawget(L, globalsIdx) === LuaType.Function) {
+				return lua.luaL_ref(L, LUA_REGISTRYINDEX);
+			}
+			return null;
+		} finally {
+			lua.lua_settop(L, savedTop);
+		}
+	}
+
+	/**
+	 * Runs a full Lua garbage collection cycle via the private registry-held `collectgarbage`
+	 * C function (0 args defaults to `"collect"` with zero Lua heap allocations).
+	 */
+	private runLuaGarbageCollection(engine: LuaEngine): void {
+		if (engine.global.isClosed() || this.collectGarbageRef === null) return;
+		const lua = engine.global.lua;
+		const L = engine.global.address;
+		const savedTop = lua.lua_gettop(L);
+		try {
+			if (!lua.lua_checkstack(L, 2)) return;
+			if (lua.lua_rawgeti(L, LUA_REGISTRYINDEX, BigInt(this.collectGarbageRef)) === LuaType.Function) {
+				lua.lua_pcallk(L, 0, 0, 0, 0, null);
+			}
+		} catch {
+			// Ignore GC invocation errors
+		} finally {
+			lua.lua_settop(L, savedTop);
+		}
+	}
+
+	/**
+	 * Sets a global variable on `_G` using `lua_rawset` on `LUA_RIDX_GLOBALS`, completely
+	 * bypassing any `_G.__newindex` metamethods so untrusted Lua can never execute during
+	 * host setup or teardown.
+	 */
+	private setGlobalRaw(engine: LuaEngine, name: string, value: unknown): void {
+		const lua = engine.global.lua;
+		const L = engine.global.address;
+		const savedTop = lua.lua_gettop(L);
+		try {
+			if (!lua.lua_checkstack(L, 4)) {
+				throw new Error("Lua stack exhausted while setting global");
+			}
+			lua.lua_rawgeti(L, LUA_REGISTRYINDEX, RisuLuaEngine.LUA_RIDX_GLOBALS);
+			const globalsIdx = lua.lua_gettop(L);
+			lua.lua_pushstring(L, name);
+			if (value === undefined || value === null) {
+				lua.lua_pushnil(L);
+			} else {
+				engine.global.pushValue(value);
+			}
+			lua.lua_rawset(L, globalsIdx);
+		} finally {
+			lua.lua_settop(L, savedTop);
+		}
+	}
+
+	/**
+	 * Pre-validates that an estimated JS-to-Lua payload fits within both
+	 * `MAX_HOST_CALL_HEADROOM_BYTES` and remaining available Lua memory (running a GC cycle
+	 * first if heap usage is close to the limit so reclaimable garbage does not cause false
+	 * rejections), preventing unprotected `lua_pushstring` / `lua_createtable` OOM panics.
+	 */
+	private assertHostPayloadFits(engine: LuaEngine, estimatedBytes: number): void {
+		if (estimatedBytes > MAX_HOST_CALL_HEADROOM_BYTES || estimatedBytes > this.effectiveMaxMemoryBytes) {
+			throw new Error("Lua memory limit exceeded");
+		}
+		let remaining = this.effectiveMaxMemoryBytes - engine.global.getMemoryUsed();
+		if (estimatedBytes > remaining) {
+			this.runLuaGarbageCollection(engine);
+			remaining = this.effectiveMaxMemoryBytes - engine.global.getMemoryUsed();
+			if (estimatedBytes > remaining) {
+				throw new Error("Lua memory limit exceeded");
+			}
+		}
+	}
+
+	/**
+	 * Ensures current Lua heap usage is within `memoryLimit`, triggering a full GC cycle before
+	 * failing so unreferenced transient allocations cannot permanently wedge the engine.
+	 */
+	private assertWithinMemoryLimit(engine: LuaEngine, memoryLimit: number): void {
+		if (engine.global.getMemoryUsed() > memoryLimit) {
+			this.runLuaGarbageCollection(engine);
+			if (engine.global.getMemoryUsed() > memoryLimit) {
+				throw new Error("Lua memory limit exceeded");
+			}
+		}
+	}
+
+	/**
 	 * Temporarily raises the WASM Lua allocator ceiling around unprotected host-side Lua C API
-	 * calls (e.g. `newThread`, `global.set`, `luaL_traceback`, `readLuaStackValue`) so they can
+	 * calls (e.g. `newThread`, `setGlobalRaw`, `luaL_traceback`, `readLuaStackValue`) so they can
 	 * never trigger `lua_atpanic -> abort()` when the Lua heap is at/near `effectiveMaxMemoryBytes`.
 	 */
 	private withHostMemoryHeadroom<T>(engine: LuaEngine, fn: () => T, extraBytes = 0): T {
@@ -2268,6 +2426,7 @@ export class RisuLuaEngine {
 		const hookPointer = this.engineHookPointer;
 		this.engine = null;
 		this.engineHookPointer = null;
+		this.collectGarbageRef = null;
 		this.currentHost = null;
 		// Keep the engine-lifetime instruction hook active with an expired deadline during lua_close
 		// so any to-be-closed (__close) finalizers on suspended coroutines abort immediately.
@@ -2373,6 +2532,7 @@ export class RisuLuaEngine {
 
 			// Load only safe Lua 5.4 standard libraries (explicitly excluding io, package, debug)
 			engine.global.loadLibrary(LuaLibraries.Base);
+			const collectGarbageRef = this.captureCollectGarbageRef(engine);
 			engine.global.loadLibrary(LuaLibraries.Coroutine);
 			engine.global.loadLibrary(LuaLibraries.Table);
 			engine.global.loadLibrary(LuaLibraries.String);
@@ -2406,6 +2566,7 @@ export class RisuLuaEngine {
 
 			this.engine = engine;
 			this.engineHookPointer = hookPointer;
+			this.collectGarbageRef = collectGarbageRef;
 		} catch (error) {
 			this.activeDeadlineMs = 0;
 			try {
@@ -2483,14 +2644,19 @@ export class RisuLuaEngine {
 	): Promise<unknown> {
 		await this.initUnlocked(host);
 		const engine = this.engine!;
-		const safeArgs = [this.triggerId, ...extraArgs.map((arg) => sanitizeLuaValue(arg))];
-		const estimatedArgBytes = estimateJsPayloadBytes(safeArgs);
+		const safeArgs = sanitizeLuaArgs([this.triggerId, ...extraArgs]);
+		const estimatedArgBytes = estimateJsPayloadBytes(
+			[fnName, safeArgs],
+			(s) => engine.global.lua.module.lengthBytesUTF8(s),
+			Math.min(this.effectiveMaxMemoryBytes, MAX_HOST_CALL_HEADROOM_BYTES),
+		);
+		this.assertHostPayloadFits(engine, estimatedArgBytes);
 		try {
 			this.withHostMemoryHeadroom(
 				engine,
 				() => {
-					engine.global.set("__risu_call_fn", fnName);
-					engine.global.set("__risu_call_args", safeArgs);
+					this.setGlobalRaw(engine, "__risu_call_fn", fnName);
+					this.setGlobalRaw(engine, "__risu_call_args", safeArgs);
 				},
 				estimatedArgBytes,
 			);
@@ -2498,9 +2664,10 @@ export class RisuLuaEngine {
 		} finally {
 			if (!engine.global.isClosed()) {
 				this.withHostMemoryHeadroom(engine, () => {
-					engine.global.set("__risu_call_fn", undefined);
-					engine.global.set("__risu_call_args", undefined);
+					this.setGlobalRaw(engine, "__risu_call_fn", undefined);
+					this.setGlobalRaw(engine, "__risu_call_args", undefined);
 				});
+				this.runLuaGarbageCollection(engine);
 			}
 		}
 	}
@@ -2513,14 +2680,19 @@ export class RisuLuaEngine {
 			await this.initUnlocked(host);
 			const engine = this.engine!;
 			const safeData = sanitizeLuaValue(data);
-			const estimatedDataBytes = estimateJsPayloadBytes(safeData);
+			const estimatedDataBytes = estimateJsPayloadBytes(
+				[editType, this.triggerId, safeData],
+				(s) => engine.global.lua.module.lengthBytesUTF8(s),
+				Math.min(this.effectiveMaxMemoryBytes, MAX_HOST_CALL_HEADROOM_BYTES),
+			);
+			this.assertHostPayloadFits(engine, estimatedDataBytes);
 			try {
 				this.withHostMemoryHeadroom(
 					engine,
 					() => {
-						engine.global.set("__risu_edit_type", editType);
-						engine.global.set("__risu_edit_id", this.triggerId);
-						engine.global.set("__risu_edit_data", safeData);
+						this.setGlobalRaw(engine, "__risu_edit_type", editType);
+						this.setGlobalRaw(engine, "__risu_edit_id", this.triggerId);
+						this.setGlobalRaw(engine, "__risu_edit_data", safeData);
 					},
 					estimatedDataBytes,
 				);
@@ -2531,10 +2703,11 @@ export class RisuLuaEngine {
 			} finally {
 				if (!engine.global.isClosed()) {
 					this.withHostMemoryHeadroom(engine, () => {
-						engine.global.set("__risu_edit_type", undefined);
-						engine.global.set("__risu_edit_id", undefined);
-						engine.global.set("__risu_edit_data", undefined);
+						this.setGlobalRaw(engine, "__risu_edit_type", undefined);
+						this.setGlobalRaw(engine, "__risu_edit_id", undefined);
+						this.setGlobalRaw(engine, "__risu_edit_data", undefined);
 					});
+					this.runLuaGarbageCollection(engine);
 				}
 			}
 		});
@@ -2679,9 +2852,7 @@ export class RisuLuaEngine {
 		memoryLimit: number,
 	): Promise<unknown[]> {
 		engine.global.setMemoryMax(memoryLimit);
-		if (engine.global.getMemoryUsed() > memoryLimit) {
-			throw new Error("Lua memory limit exceeded");
-		}
+		this.assertWithinMemoryLimit(engine, memoryLimit);
 		let resumeResult = thread.resume(0);
 		while (resumeResult.result === LuaReturn.Yield) {
 			const remainingMs = deadlineMs - Date.now();
@@ -2718,9 +2889,7 @@ export class RisuLuaEngine {
 				throw new LuaTimeoutError("thread timeout exceeded");
 			}
 			engine.global.setMemoryMax(memoryLimit);
-			if (engine.global.getMemoryUsed() > memoryLimit) {
-				throw new Error("Lua memory limit exceeded");
-			}
+			this.assertWithinMemoryLimit(engine, memoryLimit);
 			resumeResult = thread.resume(0);
 		}
 		this.assertThreadOk(engine, thread, resumeResult.result);
@@ -2742,9 +2911,7 @@ export class RisuLuaEngine {
 		this.activeDeadlineMs = deadlineMs;
 		try {
 			engine.global.setMemoryMax(memoryLimit);
-			if (engine.global.getMemoryUsed() > memoryLimit) {
-				throw new Error("Lua memory limit exceeded");
-			}
+			this.assertWithinMemoryLimit(engine, memoryLimit);
 			this.loadThreadString(engine, thread, code);
 			const result = await this.runThreadWithDeadline(engine, thread, deadlineMs, memoryLimit);
 			return sanitizeLuaValue(result[0]);
@@ -3019,7 +3186,7 @@ export class RisuLuaEngine {
 		});
 
 		g.set("log", (...args: unknown[]): void => {
-			const safeArgs = args.map((a) => sanitizeLuaValue(a));
+			const safeArgs = sanitizeLuaArgs(args);
 			const formatted = safeArgs
 				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : boundedJsonStringify(a)))
 				.join(" ");
@@ -3028,7 +3195,7 @@ export class RisuLuaEngine {
 		});
 
 		g.set("print", (...args: unknown[]): void => {
-			const safeArgs = args.map((a) => sanitizeLuaValue(a));
+			const safeArgs = sanitizeLuaArgs(args);
 			const formatted = safeArgs
 				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : boundedJsonStringify(a)))
 				.join("\t");

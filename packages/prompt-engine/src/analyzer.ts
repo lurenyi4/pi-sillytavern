@@ -56,6 +56,19 @@ export function compareSerializedStrings(previous: string, current: string): Ser
 	};
 }
 
+function resolveStablePrefixEndIndex(compiled: CompiledPrompt): number {
+	if (
+		typeof compiled.stablePrefixEndIndex === "number" &&
+		Number.isInteger(compiled.stablePrefixEndIndex) &&
+		compiled.stablePrefixEndIndex >= 0 &&
+		compiled.stablePrefixEndIndex <= compiled.allMessages.length
+	) {
+		return compiled.stablePrefixEndIndex;
+	}
+	const idx = compiled.allMessages.findIndex((m) => m.tier === 2);
+	return idx === -1 ? compiled.allMessages.length : idx;
+}
+
 /**
  * Cache diagnostics utility that compares consecutive `CompiledPrompt` snapshots,
  * detects exact byte/message divergence points, calculates expected prefix hit ratios,
@@ -82,13 +95,18 @@ export class PromptCacheAnalyzer {
 			);
 		}
 
-		// Verify whether every Tier 1 message from `previous` is still preserved byte-for-byte
-		// at the exact same positions in `current.tier1.messages`.
-		let tier1PrefixPreserved = tier0Preserved && current.tier1.messages.length >= previous.tier1.messages.length;
+		const prevPrefixEnd = resolveStablePrefixEndIndex(previous);
+		const currPrefixEnd = resolveStablePrefixEndIndex(current);
+		const prevPrefixTier1 = previous.allMessages.slice(0, prevPrefixEnd).filter((m) => m.tier === 1);
+		const currPrefixTier1 = current.allMessages.slice(0, currPrefixEnd).filter((m) => m.tier === 1);
+
+		// Verify whether every cached Tier 1 message in the wire-faithful stable prefix of `previous`
+		// is still preserved byte-for-byte before the first Tier 2 block in `current`.
+		let tier1PrefixPreserved = tier0Preserved && currPrefixTier1.length >= prevPrefixTier1.length;
 		if (tier1PrefixPreserved) {
-			for (let i = 0; i < previous.tier1.messages.length; i++) {
-				const prevMsg = previous.tier1.messages[i];
-				const currMsg = current.tier1.messages[i];
+			for (let i = 0; i < prevPrefixTier1.length; i++) {
+				const prevMsg = prevPrefixTier1[i];
+				const currMsg = currPrefixTier1[i];
 				if (prevMsg.role !== currMsg.role || prevMsg.content !== currMsg.content || prevMsg.name !== currMsg.name) {
 					tier1PrefixPreserved = false;
 					warnings.push(
@@ -97,10 +115,16 @@ export class PromptCacheAnalyzer {
 					break;
 				}
 			}
-		} else if (tier0Preserved && current.tier1.messages.length < previous.tier1.messages.length) {
-			warnings.push(
-				`Tier 1 history shrank (${previous.tier1.messages.length} -> ${current.tier1.messages.length} messages), invalidating cached history prefix.`,
-			);
+		} else if (tier0Preserved && currPrefixTier1.length < prevPrefixTier1.length) {
+			if (current.tier1.messages.length >= previous.tier1.messages.length) {
+				warnings.push(
+					`Depth injection shifted the cacheable prefix boundary earlier into Tier 1 history (${prevPrefixEnd} -> ${currPrefixEnd} messages), invalidating cached history prefix.`,
+				);
+			} else {
+				warnings.push(
+					`Tier 1 history shrank (${previous.tier1.messages.length} -> ${current.tier1.messages.length} messages), invalidating cached history prefix.`,
+				);
+			}
 		}
 
 		// Message-level divergence scan across allMessages

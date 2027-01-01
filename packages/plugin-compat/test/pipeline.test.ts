@@ -748,4 +748,242 @@ describe("ST-Prompt-Template Lifecycle Pipeline & Cache-First Guarantees", () =>
 		expect(msg0Vars).toEqual({ hp: 100 });
 		expect(msg1Vars).toEqual({ hp: 35 });
 	});
+
+	it("forwards context.messageVariables in renderMessage with deep-clone isolation and empty {} override", async () => {
+		const lorebook: Lorebook = {
+			id: "lb-render-msg-vars",
+			name: "Render Msg Vars",
+			entries: [
+				{
+					uid: "r-after",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[RENDER:AFTER]",
+					content: `<%_ setvar("hp", 1, { scope: "message" }); _%>[HP=<%= getvar("hp", { scope: "message", defaults: "none" }) %>]`,
+					constant: false,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+			],
+		};
+		const char = createTestCharacter(lorebook);
+		const callerMsgVars = { hp: 77 };
+		const scopedVars = createScopedVariables({ message: { hp: 500 } });
+		const messages = [
+			{
+				id: "m0",
+				role: "assistant" as const,
+				content: "Body",
+				swipes: [{ id: "s0", content: "Body", createdAt: 1, variables: { hp: 42 } }],
+				swipeId: 0,
+				variables: { hp: 42 },
+				createdAt: 1,
+			},
+		];
+
+		const plugin = new PromptTemplatePlugin();
+
+		// 1. Explicit messageVariables overrides both variables.message and messages[messageIndex]
+		const rExplicit = await plugin.renderMessage("Trusted <%= getvar('hp', { scope: 'message' }) %>", {
+			character: char,
+			messages,
+			variables: scopedVars,
+			messageIndex: 0,
+			messageVariables: callerMsgVars,
+			trustMessageTemplates: true,
+		});
+		expect(rExplicit.content).toContain("Trusted 77");
+		// Hook mutated message-scoped hp to 1 inside render, but caller objects must remain untouched
+		expect(rExplicit.content).toContain("[HP=1]");
+		expect(callerMsgVars).toEqual({ hp: 77 });
+		expect(scopedVars.message).toEqual({ hp: 500 });
+
+		// 2. Passing empty {} overrides message scope with empty object instead of falling back to messageIndex
+		const rEmpty = await plugin.renderMessage("Trusted <%= getvar('hp', { scope: 'message', defaults: 'empty' }) %>", {
+			character: char,
+			messages,
+			variables: scopedVars,
+			messageIndex: 0,
+			messageVariables: {},
+			trustMessageTemplates: true,
+		});
+		expect(rEmpty.content).toContain("Trusted empty");
+
+		// 3. Omitting messageVariables falls back to messages[messageIndex]
+		const rFallback = await plugin.renderMessage("Trusted <%= getvar('hp', { scope: 'message' }) %>", {
+			character: char,
+			messages,
+			variables: scopedVars,
+			messageIndex: 0,
+			trustMessageTemplates: true,
+		});
+		expect(rFallback.content).toContain("Trusted 42");
+	});
+
+	it("skips disabled lorebooks across seedInitialVariables, hooks, and @@always_enabled/@@activate decorators", async () => {
+		const disabledBook: Lorebook = {
+			id: "lb-disabled-tpl",
+			name: "Disabled Template Book",
+			enabled: false,
+			entries: [
+				{
+					uid: "init-vars",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[InitialVariables]",
+					content: "secretSeed: 999",
+					constant: false,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+				},
+				{
+					uid: "gen-after",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[GENERATE:AFTER]",
+					content: "DISABLED_GENERATE_HOOK",
+					constant: false,
+					selective: false,
+					insertionOrder: 2,
+					enabled: true,
+				},
+				{
+					uid: "render-after",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[RENDER:AFTER]",
+					content: "DISABLED_RENDER_HOOK",
+					constant: false,
+					selective: false,
+					insertionOrder: 3,
+					enabled: true,
+				},
+				{
+					uid: "decorated",
+					keys: [],
+					secondaryKeys: [],
+					comment: "Decorated entry",
+					content: "@@always_enabled\n@@activate\nDISABLED_DECORATED_ENTRY",
+					constant: false,
+					selective: false,
+					insertionOrder: 4,
+					enabled: false,
+				},
+			],
+		};
+
+		const vars = createScopedVariables();
+		const seeded = seedInitialVariables({ lorebooks: [disabledBook] }, vars);
+		expect(seeded.changed).toBe(false);
+		expect(vars.chat).not.toHaveProperty("secretSeed");
+
+		const char = createTestCharacter(disabledBook);
+		const plugin = new PromptTemplatePlugin();
+		const compiled = await plugin.compileWithTemplates({
+			character: char,
+			lorebooks: [disabledBook],
+			history: [],
+			variables: vars,
+			userInput: "Hello",
+		});
+		const compiledText = compiled.allMessages.map((m) => m.content).join("\n");
+		expect(compiledText).not.toContain("DISABLED_GENERATE_HOOK");
+		expect(compiledText).not.toContain("DISABLED_DECORATED_ENTRY");
+		expect(vars.chat).not.toHaveProperty("secretSeed");
+
+		const rendered = await plugin.renderMessage("Hello", {
+			character: char,
+			lorebooks: [disabledBook],
+			variables: vars,
+		});
+		expect(rendered.content).toBe("Hello");
+		expect(rendered.content).not.toContain("DISABLED_RENDER_HOOK");
+	});
+
+	it("preserves depth-spliced positions in allMessages when @INJECT directives run in compileWithTemplates", async () => {
+		const lorebook: Lorebook = {
+			id: "lb-inject-depth",
+			name: "Inject + Depth",
+			entries: [
+				{
+					uid: "depth-2",
+					keys: ["signal"],
+					secondaryKeys: [],
+					comment: "Depth 2",
+					content: "DEPTH_2_SPLICED",
+					constant: false,
+					selective: false,
+					insertionOrder: 1,
+					enabled: true,
+					position: "at_depth",
+					depth: 2,
+					role: "system",
+				},
+				{
+					uid: "gen-inject",
+					keys: [],
+					secondaryKeys: [],
+					comment: "[GENERATE:AFTER]",
+					content: `<%_ _%>@INJECT position=after target=character.definition\nINJECTED_NOTE\n@END`,
+					constant: false,
+					selective: false,
+					insertionOrder: 2,
+					enabled: true,
+				},
+			],
+		};
+		const char = createTestCharacter(lorebook);
+		const history = [
+			{
+				id: "h1",
+				role: "user" as const,
+				content: "Msg 1",
+				swipes: [{ id: "s1", content: "Msg 1", createdAt: 1 }],
+				swipeId: 0,
+				createdAt: 1,
+			},
+			{
+				id: "h2",
+				role: "assistant" as const,
+				content: "Msg 2",
+				swipes: [{ id: "s2", content: "Msg 2", createdAt: 2 }],
+				swipeId: 0,
+				createdAt: 2,
+			},
+			{
+				id: "h3",
+				role: "user" as const,
+				content: "Msg 3",
+				swipes: [{ id: "s3", content: "Msg 3", createdAt: 3 }],
+				swipeId: 0,
+				createdAt: 3,
+			},
+			{
+				id: "h4",
+				role: "assistant" as const,
+				content: "Msg 4",
+				swipes: [{ id: "s4", content: "Msg 4", createdAt: 4 }],
+				swipeId: 0,
+				createdAt: 4,
+			},
+		];
+
+		const plugin = new PromptTemplatePlugin();
+		const compiled = await plugin.compileWithTemplates({
+			character: char,
+			history,
+			userInput: "Send the signal now.",
+		});
+
+		const contents = compiled.allMessages.map((m) => m.content);
+		const idxDepth2 = contents.findIndex((c) => c.includes("DEPTH_2_SPLICED"));
+		const idxMsg4 = contents.findIndex((c) => c === "Msg 4");
+		const idxUser = contents.findIndex((c) => c === "Send the signal now.");
+		expect(idxDepth2).toBeGreaterThan(-1);
+		expect(idxDepth2).toBeLessThan(idxMsg4);
+		expect(idxMsg4).toBeLessThan(idxUser);
+		expect(compiled.stablePrefixEndIndex).toBeLessThanOrEqual(idxDepth2);
+	});
 });

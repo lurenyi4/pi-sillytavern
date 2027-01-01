@@ -61,6 +61,19 @@ import {
 } from "./sandbox-bounds.ts";
 import { timedRegexTest } from "./sandbox-regex-exec.ts";
 
+/**
+ * Host-side deep clone for trusted host-owned state (character cards with 250+ lorebook entries,
+ * presets, and host variable bags). Uses native `structuredClone` to avoid hitting the 10k-node
+ * untrusted EJS sandbox cap, falling back to `cloneDeep` if non-cloneable values exist.
+ */
+function hostCloneDeep<T>(value: T): T {
+	try {
+		return structuredClone(value);
+	} catch {
+		return cloneDeep(value);
+	}
+}
+
 const BUILTIN_GUARDED_PROTOTYPE_SET: ReadonlySet<(...args: unknown[]) => unknown> = new Set(
 	BUILTIN_GUARDED_PROTOTYPE_FUNCTIONS,
 );
@@ -980,7 +993,7 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		// deep-clone so nested mutations cannot silently corrupt static scopes without
 		// recording mutatedScopes / usedDynamicFeatures.
 		if (isStaticScope(scope)) {
-			return cloneDeep(value);
+			return hostCloneDeep(value);
 		}
 		const existingMeta = proxyToMeta.get(value);
 		if (existingMeta && (existingMeta.scope === scope || existingMeta.depth >= 2)) {
@@ -1264,12 +1277,12 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	const getchar = (field?: string): unknown => {
 		const char = context.character;
 		if (!char) return undefined;
-		if (!field) return freezeReadOnlyDeep(cloneDeep(char));
+		if (!field) return freezeReadOnlyDeep(hostCloneDeep(char));
 		const alias = CHARACTER_FIELD_ALIASES[field];
 		if (alias && Object.hasOwn(char, alias)) {
-			return freezeReadOnlyDeep(cloneDeep(char[alias]));
+			return freezeReadOnlyDeep(hostCloneDeep(char[alias]));
 		}
-		return freezeReadOnlyDeep(cloneDeep(pathGet(char, field)));
+		return freezeReadOnlyDeep(hostCloneDeep(pathGet(char, field)));
 	};
 
 	const injectPrompt = (content: string, options?: InjectPromptOptions): TemplatePromptInjection => {
@@ -1333,13 +1346,13 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 		is_user: msg.role === "user",
 		is_system: msg.role === "system",
 		is_hidden: Boolean(msg.isHidden),
-		variables: cloneDeep(msg.variables ?? {}),
+		variables: hostCloneDeep(msg.variables ?? {}),
 	});
 
 	const formatOriginalTurn = (msg: ChatMessage, index: number) => {
 		const activeSwipe =
 			msg.swipes.length > 0 && msg.swipeId >= 0 && msg.swipeId < msg.swipes.length
-				? cloneDeep(msg.swipes[msg.swipeId])
+				? hostCloneDeep(msg.swipes[msg.swipeId])
 				: undefined;
 		return {
 			index,
@@ -1468,8 +1481,8 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	const getPreset = (field?: string): unknown => {
 		const preset = context.preset;
 		if (!preset) return undefined;
-		if (!field) return freezeReadOnlyDeep(cloneDeep(preset));
-		return freezeReadOnlyDeep(cloneDeep(pathGet(preset, field)));
+		if (!field) return freezeReadOnlyDeep(hostCloneDeep(preset));
+		return freezeReadOnlyDeep(hostCloneDeep(pathGet(preset, field)));
 	};
 
 	const allVariablesFn = (): VariableMap => {
@@ -1541,16 +1554,16 @@ export function createPreparedEjsSandbox(context: EjsEvalContext = {}): Prepared
 	});
 
 	const frozenExtensionNames = freezeReadOnlyDeep([...BUILT_IN_EXTENSION_NAMES]);
-	const frozenExtensionSettings = freezeReadOnlyDeep(cloneDeep(BUILT_IN_EXTENSION_SETTINGS));
+	const frozenExtensionSettings = freezeReadOnlyDeep(hostCloneDeep(BUILT_IN_EXTENSION_SETTINGS));
 
 	const sillyTavernObject = freezeReadOnlyDeep({
 		getContext: () => {
 			frameStorage.getStore()?.accessedScopes.add("chat");
 			const chatArr = getFormattedChat();
 			if (cachedCharacters === null) {
-				cachedCharacters = freezeReadOnlyDeep(context.character ? [cloneDeep(context.character)] : []);
+				cachedCharacters = freezeReadOnlyDeep(context.character ? [hostCloneDeep(context.character)] : []);
 			}
-			const chatVarsClone = freezeReadOnlyDeep(cloneDeep(variables.chat));
+			const chatVarsClone = freezeReadOnlyDeep(hostCloneDeep(variables.chat));
 			const chatMetadata = freezeReadOnlyDeep({ variables: chatVarsClone });
 			return freezeReadOnlyDeep({
 				name1: userName,

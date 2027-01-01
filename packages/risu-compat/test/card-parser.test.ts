@@ -464,4 +464,40 @@ describe("Character Card parser & PNG writer", () => {
 			/Invalid PNG zTXt chunk.*exceeds maximum allowed/i,
 		);
 	});
+
+	it("parses PNG cards with URL-safe base64 (unpadded) and JSON cards with UTF-8 BOM", () => {
+		const cardPayload = {
+			spec: "chara_card_v3",
+			spec_version: "3.0",
+			data: {
+				name: "UrlSafe Card 碧蓝",
+				description: "Uses URL-safe base64",
+				first_mes: "Hello??>>??",
+				extensions: {},
+			},
+		};
+		// Convert standard base64 to URL-safe unpadded base64
+		const b64Url = Buffer.from(JSON.stringify(cardPayload), "utf-8")
+			.toString("base64")
+			.replace(/\+/g, "-")
+			.replace(/\//g, "_")
+			.replace(/=+$/, "");
+		const kw = Buffer.from("ccv3", "latin1");
+		const txt = Buffer.from(b64Url, "latin1");
+		const chunkData = new Uint8Array(kw.length + 1 + txt.length);
+		chunkData.set(kw, 0);
+		chunkData[kw.length] = 0;
+		chunkData.set(txt, kw.length + 1);
+		const png = createSyntheticPng([makeChunk("tEXt", chunkData)]);
+
+		const parsedPng = parseCharacterCard(png, "urlsafe.png");
+		expect(parsedPng.format).toBe("png-v3");
+		expect(parsedPng.card.name).toBe("UrlSafe Card 碧蓝");
+
+		const bomJson = `\uFEFF${JSON.stringify(cardPayload)}`;
+		const parsedBomStr = parseCharacterCard(bomJson, "bom.json");
+		expect(parsedBomStr.card.name).toBe("UrlSafe Card 碧蓝");
+		const parsedBomBytes = parseCharacterCard(new TextEncoder().encode(bomJson), "bom.json");
+		expect(parsedBomBytes.card.name).toBe("UrlSafe Card 碧蓝");
+	});
 });

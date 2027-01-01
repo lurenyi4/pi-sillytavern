@@ -1761,4 +1761,228 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			freshEngine.dispose();
 		}
 	});
+
+	it("blocks CR R21 P0-1 _G.__newindex hijacking and protects runEditHooks/callLifecycle from unprotected metamethod execution", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 300, maxMemoryBytes: 2 * 1024 * 1024 });
+		try {
+			// 1. _G metatable is locked and cannot be inspected or replaced
+			expect(await engine.eval(`return getmetatable(_G)`, host)).toBe("locked");
+
+			// 2. Attempting to install an error-throwing _G.__newindex must be rejected cleanly
+			await expect(
+				engine.eval(`setmetatable(_G, { __newindex = function() error("unprotected abort boom") end })`, host),
+			).rejects.toThrow(/modifying _G metatable is not allowed/i);
+
+			// 3. Attempting to install an infinite-loop / memory-allocating _G.__newindex must be rejected cleanly
+			await expect(
+				engine.eval(`setmetatable(_G, { __newindex = function() while true do end end })`, host),
+			).rejects.toThrow(/modifying _G metatable is not allowed/i);
+
+			// 4. Attempting to clear _G metatable with nil must also be rejected
+			await expect(engine.eval(`setmetatable(_G, nil)`, host)).rejects.toThrow(
+				/modifying _G metatable is not allowed/i,
+			);
+
+			// 5. Register normal hooks and verify runEditHooks / callLifecycle succeed cleanly
+			await engine.loadScript(
+				`
+				listenEdit("editOutput", function(_id, data)
+					return data .. ":ok"
+				end)
+				function onOutput(_id, payload)
+					return payload .. ":called"
+				end
+				`,
+				host,
+			);
+
+			expect(await engine.runEditHooks("editOutput", "hello", host)).toBe("hello:ok");
+			expect(await engine.callLifecycle("onOutput", host, "world")).toBe("world:called");
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("blocks CR R21 P0-2 >16 MiB host payloads cleanly before Lua allocation without triggering lua_atpanic/abort()", async () => {
+		const host = new InMemoryTriggerHost();
+		const payload17MiB = "A".repeat(17 * 1024 * 1024);
+		const payload17MiBAlt = "B".repeat(17 * 1024 * 1024);
+
+		// 1. Tight 2 MiB engine rejects 17 MiB payloads to runEditHooks and callLifecycle cleanly
+		const tightEngine = new RisuLuaEngine({ timeoutMs: 2000, maxMemoryBytes: 2 * 1024 * 1024 });
+		try {
+			for (const runOp of [
+				() => tightEngine.runEditHooks("editOutput", payload17MiB, host),
+				() => tightEngine.callLifecycle("onOutput", host, payload17MiBAlt),
+			]) {
+				let caught: unknown;
+				try {
+					await runOp();
+				} catch (err) {
+					caught = err;
+				}
+				expect(caught).toBeInstanceOf(Error);
+				expect(caught).not.toBeInstanceOf(WebAssembly.RuntimeError);
+				expect((caught as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+				expect((caught as Error).message).toMatch(/Lua memory limit exceeded/i);
+			}
+			// Engine remains healthy after pre-rejection
+			expect(await tightEngine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			tightEngine.dispose();
+		}
+
+		// 2. Default 32 MiB engine also rejects >16 MiB (MAX_HOST_CALL_HEADROOM_BYTES) payloads cleanly
+		const defaultEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			let caught: unknown;
+			try {
+				await defaultEngine.runEditHooks("editOutput", payload17MiB, host);
+			} catch (err) {
+				caught = err;
+			}
+			expect(caught).toBeInstanceOf(Error);
+			expect(caught).not.toBeInstanceOf(WebAssembly.RuntimeError);
+			expect((caught as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+			expect((caught as Error).message).toMatch(/Lua memory limit exceeded/i);
+			expect(await defaultEngine.eval("return 2 + 2", host)).toBe(4);
+		} finally {
+			defaultEngine.dispose();
+		}
+
+		// 3. sharedLuaFactory remains completely unpoisoned
+		const freshEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			expect(await freshEngine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			freshEngine.dispose();
+		}
+	});
+
+	it("prevents CR R21 P1 permanent engine wedging after rejected host payloads and reclaims transient Lua garbage", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 2000, maxMemoryBytes: 2 * 1024 * 1024 });
+		try {
+			await engine.loadScript(
+				`
+				listenEdit("editOutput", function(_id, data)
+					return #data
+				end)
+				function onOutput(_id, data)
+					return #data
+				end
+				`,
+				host,
+			);
+
+			// 1. Pushing a 5 MiB string to runEditHooks & callLifecycle on a 2 MiB engine rejects cleanly
+			//    and never wedges subsequent eval("return 1 + 1", host) calls.
+			const payload5MiB = "X".repeat(5 * 1024 * 1024);
+			await expect(engine.runEditHooks("editOutput", payload5MiB, host)).rejects.toThrow(/Lua memory limit exceeded/i);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+
+			await expect(engine.callLifecycle("onOutput", host, payload5MiB)).rejects.toThrow(/Lua memory limit exceeded/i);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+
+			// 2. Repeated medium payloads (500 KiB each, 6 iterations = 3 MiB cumulative > 2 MiB limit)
+			//    are reclaimed via GC in finally so the engine never accumulates dead payloads or wedges.
+			const payload500KiB = "M".repeat(500 * 1024);
+			for (let i = 0; i < 6; i++) {
+				expect(await engine.runEditHooks<unknown>("editOutput", payload500KiB, host)).toBe(500 * 1024);
+				expect(await engine.callLifecycle("onOutput", host, payload500KiB)).toBe(500 * 1024);
+			}
+
+			// 3. Reclaimable Lua garbage near the 2 MiB ceiling is collected before host payload checks
+			//    so legitimate payloads do not suffer false rejections.
+			await engine.eval(
+				`
+				local tmp = {}
+				for i = 1, 300 do
+					tmp[i] = string.rep("G", 4096) .. tostring(i)
+				end
+				tmp = nil
+				`,
+				host,
+			);
+			expect(await engine.runEditHooks<unknown>("editOutput", payload500KiB, host)).toBe(500 * 1024);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			engine.dispose();
+		}
+	});
+
+	it("fails closed in estimateJsPayloadBytes on step cap and shares sanitizeLuaValue budget across variadic callLifecycle args (CR R22 P0)", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			await engine.loadScript(
+				`
+				listenEdit("editOutput", function(_id, data)
+					return data
+				end)
+				function onOutput(_id, first, second)
+					return first
+				end
+				`,
+				host,
+			);
+
+			const assertCleanRejection = async (runOp: () => Promise<unknown>, expectedPattern: RegExp) => {
+				let caught: unknown;
+				try {
+					await runOp();
+				} catch (err) {
+					caught = err;
+				}
+				expect(caught).toBeInstanceOf(Error);
+				expect(caught).not.toBeInstanceOf(WebAssembly.RuntimeError);
+				expect((caught as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+				expect((caught as Error).message).toMatch(expectedPattern);
+			};
+
+			// 1. runEditHooks: 35 MiB string at index 0 hidden behind 99,998 trailing elements
+			//    must fail closed in estimateJsPayloadBytes instead of bypassing assertHostPayloadFits.
+			const editBypassPayload: unknown[] = ["A".repeat(35 * 1024 * 1024), ...Array(99_998).fill(1)];
+			await assertCleanRejection(
+				() => engine.runEditHooks("editOutput", editBypassPayload, host),
+				/Lua memory limit exceeded|maximum allowed complexity/i,
+			);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+
+			// 2. callLifecycle: 33 MiB string + 99,997-element trailing array must fail closed cleanly.
+			const lifecycleStr = "A".repeat(33 * 1024 * 1024);
+			await assertCleanRejection(
+				() => engine.callLifecycle("onOutput", host, lifecycleStr, new Array(99_997).fill(0)),
+				/Lua memory limit exceeded|maximum allowed complexity/i,
+			);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+
+			// 3. callLifecycle: payload within sanitizeLuaArgs budget (99,999 total entries) that still
+			//    hits estimateJsPayloadBytes step cap must fail closed with Lua memory limit exceeded.
+			await assertCleanRejection(
+				() => engine.callLifecycle("onOutput", host, lifecycleStr, new Array(99_995).fill(0)),
+				/Lua memory limit exceeded/i,
+			);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+
+			// 4. callLifecycle: multiple variadic arguments share one MAX_SANITIZE_ENTRIES budget
+			//    (60,000 + 60,000 > 100,000 must be rejected cleanly).
+			await assertCleanRejection(
+				() => engine.callLifecycle("onOutput", host, new Array(60_000).fill(1), new Array(60_000).fill(2)),
+				/maximum allowed complexity/i,
+			);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			engine.dispose();
+		}
+
+		// 5. sharedLuaFactory remains completely unpoisoned
+		const freshEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			expect(await freshEngine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			freshEngine.dispose();
+		}
+	});
 });

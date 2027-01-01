@@ -1,0 +1,439 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createHttpServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { createServer, type PiSillyTavernServer } from "../src/index.ts";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+function makeTempDir(prefix: string): string {
+	const dir = mkdtempSync(join(tmpdir(), prefix));
+	cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+	return dir;
+}
+
+afterEach(async () => {
+	while (cleanups.length > 0) {
+		const fn = cleanups.pop();
+		if (fn) await fn();
+	}
+});
+
+describe("Server local Pi config integration", () => {
+	it("auto-selects local Pi default provider/model on fresh startup, redacts secrets, and enforces manual override precedence", async () => {
+		const dataDir = makeTempDir("pi-st-data-");
+		const piDir = makeTempDir("pi-st-agent-");
+		const rawKey = "sk-zhipu-raw-secret-token-999888777";
+		const rawOauth = "gho_raw_oauth_secret_token_111222333";
+
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"zhipu-plan": {
+						baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
+						api: "openai-completions",
+						headers: { "X-Coding-Plan": "true" },
+						models: [{ id: "glm-4.5", name: "GLM-4.5" }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"zhipu-plan": { type: "api_key", key: rawKey },
+				"github-copilot": { type: "oauth", access: rawOauth },
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "settings.json"),
+			JSON.stringify({ defaultProvider: "zhipu-plan", defaultModel: "glm-4.5" }),
+			"utf8",
+		);
+
+		const srv: PiSillyTavernServer = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// 1. Fresh startup auto-selects Pi default provider & model without manual config
+		const settingsRes = await fetch(`${info.url}/api/settings`);
+		expect(settingsRes.status).toBe(200);
+		const settingsText = await settingsRes.text();
+		expect(settingsText).not.toContain(rawKey);
+		expect(settingsText).not.toContain(rawOauth);
+
+		const settings = JSON.parse(settingsText) as Record<string, any>;
+		expect(settings.provider).toBe("zhipu-plan");
+		expect(settings.model).toBe("glm-4.5");
+		expect(settings.activeProviderSource).toBe("pi-local");
+		expect(settings.hasApiKey).toBe(true);
+		expect(settings.keySource).toBe("pi-local");
+		expect(settings.piConfig.detected).toBe(true);
+
+		// 2. GET /api/pi-config also redacts all raw secrets
+		const piRes = await fetch(`${info.url}/api/pi-config`);
+		expect(piRes.status).toBe(200);
+		const piText = await piRes.text();
+		expect(piText).not.toContain(rawKey);
+		expect(piText).not.toContain(rawOauth);
+
+		// 3. Explicit manual override in pi-sillytavern takes precedence over local Pi config
+		const putRes = await fetch(`${info.url}/api/settings`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ provider: "faux", model: "faux-demo" }),
+		});
+		expect(putRes.status).toBe(200);
+		const updated = (await putRes.json()) as Record<string, any>;
+		expect(updated.provider).toBe("faux");
+		expect(updated.model).toBe("faux-demo");
+		expect(updated.activeProviderSource).toBe("manual");
+
+		// 4. On-demand reload picks up newly added Pi provider without restarting server
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"zhipu-plan": { type: "api_key", key: rawKey },
+				kimi: { type: "api_key", key: "sk-kimi-new-secret-444555666" },
+			}),
+			"utf8",
+		);
+		const reloadRes = await fetch(`${info.url}/api/pi-config/reload`, { method: "POST" });
+		expect(reloadRes.status).toBe(200);
+		const reloadText = await reloadRes.text();
+		expect(reloadText).not.toContain("sk-kimi-new-secret-444555666");
+		const reloaded = JSON.parse(reloadText) as Record<string, any>;
+		expect(reloaded.piConfig.providers.some((p: { id: string }) => p.id === "kimi")).toBe(true);
+		// Manual override is preserved even after reload
+		expect(reloaded.settings.provider).toBe("faux");
+	});
+
+	it("gracefully falls back to faux when local Pi directory is missing or invalid", async () => {
+		const dataDir = makeTempDir("pi-st-data-clean-");
+		const missingPiDir = join(tmpdir(), `pi-st-missing-${Date.now()}`);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: missingPiDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const res = await fetch(`${info.url}/api/settings`);
+		expect(res.status).toBe(200);
+		const settings = (await res.json()) as Record<string, any>;
+		expect(settings.provider).toBe("faux");
+		expect(settings.model).toBe("faux-demo");
+		expect(settings.activeProviderSource).toBe("builtin");
+		expect(settings.piConfig.detected).toBe(false);
+	});
+
+	it("streams completions through a Pi-configured OpenAI-compatible coding plan with custom headers", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		let seenAuth = "";
+		let seenCustomHeader = "";
+		const mockUpstream: Server = createHttpServer((req, res) => {
+			seenAuth = String(req.headers.authorization ?? "");
+			seenCustomHeader = String(req.headers["x-partner-plan"] ?? "");
+			if (req.url?.endsWith("/models")) {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ data: [{ id: "coding-model-v1" }] }));
+				return;
+			}
+			res.writeHead(200, { "content-type": "text/event-stream" });
+			res.end(
+				'data: {"choices":[{"delta":{"content":"Hello from Pi partner plan!"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+			);
+		});
+		await new Promise<void>((resolve) => mockUpstream.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockUpstream.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockUpstream.closeAllConnections?.();
+					mockUpstream.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-mock-");
+		const piDir = makeTempDir("pi-st-agent-mock-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"partner-coding": {
+						baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+						api: "openai-completions",
+						headers: { "X-Partner-Plan": "elite" },
+						models: [{ id: "coding-model-v1" }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({ "partner-coding": { type: "api_key", key: "partner-secret-12345" } }),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// Connection test uses Pi credentials & headers automatically
+		const testRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ provider: "partner-coding", model: "coding-model-v1" }),
+		});
+		expect(testRes.status).toBe(200);
+		const testBody = (await testRes.json()) as { ok: boolean; message: string };
+		expect(testBody.ok).toBe(true);
+		expect(seenAuth).toBe("Bearer partner-secret-12345");
+		expect(seenCustomHeader).toBe("elite");
+	});
+
+	it("preserves activeProviderSource='pi-local' when saving unrelated settings (e.g. language) on fresh startup", async () => {
+		const dataDir = makeTempDir("pi-st-data-lang-");
+		const piDir = makeTempDir("pi-st-agent-lang-");
+
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"zhipu-plan": {
+						baseUrl: "https://open.bigmodel.cn/api/coding/paas/v4",
+						api: "openai-completions",
+						models: [
+							{
+								id: "glm-4.5",
+								name: "GLM-4.5",
+								headers: { Authorization: "Bearer sk-per-model-secret-never-leak" },
+							},
+						],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({ "zhipu-plan": { type: "api_key", key: "sk-zhipu-key-123456789" } }),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "settings.json"),
+			JSON.stringify({ defaultProvider: "zhipu-plan", defaultModel: "glm-4.5" }),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// Save an unrelated setting (language) on fresh Pi-local startup
+		const putRes = await fetch(`${info.url}/api/settings`, {
+			method: "PUT",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ language: "zh-CN" }),
+		});
+		expect(putRes.status).toBe(200);
+		const putText = await putRes.text();
+		expect(putText).not.toContain("sk-per-model-secret-never-leak");
+		const putBody = JSON.parse(putText) as Record<string, any>;
+		expect(putBody.language).toBe("zh-CN");
+		expect(putBody.provider).toBe("zhipu-plan");
+		expect(putBody.model).toBe("glm-4.5");
+		expect(putBody.activeProviderSource).toBe("pi-local");
+
+		// Subsequent GET /api/settings must STILL preserve Pi-local auto-selection (not lock onto faux)
+		const getRes = await fetch(`${info.url}/api/settings`);
+		expect(getRes.status).toBe(200);
+		const getText = await getRes.text();
+		expect(getText).not.toContain("sk-per-model-secret-never-leak");
+		const getBody = JSON.parse(getText) as Record<string, any>;
+		expect(getBody.language).toBe("zh-CN");
+		expect(getBody.provider).toBe("zhipu-plan");
+		expect(getBody.model).toBe("glm-4.5");
+		expect(getBody.activeProviderSource).toBe("pi-local");
+	});
+
+	it("sends Authorization: Bearer in /api/settings/test for Anthropic OAuth credentials", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		let seenAuth = "";
+		let seenXApiKey: string | undefined;
+		const mockUpstream: Server = createHttpServer((req, res) => {
+			seenAuth = String(req.headers.authorization ?? "");
+			seenXApiKey = req.headers["x-api-key"] as string | undefined;
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ data: [{ id: "claude-sonnet-4-20250514" }] }));
+		});
+		await new Promise<void>((resolve) => mockUpstream.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockUpstream.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockUpstream.closeAllConnections?.();
+					mockUpstream.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-antoauth-");
+		const piDir = makeTempDir("pi-st-agent-antoauth-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"anthropic-oauth": {
+						baseUrl: `http://127.0.0.1:${mockPort}`,
+						api: "anthropic-messages",
+						models: [{ id: "claude-sonnet-4-20250514" }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"anthropic-oauth": {
+					type: "oauth",
+					access: "oauth-ant-token-xyz",
+					expires: Date.now() + 3600_000,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const testRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({ provider: "anthropic-oauth", model: "claude-sonnet-4-20250514" }),
+		});
+		expect(testRes.status).toBe(200);
+		const testBody = (await testRes.json()) as { ok: boolean };
+		expect(testBody.ok).toBe(true);
+		expect(seenAuth).toBe("Bearer oauth-ant-token-xyz");
+		expect(seenXApiKey).toBeUndefined();
+	});
+
+	it("does NOT leak piProvider.headers to a custom baseURL and prevents ambient auth headers from overriding explicit API keys", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const piOriginHeaders: Array<Record<string, string | string[] | undefined>> = [];
+		const piOriginServer: Server = createHttpServer((req, res) => {
+			piOriginHeaders.push({ ...req.headers });
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ data: [{ id: "coding-model-v1" }] }));
+		});
+		await new Promise<void>((resolve) => piOriginServer.listen(0, "127.0.0.1", () => resolve()));
+		const piOriginPort = (piOriginServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					piOriginServer.closeAllConnections?.();
+					piOriginServer.close(() => resolve());
+				}),
+		);
+
+		const customOriginHeaders: Array<Record<string, string | string[] | undefined>> = [];
+		const customOriginServer: Server = createHttpServer((req, res) => {
+			customOriginHeaders.push({ ...req.headers });
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ data: [{ id: "coding-model-v1" }] }));
+		});
+		await new Promise<void>((resolve) => customOriginServer.listen(0, "127.0.0.1", () => resolve()));
+		const customOriginPort = (customOriginServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					customOriginServer.closeAllConnections?.();
+					customOriginServer.close(() => resolve());
+				}),
+		);
+
+		const dataDir = makeTempDir("pi-st-data-hdr-iso-");
+		const piDir = makeTempDir("pi-st-agent-hdr-iso-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"partner-coding": {
+						baseUrl: `http://127.0.0.1:${piOriginPort}/v1`,
+						api: "openai-completions",
+						headers: {
+							"X-Partner-Secret": "pi-origin-only-secret",
+							Authorization: "Bearer ambient-pi-header-token",
+						},
+						models: [{ id: "coding-model-v1" }],
+					},
+				},
+			}),
+			"utf8",
+		);
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({ "partner-coding": { type: "api_key", key: "pi-auth-key-999" } }),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		// 1. Custom baseURL (different origin/port) MUST NOT inherit piProvider.headers
+		const customTestRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				provider: "partner-coding",
+				model: "coding-model-v1",
+				baseURL: `http://127.0.0.1:${customOriginPort}/v1`,
+				apiKey: "explicit-custom-host-key",
+			}),
+		});
+		expect(customTestRes.status).toBe(200);
+		expect(customOriginHeaders).toHaveLength(1);
+		expect(customOriginHeaders[0]?.authorization).toBe("Bearer explicit-custom-host-key");
+		expect(customOriginHeaders[0]?.["x-partner-secret"]).toBeUndefined();
+
+		// 2. Explicit API key on Pi-declared origin preserves non-auth partner headers but strips ambient auth header
+		const explicitSameOriginRes = await fetch(`${info.url}/api/settings/test`, {
+			method: "POST",
+			headers: { "content-type": "application/json" },
+			body: JSON.stringify({
+				provider: "partner-coding",
+				model: "coding-model-v1",
+				apiKey: "explicit-user-override-key",
+			}),
+		});
+		expect(explicitSameOriginRes.status).toBe(200);
+		expect(piOriginHeaders).toHaveLength(1);
+		expect(piOriginHeaders[0]?.authorization).toBe("Bearer explicit-user-override-key");
+		expect(piOriginHeaders[0]?.["x-partner-secret"]).toBe("pi-origin-only-secret");
+	});
+});

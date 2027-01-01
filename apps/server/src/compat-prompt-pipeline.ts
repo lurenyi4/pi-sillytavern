@@ -536,6 +536,7 @@ export async function compileCompatRawPrompt(input: CompileCompatRawPromptInput)
 			estimatedTokens: tier2Tokens,
 		},
 		allMessages: rawBlocks,
+		stablePrefixEndIndex: 0,
 		stablePrefixCanonical: emptyCanonical,
 		stablePrefixHash: emptyHash,
 		fullCanonical,

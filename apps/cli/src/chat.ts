@@ -2,7 +2,15 @@ import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { stderr as defaultStderr, stdin as defaultStdin, stdout as defaultStdout } from "node:process";
 import { createInterface } from "node:readline/promises";
-import { DeepSeekProvider, FauxProvider, GeminiProvider, type LLMProvider } from "@pi-sillytavern/ai-bridge";
+import {
+	createProviderFromPiConfig,
+	DeepSeekProvider,
+	FauxProvider,
+	findPiProviderConfig,
+	GeminiProvider,
+	type LLMProvider,
+	loadPiLocalConfig,
+} from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, ChatMessage, Lorebook, Preset } from "@pi-sillytavern/core";
 import { type CompiledPrompt, PromptCacheAnalyzer, PromptCompiler } from "@pi-sillytavern/prompt-engine";
 import { parseCharacterCard, parsePreset } from "@pi-sillytavern/risu-compat";
@@ -11,8 +19,9 @@ export interface ReplChatOptions {
 	cardPath?: string;
 	presetPath?: string;
 	maxContextTokens?: number;
-	provider?: "faux" | "gemini" | "deepseek";
+	provider?: string;
 	model?: string;
+	piAgentDir?: string;
 	llmProvider?: LLMProvider;
 	input?: NodeJS.ReadableStream;
 	output?: NodeJS.WritableStream;
@@ -73,25 +82,15 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 	const output = options.output ?? defaultStdout;
 	const errorOutput = options.errorOutput ?? defaultStderr;
 
-	const providerName = options.provider ?? "faux";
+	const piConfig = loadPiLocalConfig({ agentDir: options.piAgentDir });
+	const inheritedPiProvider = !options.provider && piConfig.defaultProvider ? piConfig.defaultProvider : undefined;
+	const providerName = options.provider ?? inheritedPiProvider ?? "faux";
 	let provider: LLMProvider;
 	let model: string;
 
 	if (options.llmProvider) {
 		provider = options.llmProvider;
 		model = options.model ?? "custom-cli";
-	} else if (providerName === "gemini") {
-		if (!process.env.GEMINI_API_KEY) {
-			throw new Error("GEMINI_API_KEY environment variable is required for --provider gemini");
-		}
-		provider = new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY });
-		model = options.model ?? "gemini-2.5-flash";
-	} else if (providerName === "deepseek") {
-		if (!process.env.DEEPSEEK_API_KEY) {
-			throw new Error("DEEPSEEK_API_KEY environment variable is required for --provider deepseek");
-		}
-		provider = new DeepSeekProvider({ apiKey: process.env.DEEPSEEK_API_KEY });
-		model = options.model ?? "deepseek-chat";
 	} else if (providerName === "faux") {
 		provider = new FauxProvider({
 			responses: [
@@ -102,7 +101,30 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 		});
 		model = options.model ?? "faux-cli";
 	} else {
-		throw new Error(`Unknown provider "${String(providerName)}". Expected one of: faux, gemini, deepseek`);
+		const piProv = findPiProviderConfig(piConfig, providerName);
+		if (piProv?.configured && piProv.apiKey) {
+			provider = createProviderFromPiConfig(piProv);
+			model =
+				options.model ??
+				(inheritedPiProvider && piConfig.defaultModel ? piConfig.defaultModel : piProv.models[0]?.id) ??
+				(providerName === "gemini" ? "gemini-2.5-flash" : "deepseek-chat");
+		} else if (providerName === "gemini") {
+			if (!process.env.GEMINI_API_KEY) {
+				throw new Error("GEMINI_API_KEY environment variable or local Pi auth is required for --provider gemini");
+			}
+			provider = new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY });
+			model = options.model ?? "gemini-2.5-flash";
+		} else if (providerName === "deepseek") {
+			if (!process.env.DEEPSEEK_API_KEY) {
+				throw new Error("DEEPSEEK_API_KEY environment variable or local Pi auth is required for --provider deepseek");
+			}
+			provider = new DeepSeekProvider({ apiKey: process.env.DEEPSEEK_API_KEY });
+			model = options.model ?? "deepseek-chat";
+		} else {
+			throw new Error(
+				`Provider "${String(providerName)}" is not configured in local Pi (${piConfig.agentDir}) or environment variables.`,
+			);
+		}
 	}
 
 	const maxContextTokens = options.maxContextTokens ?? resolvePresetMaxContext(preset);

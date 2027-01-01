@@ -416,6 +416,7 @@ export function matchLorebooks(
 	let anyRecursive = false;
 
 	for (const book of lorebooks) {
+		if (book.enabled === false) continue;
 		const bookId = book.id || book.name || "lorebook";
 		const scanDepth = options.scanDepth ?? book.scanDepth ?? 4;
 		const windowMessages = scanDepth > 0 ? recentTexts.slice(-scanDepth) : recentTexts;

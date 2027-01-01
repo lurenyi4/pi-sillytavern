@@ -50,19 +50,42 @@ export interface DeepSeekCacheStats {
 	hitRate: number;
 }
 
-function toDeepSeekMessages(
+function resolveStablePrefixEndIndex(compiled: CompiledPrompt): number {
+	if (
+		typeof compiled.stablePrefixEndIndex === "number" &&
+		Number.isInteger(compiled.stablePrefixEndIndex) &&
+		compiled.stablePrefixEndIndex >= 0 &&
+		compiled.stablePrefixEndIndex <= compiled.allMessages.length
+	) {
+		return compiled.stablePrefixEndIndex;
+	}
+	const idx = compiled.allMessages.findIndex((m) => m.tier === 2);
+	return idx === -1 ? compiled.allMessages.length : idx;
+}
+
+function toDeepSeekMessagesTierAware(
 	messages: readonly PromptMessage[],
-	mergeSystem: boolean,
+	mergeableTier: 0 | 2 | null,
 	stripReasoning: boolean,
 ): DeepSeekChatMessage[] {
 	const result: DeepSeekChatMessage[] = [];
+	let lastTier: PromptMessage["tier"] | null = null;
 
 	for (const msg of messages) {
 		const content = stripReasoning && msg.role === "assistant" ? stripReasoningTags(msg.content) : msg.content;
 		if (!content) continue;
 
 		const last = result[result.length - 1];
-		if (mergeSystem && msg.role === "system" && last && last.role === "system" && !msg.name && !last.name) {
+		if (
+			mergeableTier !== null &&
+			msg.tier === mergeableTier &&
+			lastTier === mergeableTier &&
+			msg.role === "system" &&
+			last &&
+			last.role === "system" &&
+			!msg.name &&
+			!last.name
+		) {
 			last.content = `${last.content}\n\n${content}`;
 		} else {
 			result.push({
@@ -70,6 +93,7 @@ function toDeepSeekMessages(
 				content,
 				...(msg.name ? { name: msg.name } : {}),
 			});
+			lastTier = msg.tier;
 		}
 	}
 
@@ -80,8 +104,9 @@ function toDeepSeekMessages(
  * Formats a `CompiledPrompt` for DeepSeek (`deepseek-chat` / `deepseek-reasoner`)
  * and OpenAI-compatible chat completion APIs.
  *
- * - Enforces byte-identical message prefix serialization across turns.
- * - Never merges Tier 2 into Tier 1 or retroactively alters Tier 0/1 messages.
+ * - Serializes `compiled.allMessages` in wire-faithful order (preserving depth-spliced Tier 2 blocks).
+ * - Enforces byte-identical message prefix serialization across turns up to `stablePrefixEndIndex`.
+ * - Never merges Tier 1 messages with adjacent Tier 0, Tier 1, or Tier 2 messages.
  * - Keeps `reasoning_content` strictly out of assistant history messages so DeepSeek-R1/V3
  *   KV cache stays compact and uncorrupted.
  */
@@ -93,18 +118,25 @@ export function formatForDeepSeek(
 	const mergeTier2System = options.mergeTier2System ?? true;
 	const stripReasoningContent = options.stripReasoningContent ?? true;
 
-	const tier0Messages = toDeepSeekMessages(compiled.tier0.blocks, mergeTier0System, stripReasoningContent);
-	// Tier 1 is strictly append-only; never merge across messages so each appended turn
-	// preserves every preceding message byte-for-byte.
-	const tier1Messages = toDeepSeekMessages(compiled.tier1.messages, false, stripReasoningContent);
-	const tier2Messages = toDeepSeekMessages(compiled.tier2.blocks, mergeTier2System, stripReasoningContent);
+	const prefixEnd = resolveStablePrefixEndIndex(compiled);
+	const prefixSlice = compiled.allMessages.slice(0, prefixEnd);
+	const suffixSlice = compiled.allMessages.slice(prefixEnd);
 
-	const stablePrefixMessages = [...tier0Messages, ...tier1Messages];
+	// Prefix contains Tier 0 (optionally merged across adjacent Tier 0 system blocks)
+	// followed by Tier 1 (strictly append-only, never merged).
+	const stablePrefixMessages = toDeepSeekMessagesTierAware(
+		prefixSlice,
+		mergeTier0System ? 0 : null,
+		stripReasoningContent,
+	);
+	// Suffix preserves exact wire order; merges adjacent system messages ONLY when both belong to Tier 2.
+	const suffixMessages = toDeepSeekMessagesTierAware(suffixSlice, mergeTier2System ? 2 : null, stripReasoningContent);
+
 	const stablePrefixJson = JSON.stringify(stablePrefixMessages);
 	const stablePrefixHash = sha256Hex(stablePrefixJson);
 
 	return {
-		messages: [...stablePrefixMessages, ...tier2Messages],
+		messages: [...stablePrefixMessages, ...suffixMessages],
 		stablePrefixMessageCount: stablePrefixMessages.length,
 		stablePrefixJson,
 		stablePrefixHash,

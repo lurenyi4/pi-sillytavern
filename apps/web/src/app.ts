@@ -167,6 +167,7 @@ interface TavernScriptRuntimeStatus {
 	status: "loading" | "loaded" | "error";
 	error?: string;
 	isEsModule?: boolean;
+	hasUi?: boolean;
 }
 
 interface ChatDetail {
@@ -207,9 +208,39 @@ interface UsagePayload {
 	cacheHitRate: number;
 }
 
-type ProviderKind = "faux" | "gemini" | "deepseek";
-type KeySource = "settings" | "env" | "none";
+type ProviderKind = string;
+type KeySource = "settings" | "pi-local" | "env" | "none";
 type SidebarTab = "chats" | "characters" | "assets";
+
+interface PiLocalModelPayload {
+	id: string;
+	name: string;
+	api: string;
+	promptCacheTtlSeconds?: number;
+}
+
+interface PiLocalProviderPayload {
+	id: string;
+	label: string;
+	api: string;
+	baseUrl?: string;
+	models: PiLocalModelPayload[];
+	authType?: "api_key" | "oauth";
+	source: "pi-local" | "env" | "none";
+	configured: boolean;
+	fromPiLocal: boolean;
+	maskedKey?: string;
+}
+
+interface PiLocalConfigPayload {
+	agentDir: string;
+	detected: boolean;
+	defaultProvider?: string;
+	defaultModel?: string;
+	providers: PiLocalProviderPayload[];
+	warnings: string[];
+	loadedAt: number;
+}
 
 interface ProviderSettings {
 	provider: ProviderKind;
@@ -224,13 +255,17 @@ interface ProviderSettings {
 	topP?: number;
 	maxTokens?: number;
 	activePresetId?: string;
+	activeProviderSource?: "manual" | "pi-local" | "builtin";
 	hasApiKey?: boolean;
 	keySource?: KeySource;
+	authType?: "api_key" | "oauth";
+	maskedKey?: string;
 	savedScopes?: string[];
 	envProviders?: {
 		gemini: boolean;
 		deepseek: boolean;
 	};
+	piConfig?: PiLocalConfigPayload;
 }
 
 interface OriginalTurnItem {
@@ -259,10 +294,47 @@ const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_MAX_CONTEXT_TOKENS = 8192;
 
+function findClientPiProvider(provider: ProviderKind): PiLocalProviderPayload | undefined {
+	const list = state.settings.piConfig?.providers ?? [];
+	const lower = provider.trim().toLowerCase();
+	const exact = list.find((p) => p.id === provider || p.id.toLowerCase() === lower);
+	if (exact) return exact;
+	if (lower === "gemini") return list.find((p) => p.id.toLowerCase() === "google");
+	if (lower === "google") return list.find((p) => p.id.toLowerCase() === "gemini");
+	return undefined;
+}
+
+function getModelsForProvider(provider: ProviderKind): string[] {
+	const models: string[] = [];
+	const seen = new Set<string>();
+	const piProv = findClientPiProvider(provider);
+	if (piProv) {
+		for (const m of piProv.models) {
+			if (m.id && !seen.has(m.id)) {
+				seen.add(m.id);
+				models.push(m.id);
+			}
+		}
+	}
+	const builtin = PROVIDER_MODELS[provider];
+	if (builtin) {
+		for (const m of builtin) {
+			if (!seen.has(m)) {
+				seen.add(m);
+				models.push(m);
+			}
+		}
+	}
+	return models;
+}
+
 function normalizeClientEndpointOrigin(provider: ProviderKind, baseURL?: string): string {
 	if (provider === "faux") return "default";
-	const defaultUrl = provider === "gemini" ? DEFAULT_GEMINI_BASE_URL : DEFAULT_DEEPSEEK_BASE_URL;
-	const raw = provider === "deepseek" ? baseURL?.trim() || defaultUrl : defaultUrl;
+	const piProv = findClientPiProvider(provider);
+	const lower = provider.trim().toLowerCase();
+	const defaultUrl =
+		piProv?.baseUrl ?? (lower === "gemini" || lower === "google" ? DEFAULT_GEMINI_BASE_URL : DEFAULT_DEEPSEEK_BASE_URL);
+	const raw = baseURL?.trim() || defaultUrl;
 	try {
 		return new URL(raw).origin.toLowerCase();
 	} catch {
@@ -281,8 +353,15 @@ function resolveClientKeySource(provider: ProviderKind, baseURL?: string): KeySo
 	if (state.settings.savedScopes?.includes(scopeKey)) {
 		return "settings";
 	}
-	if (!isCustomClientEndpoint(provider, baseURL) && state.settings.envProviders?.[provider]) {
-		return "env";
+	const custom = isCustomClientEndpoint(provider, baseURL);
+	const piProv = findClientPiProvider(provider);
+	if (!custom && piProv?.fromPiLocal && piProv.configured) {
+		return "pi-local";
+	}
+	if (!custom) {
+		if (provider === "gemini" && state.settings.envProviders?.gemini) return "env";
+		if (provider === "deepseek" && state.settings.envProviders?.deepseek) return "env";
+		if (piProv?.source === "env" && piProv.configured) return "env";
 	}
 	if (
 		!state.settings.savedScopes &&
@@ -1139,6 +1218,77 @@ function syncScriptRunnerContexts(chat: ChatDetail): void {
 	}
 }
 
+const scriptDockUserCollapsedByChat = new Map<string, boolean>();
+let scriptDockOpen = false;
+
+function requestScriptUiRemeasure(): void {
+	for (const [win, binding] of iframeBindings.entries()) {
+		if (!binding.isScriptRunner || !binding.iframe.isConnected || binding.iframe.contentWindow !== win) continue;
+		try {
+			win.postMessage({ __piStRpc: true, kind: "script_ui_remeasure" }, "*");
+		} catch {
+			// Ignore detached iframe postMessage errors
+		}
+	}
+}
+
+function syncScriptUiDockState(): void {
+	const dock = document.getElementById("script-ui-dock");
+	const body = document.getElementById("script-ui-dock-body");
+	const toggleBtn = document.getElementById("script-ui-dock-toggle");
+	const badge = document.getElementById("script-ui-dock-badge");
+	const host = document.getElementById("tavern-script-runners");
+	if (!dock || !body || !toggleBtn || !badge || !host) return;
+
+	const uiSlots = host.querySelectorAll(".tavern-script-runner-slot.has-ui");
+	const uiCount = uiSlots.length;
+	const chatId = state.activeChat?.id ?? "";
+
+	badge.textContent = String(uiCount);
+	if (!state.activeChat || uiCount === 0) {
+		scriptDockOpen = false;
+		toggleBtn.classList.add("hidden");
+		toggleBtn.setAttribute("aria-expanded", "false");
+		dock.classList.add("is-empty", "is-collapsed");
+		body.setAttribute("aria-hidden", "true");
+		body.setAttribute("inert", "");
+		return;
+	}
+
+	toggleBtn.classList.remove("hidden");
+	dock.classList.remove("is-empty");
+
+	const wasOpen = scriptDockOpen;
+	if (!wasOpen && !scriptDockUserCollapsedByChat.get(chatId)) {
+		scriptDockOpen = true;
+	}
+
+	dock.classList.toggle("is-collapsed", !scriptDockOpen);
+	toggleBtn.setAttribute("aria-expanded", String(scriptDockOpen));
+	if (scriptDockOpen) {
+		body.removeAttribute("aria-hidden");
+		body.removeAttribute("inert");
+		if (!wasOpen) {
+			requestAnimationFrame(() => requestScriptUiRemeasure());
+		}
+	} else {
+		body.setAttribute("aria-hidden", "true");
+		body.setAttribute("inert", "");
+	}
+}
+
+function setScriptUiDockExpanded(expanded: boolean, userInitiated: boolean): void {
+	const chatId = state.activeChat?.id ?? "";
+	if (userInitiated && chatId) {
+		scriptDockUserCollapsedByChat.set(chatId, !expanded);
+	}
+	scriptDockOpen = expanded;
+	syncScriptUiDockState();
+	if (expanded) {
+		requestAnimationFrame(() => requestScriptUiRemeasure());
+	}
+}
+
 function renderTavernScriptRunners(chat: ChatDetail | null): void {
 	const host = document.getElementById("tavern-script-runners");
 	if (!host) return;
@@ -1154,9 +1304,11 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 		if (chat) {
 			syncScriptRunnerContexts(chat);
 		}
+		syncScriptUiDockState();
 		return;
 	}
 	activeScriptRunnerSignature = nextSignature;
+	scriptDockOpen = false;
 
 	// Tear down existing script runner bindings and iframes
 	for (const [win, binding] of Array.from(iframeBindings.entries())) {
@@ -1171,6 +1323,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 	state.tavernScriptStatuses = {};
 
 	if (!chat || scripts.length === 0) {
+		syncScriptUiDockState();
 		renderTavernScriptsList();
 		return;
 	}
@@ -1234,6 +1387,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 		iframe.srcdoc = injectIframeStorageBootstrap(script.wrappedHtml, scriptNs);
 	}
 
+	syncScriptUiDockState();
 	renderTavernScriptsList();
 }
 
@@ -1482,6 +1636,7 @@ function registerMessageIframes(card: HTMLElement, chatId: string, messageId: st
 			readyPromise,
 			resolveReady,
 		});
+		broadcastIframeEvent("message_iframe_render_started", [blockId]);
 	}
 }
 
@@ -1492,20 +1647,51 @@ function syncHeaderModelSwitcher(): void {
 	const currentVal = `${state.settings.provider}::${state.settings.model}`;
 	select.innerHTML = "";
 
-	const allOptions: Array<{ provider: ProviderKind; model: string }> = [];
-	for (const prov of ["faux", "gemini", "deepseek"] as const) {
-		for (const m of PROVIDER_MODELS[prov]) {
-			allOptions.push({ provider: prov, model: m });
+	const allOptions: Array<{ provider: ProviderKind; model: string; piLocal?: boolean; configured?: boolean }> = [];
+	const seen = new Set<string>();
+	const piBadge = t("settings.piLocalBadge");
+	const notConfiguredLabel = t("settings.keyNotConfigured");
+
+	// Include auto-detected local Pi providers & models first so they are immediately selectable
+	for (const piProv of state.settings.piConfig?.providers ?? []) {
+		if (!piProv.fromPiLocal) continue;
+		for (const m of piProv.models) {
+			const key = `${piProv.id}::${m.id}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			allOptions.push({ provider: piProv.id, model: m.id, piLocal: true, configured: piProv.configured });
 		}
 	}
-	if (!allOptions.some((o) => `${o.provider}::${o.model}` === currentVal)) {
-		allOptions.unshift({ provider: state.settings.provider, model: state.settings.model });
+
+	for (const prov of ["faux", "gemini", "deepseek"] as const) {
+		const piProv = findClientPiProvider(prov);
+		const isPiLocal = Boolean(piProv?.fromPiLocal && piProv.configured);
+		for (const m of PROVIDER_MODELS[prov] ?? []) {
+			const key = `${prov}::${m}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			allOptions.push({ provider: prov, model: m, piLocal: isPiLocal, configured: true });
+		}
+	}
+	if (!seen.has(currentVal)) {
+		const piProv = findClientPiProvider(state.settings.provider);
+		allOptions.unshift({
+			provider: state.settings.provider,
+			model: state.settings.model,
+			piLocal: Boolean(piProv?.fromPiLocal),
+			configured: piProv ? piProv.configured : true,
+		});
 	}
 
 	for (const optItem of allOptions) {
 		const opt = document.createElement("option");
 		opt.value = `${optItem.provider}::${optItem.model}`;
-		opt.textContent = `${optItem.provider} · ${optItem.model}`;
+		const badgeSuffix = optItem.piLocal
+			? optItem.configured === false
+				? ` [${piBadge} · ${notConfiguredLabel}]`
+				: ` [${piBadge}]`
+			: "";
+		opt.textContent = `${optItem.provider} · ${optItem.model}${badgeSuffix}`;
 		if (opt.value === currentVal) {
 			opt.selected = true;
 		}
@@ -1779,6 +1965,27 @@ function renderTavernScriptsList(): void {
 
 		const controls = document.createElement("div");
 		controls.className = "item-actions";
+
+		if (script.enabled && runtime?.hasUi) {
+			const openUiBtn = document.createElement("button");
+			openUiBtn.type = "button";
+			openUiBtn.className = "btn btn-xs btn-secondary";
+			openUiBtn.textContent = t("assets.scriptOpenUi");
+			openUiBtn.setAttribute("data-testid", `tavern-script-open-ui-${script.id}`);
+			openUiBtn.addEventListener("click", () => {
+				setScriptUiDockExpanded(true, true);
+				const slot = document.querySelector<HTMLElement>(
+					`.tavern-script-runner-slot[data-script-id="${CSS.escape(script.id)}"]`,
+				);
+				if (slot) {
+					slot.classList.remove("is-collapsed");
+					slot.scrollIntoView({ behavior: "smooth", block: "nearest" });
+					const iframe = slot.querySelector<HTMLIFrameElement>("iframe.tavern-script-runner");
+					iframe?.focus();
+				}
+			});
+			controls.appendChild(openUiBtn);
+		}
 
 		const editBtn = document.createElement("button");
 		editBtn.type = "button";
@@ -4121,11 +4328,83 @@ async function importFiles(files: FileList | File[], options: { autoSelectPreset
 
 // ---- Settings Modal Logic ----
 
+function renderPiLocalBanner(): void {
+	const banner = el<HTMLDivElement>("pi-local-banner");
+	const statusEl = el<HTMLSpanElement>("pi-local-status");
+	const warningsEl = el<HTMLDivElement>("pi-local-warnings");
+	const piConfig = state.settings.piConfig;
+	const readyProviders = (piConfig?.providers ?? []).filter((p) => p.fromPiLocal && p.configured);
+	const warnings = piConfig?.warnings ?? [];
+	const detected = Boolean(piConfig?.detected);
+	const hasReady = detected && readyProviders.length > 0;
+
+	banner.classList.toggle("detected", hasReady);
+	banner.classList.toggle("has-warnings", warnings.length > 0);
+
+	if (hasReady) {
+		statusEl.textContent = t("settings.piLocalDetected", { count: readyProviders.length });
+	} else if (detected && warnings.length > 0) {
+		statusEl.textContent = t("settings.piLocalDetectedWithWarnings", { count: warnings.length });
+	} else if (detected) {
+		statusEl.textContent = t("settings.piLocalDetectedUnconfigured");
+	} else {
+		statusEl.textContent = t("settings.piLocalNotDetected");
+	}
+
+	if (warnings.length > 0) {
+		warningsEl.textContent = warnings.join("\n");
+		warningsEl.classList.remove("hidden");
+	} else {
+		warningsEl.textContent = "";
+		warningsEl.classList.add("hidden");
+	}
+}
+
+function renderProviderSelectOptions(selectedProvider: ProviderKind): void {
+	const select = el<HTMLSelectElement>("setting-provider");
+	select.innerHTML = "";
+	const piBadge = t("settings.piLocalBadge");
+	const added = new Set<string>();
+
+	const appendOption = (value: string, label: string) => {
+		if (added.has(value)) return;
+		added.add(value);
+		const opt = document.createElement("option");
+		opt.value = value;
+		opt.textContent = label;
+		select.appendChild(opt);
+	};
+
+	const builtIns: Array<{ id: string; label: string }> = [
+		{ id: "faux", label: t("settings.providerFaux") },
+		{ id: "gemini", label: t("settings.providerGemini") },
+		{ id: "deepseek", label: t("settings.providerDeepseek") },
+	];
+
+	for (const b of builtIns) {
+		const piProv = b.id !== "faux" ? findClientPiProvider(b.id) : undefined;
+		const suffix = piProv?.fromPiLocal && piProv.configured ? ` (${piBadge})` : "";
+		appendOption(b.id, `${b.label}${suffix}`);
+	}
+
+	const notConfiguredLabel = t("settings.keyNotConfigured");
+	for (const piProv of state.settings.piConfig?.providers ?? []) {
+		if (!piProv.fromPiLocal) continue;
+		const tag = piProv.configured ? piBadge : `${piBadge} · ${notConfiguredLabel}`;
+		appendOption(piProv.id, `${piProv.label} [${tag}]`);
+	}
+
+	if (selectedProvider && !added.has(selectedProvider)) {
+		appendOption(selectedProvider, selectedProvider);
+	}
+	select.value = selectedProvider;
+}
+
 function renderModelPresets(provider: ProviderKind, currentModel: string): void {
 	const container = el<HTMLDivElement>("model-presets");
 	const modelInput = el<HTMLInputElement>("setting-model");
 	container.innerHTML = "";
-	for (const presetModel of PROVIDER_MODELS[provider]) {
+	for (const presetModel of getModelsForProvider(provider)) {
 		const chip = document.createElement("button");
 		chip.type = "button";
 		chip.className = `preset-chip${presetModel === currentModel ? " active" : ""}`;
@@ -4145,13 +4424,16 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 	const apiKeyInput = el<HTMLInputElement>("setting-api-key");
 	const baseUrlInput = el<HTMLInputElement>("setting-base-url");
 
+	const piProv = findClientPiProvider(provider);
+	const isGeminiLike = provider === "gemini" || provider === "google" || piProv?.api === "google-generative-ai";
+
 	apiKeyField.classList.toggle("hidden", provider === "faux");
-	baseUrlField.classList.toggle("hidden", provider !== "deepseek");
-	geminiExplicitField.classList.toggle("hidden", provider !== "gemini");
+	baseUrlField.classList.toggle("hidden", provider === "faux" || (provider === "gemini" && !piProv?.baseUrl));
+	geminiExplicitField.classList.toggle("hidden", !isGeminiLike);
 
 	const keyStatus = el("setting-key-status");
 	const clearKeyBtn = el("settings-clear-key-btn");
-	const currentBaseUrl = provider === "deepseek" ? baseUrlInput.value.trim() : "";
+	const currentBaseUrl = provider !== "faux" ? baseUrlInput.value.trim() : "";
 	const keySource = resolveClientKeySource(provider, currentBaseUrl);
 	const customEndpoint = isCustomClientEndpoint(provider, currentBaseUrl);
 
@@ -4161,6 +4443,11 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 		keyStatus.textContent = t("settings.keySaved");
 		keyStatus.className = "key-status-badge configured";
 		clearKeyBtn.classList.remove("hidden");
+	} else if (keySource === "pi-local") {
+		const isOauth = piProv?.authType === "oauth";
+		keyStatus.textContent = isOauth ? t("settings.keyPiLocalOauth") : t("settings.keyPiLocal");
+		keyStatus.className = "key-status-badge configured";
+		clearKeyBtn.classList.add("hidden");
 	} else if (keySource === "env") {
 		keyStatus.textContent = t("settings.keyEnv");
 		keyStatus.className = "key-status-badge configured";
@@ -4189,7 +4476,8 @@ function openSettingsModal(): void {
 	const langSelect = el<HTMLSelectElement>("setting-language");
 
 	langSelect.value = getLocale();
-	providerSelect.value = state.settings.provider;
+	renderPiLocalBanner();
+	renderProviderSelectOptions(state.settings.provider);
 	modelInput.value = state.settings.model;
 	el<HTMLInputElement>("setting-api-key").value = "";
 	el<HTMLInputElement>("setting-base-url").value = state.settings.baseURL ?? "";
@@ -5073,6 +5361,7 @@ function setupIframeRpcRelay(): void {
 			if (source) {
 				const binding = iframeBindings.get(source);
 				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source) {
+					const wasReady = binding.ready;
 					binding.ready = true;
 					binding.resolveReady();
 					hydrateIframeStorage(source, binding);
@@ -5093,6 +5382,9 @@ function setupIframeRpcRelay(): void {
 						} catch {
 							// Ignore detached postMessage error
 						}
+					}
+					if (!wasReady && !binding.isScriptRunner) {
+						broadcastIframeEvent("message_iframe_render_ended", [binding.blockId]);
 					}
 				}
 			}
@@ -5148,6 +5440,8 @@ function setupIframeRpcRelay(): void {
 				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source && binding.isScriptRunner) {
 					const slot = binding.iframe.closest(".tavern-script-runner-slot");
 					const hasUi = data.hasUi === true;
+					const scriptId = binding.iframe.dataset.scriptId || (typeof data.scriptId === "string" ? data.scriptId : "");
+					const prevHasUi = scriptId ? state.tavernScriptStatuses[scriptId]?.hasUi === true : false;
 					if (slot) {
 						slot.classList.toggle("has-ui", hasUi);
 					}
@@ -5159,6 +5453,19 @@ function setupIframeRpcRelay(): void {
 						}
 					} else {
 						binding.iframe.style.height = "";
+					}
+					if (scriptId) {
+						const existing = state.tavernScriptStatuses[scriptId];
+						state.tavernScriptStatuses[scriptId] = {
+							status: existing?.status ?? "loaded",
+							error: existing?.error,
+							isEsModule: existing?.isEsModule,
+							hasUi,
+						};
+					}
+					syncScriptUiDockState();
+					if (prevHasUi !== hasUi) {
+						renderTavernScriptsList();
 					}
 				}
 			}
@@ -5353,6 +5660,7 @@ function setupIframeRpcRelay(): void {
 								typeof data.isEsModule === "boolean"
 									? data.isEsModule
 									: state.tavernScriptStatuses[scriptId]?.isEsModule,
+							hasUi: state.tavernScriptStatuses[scriptId]?.hasUi,
 						};
 						renderTavernScriptsList();
 						if (rawStatus === "loaded" || rawStatus === "error") {
@@ -5617,6 +5925,13 @@ function setupEvents(): void {
 		} catch (error) {
 			showToast(t("toast.renameFailed", { error: (error as Error).message }), "error");
 		}
+	});
+
+	el("script-ui-dock-toggle").addEventListener("click", () => {
+		setScriptUiDockExpanded(!scriptDockOpen, true);
+	});
+	el("script-ui-dock-collapse").addEventListener("click", () => {
+		setScriptUiDockExpanded(false, true);
 	});
 
 	el("session-guide-toggle").addEventListener("click", () => {
@@ -6024,36 +6339,70 @@ function setupEvents(): void {
 	});
 
 	providerSelect.addEventListener("change", () => {
-		const nextProvider = providerSelect.value as ProviderKind;
-		const defaultModel = PROVIDER_MODELS[nextProvider][0];
+		const nextProvider = providerSelect.value;
+		const models = getModelsForProvider(nextProvider);
+		const defaultModel = models[0] ?? "";
 		modelInput.value = defaultModel;
 		el<HTMLInputElement>("setting-api-key").value = "";
-		if (nextProvider === "deepseek") {
-			baseUrlInput.value = state.settings.provider === "deepseek" ? (state.settings.baseURL ?? "") : "";
+		if (nextProvider !== "faux") {
+			const piProv = findClientPiProvider(nextProvider);
+			baseUrlInput.value =
+				state.settings.provider === nextProvider
+					? (state.settings.baseURL ?? piProv?.baseUrl ?? "")
+					: (piProv?.baseUrl ?? "");
+		} else {
+			baseUrlInput.value = "";
 		}
 		renderModelPresets(nextProvider, defaultModel);
 		updateSettingsFieldVisibility(nextProvider);
 		showTestResult(null);
 	});
 
+	el("reload-pi-config-btn").addEventListener("click", async () => {
+		const btn = el<HTMLButtonElement>("reload-pi-config-btn");
+		btn.disabled = true;
+		btn.textContent = t("settings.reloadingPiConfig");
+		try {
+			const resp = await apiJson<{ piConfig: PiLocalConfigPayload; settings: ProviderSettings }>(
+				"/api/pi-config/reload",
+				{ method: "POST" },
+			);
+			state.settings = resp.settings;
+			renderPiLocalBanner();
+			renderProviderSelectOptions(state.settings.provider);
+			modelInput.value = state.settings.model;
+			baseUrlInput.value = state.settings.baseURL ?? "";
+			renderModelPresets(state.settings.provider, state.settings.model);
+			updateSettingsFieldVisibility(state.settings.provider);
+			syncProviderIndicators();
+			const count = (resp.piConfig.providers ?? []).filter((p) => p.fromPiLocal && p.configured).length;
+			showToast(t("toast.piConfigReloaded", { count }), "success");
+		} catch (error) {
+			showToast(t("toast.piConfigReloadFailed", { error: (error as Error).message }), "error");
+		} finally {
+			btn.disabled = false;
+			btn.textContent = t("settings.reloadPiConfig");
+		}
+	});
+
 	baseUrlInput.addEventListener("input", () => {
-		updateSettingsFieldVisibility(providerSelect.value as ProviderKind);
+		updateSettingsFieldVisibility(providerSelect.value);
 		showTestResult(null);
 	});
 
 	modelInput.addEventListener("input", () => {
-		renderModelPresets(providerSelect.value as ProviderKind, modelInput.value.trim());
+		renderModelPresets(providerSelect.value, modelInput.value.trim());
 	});
 
 	el("settings-clear-key-btn").addEventListener("click", async () => {
 		try {
-			const provider = providerSelect.value as ProviderKind;
+			const provider = providerSelect.value;
 			const baseURL = baseUrlInput.value.trim();
 			state.settings = await apiJson<ProviderSettings>("/api/settings", {
 				method: "PUT",
 				body: JSON.stringify({
 					provider,
-					...(provider === "deepseek" ? { baseURL } : {}),
+					...(provider !== "faux" ? { baseURL } : {}),
 					clearApiKey: true,
 					clearKeyOnly: true,
 				}),
@@ -6074,8 +6423,8 @@ function setupEvents(): void {
 		testBtn.textContent = t("settings.testing");
 		showTestResult(null);
 		try {
-			const provider = providerSelect.value as ProviderKind;
-			const model = modelInput.value.trim() || PROVIDER_MODELS[provider][0];
+			const provider = providerSelect.value;
+			const model = modelInput.value.trim() || getModelsForProvider(provider)[0] || "";
 			const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
 			const baseURL = baseUrlInput.value.trim();
 			const result = await apiJson<SettingsTestResponse>("/api/settings/test", {
@@ -6084,7 +6433,7 @@ function setupEvents(): void {
 					provider,
 					model,
 					...(apiKey ? { apiKey } : {}),
-					...(provider === "deepseek" ? { baseURL } : {}),
+					...(provider !== "faux" ? { baseURL } : {}),
 				}),
 			});
 			showTestResult({ ok: result.ok, message: result.message });
@@ -6099,8 +6448,8 @@ function setupEvents(): void {
 	el<HTMLFormElement>("settings-form").addEventListener("submit", async (ev) => {
 		ev.preventDefault();
 		const language: Locale = langSelect.value === "zh-CN" ? "zh-CN" : "en";
-		const provider = providerSelect.value as ProviderKind;
-		const model = modelInput.value.trim() || PROVIDER_MODELS[provider][0];
+		const provider = providerSelect.value;
+		const model = modelInput.value.trim() || getModelsForProvider(provider)[0] || "";
 		const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
 		const baseURL = el<HTMLInputElement>("setting-base-url").value.trim();
 		const geminiExplicitCache = el<HTMLInputElement>("setting-gemini-explicit").checked;
@@ -6124,7 +6473,7 @@ function setupEvents(): void {
 			maxTokens: maxTokensRaw === "" ? null : Number(maxTokensRaw),
 		};
 		if (apiKey) payload.apiKey = apiKey;
-		if (provider === "deepseek") {
+		if (provider !== "faux") {
 			payload.baseURL = baseURL || "";
 		}
 
@@ -6158,7 +6507,10 @@ onLocaleChange((locale) => {
 	const settingsModal = document.getElementById("settings-modal");
 	if (settingsModal && !settingsModal.classList.contains("hidden")) {
 		const providerSelect = el<HTMLSelectElement>("setting-provider");
-		updateSettingsFieldVisibility(providerSelect.value as ProviderKind);
+		const selected = providerSelect.value;
+		renderPiLocalBanner();
+		renderProviderSelectOptions(selected);
+		updateSettingsFieldVisibility(selected);
 	}
 });
 initResponsiveDrawers();

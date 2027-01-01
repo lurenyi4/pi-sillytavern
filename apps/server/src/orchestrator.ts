@@ -1,10 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
 	AIBridgeClient,
+	AnthropicProvider,
 	DeepSeekProvider,
 	FauxProvider,
 	GeminiProvider,
 	type LLMProvider,
+	loadPiLocalConfig,
+	type PiLocalConfigSnapshot,
 	type UsageMetrics,
 } from "@pi-sillytavern/ai-bridge";
 import {
@@ -83,7 +86,9 @@ import {
 import { captureRuntimeSnapshot, persistRuntimeMutations } from "./rpc-persistence.ts";
 import {
 	type FileDataStore,
+	findPiProviderConfig,
 	isModuleActiveForContext,
+	resolveEffectiveSettings,
 	resolveProviderCredential,
 	type ServerSettings,
 	type StoredModule,
@@ -139,23 +144,26 @@ function resolvePresetMaxContextTokens(preset?: Preset): number | undefined {
 	return undefined;
 }
 
-function defaultModelForProvider(provider: ServerSettings["provider"]): string {
-	if (provider === "gemini") return "gemini-2.5-flash";
+function defaultModelForProvider(provider: string, piConfig?: PiLocalConfigSnapshot): string {
+	const piProv = findPiProviderConfig(piConfig, provider);
+	if (piProv?.models[0]?.id) return piProv.models[0].id;
+	if (provider === "gemini" || provider === "google") return "gemini-2.5-flash";
 	if (provider === "deepseek") return "deepseek-chat";
 	return "faux-demo";
 }
 
 function resolveEffectiveModel(
-	providerName: ServerSettings["provider"],
+	providerName: string,
 	requestedModel: string | undefined,
 	settings: ServerSettings,
+	piConfig?: PiLocalConfigSnapshot,
 ): string {
 	const explicit = requestedModel?.trim();
 	if (explicit) return explicit;
 	if (providerName === settings.provider && settings.model?.trim()) {
 		return settings.model.trim();
 	}
-	return defaultModelForProvider(providerName);
+	return defaultModelForProvider(providerName, piConfig);
 }
 
 function createAbortError(message = "Operation aborted"): Error {
@@ -260,7 +268,7 @@ export type GenerateSseEvent =
 
 export interface SettleTurnOptions {
 	messageId?: string;
-	provider?: "faux" | "gemini" | "deepseek";
+	provider?: string;
 	model?: string;
 	signal?: AbortSignal;
 }
@@ -268,7 +276,7 @@ export interface SettleTurnOptions {
 export interface GenerateOptions {
 	userInput?: string;
 	presetId?: string;
-	provider?: "faux" | "gemini" | "deepseek";
+	provider?: string;
 	model?: string;
 	regenerate?: boolean;
 	swipeMessageId?: string;
@@ -286,7 +294,7 @@ export interface GenerateOptions {
 	/** Override per-request background MVU settlement & suggested options generation. */
 	backgroundSettlement?: boolean;
 	/** Optional provider override for background settlement step. */
-	settlementProvider?: "faux" | "gemini" | "deepseek";
+	settlementProvider?: string;
 	/** Optional model override for background settlement step. */
 	settlementModel?: string;
 	signal?: AbortSignal;
@@ -297,6 +305,7 @@ export interface ChatOrchestratorOptions {
 	aiClient?: AIBridgeClient;
 	fauxProvider?: FauxProvider;
 	userName?: string;
+	piAgentDir?: string;
 }
 
 interface ChatRuntimeState {
@@ -361,10 +370,14 @@ export class ChatOrchestrator {
 	private readonly activeControllers = new Map<string, Set<AbortController>>();
 	private readonly injectedProviders: ReadonlySet<string>;
 	private readonly providerCache = new Map<string, { cacheKey: string; provider: LLMProvider }>();
+	private readonly piAgentDir?: string;
+	private piConfig: PiLocalConfigSnapshot;
 
 	constructor(options: ChatOrchestratorOptions) {
 		this.store = options.store;
 		this.userName = options.userName ?? "User";
+		this.piAgentDir = options.piAgentDir;
+		this.piConfig = loadPiLocalConfig({ agentDir: this.piAgentDir });
 		this.fauxProvider =
 			options.fauxProvider ??
 			new FauxProvider({
@@ -613,16 +626,35 @@ export class ChatOrchestrator {
 		this.providerCache.clear();
 	}
 
+	getPiConfig(): PiLocalConfigSnapshot {
+		return this.piConfig;
+	}
+
+	reloadPiConfig(): PiLocalConfigSnapshot {
+		this.piConfig = loadPiLocalConfig({ agentDir: this.piAgentDir });
+		this.invalidateProviderCache();
+		return this.piConfig;
+	}
+
+	async getEffectiveSettings(): Promise<{
+		settings: ServerSettings;
+		activeProviderSource: "manual" | "pi-local" | "builtin";
+	}> {
+		const raw = await this.store.getSettings();
+		return resolveEffectiveSettings(raw, this.piConfig);
+	}
+
 	/**
 	 * Resolves (and caches by `(provider, normalizedBaseUrl, credentialFingerprint)`) the LLMProvider.
 	 * Reuses the exact same instance when credentials/endpoint are unchanged (preserving Gemini explicit prefix caches)
 	 * and immediately rejects when a key is cleared or missing for a custom endpoint.
 	 */
-	resolveProvider(providerName: "faux" | "gemini" | "deepseek", settings: ServerSettings): LLMProvider {
+	resolveProvider(providerName: string, settings: ServerSettings): LLMProvider {
 		if (providerName === "faux") {
 			return this.aiClient.getProvider("faux");
 		}
-		const cred = resolveProviderCredential(settings, providerName, settings.baseURL);
+		const baseUrlForProvider = providerName === settings.provider ? settings.baseURL : undefined;
+		const cred = resolveProviderCredential(settings, providerName, baseUrlForProvider, undefined, this.piConfig);
 		if (!cred.apiKey) {
 			if (this.injectedProviders.has(providerName) && !cred.isCustomBaseUrl) {
 				return this.aiClient.getProvider(providerName);
@@ -633,12 +665,27 @@ export class ChatOrchestrator {
 					`API key is not configured for custom ${providerName} endpoint (${cred.normalizedOrigin}). Configure an API key for this endpoint in Settings.`,
 				);
 			}
-			const envName = providerName === "gemini" ? "GEMINI_API_KEY" : "DEEPSEEK_API_KEY";
-			const label = providerName === "gemini" ? "Gemini" : "DeepSeek";
-			throw new Error(`${label} API key is not configured. Set ${envName} or configure it in Settings.`);
+			const envName =
+				providerName === "gemini" || providerName === "google"
+					? "GEMINI_API_KEY"
+					: providerName === "deepseek"
+						? "DEEPSEEK_API_KEY"
+						: `${providerName.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`;
+			throw new Error(
+				`${providerName} API key is not configured. Set ${envName}, configure it in Settings, or authenticate in local Pi.`,
+			);
 		}
 
-		const fingerprint = createHash("sha256").update(cred.apiKey).digest("hex");
+		const fingerprint = createHash("sha256")
+			.update(
+				JSON.stringify({
+					apiKey: cred.apiKey,
+					authType: cred.authType ?? null,
+					api: cred.api,
+					headers: cred.headers ?? null,
+				}),
+			)
+			.digest("hex");
 		const normalizedBaseUrl = cred.effectiveBaseURL ? cred.effectiveBaseURL.replace(/\/+$/, "") : cred.normalizedOrigin;
 		const cacheKey = `${providerName}::${normalizedBaseUrl}::${fingerprint}`;
 
@@ -647,14 +694,33 @@ export class ChatOrchestrator {
 			return cached.provider;
 		}
 
-		const provider: LLMProvider =
-			providerName === "gemini"
-				? new GeminiProvider({ apiKey: cred.apiKey })
-				: new DeepSeekProvider({
-						apiKey: cred.apiKey,
-						baseURL: cred.effectiveBaseURL,
-						fetch: createSsrfSafeFetch(),
-					});
+		let provider: LLMProvider;
+		if (cred.api === "google-generative-ai" || providerName === "gemini" || providerName === "google") {
+			provider = new GeminiProvider({
+				providerName,
+				apiKey: cred.apiKey,
+				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
+				...(cred.headers ? { headers: cred.headers } : {}),
+			});
+		} else if (cred.api === "anthropic-messages") {
+			provider = new AnthropicProvider({
+				providerName,
+				apiKey: cred.apiKey,
+				...(cred.authType ? { authType: cred.authType } : {}),
+				...(cred.effectiveBaseURL ? { baseURL: cred.effectiveBaseURL } : {}),
+				...(cred.headers ? { headers: cred.headers } : {}),
+				fetch: createSsrfSafeFetch(),
+			});
+		} else {
+			provider = new DeepSeekProvider({
+				providerName,
+				apiKey: cred.apiKey,
+				baseURL: cred.effectiveBaseURL,
+				...(cred.headers ? { headers: cred.headers } : {}),
+				...(cred.compat ? { compat: cred.compat } : {}),
+				fetch: createSsrfSafeFetch(),
+			});
+		}
 		this.providerCache.set(providerName, { cacheKey, provider });
 		this.aiClient.register(provider);
 		return provider;
@@ -1160,7 +1226,7 @@ export class ChatOrchestrator {
 			this.store.getScopedVariables("character", session.characterId),
 			activePresetId ? this.store.getScopedVariables("preset", activePresetId) : Promise.resolve({}),
 			this.store.listTriggerScripts(session.characterId),
-			this.store.getSettings(),
+			this.getEffectiveSettings().then((r) => r.settings),
 		]);
 
 		const { activeUserName, activeUserPersona } = this.resolveUserIdentity(settings);
@@ -1944,21 +2010,16 @@ export class ChatOrchestrator {
 			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
 				throw this.createHostDisposedError();
 			}
-			const settings = await this.store.getSettings();
-			if (settings.provider === "deepseek" && settings.baseURL?.trim()) {
-				await validateProviderBaseUrl(settings.baseURL);
+			const { settings } = await this.getEffectiveSettings();
+			const cred = resolveProviderCredential(settings, settings.provider, settings.baseURL, undefined, this.piConfig);
+			if (settings.provider !== "faux" && cred.effectiveBaseURL) {
+				await validateProviderBaseUrl(cred.effectiveBaseURL);
 			}
 			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
 				throw this.createHostDisposedError();
 			}
 			const provider = this.resolveProvider(settings.provider, settings);
-			const model =
-				settings.model ||
-				(settings.provider === "gemini"
-					? "gemini-2.5-flash"
-					: settings.provider === "deepseek"
-						? "deepseek-chat"
-						: "faux-demo");
+			const model = resolveEffectiveModel(settings.provider, undefined, settings, this.piConfig);
 			const extraInjections: DynamicInjection[] = (config.injects ?? [])
 				.filter((inj) => typeof inj.content === "string" && inj.content.trim().length > 0)
 				.map((inj, idx) => ({
@@ -2050,7 +2111,7 @@ export class ChatOrchestrator {
 				maxTokens: context.preset?.maxTokens,
 				stopSequences: context.preset?.stopSequences,
 				cache: {
-					enabled: mode === "raw" ? false : settings.provider === "gemini" ? settings.geminiExplicitCache : true,
+					enabled: mode === "raw" ? false : provider instanceof GeminiProvider ? settings.geminiExplicitCache : true,
 					sessionId: session.id,
 				},
 			});
@@ -2535,12 +2596,19 @@ export class ChatOrchestrator {
 				throw new Error(`Chat "${chatId}" has no messages to settle`);
 			}
 
-			const settings = await this.store.getSettings();
+			const { settings } = await this.getEffectiveSettings();
 			const providerName = options.provider ?? settings.provider;
-			const model = resolveEffectiveModel(providerName, options.model, settings);
+			const model = resolveEffectiveModel(providerName, options.model, settings, this.piConfig);
 
-			if (providerName === "deepseek" && settings.baseURL?.trim()) {
-				await validateProviderBaseUrl(settings.baseURL);
+			const settleCred = resolveProviderCredential(
+				settings,
+				providerName,
+				providerName === settings.provider ? settings.baseURL : undefined,
+				undefined,
+				this.piConfig,
+			);
+			if (providerName !== "faux" && settleCred.effectiveBaseURL) {
+				await validateProviderBaseUrl(settleCred.effectiveBaseURL);
 			}
 			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
 				throw createAbortError("Settlement aborted");
@@ -2599,6 +2667,7 @@ export class ChatOrchestrator {
 					estimatedTokens: tier2Tokens,
 				},
 				allMessages: settlementBlocks,
+				stablePrefixEndIndex: 0,
 				stablePrefixCanonical: emptyCanonical,
 				stablePrefixHash: emptyHash,
 				fullCanonical,
@@ -2770,7 +2839,7 @@ export class ChatOrchestrator {
 			}
 			const { settings, activeUserName } = ctx;
 			const providerName = options.provider ?? settings.provider;
-			const model = resolveEffectiveModel(providerName, options.model, settings);
+			const model = resolveEffectiveModel(providerName, options.model, settings, this.piConfig);
 			const chatState = this.getChatState(chatId);
 			const triggerWarnings: string[] = [];
 			const triggerDynamicInjections: DynamicInjection[] = [];
@@ -2851,8 +2920,15 @@ export class ChatOrchestrator {
 			// Validate and resolve AI provider BEFORE mutating chat history or persisting user messages
 			let provider: LLMProvider;
 			try {
-				if (providerName === "deepseek" && settings.baseURL?.trim()) {
-					await validateProviderBaseUrl(settings.baseURL);
+				const genCred = resolveProviderCredential(
+					settings,
+					providerName,
+					providerName === settings.provider ? settings.baseURL : undefined,
+					undefined,
+					this.piConfig,
+				);
+				if (providerName !== "faux" && genCred.effectiveBaseURL) {
+					await validateProviderBaseUrl(genCred.effectiveBaseURL);
 				}
 				provider = this.resolveProvider(providerName, settings);
 			} catch (error) {
@@ -3197,7 +3273,7 @@ export class ChatOrchestrator {
 					stopSequences: ctx.preset?.stopSequences,
 					signal: controller.signal,
 					cache: {
-						enabled: providerName === "gemini" ? settings.geminiExplicitCache : true,
+						enabled: provider instanceof GeminiProvider ? settings.geminiExplicitCache : true,
 						sessionId: session.id,
 					},
 				})) {
