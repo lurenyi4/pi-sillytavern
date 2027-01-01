@@ -1520,4 +1520,81 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			freshEngine.dispose();
 		}
 	});
+
+	it("bounds WASM Lua heap allocations on string doubling and unbounded table growth without poisoning sharedLuaFactory", async () => {
+		const host = new InMemoryTriggerHost();
+
+		// 1. 25-iteration string doubling loop (would allocate 512 MiB without setMemoryMax)
+		const strEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			const start = Date.now();
+			await expect(
+				strEngine.eval(
+					`
+					local s = "0123456789abcdef"
+					for i = 1, 25 do
+						s = s .. s
+					end
+					return #s
+					`,
+					host,
+				),
+			).rejects.toThrow(/not enough memory|ErrorMem/i);
+			expect(Date.now() - start).toBeLessThan(500);
+		} finally {
+			strEngine.dispose();
+		}
+
+		// 2. Unbounded table-growth loop aborts quickly with memory-limit error
+		const tblEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			const start = Date.now();
+			await expect(
+				tblEngine.eval(
+					`
+					local t = {}
+					for i = 1, 2000000 do
+						t[i] = "0123456789abcdef0123456789abcdef"
+					end
+					return #t
+					`,
+					host,
+				),
+			).rejects.toThrow(/not enough memory|ErrorMem/i);
+			expect(Date.now() - start).toBeLessThan(500);
+		} finally {
+			tblEngine.dispose();
+		}
+
+		// 3. Configurable maxMemoryBytes enforces a tighter custom ceiling after bootstrap
+		const customEngine = new RisuLuaEngine({ timeoutMs: 2000, maxMemoryBytes: 2 * 1024 * 1024 });
+		try {
+			const start = Date.now();
+			await expect(
+				customEngine.eval(
+					`
+					local s = "0123456789abcdef"
+					for i = 1, 18 do
+						s = s .. s
+					end
+					return #s
+					`,
+					host,
+				),
+			).rejects.toThrow(/not enough memory|ErrorMem/i);
+			expect(Date.now() - start).toBeLessThan(500);
+		} finally {
+			customEngine.dispose();
+		}
+
+		// 4. After ErrorMem + dispose(), a fresh RisuLuaEngine executes cleanly
+		const freshHost = new InMemoryTriggerHost();
+		const freshEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			const sum = await freshEngine.eval(`return 1 + 1`, freshHost);
+			expect(sum).toBe(2);
+		} finally {
+			freshEngine.dispose();
+		}
+	});
 });

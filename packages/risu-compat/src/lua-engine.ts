@@ -97,9 +97,12 @@ export interface RisuLuaEngineOptions {
 	timeoutMs?: number;
 	/** Default triggerId passed to RisuAI lifecycle callbacks (default: "trigger"). */
 	triggerId?: string;
+	/** Maximum WASM Lua heap memory in bytes (default: 32 MiB). */
+	maxMemoryBytes?: number;
 }
 
 const DEFAULT_TIMEOUT_MS = 5000;
+const DEFAULT_MAX_MEMORY_BYTES = 32 * 1024 * 1024;
 const INSTRUCTION_HOOK_COUNT = 1000;
 const MAX_JSON_OUTPUT_BYTES = 1_000_000;
 const MAX_JSON_VISITED_NODES = 100_000;
@@ -680,7 +683,7 @@ do
 		end
 		local active = {}
 		local visited = state and state.visited or 0
-		local function walk(val, depth)
+		local function validate(val, depth)
 			visited = visited + 1
 			if visited % 1024 == 0 then
 				_check_timeout()
@@ -689,11 +692,8 @@ do
 				_raw_error(fnName .. " value exceeds maximum node budget (" .. _raw_tostring(MAX_HOST_VALUE_NODES) .. " nodes)", 3)
 			end
 			local vt = _raw_type(val)
-			if vt == "nil" or vt == "boolean" or vt == "number" or vt == "string" then
-				return val
-			end
 			if vt ~= "table" then
-				return nil
+				return
 			end
 			if depth >= MAX_HOST_VALUE_DEPTH then
 				_raw_error(fnName .. " value exceeds maximum nesting depth (" .. _raw_tostring(MAX_HOST_VALUE_DEPTH) .. ")", 3)
@@ -702,19 +702,32 @@ do
 				_raw_error(fnName .. " cannot serialize circular structure", 3)
 			end
 			active[val] = true
-			local copy = {}
 			for k, v in _raw_next, val do
 				local kt = _raw_type(k)
 				if kt ~= "string" and kt ~= "number" then
 					active[val] = nil
 					_raw_error(fnName .. " table keys must be strings or numbers, got " .. kt, 3)
 				end
-				copy[k] = walk(v, depth + 1)
+				validate(v, depth + 1)
 			end
 			active[val] = nil
+		end
+		validate(root, 0)
+		local function clone(val)
+			local vt = _raw_type(val)
+			if vt == "nil" or vt == "boolean" or vt == "number" or vt == "string" then
+				return val
+			end
+			if vt ~= "table" then
+				return nil
+			end
+			local copy = {}
+			for k, v in _raw_next, val do
+				copy[k] = clone(v)
+			end
 			return copy
 		end
-		local out = walk(root, 0)
+		local out = clone(root)
 		if state then
 			state.visited = visited
 		end
@@ -2169,6 +2182,7 @@ export class RisuLuaEngine {
 	private activeDeadlineMs: number | null = null;
 	private readonly timeoutMs: number;
 	private readonly triggerId: string;
+	private readonly maxMemoryBytes: number;
 	private readonly logs: string[] = [];
 	private readonly alerts: LuaAlertRecord[] = [];
 	private stopped = false;
@@ -2176,6 +2190,12 @@ export class RisuLuaEngine {
 	constructor(options: RisuLuaEngineOptions = {}) {
 		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 		this.triggerId = options.triggerId ?? "trigger";
+		this.maxMemoryBytes =
+			typeof options.maxMemoryBytes === "number" &&
+			Number.isFinite(options.maxMemoryBytes) &&
+			options.maxMemoryBytes > 0
+				? Math.floor(options.maxMemoryBytes)
+				: DEFAULT_MAX_MEMORY_BYTES;
 	}
 
 	private closeEngineNow(): void {
@@ -2255,6 +2275,7 @@ export class RisuLuaEngine {
 		const engine = await sharedLuaFactory.createEngine({
 			openStandardLibs: false,
 			enableProxy: false,
+			traceAllocations: true,
 		});
 
 		// Preempt wasmoon's default ErrorTypeExtension (priority 1) and TableTypeExtension (priority 0)
@@ -2297,8 +2318,15 @@ export class RisuLuaEngine {
 			engine.global.loadLibrary(LuaLibraries.Math);
 			engine.global.loadLibrary(LuaLibraries.OS);
 
+			// Bound Lua WASM heap during bootstrap with at least DEFAULT_MAX_MEMORY_BYTES so
+			// SANDBOX_BOOTSTRAP_LUA initializes reliably even when a tighter maxMemoryBytes is configured.
+			engine.global.setMemoryMax(Math.max(this.maxMemoryBytes, DEFAULT_MAX_MEMORY_BYTES));
+
 			this.bindHostApi(engine);
 			await this.executeInThreadOn(engine, SANDBOX_BOOTSTRAP_LUA);
+
+			// Enforce the configured WASM Lua heap ceiling for all untrusted script execution.
+			engine.global.setMemoryMax(this.maxMemoryBytes);
 
 			if (this.disposed) {
 				throw new Error("RisuLuaEngine has been disposed");
@@ -2485,7 +2513,11 @@ export class RisuLuaEngine {
 
 		if (thread.getTop() > 0) {
 			const topType = lua.lua_type(thread.address, -1);
-			if (topType === LuaType.String) {
+			if (result === LuaReturn.ErrorMem) {
+				if (topType === LuaType.String) {
+					error.message = lua.lua_tolstring(thread.address, -1, null) || error.message;
+				}
+			} else if (topType === LuaType.String) {
 				error.message = lua.lua_tolstring(thread.address, -1, null) || error.message;
 			} else if (topType === LuaType.Number) {
 				error.message = String(lua.lua_tonumberx(thread.address, -1, null));
