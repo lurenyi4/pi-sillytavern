@@ -505,4 +505,18 @@ describe("Tavern Helper script runner & styled HTML fragment extraction", () => 
 		const fallbackMvu = await fallbackPromise;
 		expect(fallbackMvu.events?.VARIABLE_INITIALIZED).toBe("mag_variable_initialized");
 	});
+
+	it("emits ResizeObserver, window resize, and host script_ui_remeasure hooks in wrapped script HTML", () => {
+		const wrapped = wrapTavernHelperScriptHtml({
+			id: "ui-remeasure-1",
+			name: "UI Remeasure Script",
+			content: `document.getElementById("extensions_settings").innerHTML = "<div style='height:260px'>HUD</div>";`,
+		});
+		expect(wrapped).toContain("ResizeObserver");
+		expect(wrapped).toContain("ro.observe(container)");
+		expect(wrapped).toContain("ro.observe(document.body)");
+		expect(wrapped).toContain('window.addEventListener("resize"');
+		expect(wrapped).toContain('d.kind === "script_ui_remeasure"');
+		expect(wrapped).toContain("checkExtensionsSettingsUi(true)");
+	});
 });

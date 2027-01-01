@@ -178,10 +178,14 @@ export class PromptCompiler {
 		const stripReasoning = options.stripReasoningTagsFromHistory ?? true;
 		const transformLorebookContent = options.transformLorebookContent;
 
-		// Collect all lorebooks (character-embedded + external), deduplicating by id/ref
+		// Collect all lorebooks (character-embedded + external), skipping disabled books before deduplicating by id/ref
 		const allLorebooks: Lorebook[] = [];
 		const seenLorebookIds = new Set<string>();
-		if (!options.skipEmbeddedCharacterBook && input.character.characterBook) {
+		if (
+			!options.skipEmbeddedCharacterBook &&
+			input.character.characterBook &&
+			input.character.characterBook.enabled !== false
+		) {
 			allLorebooks.push(input.character.characterBook);
 			if (input.character.characterBook.id) {
 				seenLorebookIds.add(input.character.characterBook.id);
@@ -189,6 +193,7 @@ export class PromptCompiler {
 		}
 		if (input.lorebooks) {
 			for (const book of input.lorebooks) {
+				if (book.enabled === false) continue;
 				if (!options.skipEmbeddedCharacterBook && book === input.character.characterBook) continue;
 				if (book.id && seenLorebookIds.has(book.id)) continue;
 				if (book.id) seenLorebookIds.add(book.id);
@@ -570,20 +575,6 @@ export class PromptCompiler {
 		const tier1Canonical = canonicalizeMessages(tier1Messages);
 		const tier1Hash = sha256Hex(tier1Canonical);
 
-		const stablePrefixMessages = [...tier0Blocks, ...tier1Messages];
-		const stablePrefixCanonical = canonicalizeMessages(stablePrefixMessages);
-		const stablePrefixHash = sha256Hex(stablePrefixCanonical);
-
-		const tier1: Tier1StableHistory = {
-			messages: tier1Messages,
-			canonicalText: tier1Canonical,
-			historyHash: tier1Hash,
-			combinedPrefixHash: stablePrefixHash,
-			checkpointIndex,
-			compacted,
-			estimatedTokens: tier1Tokens,
-		};
-
 		const baseAllMessages = [...tier0Blocks, ...tier1Messages, ...tier2TailBlocks];
 		const chatMessageIndices: number[] = [];
 		for (let i = 0; i < tier1Messages.length; i++) {
@@ -611,6 +602,24 @@ export class PromptCompiler {
 			depthZeroInsertIndex,
 			depthInjections,
 		);
+
+		const firstTier2Index = allMessages.findIndex((m) => m.tier === 2);
+		const stablePrefixEndIndex = firstTier2Index === -1 ? allMessages.length : firstTier2Index;
+		const stablePrefixMessages = allMessages.slice(0, stablePrefixEndIndex);
+		const stablePrefixCanonical = canonicalizeMessages(stablePrefixMessages);
+		const stablePrefixHash = sha256Hex(stablePrefixCanonical);
+		const cacheablePrefixTokens = estimateMessagesTokens(stablePrefixMessages, tokenEstimator);
+
+		const tier1: Tier1StableHistory = {
+			messages: tier1Messages,
+			canonicalText: tier1Canonical,
+			historyHash: tier1Hash,
+			combinedPrefixHash: stablePrefixHash,
+			checkpointIndex,
+			compacted,
+			estimatedTokens: tier1Tokens,
+		};
+
 		const fullCanonical = canonicalizeMessages(allMessages);
 
 		return {
@@ -618,10 +627,11 @@ export class PromptCompiler {
 			tier1,
 			tier2,
 			allMessages,
+			stablePrefixEndIndex,
 			stablePrefixCanonical,
 			stablePrefixHash,
 			fullCanonical,
-			cacheablePrefixTokens: tier0Tokens + tier1Tokens,
+			cacheablePrefixTokens,
 			totalEstimatedTokens: tier0Tokens + tier1Tokens + tier2Tokens,
 			warnings,
 		};

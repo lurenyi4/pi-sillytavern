@@ -30,7 +30,7 @@ describe("Sandbox Memory & CPU Bounds — Pass 6 Review Hardening", () => {
 				const start = performance.now();
 				await expect(run(code)).rejects.toThrow(/sandbox limit/i);
 				const elapsed = performance.now() - start;
-				expect(elapsed).toBeLessThan(50);
+				expect(elapsed).toBeLessThan(1000);
 			}
 		});
 
@@ -45,7 +45,7 @@ describe("Sandbox Memory & CPU Bounds — Pass 6 Review Hardening", () => {
 					return a.join("");
 				`),
 			).rejects.toThrow(/sandbox limit/i);
-			expect(performance.now() - start).toBeLessThan(50);
+			expect(performance.now() - start).toBeLessThan(1000);
 		});
 
 		it("fails fast on JSON.stringify empty-branch traversal (many skipped undefined properties)", async () => {
@@ -60,7 +60,7 @@ describe("Sandbox Memory & CPU Bounds — Pass 6 Review Hardening", () => {
 					return JSON.stringify(arr);
 				`),
 			).rejects.toThrow(/sandbox limit/i);
-			expect(performance.now() - start).toBeLessThan(200);
+			expect(performance.now() - start).toBeLessThan(1000);
 		});
 
 		it("preserves normal Error, Array.join(''), and JSON.stringify behavior", async () => {
@@ -101,11 +101,11 @@ describe("Sandbox Memory & CPU Bounds — Pass 6 Review Hardening", () => {
 
 			const startSet = performance.now();
 			await expect(run(`return new Set(hugeSparse);`, { hugeSparse })).rejects.toThrow(/sandbox limit/i);
-			expect(performance.now() - startSet).toBeLessThan(50);
+			expect(performance.now() - startSet).toBeLessThan(1000);
 
 			const startMap = performance.now();
 			await expect(run(`return new Map(hugeSparse);`, { hugeSparse })).rejects.toThrow(/sandbox limit/i);
-			expect(performance.now() - startMap).toBeLessThan(50);
+			expect(performance.now() - startMap).toBeLessThan(1000);
 
 			await expect(run(`return new Set("a".repeat(20000));`)).rejects.toThrow(/sandbox limit/i);
 

@@ -233,7 +233,6 @@
 								>+ Add Script</button>
 							</div>
 							<ul id="tavern-script-list" data-testid="tavern-script-list" class="item-list compact-list"></ul>
-							<div id="tavern-script-runners" data-testid="tavern-script-runners" class="tavern-script-runners-host"></div>
 						</div>
 
 						<div class="asset-group">
@@ -313,6 +312,10 @@
 						</form>
 					</div>
 					<div class="chat-toolbar-right">
+						<button id="script-ui-dock-toggle" data-testid="script-ui-dock-toggle" class="btn btn-xs btn-secondary hidden" type="button" aria-expanded="false" aria-controls="script-ui-dock-body">
+							<span data-i18n="toolbar.scripts">Scripts</span>
+							<span id="script-ui-dock-badge" data-testid="script-ui-dock-badge" class="script-dock-badge">0</span>
+						</button>
 						<button id="session-guide-toggle" data-testid="session-guide-toggle" class="btn btn-xs btn-secondary" type="button" aria-expanded="false" aria-controls="session-guide-panel" data-i18n="toolbar.guide">Guide</button>
 						<button id="original-turns-btn" data-testid="original-turns-btn" class="btn btn-xs btn-secondary" type="button" data-i18n="toolbar.originalTurns">Original Turns</button>
 						<button id="settle-turn-btn" data-testid="settle-turn-btn" class="btn btn-xs btn-secondary" type="button" data-i18n="toolbar.settleTurn">Settle Turn</button>
@@ -353,6 +356,19 @@
 						<button id="error-dismiss-btn" data-testid="error-dismiss-btn" class="btn btn-xs btn-ghost" type="button" aria-label="Dismiss error" data-i18n-aria="error.dismissAria" data-i18n="error.dismiss">Dismiss</button>
 					</div>
 				</div>
+
+				<!-- Collapsible Script UI Dock (keeps #tavern-script-runners mounted without display: none) -->
+				<section id="script-ui-dock" data-testid="script-ui-dock" class="script-ui-dock is-empty is-collapsed" aria-label="Script UI Dock" data-i18n-aria="scriptDock.aria">
+					<div class="script-ui-dock-header">
+						<span class="script-ui-dock-title" data-i18n="scriptDock.title">Script Panels</span>
+						<div class="script-ui-dock-actions">
+							<button id="script-ui-dock-collapse" data-testid="script-ui-dock-collapse" class="btn btn-xs btn-ghost" type="button" data-i18n="scriptDock.collapse">Collapse</button>
+						</div>
+					</div>
+					<div id="script-ui-dock-body" data-testid="script-ui-dock-body" class="script-ui-dock-body" aria-hidden="true" inert>
+						<div id="tavern-script-runners" data-testid="tavern-script-runners" class="tavern-script-runners-host"></div>
+					</div>
+				</section>
 
 				<div id="chat" class="messages-stage">
 					<div id="messages-container" data-testid="messages-container" class="messages-container"></div>

@@ -2599,6 +2599,7 @@ export class ChatOrchestrator {
 					estimatedTokens: tier2Tokens,
 				},
 				allMessages: settlementBlocks,
+				stablePrefixEndIndex: 0,
 				stablePrefixCanonical: emptyCanonical,
 				stablePrefixHash: emptyHash,
 				fullCanonical,

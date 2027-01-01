@@ -75,35 +75,52 @@ function toAlternatingGeminiContents(messages: readonly PromptMessage[]): Gemini
 	return result;
 }
 
+function resolveStablePrefixEndIndex(compiled: CompiledPrompt): number {
+	if (
+		typeof compiled.stablePrefixEndIndex === "number" &&
+		Number.isInteger(compiled.stablePrefixEndIndex) &&
+		compiled.stablePrefixEndIndex >= 0 &&
+		compiled.stablePrefixEndIndex <= compiled.allMessages.length
+	) {
+		return compiled.stablePrefixEndIndex;
+	}
+	const idx = compiled.allMessages.findIndex((m) => m.tier === 2);
+	return idx === -1 ? compiled.allMessages.length : idx;
+}
+
 /**
  * Formats a `CompiledPrompt` for Google Gemini (`@google/genai`).
  *
- * - Cleanly separates Tier 0 system messages into `systemInstruction`.
+ * - Serializes `compiled.allMessages` in wire-faithful order (preserving depth-spliced Tier 2 blocks).
+ * - Cleanly separates leading Tier 0 system messages into `systemInstruction`.
  * - Enforces strict `user`/`model` alternation.
- * - Computes the exact `cacheablePrefix` boundary for Gemini Explicit Context Caching
- *   (`cachedContents`) and Implicit Caching without mutating Tier 0/1 when Tier 2 changes.
+ * - Computes the exact `cacheablePrefix` boundary before the first spliced Tier 2 block for Gemini
+ *   Explicit Context Caching (`cachedContents`) and Implicit Caching.
  */
 export function formatForGemini(compiled: CompiledPrompt, options: GeminiFormatOptions = {}): GeminiFormattedPrompt {
 	const explicitCacheMinTokens = options.explicitCacheMinTokens ?? 4096;
 	const tokenEstimator = options.tokenEstimator ?? defaultTokenEstimator;
 
-	const tier0SystemTexts: string[] = [];
-	const tier0NonSystem: PromptMessage[] = [];
+	const prefixEnd = resolveStablePrefixEndIndex(compiled);
+	const prefixSlice = compiled.allMessages.slice(0, prefixEnd);
+	const suffixSlice = compiled.allMessages.slice(prefixEnd);
 
-	for (const block of compiled.tier0.blocks) {
-		if (block.role === "system") {
+	const tier0SystemTexts: string[] = [];
+	const prefixMessages: PromptMessage[] = [];
+
+	for (const block of prefixSlice) {
+		if (block.tier === 0 && block.role === "system") {
 			tier0SystemTexts.push(block.content);
 		} else {
-			tier0NonSystem.push(block);
+			prefixMessages.push(block);
 		}
 	}
 
 	const systemInstruction: GeminiContent | undefined =
 		tier0SystemTexts.length > 0 ? { role: "user", parts: [{ text: tier0SystemTexts.join("\n\n") }] } : undefined;
 
-	const prefixMessages = [...tier0NonSystem, ...compiled.tier1.messages];
 	const prefixContents = toAlternatingGeminiContents(prefixMessages);
-	const suffixContents = toAlternatingGeminiContents(compiled.tier2.blocks);
+	const suffixContents = toAlternatingGeminiContents(suffixSlice);
 
 	// Full contents for implicit caching / standard calls: combine prefix + suffix
 	// while enforcing strict alternation at the boundary without mutating `prefixContents`.

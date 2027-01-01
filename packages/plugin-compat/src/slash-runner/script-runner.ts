@@ -128,13 +128,13 @@ export function wrapTavernHelperScriptHtml(
 			}, TARGET);
 		} catch (_e) {}
 	}
-	function checkExtensionsSettingsUi() {
+	function checkExtensionsSettingsUi(force) {
 		try {
 			var container = document.getElementById("extensions_settings");
 			if (!container) return;
 			var hasUi = container.children.length > 0 || (container.textContent || "").trim().length > 0;
 			var height = hasUi ? Math.max(container.scrollHeight || 0, document.body ? document.body.scrollHeight || 0 : 0, 120) : 0;
-			if (hasUi !== lastHasUi || (hasUi && Math.abs(height - lastHeight) > 8)) {
+			if (force === true || hasUi !== lastHasUi || (hasUi && Math.abs(height - lastHeight) > 8)) {
 				lastHasUi = hasUi;
 				lastHeight = height;
 				window.parent.postMessage({
@@ -150,10 +150,26 @@ export function wrapTavernHelperScriptHtml(
 	}
 	function installUiObserver() {
 		var container = document.getElementById("extensions_settings");
-		if (!container || typeof MutationObserver !== "function") return;
-		var mo = new MutationObserver(checkExtensionsSettingsUi);
-		mo.observe(container, { childList: true, subtree: true, characterData: true, attributes: true });
-		checkExtensionsSettingsUi();
+		if (!container) return;
+		if (typeof MutationObserver === "function") {
+			var mo = new MutationObserver(function () { checkExtensionsSettingsUi(false); });
+			mo.observe(container, { childList: true, subtree: true, characterData: true, attributes: true });
+		}
+		if (typeof ResizeObserver === "function") {
+			var ro = new ResizeObserver(function () { checkExtensionsSettingsUi(false); });
+			ro.observe(container);
+			if (document.body) {
+				ro.observe(document.body);
+			}
+		}
+		window.addEventListener("resize", function () { checkExtensionsSettingsUi(false); });
+		window.addEventListener("message", function (ev) {
+			var d = ev && ev.data;
+			if (d && d.__piStRpc === true && d.kind === "script_ui_remeasure") {
+				checkExtensionsSettingsUi(true);
+			}
+		});
+		checkExtensionsSettingsUi(false);
 	}
 	window.__piStReportScriptError = function (msg) {
 		settledError = String(msg || "Unknown script error");

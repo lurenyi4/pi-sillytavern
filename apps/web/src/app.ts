@@ -167,6 +167,7 @@ interface TavernScriptRuntimeStatus {
 	status: "loading" | "loaded" | "error";
 	error?: string;
 	isEsModule?: boolean;
+	hasUi?: boolean;
 }
 
 interface ChatDetail {
@@ -1139,6 +1140,77 @@ function syncScriptRunnerContexts(chat: ChatDetail): void {
 	}
 }
 
+const scriptDockUserCollapsedByChat = new Map<string, boolean>();
+let scriptDockOpen = false;
+
+function requestScriptUiRemeasure(): void {
+	for (const [win, binding] of iframeBindings.entries()) {
+		if (!binding.isScriptRunner || !binding.iframe.isConnected || binding.iframe.contentWindow !== win) continue;
+		try {
+			win.postMessage({ __piStRpc: true, kind: "script_ui_remeasure" }, "*");
+		} catch {
+			// Ignore detached iframe postMessage errors
+		}
+	}
+}
+
+function syncScriptUiDockState(): void {
+	const dock = document.getElementById("script-ui-dock");
+	const body = document.getElementById("script-ui-dock-body");
+	const toggleBtn = document.getElementById("script-ui-dock-toggle");
+	const badge = document.getElementById("script-ui-dock-badge");
+	const host = document.getElementById("tavern-script-runners");
+	if (!dock || !body || !toggleBtn || !badge || !host) return;
+
+	const uiSlots = host.querySelectorAll(".tavern-script-runner-slot.has-ui");
+	const uiCount = uiSlots.length;
+	const chatId = state.activeChat?.id ?? "";
+
+	badge.textContent = String(uiCount);
+	if (!state.activeChat || uiCount === 0) {
+		scriptDockOpen = false;
+		toggleBtn.classList.add("hidden");
+		toggleBtn.setAttribute("aria-expanded", "false");
+		dock.classList.add("is-empty", "is-collapsed");
+		body.setAttribute("aria-hidden", "true");
+		body.setAttribute("inert", "");
+		return;
+	}
+
+	toggleBtn.classList.remove("hidden");
+	dock.classList.remove("is-empty");
+
+	const wasOpen = scriptDockOpen;
+	if (!wasOpen && !scriptDockUserCollapsedByChat.get(chatId)) {
+		scriptDockOpen = true;
+	}
+
+	dock.classList.toggle("is-collapsed", !scriptDockOpen);
+	toggleBtn.setAttribute("aria-expanded", String(scriptDockOpen));
+	if (scriptDockOpen) {
+		body.removeAttribute("aria-hidden");
+		body.removeAttribute("inert");
+		if (!wasOpen) {
+			requestAnimationFrame(() => requestScriptUiRemeasure());
+		}
+	} else {
+		body.setAttribute("aria-hidden", "true");
+		body.setAttribute("inert", "");
+	}
+}
+
+function setScriptUiDockExpanded(expanded: boolean, userInitiated: boolean): void {
+	const chatId = state.activeChat?.id ?? "";
+	if (userInitiated && chatId) {
+		scriptDockUserCollapsedByChat.set(chatId, !expanded);
+	}
+	scriptDockOpen = expanded;
+	syncScriptUiDockState();
+	if (expanded) {
+		requestAnimationFrame(() => requestScriptUiRemeasure());
+	}
+}
+
 function renderTavernScriptRunners(chat: ChatDetail | null): void {
 	const host = document.getElementById("tavern-script-runners");
 	if (!host) return;
@@ -1154,9 +1226,11 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 		if (chat) {
 			syncScriptRunnerContexts(chat);
 		}
+		syncScriptUiDockState();
 		return;
 	}
 	activeScriptRunnerSignature = nextSignature;
+	scriptDockOpen = false;
 
 	// Tear down existing script runner bindings and iframes
 	for (const [win, binding] of Array.from(iframeBindings.entries())) {
@@ -1171,6 +1245,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 	state.tavernScriptStatuses = {};
 
 	if (!chat || scripts.length === 0) {
+		syncScriptUiDockState();
 		renderTavernScriptsList();
 		return;
 	}
@@ -1234,6 +1309,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 		iframe.srcdoc = injectIframeStorageBootstrap(script.wrappedHtml, scriptNs);
 	}
 
+	syncScriptUiDockState();
 	renderTavernScriptsList();
 }
 
@@ -1779,6 +1855,27 @@ function renderTavernScriptsList(): void {
 
 		const controls = document.createElement("div");
 		controls.className = "item-actions";
+
+		if (script.enabled && runtime?.hasUi) {
+			const openUiBtn = document.createElement("button");
+			openUiBtn.type = "button";
+			openUiBtn.className = "btn btn-xs btn-secondary";
+			openUiBtn.textContent = t("assets.scriptOpenUi");
+			openUiBtn.setAttribute("data-testid", `tavern-script-open-ui-${script.id}`);
+			openUiBtn.addEventListener("click", () => {
+				setScriptUiDockExpanded(true, true);
+				const slot = document.querySelector<HTMLElement>(
+					`.tavern-script-runner-slot[data-script-id="${CSS.escape(script.id)}"]`,
+				);
+				if (slot) {
+					slot.classList.remove("is-collapsed");
+					slot.scrollIntoView({ behavior: "smooth", block: "nearest" });
+					const iframe = slot.querySelector<HTMLIFrameElement>("iframe.tavern-script-runner");
+					iframe?.focus();
+				}
+			});
+			controls.appendChild(openUiBtn);
+		}
 
 		const editBtn = document.createElement("button");
 		editBtn.type = "button";
@@ -5148,6 +5245,8 @@ function setupIframeRpcRelay(): void {
 				if (binding?.iframe.isConnected && binding.iframe.contentWindow === source && binding.isScriptRunner) {
 					const slot = binding.iframe.closest(".tavern-script-runner-slot");
 					const hasUi = data.hasUi === true;
+					const scriptId = binding.iframe.dataset.scriptId || (typeof data.scriptId === "string" ? data.scriptId : "");
+					const prevHasUi = scriptId ? state.tavernScriptStatuses[scriptId]?.hasUi === true : false;
 					if (slot) {
 						slot.classList.toggle("has-ui", hasUi);
 					}
@@ -5159,6 +5258,19 @@ function setupIframeRpcRelay(): void {
 						}
 					} else {
 						binding.iframe.style.height = "";
+					}
+					if (scriptId) {
+						const existing = state.tavernScriptStatuses[scriptId];
+						state.tavernScriptStatuses[scriptId] = {
+							status: existing?.status ?? "loaded",
+							error: existing?.error,
+							isEsModule: existing?.isEsModule,
+							hasUi,
+						};
+					}
+					syncScriptUiDockState();
+					if (prevHasUi !== hasUi) {
+						renderTavernScriptsList();
 					}
 				}
 			}
@@ -5353,6 +5465,7 @@ function setupIframeRpcRelay(): void {
 								typeof data.isEsModule === "boolean"
 									? data.isEsModule
 									: state.tavernScriptStatuses[scriptId]?.isEsModule,
+							hasUi: state.tavernScriptStatuses[scriptId]?.hasUi,
 						};
 						renderTavernScriptsList();
 						if (rawStatus === "loaded" || rawStatus === "error") {
@@ -5617,6 +5730,13 @@ function setupEvents(): void {
 		} catch (error) {
 			showToast(t("toast.renameFailed", { error: (error as Error).message }), "error");
 		}
+	});
+
+	el("script-ui-dock-toggle").addEventListener("click", () => {
+		setScriptUiDockExpanded(!scriptDockOpen, true);
+	});
+	el("script-ui-dock-collapse").addEventListener("click", () => {
+		setScriptUiDockExpanded(false, true);
 	});
 
 	el("session-guide-toggle").addEventListener("click", () => {

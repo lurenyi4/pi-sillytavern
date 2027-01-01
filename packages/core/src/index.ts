@@ -46,9 +46,11 @@ export {
 	validateSafeRegex,
 } from "./safe-regex.ts";
 export {
+	classifyRegexTier,
 	DEFAULT_SAFE_REGEX_MAX_OUTPUT_LENGTH,
 	DEFAULT_SAFE_REGEX_TIMEOUT_MS,
 	execSafeRegExpWithTimeout,
+	type RegexExecutionTier,
 	replaceSafeRegExpWithTimeout,
 	type SafeRegexReplaceOptions,
 	type SafeRegexReplacer,

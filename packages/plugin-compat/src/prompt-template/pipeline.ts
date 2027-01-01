@@ -202,6 +202,7 @@ export function seedInitialVariables(
 
 	if (sources.lorebooks) {
 		for (const book of sources.lorebooks) {
+			if (book.enabled === false) continue;
 			for (const entry of book.entries) {
 				if (!entry.enabled) continue;
 				if (classifySpecialEntryTitle(entry.comment).kind === "initial_variables") {
@@ -747,6 +748,9 @@ export class PromptTemplatePlugin {
 
 		// 4. Process lorebooks (strip special entries, evaluate decorators & EJS, demote dynamic constant entries to non-constant Tier 2)
 		const processLorebook = async (book: Lorebook): Promise<Lorebook> => {
+			if (book.enabled === false) {
+				return { ...book, entries: [] };
+			}
 			const processedEntries: LorebookEntry[] = [];
 			for (const entry of book.entries) {
 				const special = classifySpecialEntryTitle(entry.comment);
@@ -803,13 +807,20 @@ export class PromptTemplatePlugin {
 
 		const processedCharacter: CharacterCard =
 			!skipEmbedded && input.character.characterBook
-				? { ...input.character, characterBook: await processLorebook(input.character.characterBook) }
+				? {
+						...input.character,
+						characterBook:
+							input.character.characterBook.enabled === false
+								? input.character.characterBook
+								: await processLorebook(input.character.characterBook),
+					}
 				: input.character;
 
 		let processedLorebooks: Lorebook[] | undefined;
 		if (input.lorebooks) {
 			processedLorebooks = [];
 			for (const book of input.lorebooks) {
+				if (book.enabled === false) continue;
 				processedLorebooks.push(await processLorebook(book));
 			}
 		}
@@ -878,19 +889,19 @@ export class PromptTemplatePlugin {
 			dynamicInjections: hookDynamicInjections,
 		});
 
-		// 8. Apply @INJECT directives (post-compile), synchronize tier0/tier1/tier2 arrays
-		// in canonical tier order, and recompute all canonical strings, hashes, and token counts
-		// so provider formatters (Gemini & DeepSeek) and cache analyzers stay strictly consistent.
+		// 8. Apply @INJECT directives (post-compile), preserve wire-faithful allMessages order,
+		// and recompute all canonical strings, hashes, and token counts from the contiguous prefix
+		// before the first Tier 2 block so provider formatters and cache analyzers stay consistent.
 		if (allDirectives.length > 0) {
 			const applied = applyInjectDirectives(compiled.allMessages, allDirectives);
 			pluginWarnings.push(...applied.warnings);
 			const safeFallbacks = applied.fallbackTier2Injections.map((b) => (b.tier === 2 ? b : { ...b, tier: 2 as const }));
-			const combined = [...applied.blocks, ...safeFallbacks];
+			const orderedAllMessages = [...applied.blocks, ...safeFallbacks];
 			const estimator = input.options?.tokenEstimator;
 
-			const tier0Blocks = combined.filter((b) => b.tier === 0);
-			const tier1Messages = combined.filter((b) => b.tier === 1);
-			const tier2Blocks = combined.filter((b) => b.tier === 2);
+			const tier0Blocks = orderedAllMessages.filter((b) => b.tier === 0);
+			const tier1Messages = orderedAllMessages.filter((b) => b.tier === 1);
+			const tier2Blocks = orderedAllMessages.filter((b) => b.tier === 2);
 
 			const tier0Canonical = canonicalizeMessages(tier0Blocks);
 			const tier0PrefixHash = sha256Hex(tier0Canonical);
@@ -900,12 +911,14 @@ export class PromptTemplatePlugin {
 			const tier1HistoryHash = sha256Hex(tier1Canonical);
 			const tier1Tokens = estimateMessagesTokens(tier1Messages, estimator);
 
-			const stablePrefixMessages = [...tier0Blocks, ...tier1Messages];
+			const firstTier2Index = orderedAllMessages.findIndex((b) => b.tier === 2);
+			const stablePrefixEndIndex = firstTier2Index === -1 ? orderedAllMessages.length : firstTier2Index;
+			const stablePrefixMessages = orderedAllMessages.slice(0, stablePrefixEndIndex);
 			const stablePrefixCanonical = canonicalizeMessages(stablePrefixMessages);
 			const stablePrefixHash = sha256Hex(stablePrefixCanonical);
+			const cacheablePrefixTokens = estimateMessagesTokens(stablePrefixMessages, estimator);
 
 			const tier2Tokens = estimateMessagesTokens(tier2Blocks, estimator);
-			const orderedAllMessages = [...tier0Blocks, ...tier1Messages, ...tier2Blocks];
 			const fullCanonical = canonicalizeMessages(orderedAllMessages);
 
 			compiled.tier0 = {
@@ -928,10 +941,11 @@ export class PromptTemplatePlugin {
 				estimatedTokens: tier2Tokens,
 			};
 			compiled.allMessages = orderedAllMessages;
+			compiled.stablePrefixEndIndex = stablePrefixEndIndex;
 			compiled.stablePrefixCanonical = stablePrefixCanonical;
 			compiled.stablePrefixHash = stablePrefixHash;
 			compiled.fullCanonical = fullCanonical;
-			compiled.cacheablePrefixTokens = tier0Tokens + tier1Tokens;
+			compiled.cacheablePrefixTokens = cacheablePrefixTokens;
 			compiled.totalEstimatedTokens = tier0Tokens + tier1Tokens + tier2Tokens;
 		}
 
@@ -1142,6 +1156,7 @@ export class PromptTemplatePlugin {
 			messageIndex: context.messageIndex,
 			swipeId: context.swipeId,
 			swipes: context.swipes,
+			messageVariables: context.messageVariables,
 		});
 	}
 
@@ -1150,6 +1165,7 @@ export class PromptTemplatePlugin {
 		const seenRefs = new Set<Lorebook>();
 		const seenIds = new Set<string>();
 		const add = (book: Lorebook) => {
+			if (book.enabled === false) return;
 			if (seenRefs.has(book)) return;
 			if (book.id && seenIds.has(book.id)) return;
 			seenRefs.add(book);
@@ -1243,6 +1259,7 @@ export class PromptTemplatePlugin {
 		};
 
 		for (const book of lorebooks) {
+			if (book.enabled === false) continue;
 			for (const entry of book.entries) {
 				consider(entry.comment || entry.uid, entry.content, entry.role ?? "system", entry.enabled);
 			}
@@ -1285,6 +1302,7 @@ export class PromptTemplatePlugin {
 		};
 
 		for (const book of lorebooks) {
+			if (book.enabled === false) continue;
 			for (const entry of book.entries) {
 				consider(entry.comment || entry.uid, entry.content, entry.enabled);
 			}
