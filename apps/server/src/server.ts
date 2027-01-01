@@ -444,6 +444,7 @@ async function testProviderConnection(
 			clearApiKey: submitted.clearApiKey,
 		},
 		piConfig,
+		model,
 	);
 	const apiKey = cred.apiKey;
 

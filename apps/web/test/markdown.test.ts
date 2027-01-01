@@ -119,4 +119,68 @@ describe("renderRichMarkdown — placeholder hardening & code-context isolation 
 		expect(normalHtml).toContain("plain note without html");
 		expect(normalHtml).toContain("const s = &quot;&lt;!DOCTYPE html&gt;&quot;;");
 	});
+
+	it("preserves closed ```html snippets and trailing prose during streaming without swallowing them", () => {
+		const snippetWithProse = [
+			"Here is an HTML snippet:",
+			"",
+			"```html",
+			"<p>Hello</p>",
+			"```",
+			"",
+			"And here is trailing **markdown** prose that must stay visible.",
+		].join("\n");
+
+		const html = renderStreamingMarkdown(snippetWithProse, "Rendering interactive view...");
+		expect(html).not.toContain('data-testid="iframe-loading-placeholder"');
+		expect(html).not.toContain("Rendering interactive view...");
+		expect(html).toContain('<span class="md-code-lang">html</span>');
+		expect(html).toContain("&lt;p&gt;Hello&lt;/p&gt;");
+		expect(html).toContain("<strong>markdown</strong>");
+		expect(html).toContain("prose that must stay visible.");
+	});
+
+	it("handles nested ``` inside <script> and <style> within fenced HTML documents during streaming", () => {
+		const nestedBackticksDoc = [
+			"Intro paragraph",
+			"",
+			"```html",
+			"<!DOCTYPE html>",
+			"<html><head><style>",
+			"/* ``` */",
+			"body { color: red; }",
+			"</style></head><body><script>",
+			"const fence = `",
+			"```",
+			"`;",
+			"</script></body></html>",
+			"```",
+			"",
+			"Trailing summary line.",
+		].join("\n");
+
+		const html = renderStreamingMarkdown(nestedBackticksDoc, "Rendering interactive view...");
+		expect(html).toContain("Intro paragraph");
+		expect(html).toContain('data-testid="iframe-loading-placeholder"');
+		expect(html).not.toContain("const fence");
+		expect(html).not.toContain("&lt;!DOCTYPE html&gt;");
+		expect(html).toContain("Trailing summary line.");
+	});
+
+	it("completes in fast linear time on 2,000+ repeated HTML comments without ReDoS backtracking", () => {
+		const manyComments = Array.from({ length: 2500 }, (_, i) => `<!-- comment ${i} -->`).join("\n");
+		const fencedPayload = `\`\`\`html\n${manyComments}\n<p>not a full doc</p>\n\`\`\``;
+		const unfencedPayload = `${manyComments}\nJust regular text after comments.`;
+
+		const start = performance.now();
+		const fencedHtml = renderStreamingMarkdown(fencedPayload);
+		const unfencedHtml = renderStreamingMarkdown(unfencedPayload);
+		const elapsedMs = performance.now() - start;
+
+		expect(elapsedMs).toBeLessThan(250);
+		expect(fencedHtml).not.toContain('data-testid="iframe-loading-placeholder"');
+		expect(fencedHtml).toContain("&lt;p&gt;not a full doc&lt;/p&gt;");
+		expect(unfencedHtml).not.toContain('data-testid="iframe-loading-placeholder"');
+		expect(unfencedHtml).toContain("Just regular text after comments.");
+	});
 });

@@ -12,6 +12,7 @@ import {
 	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
 	DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS,
 	DEFAULT_OAUTH_REFRESH_LEEWAY_MS,
+	DeepSeekProvider,
 	ensureFreshPiProviderAuth,
 	findPiProviderConfig,
 	GeminiProvider,
@@ -519,6 +520,7 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 						type: "oauth",
 						access: oldAccess,
 						refresh: oldRefresh,
+						clientId: "test-google-client-id",
 						expires: Date.now() - 120_000,
 						email: "user@example.com",
 					},
@@ -545,8 +547,16 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 			expect(init?.method).toBe("POST");
 			expect(init?.redirect).toBe("manual");
 			const bodyStr = String(init?.body ?? "");
-			expect(bodyStr).toContain("grant_type=refresh_token");
-			expect(bodyStr).toContain(encodeURIComponent(oldRefresh));
+			const form = new URLSearchParams(bodyStr);
+			if (!form.get("client_id")) {
+				return new Response(JSON.stringify({ error: "invalid_request", error_description: "Missing client_id" }), {
+					status: 400,
+					headers: { "content-type": "application/json" },
+				});
+			}
+			expect(form.get("client_id")).toBe("test-google-client-id");
+			expect(form.get("grant_type")).toBe("refresh_token");
+			expect(form.get("refresh_token")).toBe(oldRefresh);
 			return new Response(
 				JSON.stringify({
 					access_token: newAccess,
@@ -751,6 +761,7 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 						type: "oauth",
 						access: oldAccess,
 						refresh: oldRefresh,
+						clientId: "test-google-client-id",
 						expires: nearExpiry,
 						projectId: "proj-ultra-keep",
 						customMeta: "preserve-me",
@@ -770,7 +781,14 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		}
 
 		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
-		const mockFetch = vi.fn(async (): Promise<Response> => {
+		const mockFetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const form = new URLSearchParams(String(init?.body ?? ""));
+			if (!form.get("client_id")) {
+				return new Response(JSON.stringify({ error: "invalid_request", error_description: "Missing client_id" }), {
+					status: 400,
+					headers: { "content-type": "application/json" },
+				});
+			}
 			return new Response(
 				JSON.stringify({
 					access_token: newAccess,
@@ -818,6 +836,7 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 					type: "oauth",
 					access: oldAccess,
 					refresh: oldRefresh,
+					clientId: "test-google-client-id",
 					expires: baseNow - 10_000,
 				},
 			}),
@@ -833,9 +852,16 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		});
 		let refreshCalls = 0;
 
-		const mockFetch = vi.fn(async (): Promise<Response> => {
+		const mockFetch = vi.fn(async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			refreshCalls++;
 			await gate;
+			const form = new URLSearchParams(String(init?.body ?? ""));
+			if (!form.get("client_id")) {
+				return new Response(JSON.stringify({ error: "invalid_request" }), {
+					status: 400,
+					headers: { "content-type": "application/json" },
+				});
+			}
 			return new Response(
 				JSON.stringify({
 					access_token: newAccess,
@@ -865,6 +891,11 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		}
 		expect(snapA.providers["google-ai-ultra"]?.apiKey).toBe(newAccess);
 		expect(snapB.providers["google-ai-ultra"]?.apiKey).toBe(newAccess);
+		// Secondary snapshot MUST also receive rotated refresh token and raw entry metadata
+		expect(snapA.providers["google-ai-ultra"]?.oauthRefreshToken).toBe(newRefresh);
+		expect(snapB.providers["google-ai-ultra"]?.oauthRefreshToken).toBe(newRefresh);
+		expect(snapB.providers["google-ai-ultra"]?.oauthRawEntry?.refresh).toBe(newRefresh);
+		expect(snapB.providers["google-ai-ultra"]?.oauthRawEntry?.access).toBe(newAccess);
 	});
 
 	it("handles reactive HTTP 401 with 1 forced refresh + 1 retry (and stops after 1 retry if still 401)", async () => {
@@ -882,6 +913,7 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 					type: "oauth",
 					access: staleAccess,
 					refresh: refreshTok,
+					clientId: "test-google-client-id",
 					expires: baseNow + 60 * 60 * 1000, // Still looks valid locally, but revoked upstream
 				},
 			}),
@@ -897,6 +929,10 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
 			if (url.includes("oauth2.googleapis.com/token")) {
 				refreshCalls++;
+				const form = new URLSearchParams(String(init?.body ?? ""));
+				if (!form.get("client_id")) {
+					return new Response(JSON.stringify({ error: "invalid_request" }), { status: 400 });
+				}
 				return new Response(JSON.stringify({ access_token: freshAccess, expires_in: 3600 }), {
 					status: 200,
 					headers: { "content-type": "application/json" },
@@ -971,6 +1007,7 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 					type: "oauth",
 					access: oldAccess,
 					refresh: revokedRefresh,
+					clientId: "test-google-client-id",
 					clientSecret: secretClientSecret,
 					expires: baseNow - 60_000,
 				},
@@ -1208,7 +1245,7 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 		expect(redirectRes.error).not.toContain(newRefresh);
 	});
 
-	it("includes actionable missing-client_id guidance when Google OAuth fails without registered SDK provider or env vars", async () => {
+	it("fails fast without issuing a doomed HTTP POST when Google OAuth has no SDK provider, auth.json clientId, or env client_id", async () => {
 		const dir = createTempPiDir();
 		writeFileSync(
 			join(dir, "auth.json"),
@@ -1223,18 +1260,279 @@ describe("loadPiLocalConfig & redactPiLocalConfig", () => {
 			"utf8",
 		);
 		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
-		const mock400 = vi.fn(async (): Promise<Response> => {
+		const mockFetch = vi.fn(async (): Promise<Response> => {
+			throw new Error("Should not issue network request when client_id is missing");
+		});
+		const res = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
+			fetch: mockFetch as typeof fetch,
+		});
+		expect(res.refreshed).toBe(false);
+		expect(mockFetch).toHaveBeenCalledTimes(0);
+		expect(res.error).toContain("PI_GOOGLE_OAUTH_CLIENT_ID");
+		expect(res.error).not.toContain("1//refresh-no-client-222");
+	});
+
+	it("does not infinitely recurse in withScopedOAuthFetch when options.fetch delegates to globalThis.fetch", async () => {
+		const dir = createTempPiDir();
+		const baseNow = 1_800_000_000_000;
+		const newAccess = "ant-access-no-recursion-999";
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({
+				anthropic: {
+					type: "oauth",
+					access: "ant-access-expired-111",
+					refresh: "ant-refresh-222",
+					expires: baseNow - 60_000,
+				},
+			}),
+			"utf8",
+		);
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		const originalGlobalFetch = globalThis.fetch;
+		let globalFetchCalls = 0;
+		globalThis.fetch = (async (): Promise<Response> => {
+			globalFetchCalls++;
 			return new Response(
-				JSON.stringify({ error: "invalid_request", error_description: "Missing required parameter: client_id" }),
+				JSON.stringify({ access_token: newAccess, refresh_token: "ant-refresh-rotated", expires_in: 3600 }),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		}) as typeof fetch;
+
+		try {
+			// Wrapper fetch mimicking createSsrfSafeFetch({ allowPrivateUrls: true }) delegating to globalThis.fetch
+			const delegatingFetch: typeof fetch = (input, init) => globalThis.fetch(input, init);
+			const res = await ensureFreshPiProviderAuth(snap, "anthropic", {
+				fetch: delegatingFetch,
+				now: () => baseNow,
+			});
+			expect(res.refreshed).toBe(true);
+			expect(res.apiKey).toBe(newAccess);
+			expect(globalFetchCalls).toBe(1);
+		} finally {
+			globalThis.fetch = originalGlobalFetch;
+		}
+	});
+
+	it("dispatches github-copilot models across OpenAI-completions, OpenAI-responses, and Anthropic APIs", () => {
+		const dir = createTempPiDir();
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({
+				"github-copilot": {
+					type: "oauth",
+					access: "tid=abc;proxy-ep=proxy.individual.githubcopilot.com",
+					refresh: "ghu_copilot_refresh_123",
+					expires: Date.now() + 3600_000,
+				},
+			}),
+			"utf8",
+		);
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		const copilot = snap.providers["github-copilot"];
+		expect(copilot).toBeDefined();
+		// Priority model gpt-4.1 is models[0], so default provider.api must match gpt-4.1 (openai-completions)
+		expect(copilot?.models[0]?.id).toBe("gpt-4.1");
+		expect(copilot?.api).toBe("openai-completions");
+
+		const gpt41Prov = createProviderFromPiConfig(copilot!, { model: "gpt-4.1" });
+		const gpt5Prov = createProviderFromPiConfig(copilot!, { model: "gpt-5" });
+		const claudeProv = createProviderFromPiConfig(copilot!, { model: "claude-sonnet-4" });
+
+		expect(gpt41Prov).toBeInstanceOf(DeepSeekProvider);
+		expect(gpt5Prov).toBeInstanceOf(OpenAIResponsesProvider);
+		expect(claudeProv).toBeInstanceOf(AnthropicProvider);
+	});
+
+	it("supports SDK refresh + 401 retry-once for openai-codex (JWT chatgpt-account-id) and github-copilot (proxy-ep origin rotation)", async () => {
+		const dir = createTempPiDir();
+		const baseNow = 1_800_000_000_000;
+		const makeCodexJwt = (accountId: string) => {
+			const header = Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url");
+			const payload = Buffer.from(
+				JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
+			).toString("base64url");
+			return `${header}.${payload}.sig`;
+		};
+		const oldCodexJwt = makeCodexJwt("acct_old_111");
+		const newCodexJwt = makeCodexJwt("acct_new_222");
+
+		const oldCopilotTok = "tid=old;proxy-ep=proxy.old.githubcopilot.com";
+		const newCopilotTok = "tid=new;proxy-ep=proxy.rotated.githubcopilot.com";
+
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({
+				"openai-codex": {
+					type: "oauth",
+					access: oldCodexJwt,
+					refresh: "rt_codex_refresh_111",
+					expires: baseNow + 3600_000,
+				},
+				"github-copilot": {
+					type: "oauth",
+					access: oldCopilotTok,
+					refresh: "ghu_copilot_refresh_222",
+					expires: baseNow + 3600_000,
+				},
+			}),
+			"utf8",
+		);
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		expect(snap.providers["openai-codex"]?.oauthAccountId).toBe("acct_old_111");
+		expect(snap.providers["github-copilot"]?.baseUrl).toBe("https://api.old.githubcopilot.com");
+
+		// 1. openai-codex 401 retry-once refreshes via built-in SDK provider and updates Authorization + chatgpt-account-id
+		const codexSeenHeaders: Array<{ auth: string; accountId: string | null }> = [];
+		let codexUpstreamCalls = 0;
+		const codexBaseFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("auth.openai.com/oauth/token")) {
+				return new Response(
+					JSON.stringify({
+						access_token: newCodexJwt,
+						refresh_token: "rt_codex_rotated_333",
+						expires_in: 3600,
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			codexUpstreamCalls++;
+			const h = new Headers(init?.headers);
+			codexSeenHeaders.push({ auth: h.get("authorization") ?? "", accountId: h.get("chatgpt-account-id") });
+			if (codexUpstreamCalls === 1) {
+				return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+			}
+			return new Response(JSON.stringify({ ok: true }), { status: 200 });
+		});
+
+		const codexRetry = createPiOAuthRetryFetch(codexBaseFetch as typeof fetch, snap, "openai-codex", {
+			now: () => baseNow,
+		});
+		const codexRes = await codexRetry("https://chatgpt.com/backend-api/codex/responses", {
+			method: "POST",
+			headers: { Authorization: `Bearer ${oldCodexJwt}`, "chatgpt-account-id": "acct_old_111" },
+			body: JSON.stringify({ model: "gpt-5.1" }),
+		});
+		expect(codexRes.status).toBe(200);
+		expect(codexSeenHeaders).toEqual([
+			{ auth: `Bearer ${oldCodexJwt}`, accountId: "acct_old_111" },
+			{ auth: `Bearer ${newCodexJwt}`, accountId: "acct_new_222" },
+		]);
+		expect(snap.providers["openai-codex"]?.oauthAccountId).toBe("acct_new_222");
+
+		// 2. github-copilot 401 retry-once refreshes via built-in SDK provider and rebases URL origin when proxy-ep rotates
+		const copilotSeenUrls: string[] = [];
+		let copilotUpstreamCalls = 0;
+		const copilotBaseFetch = vi.fn(async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("copilot_internal/v2/token")) {
+				return new Response(
+					JSON.stringify({
+						token: newCopilotTok,
+						expires_at: Math.floor(baseNow / 1000) + 1800,
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			}
+			copilotUpstreamCalls++;
+			copilotSeenUrls.push(url);
+			const auth = new Headers(init?.headers).get("authorization") ?? "";
+			if (copilotUpstreamCalls === 1) {
+				expect(auth).toBe(`Bearer ${oldCopilotTok}`);
+				return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+			}
+			expect(auth).toBe(`Bearer ${newCopilotTok}`);
+			return new Response(JSON.stringify({ ok: true }), { status: 200 });
+		});
+
+		const copilotRetry = createPiOAuthRetryFetch(copilotBaseFetch as typeof fetch, snap, "github-copilot", {
+			now: () => baseNow,
+		});
+		const copilotRes = await copilotRetry("https://api.old.githubcopilot.com/chat/completions?foo=1", {
+			method: "POST",
+			headers: { Authorization: `Bearer ${oldCopilotTok}` },
+			body: JSON.stringify({ model: "gpt-4.1" }),
+		});
+		expect(copilotRes.status).toBe(200);
+		expect(copilotSeenUrls).toEqual([
+			"https://api.old.githubcopilot.com/chat/completions?foo=1",
+			"https://api.rotated.githubcopilot.com/chat/completions?foo=1",
+		]);
+		expect(snap.providers["github-copilot"]?.baseUrl).toBe("https://api.rotated.githubcopilot.com");
+
+		// 3. Request with non-null body is NOT replayed (avoids consumed Request body TypeError)
+		let reqBodyRefreshCalls = 0;
+		const reqBodyFetch = vi.fn(async (input: string | URL | Request): Promise<Response> => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url.includes("copilot_internal/v2/token")) {
+				reqBodyRefreshCalls++;
+				return new Response(JSON.stringify({ token: newCopilotTok, expires_at: Math.floor(baseNow / 1000) + 1800 }), {
+					status: 200,
+				});
+			}
+			return new Response("Unauthorized", { status: 401 });
+		});
+		const reqRetry = createPiOAuthRetryFetch(reqBodyFetch as typeof fetch, snap, "github-copilot", {
+			now: () => baseNow,
+		});
+		const reqWithBody = new Request("https://api.rotated.githubcopilot.com/chat/completions", {
+			method: "POST",
+			body: JSON.stringify({ hello: "world" }),
+		});
+		const nonReplayRes = await reqRetry(reqWithBody);
+		expect(nonReplayRes.status).toBe(401);
+		expect(reqBodyRefreshCalls).toBe(0);
+	});
+
+	it("succeeds in-memory when auth.json persistence fails (read-only agentDir) and redacts JSON-quoted secrets in errors", async () => {
+		const dir = createTempPiDir();
+		const baseNow = 1_800_000_000_000;
+		writeFileSync(
+			join(dir, "auth.json"),
+			JSON.stringify({
+				anthropic: {
+					type: "oauth",
+					access: "ant-old-111",
+					refresh: "ant-refresh-222",
+					expires: baseNow - 60_000,
+				},
+			}),
+			"utf8",
+		);
+		const snap = loadPiLocalConfig({ agentDir: dir, env: {} });
+		// Point agentDir to a path where writing auth.json fails (file-as-directory)
+		const fileAsDir = join(dir, "not-a-dir");
+		writeFileSync(fileAsDir, "blocker", "utf8");
+		snap.agentDir = join(fileAsDir, "nested");
+
+		const okFetch = vi.fn(async (): Promise<Response> => {
+			return new Response(
+				JSON.stringify({ access_token: "ant-fresh-mem-only", refresh_token: "ant-refresh-333", expires_in: 3600 }),
+				{ status: 200, headers: { "content-type": "application/json" } },
+			);
+		});
+		const memRes = await ensureFreshPiProviderAuth(snap, "anthropic", {
+			fetch: okFetch as typeof fetch,
+			now: () => baseNow,
+		});
+		expect(memRes.refreshed).toBe(true);
+		expect(memRes.apiKey).toBe("ant-fresh-mem-only");
+
+		// JSON-quoted secrets in error body are redacted
+		const errFetch = vi.fn(async (): Promise<Response> => {
+			return new Response(
+				'{"error":"invalid_grant","refresh_token": "leaked-json-refresh-999","access_token":"leaked-json-access-888"}',
 				{ status: 400, headers: { "content-type": "application/json" } },
 			);
 		});
-		const res = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
-			fetch: mock400 as typeof fetch,
+		const errRes = await ensureFreshPiProviderAuth(snap, "anthropic", {
+			fetch: errFetch as typeof fetch,
+			forceRefresh: true,
+			now: () => baseNow,
 		});
-		expect(res.refreshed).toBe(false);
-		expect(res.error).toContain("invalid_request");
-		expect(res.error).toContain("PI_GOOGLE_OAUTH_CLIENT_ID");
-		expect(res.error).not.toContain("1//refresh-no-client-222");
+		expect(errRes.refreshed).toBe(false);
+		expect(errRes.error).not.toContain("leaked-json-refresh-999");
+		expect(errRes.error).not.toContain("leaked-json-access-888");
 	});
 });

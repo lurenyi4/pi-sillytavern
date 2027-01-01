@@ -113,9 +113,9 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 			}
 		}
 		if (piProv?.configured && piProv.apiKey) {
-			llmProvider = createProviderFromPiConfig(piProv, { piConfig });
 			actualProviderName = piProv.id;
 			model = options.model ?? piProv.models[0]?.id ?? "deepseek-chat";
+			llmProvider = createProviderFromPiConfig(piProv, { piConfig, model });
 		} else if (requestedProvider === "gemini") {
 			if (!process.env.GEMINI_API_KEY) {
 				throw new Error("GEMINI_API_KEY environment variable or local Pi auth is required for --provider gemini");

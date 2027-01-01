@@ -8,6 +8,7 @@ import {
 	type PiAuthType,
 	type PiLocalConfigSnapshot,
 	type PiProviderConfig,
+	resolvePiModelApi,
 } from "@pi-sillytavern/ai-bridge";
 import {
 	type CharacterCard,
@@ -155,6 +156,7 @@ export function resolveProviderCredential(
 	baseURL?: string,
 	submitted?: { apiKey?: string; clearApiKey?: boolean },
 	piConfig?: PiLocalConfigSnapshot,
+	model?: string,
 ): ResolvedProviderCredential {
 	const piProvider = findPiProviderConfig(piConfig, provider);
 	const lower = provider.trim().toLowerCase();
@@ -162,8 +164,10 @@ export function resolveProviderCredential(
 	const normalizedOrigin = normalizeEndpointOrigin(provider, explicitBaseURL, piProvider);
 	const scopeKey = `${provider}::${normalizedOrigin}`;
 	const isCustomBaseUrl = isCustomEndpoint(provider, explicitBaseURL, piProvider);
-	const api: PiApiType =
-		piProvider?.api ?? (lower === "gemini" || lower === "google" ? "google-generative-ai" : "openai-completions");
+	const effectiveModel = model?.trim() || (provider === settings.provider ? settings.model?.trim() : undefined);
+	const fallbackApi: PiApiType =
+		lower === "gemini" || lower === "google" ? "google-generative-ai" : "openai-completions";
+	const api: PiApiType = resolvePiModelApi(piProvider, effectiveModel, fallbackApi) ?? fallbackApi;
 	const originScopedNonAuthHeaders = !isCustomBaseUrl ? stripAuthHeaders(piProvider?.headers) : undefined;
 
 	if (provider === "faux") {

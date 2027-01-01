@@ -675,12 +675,12 @@ export class ChatOrchestrator {
 	 * Reuses the exact same instance when credentials/endpoint are unchanged (preserving Gemini explicit prefix caches)
 	 * and immediately rejects when a key is cleared or missing for a custom endpoint.
 	 */
-	resolveProvider(providerName: string, settings: ServerSettings): LLMProvider {
+	resolveProvider(providerName: string, settings: ServerSettings, model?: string): LLMProvider {
 		if (providerName === "faux") {
 			return this.aiClient.getProvider("faux");
 		}
 		const baseUrlForProvider = providerName === settings.provider ? settings.baseURL : undefined;
-		const cred = resolveProviderCredential(settings, providerName, baseUrlForProvider, undefined, this.piConfig);
+		const cred = resolveProviderCredential(settings, providerName, baseUrlForProvider, undefined, this.piConfig, model);
 		if (!cred.apiKey) {
 			if (this.injectedProviders.has(providerName) && !cred.isCustomBaseUrl) {
 				return this.aiClient.getProvider(providerName);
@@ -2068,15 +2068,22 @@ export class ChatOrchestrator {
 			}
 			const { settings } = await this.getEffectiveSettings();
 			await this.ensureFreshProviderAuth(settings.provider);
-			const cred = resolveProviderCredential(settings, settings.provider, settings.baseURL, undefined, this.piConfig);
+			const model = resolveEffectiveModel(settings.provider, undefined, settings, this.piConfig);
+			const cred = resolveProviderCredential(
+				settings,
+				settings.provider,
+				settings.baseURL,
+				undefined,
+				this.piConfig,
+				model,
+			);
 			if (settings.provider !== "faux" && cred.effectiveBaseURL) {
 				await validateProviderBaseUrl(cred.effectiveBaseURL);
 			}
 			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
 				throw this.createHostDisposedError();
 			}
-			const provider = this.resolveProvider(settings.provider, settings);
-			const model = resolveEffectiveModel(settings.provider, undefined, settings, this.piConfig);
+			const provider = this.resolveProvider(settings.provider, settings, model);
 			const extraInjections: DynamicInjection[] = (config.injects ?? [])
 				.filter((inj) => typeof inj.content === "string" && inj.content.trim().length > 0)
 				.map((inj, idx) => ({
@@ -2664,6 +2671,7 @@ export class ChatOrchestrator {
 				providerName === settings.provider ? settings.baseURL : undefined,
 				undefined,
 				this.piConfig,
+				model,
 			);
 			if (providerName !== "faux" && settleCred.effectiveBaseURL) {
 				await validateProviderBaseUrl(settleCred.effectiveBaseURL);
@@ -2671,7 +2679,7 @@ export class ChatOrchestrator {
 			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
 				throw createAbortError("Settlement aborted");
 			}
-			const provider = this.resolveProvider(providerName, settings);
+			const provider = this.resolveProvider(providerName, settings, model);
 
 			const targetIdx = session.messages.findIndex((m) => m.id === targetMsg.id);
 			const recentTurns = session.messages.slice(Math.max(0, targetIdx - 3), targetIdx + 1);
@@ -2985,11 +2993,12 @@ export class ChatOrchestrator {
 					providerName === settings.provider ? settings.baseURL : undefined,
 					undefined,
 					this.piConfig,
+					model,
 				);
 				if (providerName !== "faux" && genCred.effectiveBaseURL) {
 					await validateProviderBaseUrl(genCred.effectiveBaseURL);
 				}
-				provider = this.resolveProvider(providerName, settings);
+				provider = this.resolveProvider(providerName, settings, model);
 			} catch (error) {
 				yield { event: "error", data: { message: (error as Error).message } };
 				return;

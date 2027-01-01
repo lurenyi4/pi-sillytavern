@@ -110,11 +110,11 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 			}
 		}
 		if (piProv?.configured && piProv.apiKey) {
-			provider = createProviderFromPiConfig(piProv, { piConfig });
 			model =
 				options.model ??
 				(inheritedPiProvider && piConfig.defaultModel ? piConfig.defaultModel : piProv.models[0]?.id) ??
 				(providerName === "gemini" ? "gemini-2.5-flash" : "deepseek-chat");
+			provider = createProviderFromPiConfig(piProv, { piConfig, model });
 		} else if (providerName === "gemini") {
 			if (!process.env.GEMINI_API_KEY) {
 				throw new Error("GEMINI_API_KEY environment variable or local Pi auth is required for --provider gemini");

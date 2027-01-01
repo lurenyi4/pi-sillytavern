@@ -490,6 +490,7 @@ describe("Server local Pi config integration", () => {
 					refresh: oldRefresh,
 					expires: Date.now() - 60_000,
 					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+					clientId: "test-server-google-client-id",
 				},
 			}),
 			"utf8",
@@ -634,6 +635,7 @@ describe("Server local Pi config integration", () => {
 					refresh: oldRefresh,
 					expires: Date.now() - 60_000,
 					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
+					clientId: "test-server-google-client-id",
 				},
 			}),
 			"utf8",
@@ -720,6 +722,7 @@ describe("Server local Pi config integration", () => {
 					type: "oauth",
 					access: nearExpiryAccess,
 					refresh: oldRefresh,
+					clientId: "test-server-google-client-id",
 					// 2 minutes remaining -> within 5-minute proactive refresh safety buffer
 					expires: Date.now() + 2 * 60 * 1000,
 					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
@@ -830,6 +833,7 @@ describe("Server local Pi config integration", () => {
 					type: "oauth",
 					access: initialAccess,
 					refresh: refreshTok,
+					clientId: "test-server-google-client-id",
 					expires: Date.now() + 60 * 60 * 1000, // Not expired locally -> forces reactive 401 path
 					tokenUrl: `http://127.0.0.1:${mockPort}/token`,
 				},
@@ -878,5 +882,103 @@ describe("Server local Pi config integration", () => {
 			Record<string, unknown>
 		>;
 		expect(persisted["google-ai-ultra"]?.access).toBe(refreshedForChat);
+	});
+
+	it("dispatches github-copilot models to DeepSeekProvider, OpenAIResponsesProvider, and AnthropicProvider in orchestrator.resolveProvider", async () => {
+		const { AnthropicProvider, DeepSeekProvider, OpenAIResponsesProvider } = await import("@pi-sillytavern/ai-bridge");
+		const dataDir = makeTempDir("pi-st-data-copilot-dispatch-");
+		const piDir = makeTempDir("pi-st-agent-copilot-dispatch-");
+		writeFileSync(
+			join(piDir, "auth.json"),
+			JSON.stringify({
+				"github-copilot": {
+					type: "oauth",
+					access: "tid=dispatch;proxy-ep=proxy.individual.githubcopilot.com",
+					refresh: "ghu_dispatch_refresh",
+					expires: Date.now() + 3600_000,
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		const info = await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const { settings } = await srv.orchestrator.getEffectiveSettings();
+		expect(settings.provider).toBe("github-copilot");
+		expect(settings.model).toBe("gpt-4.1");
+
+		const pGpt41 = srv.orchestrator.resolveProvider("github-copilot", settings, "gpt-4.1");
+		const pGpt5 = srv.orchestrator.resolveProvider("github-copilot", settings, "gpt-5");
+		const pClaude = srv.orchestrator.resolveProvider("github-copilot", settings, "claude-sonnet-4");
+
+		expect(pGpt41).toBeInstanceOf(DeepSeekProvider);
+		expect(pGpt5).toBeInstanceOf(OpenAIResponsesProvider);
+		expect(pClaude).toBeInstanceOf(AnthropicProvider);
+		expect(info.url).toContain("127.0.0.1");
+	});
+
+	it("does not infinitely recurse when SDK-delegated refresh runs with createSsrfSafeFetch({ allowPrivateUrls: true })", async () => {
+		const { registerOAuthProvider, resetOAuthProviders } = await import("@mariozechner/pi-ai/oauth");
+		const { ensureFreshPiProviderAuth, loadPiLocalConfig } = await import("@pi-sillytavern/ai-bridge");
+		const { createSsrfSafeFetch } = await import("../src/url-validator.ts");
+
+		const mockServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/oauth/token" && req.method === "POST") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ access_token: "ya29.ssrf-allow-private-ok", expires_in: 3600 }));
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockServer.closeAllConnections?.();
+					mockServer.close(() => resolve());
+				}),
+		);
+
+		registerOAuthProvider({
+			id: "google-gemini-cli",
+			name: "Test Local SDK Provider",
+			login: async () => {
+				throw new Error("unused");
+			},
+			refreshToken: async (creds) => {
+				const res = await fetch(`http://127.0.0.1:${mockPort}/oauth/token`, { method: "POST" });
+				const data = (await res.json()) as { access_token: string; expires_in: number };
+				return { ...creds, access: data.access_token, expires: Date.now() + data.expires_in * 1000 };
+			},
+			getApiKey: (creds) => creds.access,
+		});
+
+		try {
+			const piDir = makeTempDir("pi-st-agent-ssrf-private-");
+			writeFileSync(
+				join(piDir, "auth.json"),
+				JSON.stringify({
+					"google-ai-ultra": {
+						type: "oauth",
+						access: "ya29.expired",
+						refresh: "1//refresh-ssrf-private",
+						expires: Date.now() - 60_000,
+					},
+				}),
+				"utf8",
+			);
+			const snap = loadPiLocalConfig({ agentDir: piDir, env: {} });
+			const res = await ensureFreshPiProviderAuth(snap, "google-ai-ultra", {
+				fetch: createSsrfSafeFetch({ allowPrivateUrls: true }),
+			});
+			expect(res.refreshed).toBe(true);
+			expect(res.apiKey).toBe("ya29.ssrf-allow-private-ok");
+		} finally {
+			resetOAuthProviders();
+		}
 	});
 });
