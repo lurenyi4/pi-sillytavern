@@ -1,4 +1,5 @@
 import type { GeminiUsageMetadataLike } from "@pi-sillytavern/prompt-engine";
+import { isSameOriginUrl } from "../pi-config-types.ts";
 
 export interface GeminiStreamPartLike {
 	text?: string;
@@ -39,7 +40,7 @@ export interface GeminiClientLike {
 	};
 }
 
-const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
+export const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 
 function resolveGeminiApiBase(baseURL: string | undefined): string {
 	const trimmed = (baseURL?.trim() || DEFAULT_GEMINI_BASE_URL).replace(/\/+$/, "");
@@ -187,8 +188,11 @@ export function createFetchGeminiClient(options: {
 	headers?: Record<string, string>;
 	fetch: typeof fetch;
 }): GeminiClientLike {
-	const apiBase = resolveGeminiApiBase(options.baseURL);
-	const apiKey = options.apiKey ?? process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? "";
+	const trimmedBaseURL = options.baseURL?.trim() || undefined;
+	const apiBase = resolveGeminiApiBase(trimmedBaseURL);
+	const allowEnvFallback = isSameOriginUrl(trimmedBaseURL, DEFAULT_GEMINI_BASE_URL);
+	const apiKey =
+		options.apiKey ?? (allowEnvFallback ? (process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? "") : "");
 	const authType = options.authType ?? "api_key";
 	const customHeaders = { ...(options.headers ?? {}) };
 	const fetchImpl = options.fetch;

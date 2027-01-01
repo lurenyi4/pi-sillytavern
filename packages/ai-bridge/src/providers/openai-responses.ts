@@ -17,8 +17,8 @@ export interface OpenAIResponsesProviderOptions {
 	fetch?: typeof fetch;
 }
 
-const DEFAULT_OPENAI_RESPONSES_BASE_URL = "https://api.openai.com/v1";
-const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
+export const DEFAULT_OPENAI_RESPONSES_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_CODEX_BASE_URL = "https://chatgpt.com/backend-api";
 const DEFAULT_CODEX_INSTRUCTIONS = "You are a helpful assistant.";
 
 function resolveStablePrefixEndIndex(compiled: CompiledPrompt): number {

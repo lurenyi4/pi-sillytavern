@@ -1,4 +1,5 @@
 import { type CompiledPrompt, type PromptMessage, stripReasoningTags } from "@pi-sillytavern/prompt-engine";
+import { isSameOriginUrl } from "../pi-config-types.ts";
 import type { GenerateRequest, GenerateResult, LLMProvider, StreamEvent, UsageMetrics } from "../types.ts";
 import { collectStreamCompletion, createEmptyUsage, normalizeUsage } from "../usage.ts";
 import { applyGithubCopilotHeaders, isGithubCopilotProvider } from "./copilot-headers.ts";
@@ -15,7 +16,7 @@ export interface AnthropicProviderOptions {
 	fetch?: typeof fetch;
 }
 
-const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
+export const DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
 const DEFAULT_ANTHROPIC_MAX_TOKENS = 4096;
 export const DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS = 300;
@@ -194,9 +195,11 @@ export class AnthropicProvider implements LLMProvider {
 
 	constructor(options: AnthropicProviderOptions = {}) {
 		this.name = options.providerName ?? "anthropic";
-		this.apiKey = options.apiKey ?? process.env.ANTHROPIC_API_KEY ?? "";
+		const trimmedBaseURL = options.baseURL?.trim() || undefined;
+		this.baseURL = trimmedBaseURL || DEFAULT_ANTHROPIC_BASE_URL;
+		const allowEnvFallback = isSameOriginUrl(trimmedBaseURL, DEFAULT_ANTHROPIC_BASE_URL);
+		this.apiKey = options.apiKey ?? (allowEnvFallback ? (process.env.ANTHROPIC_API_KEY ?? "") : "");
 		this.authType = options.authType ?? "api_key";
-		this.baseURL = options.baseURL?.trim() || DEFAULT_ANTHROPIC_BASE_URL;
 		this.headers = { ...(options.headers ?? {}) };
 		this.anthropicVersion = options.anthropicVersion ?? DEFAULT_ANTHROPIC_VERSION;
 		this.fetchImpl = options.fetch ?? globalThis.fetch;

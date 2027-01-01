@@ -14,7 +14,7 @@ export interface GoogleCloudCodeAssistProviderOptions {
 	fetch?: typeof fetch;
 }
 
-const DEFAULT_CLOUD_CODE_ASSIST_BASE_URL = "https://cloudcode-pa.googleapis.com";
+export const DEFAULT_CLOUD_CODE_ASSIST_BASE_URL = "https://cloudcode-pa.googleapis.com";
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
