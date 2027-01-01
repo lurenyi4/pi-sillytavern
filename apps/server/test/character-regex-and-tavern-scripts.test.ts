@@ -593,4 +593,127 @@ describe("Character regex_scripts & Tavern Helper scripts end-to-end (server)", 
 			await server.stop();
 		}
 	});
+
+	it("extracts Kivotos-style text-fenced <!DOCTYPE html> greetings, swipes, and regex outputs into iframeBlocks while keeping ordinary js fences inert", async () => {
+		const dataDir = await makeTempDir();
+		const server = await createServer({ dataDir, port: 0 });
+		const info = await server.start();
+		try {
+			const kivotosFirstMes = [
+				"```text",
+				"<!DOCTYPE html>",
+				'<html lang="zh-CN">',
+				"<head>",
+				'  <meta charset="UTF-8">',
+				"  <title>碧蓝档案大世界</title>",
+				"  <style>body{margin:0;padding:16px;background:#0e172a;color:#f8fafc}</style>",
+				"</head>",
+				"<body><h1>碧蓝档案大世界</h1><p>欢迎来到基沃托斯</p></body>",
+				"</html>",
+				"```",
+			].join("\n");
+
+			const kivotosAltSwipe = [
+				"```text",
+				"<!DOCTYPE html>",
+				'<html lang="zh-CN"><head><title>基沃托斯 · 第二幕</title></head><body>',
+				"<div id='scene2'>Schale Office</div>",
+				"<script>const tpl = `\n```\n`; console.log(tpl);</script>",
+				"</body></html>```",
+				"",
+				"```js",
+				'const example = "<!DOCTYPE html><html><body>inert</body></html>";',
+				"```",
+			].join("\n");
+
+			const card = {
+				spec: "chara_card_v3",
+				spec_version: "3.0",
+				data: {
+					name: "基沃托斯",
+					description: "碧蓝档案大世界测试卡",
+					first_mes: kivotosFirstMes,
+					alternate_greetings: [kivotosAltSwipe, "[[KIVOTOS_REGEX_HOME]]"],
+					extensions: {
+						regex_scripts: [
+							{
+								id: "kivotos-rx-home",
+								scriptName: "Kivotos Regex Homepage",
+								findRegex: "/\\[\\[KIVOTOS_REGEX_HOME\\]\\]/g",
+								replaceString:
+									'```text\n<!DOCTYPE html>\n<html lang="zh-CN"><head><title>正则主页</title></head><body><p>Regex Home</p></body></html>\n```',
+								trimStrings: [],
+								placement: [2],
+								disabled: false,
+								markdownOnly: true,
+								promptOnly: false,
+								runOnEdit: true,
+								substituteRegex: 0,
+							},
+						],
+					},
+				},
+			};
+
+			const importRes = await fetch(`${info.url}/api/import`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-filename": encodeURIComponent("kivotos.json"),
+				},
+				body: JSON.stringify(card),
+			});
+			expect(importRes.status).toBe(201);
+			const imported = (await importRes.json()) as { id: string };
+
+			const chatRes = await fetch(`${info.url}/api/chats`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ characterId: imported.id, title: "基沃托斯测试对话" }),
+			});
+			expect(chatRes.status).toBe(201);
+			const chat = (await chatRes.json()) as {
+				id: string;
+				messages: Array<{
+					id: string;
+					displayContent: string;
+					iframeBlocks?: Array<{ id: string; html: string; wrappedHtml: string }>;
+				}>;
+			};
+
+			// Greeting 1: text-fenced <!DOCTYPE html> must mount as iframeBlock, not raw code block
+			const msg0 = chat.messages[0];
+			expect(msg0.iframeBlocks).toHaveLength(1);
+			expect(msg0.iframeBlocks?.[0].html).toContain("<title>碧蓝档案大世界</title>");
+			expect(msg0.iframeBlocks?.[0].wrappedHtml).toContain("window.TavernHelper");
+			expect(msg0.displayContent).not.toContain("<!DOCTYPE html>");
+
+			// Swipe to Greeting 2: inline </html>``` + <script> backticks extracted, ordinary js fence stays inert
+			const swipe2Res = await fetch(`${info.url}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ action: "swipe", messageId: msg0.id, swipeId: 1 }),
+			});
+			expect(swipe2Res.status).toBe(200);
+			const swipe2Chat = (await swipe2Res.json()) as typeof chat;
+			expect(swipe2Chat.messages[0].iframeBlocks).toHaveLength(1);
+			expect(swipe2Chat.messages[0].iframeBlocks?.[0].html).toContain("Schale Office");
+			expect(swipe2Chat.messages[0].displayContent).toContain("```js");
+			expect(swipe2Chat.messages[0].displayContent).toContain("const example");
+
+			// Swipe to Greeting 3: regex_scripts producing text-fenced <!DOCTYPE html> also extracts into iframeBlock
+			const swipe3Res = await fetch(`${info.url}/api/chats/${encodeURIComponent(chat.id)}/messages`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ action: "swipe", messageId: msg0.id, swipeId: 2 }),
+			});
+			expect(swipe3Res.status).toBe(200);
+			const swipe3Chat = (await swipe3Res.json()) as typeof chat;
+			expect(swipe3Chat.messages[0].iframeBlocks).toHaveLength(1);
+			expect(swipe3Chat.messages[0].iframeBlocks?.[0].html).toContain("Regex Home");
+			expect(swipe3Chat.messages[0].displayContent).not.toContain("<!DOCTYPE html>");
+		} finally {
+			await server.stop();
+		}
+	});
 });

@@ -5680,6 +5680,7 @@ function setupIframeRpcRelay(): void {
 					if (Number.isFinite(rawHeight) && rawHeight > 0) {
 						const clamped = Math.min(Math.max(Math.ceil(rawHeight) + 8, 48), 960);
 						binding.iframe.style.height = `${clamped}px`;
+						virtualList?.remeasureItem(binding.messageId);
 					}
 				}
 			}

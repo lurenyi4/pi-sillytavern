@@ -1219,21 +1219,101 @@ export interface FencedCodeBlockMatch {
 	closed: boolean;
 }
 
-const FENCE_OPEN_LINE_RE = /^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$/;
-const FENCE_CLOSE_LINE_RE = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/;
+export interface ReplaceFencedCodeBlocksOptions {
+	/**
+	 * When true, enables HTML-document-aware closing fence detection for `html`/`htm`/`text`/`txt`/`plaintext`/unlabeled
+	 * fences:
+	 * - Recognizes inline closing fences on the same line as `</html>` (e.g. `</html>``` `).
+	 * - Avoids prematurely closing an HTML document fence on a ```` ``` ```` line inside an unclosed `<script>` or `<style>` block
+	 *   when a closing `</html>` and matching fence follow later.
+	 */
+	htmlAware?: boolean;
+}
+
+const FENCE_OPEN_LINE_RE = /^\uFEFF?[ \t]*(`{3,}|~{3,})([^\r\n]*)$/;
+const FENCE_CLOSE_LINE_RE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/;
+const INLINE_HTML_CLOSE_FENCE_RE = /^(.*<\/html\s*>)[ \t]*(`{3,}|~{3,})[ \t]*$/i;
+const HTML_ELIGIBLE_FENCE_LANGS = new Set([
+	"",
+	"html",
+	"htm",
+	"html5",
+	"text/html",
+	"text",
+	"txt",
+	"plaintext",
+	"plain",
+]);
+const HTML_INLINE_DOC_START_RE = /^(?:<!doctype\s+html\b|<html\b|<head\b|<body\b)/i;
+
+function isHtmlEligibleFenceInfo(infoString: string): boolean {
+	const trimmed = infoString.trim();
+	if (!trimmed) return true;
+	if (HTML_INLINE_DOC_START_RE.test(trimmed)) return true;
+	const firstToken = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
+	return HTML_ELIGIBLE_FENCE_LANGS.has(firstToken);
+}
+
+/**
+ * Returns true if `snippet` currently ends inside an unclosed `<script>` or `<style>`
+ * HTML5 raw-text element.
+ */
+function isInsideUnclosedRawHtmlTag(snippet: string): boolean {
+	const len = snippet.length;
+	let pos = 0;
+	while (pos < len) {
+		const lt = snippet.indexOf("<", pos);
+		if (lt === -1) return false;
+		if (snippet.startsWith("<!--", lt)) {
+			const commentEnd = snippet.indexOf("-->", lt + 4);
+			if (commentEnd === -1) return false;
+			pos = commentEnd + 3;
+			continue;
+		}
+		OPEN_TAG_NAME_RE.lastIndex = lt;
+		const openMatch = OPEN_TAG_NAME_RE.exec(snippet);
+		if (!openMatch) {
+			pos = lt + 1;
+			continue;
+		}
+		const afterName = OPEN_TAG_NAME_RE.lastIndex;
+		const { gt, selfClosing, noMoreGt } = findTagEnd(snippet, afterName);
+		if (gt === -1) {
+			if (noMoreGt) return false;
+			pos = afterName;
+			continue;
+		}
+		const tagName = openMatch[1].toLowerCase();
+		const openTagEnd = gt + 1;
+		if (!selfClosing && (tagName === "script" || tagName === "style")) {
+			const closeEnd = findRawTextCloseEnd(snippet, openTagEnd, tagName);
+			if (closeEnd === -1) return true;
+			pos = closeEnd;
+			continue;
+		}
+		pos = openTagEnd;
+	}
+	return false;
+}
 
 /**
  * Line-anchored CommonMark-style balanced fenced code block scanner.
- * - Matches opening fences only at line start (`^[ \t]{0,3}(`{3,}|~{3,})([^\r\n]*)$`),
+ * - Matches opening fences at line start (allowing optional UTF-8 BOM and leading spaces/tabs),
  *   rejecting backticks inside backtick info strings.
- * - Closes only on a line-start fence of the same character with length >= opening length
- *   (`^[ \t]{0,3}<char>{len,}[ \t]*$`).
+ * - Closes on a line-start fence of the same character with length >= opening length.
+ * - When `options.htmlAware` is true, also handles inline `</html>``` ` closings and avoids
+ *   prematurely closing an HTML document fence on a ```` ``` ```` line inside `<script>`/`<style>`.
  * - Preserves CRLF (`\r\n`) and handles unclosed fences cleanly (extending to EOF with `closed: false`).
  */
-export function replaceFencedCodeBlocks(text: string, replacer: (block: FencedCodeBlockMatch) => string): string {
+export function replaceFencedCodeBlocks(
+	text: string,
+	replacer: (block: FencedCodeBlockMatch) => string,
+	options?: ReplaceFencedCodeBlocksOptions,
+): string {
 	let out = "";
 	let pos = 0;
 	const len = text.length;
+	const htmlAware = options?.htmlAware === true;
 
 	while (pos < len) {
 		const nlIdx = text.indexOf("\n", pos);
@@ -1263,11 +1343,13 @@ export function replaceFencedCodeBlocks(text: string, replacer: (block: FencedCo
 
 		const openLineStart = pos;
 		const bodyStart = nextLineStart;
+		const useHtmlAwareClose = htmlAware && isHtmlEligibleFenceInfo(infoString);
 		let scanPos = nextLineStart;
 		let closed = false;
 		let closeLineStart = len;
 		let closeContentEnd = len;
 		let closeNextLineStart = len;
+		let inlineCloseTail = "";
 
 		while (scanPos < len) {
 			const cNlIdx = text.indexOf("\n", scanPos);
@@ -1278,17 +1360,37 @@ export function replaceFencedCodeBlocks(text: string, replacer: (block: FencedCo
 
 			const closeMatch = FENCE_CLOSE_LINE_RE.exec(cLineContent);
 			if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLength) {
+				if (useHtmlAwareClose) {
+					const soFar = text.slice(bodyStart, scanPos);
+					if (isInsideUnclosedRawHtmlTag(soFar) && /<\/html\s*>/i.test(text.slice(cNextLineStart))) {
+						scanPos = cNextLineStart;
+						continue;
+					}
+				}
 				closed = true;
 				closeLineStart = scanPos;
 				closeContentEnd = cContentEnd;
 				closeNextLineStart = cNextLineStart;
 				break;
 			}
+
+			if (useHtmlAwareClose) {
+				const inlineCloseMatch = INLINE_HTML_CLOSE_FENCE_RE.exec(cLineContent);
+				if (inlineCloseMatch && inlineCloseMatch[2][0] === fenceChar && inlineCloseMatch[2].length >= fenceLength) {
+					closed = true;
+					closeLineStart = scanPos;
+					inlineCloseTail = inlineCloseMatch[1];
+					closeContentEnd = cContentEnd;
+					closeNextLineStart = cNextLineStart;
+					break;
+				}
+			}
+
 			scanPos = cNextLineStart;
 		}
 
 		const fullMatch = text.slice(openLineStart, closed ? closeContentEnd : len);
-		const inner = text.slice(bodyStart, closed ? closeLineStart : len);
+		const inner = closed ? `${text.slice(bodyStart, closeLineStart)}${inlineCloseTail}` : text.slice(bodyStart, len);
 		out += replacer({
 			fullMatch,
 			fenceChar,

@@ -349,4 +349,143 @@ test.describe("Real-world character card iframe & script compatibility E2E", () 
 		expect(consoleErrors).toEqual([]);
 		expect(pageErrors).toEqual([]);
 	});
+
+	test("Kivotos (基沃托斯 / 碧蓝档案大世界) text-fenced <!DOCTYPE html> homepage mounts interactive auto-resized iframe instead of <pre><code> with zero pageerrors", async ({
+		page,
+		appServer,
+	}) => {
+		const { baseUrl } = appServer;
+		const consoleErrors: string[] = [];
+		const pageErrors: string[] = [];
+
+		page.on("console", (msg) => {
+			if (msg.type() === "error") consoleErrors.push(msg.text());
+		});
+		page.on("pageerror", (err) => {
+			pageErrors.push(err.message);
+		});
+
+		const kivotosFirstMes = [
+			"```text",
+			"<!DOCTYPE html>",
+			'<html lang="zh-CN">',
+			"<head>",
+			'  <meta charset="UTF-8">',
+			'  <meta name="viewport" content="width=device-width, initial-scale=1.0">',
+			"  <title>碧蓝档案大世界</title>",
+			"  <style>",
+			"    body { margin: 0; padding: 24px; font-family: system-ui, sans-serif; background: linear-gradient(135deg, #0b1b36, #142c54); color: #eef6ff; min-height: 220px; }",
+			"    .hero { border: 1px solid rgba(96, 165, 250, 0.45); border-radius: 12px; padding: 20px; background: rgba(15, 23, 42, 0.72); }",
+			"    .title { margin: 0 0 8px; font-size: 22px; color: #7dd3fc; }",
+			"    .btn { margin-top: 12px; padding: 8px 16px; border-radius: 8px; border: none; background: #38bdf8; color: #082f49; font-weight: 700; cursor: pointer; }",
+			"  </style>",
+			"</head>",
+			"<body>",
+			'  <div class="hero">',
+			'    <h1 class="title" id="kivotos-title">碧蓝档案大世界</h1>',
+			'    <p id="kivotos-subtitle">基沃托斯 · 夏莱终端已连接</p>',
+			'    <button type="button" class="btn" id="kivotos-enter-btn">进入基沃托斯</button>',
+			'    <div id="kivotos-status">待命</div>',
+			"  </div>",
+			"  <script>",
+			"    document.getElementById('kivotos-enter-btn').addEventListener('click', function () {",
+			"      document.getElementById('kivotos-status').textContent = '已连接夏莱';",
+			"    });",
+			"  </script>",
+			"</body>",
+			"</html>",
+			"```",
+		].join("\n");
+
+		const kivotosSwipe2 = [
+			"```text",
+			"<!DOCTYPE html>",
+			'<html lang="zh-CN">',
+			'<head><meta charset="UTF-8"><title>基沃托斯 · 备选开场</title></head>',
+			'<body style="margin:0;padding:16px;background:#10223d;color:#e0f2fe">',
+			'<div id="swipe2-banner">夏莱任务面板</div>',
+			"<script>",
+			"/*",
+			"```",
+			"inner fenced sample",
+			"```",
+			"*/",
+			"document.getElementById('swipe2-banner').dataset.hasSnippet = 'true';",
+			"</script>",
+			"</body></html>```",
+			"",
+			"```js",
+			'const notAnIframe = "<!DOCTYPE html><html><body>plain code</body></html>";',
+			"```",
+		].join("\n");
+
+		const kivotosCard = {
+			spec: "chara_card_v3",
+			spec_version: "3.0",
+			data: {
+				name: "基沃托斯",
+				description: "碧蓝档案大世界 RPG 卡",
+				first_mes: kivotosFirstMes,
+				alternate_greetings: [kivotosSwipe2],
+			},
+		};
+
+		const importRes = await page.request.post(`${baseUrl}/api/import`, {
+			headers: {
+				"content-type": "application/json",
+				"x-filename": encodeURIComponent("kivotos-ba-world.json"),
+			},
+			data: Buffer.from(JSON.stringify(kivotosCard), "utf-8"),
+		});
+		expect(importRes.status()).toBe(201);
+		const createdChar = (await importRes.json()) as { id: string };
+
+		const chatRes = await page.request.post(`${baseUrl}/api/chats`, {
+			data: { characterId: createdChar.id, title: "基沃托斯主页测试" },
+		});
+		expect(chatRes.ok()).toBe(true);
+
+		await page.goto(baseUrl);
+		const chatRow = page.locator("#chat-list .item-row", { hasText: "基沃托斯主页测试" });
+		await expect(chatRow).toBeVisible();
+		await chatRow.locator(".item-name-btn").click();
+
+		// 1. An interactive <iframe> is mounted and rendered with non-zero height and expected HTML content
+		const iframe = page.locator("iframe.iframe-widget").first();
+		await expect(iframe).toBeVisible({ timeout: 10000 });
+		const frame = iframe.contentFrame();
+		await expect(frame.locator("#kivotos-title")).toHaveText("碧蓝档案大世界");
+		await expect(frame.locator("#kivotos-status")).toHaveText("待命");
+		await frame.locator("#kivotos-enter-btn").click();
+		await expect(frame.locator("#kivotos-status")).toHaveText("已连接夏莱");
+
+		await expect
+			.poll(async () => {
+				const box = await iframe.boundingBox();
+				return box ? box.height : 0;
+			})
+			.toBeGreaterThan(150);
+
+		// 2. Visible DOM must NOT expose raw <!DOCTYPE html> code-block text (<pre><code>)
+		const messageBody = page.locator(".message .message-body").first();
+		await expect(messageBody.locator("pre code")).toHaveCount(0);
+		const bodyText = (await messageBody.textContent()) ?? "";
+		expect(bodyText).not.toContain("<!DOCTYPE html>");
+		expect(bodyText).not.toContain("<html lang=");
+
+		// 3. Swipe to Greeting 2: inline </html>``` + <script> backticks still mounts iframe while ordinary js code stays <pre><code>
+		await page.locator('[data-testid="msg-swipe-next-btn"]').first().click();
+		const swipe2Iframe = page.locator("iframe.iframe-widget").first();
+		await expect(swipe2Iframe).toBeVisible({ timeout: 10000 });
+		await expect(swipe2Iframe.contentFrame().locator("#swipe2-banner")).toHaveText("夏莱任务面板");
+		await expect(swipe2Iframe.contentFrame().locator("#swipe2-banner")).toHaveAttribute("data-has-snippet", "true");
+		const jsCodeBlock = page.locator('.message .message-body [data-testid="md-code-block"]').first();
+		await expect(jsCodeBlock).toBeVisible();
+		await expect(jsCodeBlock.locator(".md-code-lang")).toHaveText("js");
+		await expect(jsCodeBlock.locator("pre code")).toContainText("notAnIframe");
+
+		// 4. Zero pageerrors / console errors
+		expect(consoleErrors).toEqual([]);
+		expect(pageErrors).toEqual([]);
+	});
 });
