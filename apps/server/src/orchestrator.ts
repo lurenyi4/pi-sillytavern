@@ -709,6 +709,9 @@ export class ChatOrchestrator {
 					authType: cred.authType ?? null,
 					api: cred.api,
 					headers: cred.headers ?? null,
+					compat: cred.compat ?? null,
+					oauthProjectId: cred.oauthProjectId ?? null,
+					oauthAccountId: cred.oauthAccountId ?? null,
 				}),
 			)
 			.digest("hex");

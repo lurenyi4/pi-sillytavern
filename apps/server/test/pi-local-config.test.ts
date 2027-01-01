@@ -981,4 +981,123 @@ describe("Server local Pi config integration", () => {
 			resetOAuthProviders();
 		}
 	});
+
+	it("invalidates providerCache when switching between models with different per-model compat flags and sends distinct wire payloads", async () => {
+		const prevAllowPrivate = process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+		process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = "1";
+		cleanups.push(() => {
+			if (prevAllowPrivate === undefined) delete process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS;
+			else process.env.PI_ST_ALLOW_PRIVATE_PROVIDER_URLS = prevAllowPrivate;
+		});
+
+		const capturedBodies: Array<Record<string, unknown>> = [];
+		const mockOpenAiServer: Server = createHttpServer((req, res) => {
+			if (req.url === "/v1/chat/completions" && req.method === "POST") {
+				const chunks: Buffer[] = [];
+				req.on("data", (chunk: Buffer) => chunks.push(chunk));
+				req.on("end", () => {
+					const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>;
+					capturedBodies.push(parsed);
+					res.writeHead(200, { "content-type": "text/event-stream" });
+					res.end(
+						'data: {"id":"cmpl-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n' +
+							"data: [DONE]\n\n",
+					);
+				});
+				return;
+			}
+			res.writeHead(404);
+			res.end();
+		});
+		await new Promise<void>((resolve) => mockOpenAiServer.listen(0, "127.0.0.1", () => resolve()));
+		const mockPort = (mockOpenAiServer.address() as AddressInfo).port;
+		cleanups.push(
+			() =>
+				new Promise<void>((resolve) => {
+					mockOpenAiServer.closeAllConnections?.();
+					mockOpenAiServer.close(() => resolve());
+				}),
+		);
+
+		const { DeepSeekProvider } = await import("@pi-sillytavern/ai-bridge");
+		const { PromptCompiler } = await import("@pi-sillytavern/prompt-engine");
+		const dataDir = makeTempDir("pi-st-data-compat-cache-");
+		const piDir = makeTempDir("pi-st-agent-compat-cache-");
+		writeFileSync(
+			join(piDir, "models.json"),
+			JSON.stringify({
+				providers: {
+					"custom-openai": {
+						baseUrl: `http://127.0.0.1:${mockPort}/v1`,
+						api: "openai-completions",
+						apiKey: "sk-compat-cache-test-key",
+						models: [
+							{
+								id: "gpt-4o",
+								name: "GPT-4o",
+								compat: { maxTokensField: "max_tokens", supportsUsageInStreaming: true },
+							},
+							{
+								id: "o3-mini",
+								name: "o3-mini",
+								compat: {
+									maxTokensField: "max_completion_tokens",
+									supportsUsageInStreaming: false,
+									supportsStore: true,
+								},
+							},
+						],
+					},
+				},
+			}),
+			"utf8",
+		);
+
+		const srv = createServer({ port: 0, host: "127.0.0.1", dataDir, piAgentDir: piDir });
+		await srv.start();
+		cleanups.push(() => srv.stop());
+
+		const { settings } = await srv.orchestrator.getEffectiveSettings();
+		const pGpt4o = srv.orchestrator.resolveProvider("custom-openai", settings, "gpt-4o");
+		const pGpt4oCached = srv.orchestrator.resolveProvider("custom-openai", settings, "gpt-4o");
+		const pO3Mini = srv.orchestrator.resolveProvider("custom-openai", settings, "o3-mini");
+		const pO3MiniCached = srv.orchestrator.resolveProvider("custom-openai", settings, "o3-mini");
+
+		expect(pGpt4o).toBeInstanceOf(DeepSeekProvider);
+		expect(pO3Mini).toBeInstanceOf(DeepSeekProvider);
+		expect(pGpt4oCached).toBe(pGpt4o);
+		expect(pO3MiniCached).toBe(pO3Mini);
+		expect(pO3Mini).not.toBe(pGpt4o);
+
+		const demoChar = await srv.orchestrator.ensureDemoCharacter();
+		const compiledPrompt = new PromptCompiler().compile({
+			character: demoChar,
+			history: [],
+			userInput: "hi",
+		});
+
+		await pGpt4o.complete({
+			compiledPrompt,
+			model: "gpt-4o",
+			maxTokens: 128,
+		});
+		await pO3Mini.complete({
+			compiledPrompt,
+			model: "o3-mini",
+			maxTokens: 256,
+		});
+
+		expect(capturedBodies).toHaveLength(2);
+		expect(capturedBodies[0].model).toBe("gpt-4o");
+		expect(capturedBodies[0].max_tokens).toBe(128);
+		expect(capturedBodies[0].max_completion_tokens).toBeUndefined();
+		expect(capturedBodies[0].stream_options).toEqual({ include_usage: true });
+		expect(capturedBodies[0].store).toBeUndefined();
+
+		expect(capturedBodies[1].model).toBe("o3-mini");
+		expect(capturedBodies[1].max_completion_tokens).toBe(256);
+		expect(capturedBodies[1].max_tokens).toBeUndefined();
+		expect(capturedBodies[1].stream_options).toBeUndefined();
+		expect(capturedBodies[1].store).toBe(false);
+	});
 });
