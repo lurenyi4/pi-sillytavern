@@ -32,6 +32,12 @@ export interface CacheOptions {
 	refreshThresholdSeconds?: number;
 	/** Optional prefix for cache display names. */
 	cacheKeyPrefix?: string;
+	/**
+	 * Hint for provider prompt cache retention (`"short"` or `"long"`).
+	 * Note: DeepSeek and DeepSeek-targeted endpoints ignore OpenAI-only
+	 * `prompt_cache_key` / `prompt_cache_retention` parameters.
+	 */
+	cacheRetention?: "short" | "long";
 }
 
 export interface GenerateRequest {

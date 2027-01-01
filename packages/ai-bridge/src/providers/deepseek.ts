@@ -29,14 +29,54 @@ export interface DeepSeekProviderOptions {
 	apiKey?: string;
 	baseURL?: string;
 	providerName?: string;
+	headers?: Record<string, string>;
+	compat?: Record<string, unknown>;
 	client?: OpenAICompatibleClientLike;
 	/** Optional custom fetch implementation (e.g. SSRF-safe pinned-IP fetch). */
 	fetch?: typeof fetch;
 }
 
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
+export const DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS = 300;
 const JSON_CONTENT_TYPE_RE = /^application\/(?:[\w.+-]+\+)?json\b/i;
 const SSE_CONTENT_TYPE_RE = /^text\/event-stream\b/i;
+
+/**
+ * Returns true when the provider or endpoint targets DeepSeek (`provider === "deepseek"`
+ * or `api.deepseek.com` / `*.deepseek.com`). DeepSeek uses automatic disk prefix caching
+ * and rejects OpenAI-only `prompt_cache_key` / `prompt_cache_retention` parameters.
+ */
+export function isDeepSeekEndpoint(providerName?: string, baseURL?: string): boolean {
+	const normalizedName = (providerName ?? "").trim().toLowerCase();
+	if (normalizedName === "deepseek") return true;
+	const trimmedUrl = baseURL?.trim();
+	if (!trimmedUrl) return normalizedName === "" || normalizedName === "deepseek";
+	try {
+		const host = new URL(trimmedUrl).hostname.toLowerCase();
+		return host === "api.deepseek.com" || host === "deepseek.com" || host.endsWith(".deepseek.com");
+	} catch {
+		return /api\.deepseek\.com/i.test(trimmedUrl);
+	}
+}
+
+/**
+ * Returns true only for official OpenAI endpoints (`api.openai.com`) where OpenAI's
+ * `prompt_cache_key` and `prompt_cache_retention` parameters are supported.
+ * Always returns false for DeepSeek and arbitrary OpenAI-compatible partner endpoints.
+ */
+export function supportsOpenAIPromptCacheRetention(providerName?: string, baseURL?: string): boolean {
+	if (isDeepSeekEndpoint(providerName, baseURL)) return false;
+	const trimmedUrl = baseURL?.trim();
+	if (trimmedUrl) {
+		try {
+			const host = new URL(trimmedUrl).hostname.toLowerCase();
+			return host === "api.openai.com";
+		} catch {
+			return false;
+		}
+	}
+	return (providerName ?? "").trim().toLowerCase() === "openai";
+}
 
 function extractJsonErrorMessage(parsed: unknown): string | undefined {
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
@@ -118,16 +158,20 @@ function createStrictProviderFetch(baseFetch: typeof fetch): typeof fetch {
  */
 export class DeepSeekProvider implements LLMProvider {
 	readonly name: string;
+	readonly promptCacheTtlSeconds = DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS;
+	private readonly baseURL: string;
 	private readonly client: OpenAICompatibleClientLike;
 
 	constructor(options: DeepSeekProviderOptions = {}) {
 		this.name = options.providerName ?? "deepseek";
+		this.baseURL = options.baseURL?.trim() || DEFAULT_DEEPSEEK_BASE_URL;
 		const wrappedFetch = createStrictProviderFetch(options.fetch ?? globalThis.fetch);
 		this.client =
 			options.client ??
 			(new OpenAI({
 				apiKey: options.apiKey ?? process.env.DEEPSEEK_API_KEY ?? "",
-				baseURL: options.baseURL ?? DEFAULT_DEEPSEEK_BASE_URL,
+				baseURL: this.baseURL,
+				...(options.headers && Object.keys(options.headers).length > 0 ? { defaultHeaders: options.headers } : {}),
 				fetch: wrappedFetch as unknown as NonNullable<ConstructorParameters<typeof OpenAI>[0]>["fetch"],
 			}) as unknown as OpenAICompatibleClientLike);
 	}
@@ -150,6 +194,22 @@ export class DeepSeekProvider implements LLMProvider {
 			stream: true,
 			stream_options: { include_usage: true },
 		};
+
+		// Only official OpenAI endpoints accept `prompt_cache_key` / `prompt_cache_retention`.
+		// DeepSeek and any OpenAI-compatible provider targeting `api.deepseek.com` MUST NEVER
+		// emit these OpenAI-only fields, even when `cache.cacheRetention === "long"` is set.
+		if (
+			request.cache?.enabled !== false &&
+			request.cache?.cacheRetention &&
+			supportsOpenAIPromptCacheRetention(this.name, this.baseURL)
+		) {
+			if (request.cache.sessionId?.trim()) {
+				params.prompt_cache_key = request.cache.sessionId.trim();
+			}
+			if (request.cache.cacheRetention === "long") {
+				params.prompt_cache_retention = "24h";
+			}
+		}
 
 		// Note: deepseek-reasoner ignores temperature/top_p on some versions, but callers may still pass them.
 		if (request.temperature !== undefined) params.temperature = request.temperature;

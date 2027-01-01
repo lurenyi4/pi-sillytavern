@@ -4,7 +4,12 @@ import { createServer as createHttpServer, type IncomingMessage, type Server, ty
 import type { AddressInfo } from "node:net";
 import { extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { AIBridgeClient, FauxProvider } from "@pi-sillytavern/ai-bridge";
+import {
+	type AIBridgeClient,
+	type FauxProvider,
+	type PiLocalConfigSnapshot,
+	redactPiLocalConfig,
+} from "@pi-sillytavern/ai-bridge";
 import {
 	type CharacterCard,
 	findLorebookByRef,
@@ -31,6 +36,7 @@ import {
 import {
 	DEFAULT_DEEPSEEK_BASE_URL,
 	FileDataStore,
+	findPiProviderConfig,
 	type ModuleScope,
 	resolveProviderCredential,
 	type ServerSettings,
@@ -46,6 +52,7 @@ export interface CreateServerOptions {
 	aiClient?: AIBridgeClient;
 	fauxProvider?: FauxProvider;
 	userName?: string;
+	piAgentDir?: string;
 }
 
 export interface PiSillyTavernServer {
@@ -331,14 +338,20 @@ async function tryServeFile(res: ServerResponse, filePath: string, headOnly = fa
 	}
 }
 
-function defaultModelForProvider(provider: ServerSettings["provider"]): string {
-	if (provider === "gemini") return "gemini-2.5-flash";
+function defaultModelForProvider(provider: string, piConfig?: PiLocalConfigSnapshot): string {
+	const piProv = findPiProviderConfig(piConfig, provider);
+	if (piProv?.models[0]?.id) return piProv.models[0].id;
+	if (provider === "gemini" || provider === "google") return "gemini-2.5-flash";
 	if (provider === "deepseek") return "deepseek-chat";
 	return "faux-demo";
 }
 
-function serializeSettings(settings: ServerSettings) {
-	const activeCred = resolveProviderCredential(settings, settings.provider, settings.baseURL);
+function serializeSettings(
+	settings: ServerSettings,
+	activeProviderSource: "manual" | "pi-local" | "builtin",
+	piConfig: PiLocalConfigSnapshot,
+) {
+	const activeCred = resolveProviderCredential(settings, settings.provider, settings.baseURL, undefined, piConfig);
 	const savedScopes = Object.keys(settings.apiKeys ?? {}).filter((scope) => Boolean(settings.apiKeys?.[scope]?.trim()));
 	return {
 		provider: settings.provider,
@@ -353,26 +366,33 @@ function serializeSettings(settings: ServerSettings) {
 		...(settings.maxTokens !== undefined ? { maxTokens: settings.maxTokens } : {}),
 		activePresetId: settings.activePresetId ?? "",
 		...(settings.language ? { language: settings.language } : {}),
+		activeProviderSource,
 		hasApiKey: activeCred.keySource !== "none",
 		keySource: activeCred.keySource,
+		...(activeCred.authType ? { authType: activeCred.authType } : {}),
+		...(activeCred.maskedKey ? { maskedKey: activeCred.maskedKey } : {}),
 		savedScopes,
 		envProviders: {
-			gemini: Boolean(process.env.GEMINI_API_KEY?.trim()),
+			gemini: Boolean(process.env.GEMINI_API_KEY?.trim() || process.env.GOOGLE_API_KEY?.trim()),
 			deepseek: Boolean(process.env.DEEPSEEK_API_KEY?.trim()),
 		},
+		piConfig: redactPiLocalConfig(piConfig),
 	};
 }
 
 async function testProviderConnection(
 	saved: ServerSettings,
 	submitted: Partial<ServerSettings> & { clearApiKey?: boolean },
-): Promise<{ ok: boolean; provider: ServerSettings["provider"]; model: string; message: string }> {
-	const provider: ServerSettings["provider"] =
-		submitted.provider === "faux" || submitted.provider === "gemini" || submitted.provider === "deepseek"
-			? submitted.provider
+	piConfig: PiLocalConfigSnapshot,
+): Promise<{ ok: boolean; provider: string; model: string; message: string }> {
+	const provider: string =
+		typeof submitted.provider === "string" && submitted.provider.trim().length > 0
+			? submitted.provider.trim()
 			: saved.provider;
 	const model =
-		submitted.model?.trim() || (provider === saved.provider ? saved.model : "") || defaultModelForProvider(provider);
+		submitted.model?.trim() ||
+		(provider === saved.provider ? saved.model : "") ||
+		defaultModelForProvider(provider, piConfig);
 
 	if (provider === "faux") {
 		return {
@@ -383,23 +403,28 @@ async function testProviderConnection(
 		};
 	}
 
+	const piProv = findPiProviderConfig(piConfig, provider);
 	const submittedBaseURL =
-		provider === "deepseek"
-			? submitted.baseURL !== undefined
-				? submitted.baseURL.trim() || undefined
-				: provider === saved.provider
-					? saved.baseURL
-					: undefined
-			: undefined;
+		submitted.baseURL !== undefined
+			? submitted.baseURL.trim() || undefined
+			: provider === saved.provider
+				? saved.baseURL
+				: piProv?.baseUrl;
 
-	if (provider === "deepseek" && submittedBaseURL) {
+	if (submittedBaseURL) {
 		await validateProviderBaseUrl(submittedBaseURL);
 	}
 
-	const cred = resolveProviderCredential(saved, provider, submittedBaseURL, {
-		apiKey: submitted.apiKey,
-		clearApiKey: submitted.clearApiKey,
-	});
+	const cred = resolveProviderCredential(
+		saved,
+		provider,
+		submittedBaseURL,
+		{
+			apiKey: submitted.apiKey,
+			clearApiKey: submitted.clearApiKey,
+		},
+		piConfig,
+	);
 	const apiKey = cred.apiKey;
 
 	if (!apiKey) {
@@ -411,22 +436,36 @@ async function testProviderConnection(
 				message: `No API key configured for custom ${provider} endpoint (${cred.normalizedOrigin}). Enter an API key for this endpoint.`,
 			};
 		}
-		const envName = provider === "gemini" ? "GEMINI_API_KEY" : "DEEPSEEK_API_KEY";
+		const envName =
+			provider === "gemini" || provider === "google"
+				? "GEMINI_API_KEY"
+				: provider === "deepseek"
+					? "DEEPSEEK_API_KEY"
+					: `${provider.toUpperCase().replace(/[^A-Z0-9]+/g, "_")}_API_KEY`;
 		return {
 			ok: false,
 			provider,
 			model,
-			message: `No API key configured for ${provider}. Enter an API key or set ${envName}.`,
+			message: `No API key configured for ${provider}. Enter an API key, configure local Pi, or set ${envName}.`,
 		};
 	}
 
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), 8000);
 	try {
-		if (provider === "gemini") {
-			const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=1`;
+		if (cred.api === "google-generative-ai" || provider === "gemini" || provider === "google") {
+			const geminiBase = (cred.effectiveBaseURL || "https://generativelanguage.googleapis.com").replace(/\/+$/, "");
+			if (cred.effectiveBaseURL) {
+				await validateProviderBaseUrl(cred.effectiveBaseURL);
+			}
+			const url = `${geminiBase}/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=1`;
 			const safeFetch = createSsrfSafeFetch();
-			const res = await safeFetch(url, { method: "GET", redirect: "manual", signal: controller.signal });
+			const res = await safeFetch(url, {
+				method: "GET",
+				headers: cred.headers,
+				redirect: "manual",
+				signal: controller.signal,
+			});
 			if (res.ok) {
 				const validation = await validateProviderTestJsonResponse(res, "models");
 				if (validation.ok) {
@@ -460,6 +499,56 @@ async function testProviderConnection(
 			};
 		}
 
+		if (cred.api === "anthropic-messages") {
+			const rawBase = (cred.effectiveBaseURL || "https://api.anthropic.com").replace(/\/+$/, "");
+			if (cred.effectiveBaseURL) {
+				await validateProviderBaseUrl(cred.effectiveBaseURL);
+			}
+			const modelsUrl = rawBase.endsWith("/v1") ? `${rawBase}/models` : `${rawBase}/v1/models`;
+			const safeFetch = createSsrfSafeFetch();
+			const res = await safeFetch(modelsUrl, {
+				method: "GET",
+				headers: {
+					"anthropic-version": "2023-06-01",
+					"x-api-key": apiKey,
+					...(cred.headers ?? {}),
+				},
+				redirect: "manual",
+				signal: controller.signal,
+			});
+			if (res.ok) {
+				const validation = await validateProviderTestJsonResponse(res, "data");
+				if (validation.ok) {
+					return {
+						ok: true,
+						provider,
+						model,
+						message: `Connected to ${rawBase} (${model}).`,
+					};
+				}
+				return {
+					ok: false,
+					provider,
+					model,
+					message: `${provider} connection failed: ${validation.detail}`,
+				};
+			}
+			let detail = `HTTP ${res.status}`;
+			try {
+				const body = (await res.json()) as unknown;
+				const extracted = extractProviderErrorDetail(body);
+				if (extracted) detail = extracted;
+			} catch {
+				// Ignore JSON parse errors
+			}
+			return {
+				ok: false,
+				provider,
+				model,
+				message: `${provider} connection failed: ${detail}`,
+			};
+		}
+
 		// deepseek / OpenAI-compatible
 		const rawBase = cred.effectiveBaseURL || DEFAULT_DEEPSEEK_BASE_URL;
 		if (cred.effectiveBaseURL) {
@@ -469,7 +558,10 @@ async function testProviderConnection(
 		const safeFetch = createSsrfSafeFetch();
 		const res = await safeFetch(`${baseURL}/models`, {
 			method: "GET",
-			headers: { Authorization: `Bearer ${apiKey}` },
+			headers: {
+				Authorization: `Bearer ${apiKey}`,
+				...(cred.headers ?? {}),
+			},
 			redirect: "manual",
 			signal: controller.signal,
 		});
@@ -487,7 +579,7 @@ async function testProviderConnection(
 				ok: false,
 				provider,
 				model,
-				message: `DeepSeek connection failed: ${validation.detail}`,
+				message: `${provider === "deepseek" ? "DeepSeek" : provider} connection failed: ${validation.detail}`,
 			};
 		}
 		let detail = `HTTP ${res.status}`;
@@ -502,7 +594,7 @@ async function testProviderConnection(
 			ok: false,
 			provider,
 			model,
-			message: `DeepSeek connection failed: ${detail}`,
+			message: `${provider === "deepseek" ? "DeepSeek" : provider} connection failed: ${detail}`,
 		};
 	} catch (error) {
 		const err = error as Error;
@@ -594,6 +686,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		aiClient: options.aiClient,
 		fauxProvider: options.fauxProvider,
 		userName: options.userName,
+		piAgentDir: options.piAgentDir,
 	});
 
 	let initialized = false;
@@ -644,11 +737,27 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			return;
 		}
 
+		// ---- Local Pi Config ----
+		if (pathname === "/api/pi-config" && method === "GET") {
+			sendJson(res, 200, { piConfig: redactPiLocalConfig(orchestrator.getPiConfig()) });
+			return;
+		}
+		if (pathname === "/api/pi-config/reload" && method === "POST") {
+			const piConfig = orchestrator.reloadPiConfig();
+			const { settings, activeProviderSource } = await orchestrator.getEffectiveSettings();
+			sendJson(res, 200, {
+				piConfig: redactPiLocalConfig(piConfig),
+				settings: serializeSettings(settings, activeProviderSource, piConfig),
+			});
+			return;
+		}
+
 		// ---- Settings ----
 		if (pathname === "/api/settings") {
 			if (method === "GET") {
-				const settings = await store.getSettings();
-				sendJson(res, 200, serializeSettings(settings));
+				const piConfig = orchestrator.getPiConfig();
+				const { settings, activeProviderSource } = await orchestrator.getEffectiveSettings();
+				sendJson(res, 200, serializeSettings(settings, activeProviderSource, piConfig));
 				return;
 			}
 			if (method === "POST" || method === "PUT") {
@@ -658,7 +767,8 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 				if (typeof body.baseURL === "string" && body.baseURL.trim().length > 0) {
 					await validateProviderBaseUrl(body.baseURL);
 				}
-				const updated = await store.saveSettings(body);
+				const piConfig = orchestrator.getPiConfig();
+				const updated = await store.saveSettings(body, piConfig);
 				if (body.apiKeys !== undefined) {
 					orchestrator.invalidateProviderCache();
 				} else if (body.clearApiKey || body.apiKey !== undefined || body.baseURL !== undefined) {
@@ -667,14 +777,16 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					}
 					orchestrator.invalidateProviderCache(updated.provider);
 				}
-				sendJson(res, 200, serializeSettings(updated));
+				const { settings: effective, activeProviderSource } = await orchestrator.getEffectiveSettings();
+				sendJson(res, 200, serializeSettings(effective, activeProviderSource, piConfig));
 				return;
 			}
 		}
 		if (pathname === "/api/settings/test" && method === "POST") {
-			const saved = await store.getSettings();
+			const piConfig = orchestrator.getPiConfig();
+			const { settings: saved } = await orchestrator.getEffectiveSettings();
 			const body = await readJsonBody<Partial<ServerSettings> & { clearApiKey?: boolean }>(req);
-			const result = await testProviderConnection(saved, body);
+			const result = await testProviderConnection(saved, body, piConfig);
 			sendJson(res, 200, result);
 			return;
 		}

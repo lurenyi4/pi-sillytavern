@@ -1,6 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { DeepSeekProvider, FauxProvider, GeminiProvider, type LLMProvider } from "@pi-sillytavern/ai-bridge";
+import {
+	createProviderFromPiConfig,
+	DeepSeekProvider,
+	FauxProvider,
+	GeminiProvider,
+	type LLMProvider,
+	loadPiLocalConfig,
+} from "@pi-sillytavern/ai-bridge";
 import type { CharacterCard, ChatMessage, Lorebook, Preset } from "@pi-sillytavern/core";
 import { type CompiledPrompt, PromptCacheAnalyzer, PromptCompiler } from "@pi-sillytavern/prompt-engine";
 import { parseCharacterCard, parsePreset } from "@pi-sillytavern/risu-compat";
@@ -9,8 +16,9 @@ export interface BenchCacheOptions {
 	cardPath: string;
 	presetPath?: string;
 	turns?: number;
-	provider?: "faux" | "gemini" | "deepseek";
+	provider?: string;
 	model?: string;
+	piAgentDir?: string;
 	maxContextTokens?: number;
 	llmProvider?: LLMProvider;
 }
@@ -83,20 +91,6 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 		llmProvider = options.llmProvider;
 		actualProviderName = options.llmProvider.name;
 		model = options.model ?? "custom-bench";
-	} else if (requestedProvider === "gemini") {
-		if (!process.env.GEMINI_API_KEY) {
-			throw new Error("GEMINI_API_KEY environment variable is required for --provider gemini");
-		}
-		llmProvider = new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY });
-		actualProviderName = "gemini";
-		model = options.model ?? "gemini-2.5-flash";
-	} else if (requestedProvider === "deepseek") {
-		if (!process.env.DEEPSEEK_API_KEY) {
-			throw new Error("DEEPSEEK_API_KEY environment variable is required for --provider deepseek");
-		}
-		llmProvider = new DeepSeekProvider({ apiKey: process.env.DEEPSEEK_API_KEY });
-		actualProviderName = "deepseek";
-		model = options.model ?? "deepseek-chat";
 	} else if (requestedProvider === "faux") {
 		llmProvider = new FauxProvider({
 			responses: [
@@ -108,7 +102,33 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 		actualProviderName = "faux";
 		model = options.model ?? "faux-bench";
 	} else {
-		throw new Error(`Unknown provider "${String(requestedProvider)}". Expected one of: faux, gemini, deepseek`);
+		const piConfig = loadPiLocalConfig({ agentDir: options.piAgentDir });
+		const lower = requestedProvider.trim().toLowerCase();
+		const piProv =
+			piConfig.providers[requestedProvider] ??
+			piConfig.providers[lower] ??
+			(lower === "gemini" ? piConfig.providers.google : undefined);
+		if (piProv?.configured && piProv.apiKey) {
+			llmProvider = createProviderFromPiConfig(piProv);
+			actualProviderName = piProv.id;
+			model = options.model ?? piProv.models[0]?.id ?? "deepseek-chat";
+		} else if (requestedProvider === "gemini") {
+			if (!process.env.GEMINI_API_KEY) {
+				throw new Error("GEMINI_API_KEY environment variable or local Pi auth is required for --provider gemini");
+			}
+			llmProvider = new GeminiProvider({ apiKey: process.env.GEMINI_API_KEY });
+			actualProviderName = "gemini";
+			model = options.model ?? "gemini-2.5-flash";
+		} else if (requestedProvider === "deepseek") {
+			if (!process.env.DEEPSEEK_API_KEY) {
+				throw new Error("DEEPSEEK_API_KEY environment variable or local Pi auth is required for --provider deepseek");
+			}
+			llmProvider = new DeepSeekProvider({ apiKey: process.env.DEEPSEEK_API_KEY });
+			actualProviderName = "deepseek";
+			model = options.model ?? "deepseek-chat";
+		} else {
+			throw new Error(`Unknown or unconfigured provider "${String(requestedProvider)}".`);
+		}
 	}
 
 	const compiler = new PromptCompiler();

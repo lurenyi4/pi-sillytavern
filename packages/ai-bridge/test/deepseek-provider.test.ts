@@ -271,4 +271,77 @@ describe("DeepSeekProvider", () => {
 			);
 		}
 	});
+
+	it("NEVER emits prompt_cache_key or prompt_cache_retention for DeepSeek or api.deepseek.com even with cacheRetention: 'long'", async () => {
+		const compiled = compiler.compile({
+			character: makeCharacter(),
+			history: [],
+			userInput: "Check cache params",
+		});
+
+		const cases = [
+			{ label: "default deepseek", providerName: "deepseek", baseURL: undefined },
+			{ label: "deepseek official URL", providerName: "deepseek", baseURL: "https://api.deepseek.com/v1" },
+			{
+				label: "pi-imported custom provider targeting api.deepseek.com",
+				providerName: "deepseek-coding-plan",
+				baseURL: "https://api.deepseek.com",
+			},
+			{
+				label: "partner OpenAI-compatible provider",
+				providerName: "zhipu-coding",
+				baseURL: "https://open.bigmodel.cn/api/coding/paas/v4",
+			},
+		];
+
+		for (const tc of cases) {
+			const create = vi.fn(async () =>
+				asAsyncIterable<OpenAICompatibleChunkLike>([
+					{ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] },
+				]),
+			);
+			const provider = new DeepSeekProvider({
+				providerName: tc.providerName,
+				baseURL: tc.baseURL,
+				client: { chat: { completions: { create } } },
+			});
+			expect(provider.promptCacheTtlSeconds).toBe(300);
+
+			await provider.complete({
+				compiledPrompt: compiled,
+				model: "deepseek-chat",
+				cache: { enabled: true, sessionId: "session-42", cacheRetention: "long" },
+			});
+
+			const sentParams = (create.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+			expect(sentParams.prompt_cache_key, tc.label).toBeUndefined();
+			expect(sentParams.prompt_cache_retention, tc.label).toBeUndefined();
+		}
+	});
+
+	it("emits prompt_cache_key and prompt_cache_retention only for official OpenAI endpoints", async () => {
+		const compiled = compiler.compile({
+			character: makeCharacter(),
+			history: [],
+			userInput: "Check OpenAI retention",
+		});
+		const create = vi.fn(async () =>
+			asAsyncIterable<OpenAICompatibleChunkLike>([{ choices: [{ delta: { content: "OK" }, finish_reason: "stop" }] }]),
+		);
+		const provider = new DeepSeekProvider({
+			providerName: "openai",
+			baseURL: "https://api.openai.com/v1",
+			client: { chat: { completions: { create } } },
+		});
+
+		await provider.complete({
+			compiledPrompt: compiled,
+			model: "gpt-4.1",
+			cache: { enabled: true, sessionId: "session-openai-1", cacheRetention: "long" },
+		});
+
+		const sentParams = (create.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+		expect(sentParams.prompt_cache_key).toBe("session-openai-1");
+		expect(sentParams.prompt_cache_retention).toBe("24h");
+	});
 });

@@ -1,9 +1,34 @@
 export { AIBridgeClient } from "./client.ts";
 export {
+	createProviderFromPiConfig,
+	getModelPromptCacheTtlSeconds,
+	type LoadPiLocalConfigOptions,
+	loadPiLocalConfig,
+	maskSecret,
+	type PiApiType,
+	type PiAuthType,
+	type PiCredentialSource,
+	type PiLocalConfigSnapshot,
+	type PiModelMetadata,
+	type PiProviderConfig,
+	type RedactedPiLocalConfigSnapshot,
+	type RedactedPiProviderInfo,
+	redactPiLocalConfig,
+	resolvePiAgentDir,
+} from "./pi-config.ts";
+export {
+	AnthropicProvider,
+	type AnthropicProviderOptions,
+	DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS,
+} from "./providers/anthropic.ts";
+export {
+	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
 	DeepSeekProvider,
 	type DeepSeekProviderOptions,
+	isDeepSeekEndpoint,
 	type OpenAICompatibleChunkLike,
 	type OpenAICompatibleClientLike,
+	supportsOpenAIPromptCacheRetention,
 } from "./providers/deepseek.ts";
 export {
 	FauxProvider,
@@ -12,6 +37,7 @@ export {
 	type FauxResponseStep,
 } from "./providers/faux.ts";
 export {
+	DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS,
 	type GeminiCachedContentLike,
 	type GeminiClientLike,
 	GeminiProvider,

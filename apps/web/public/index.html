@@ -500,6 +500,20 @@
 					</select>
 				</div>
 
+				<div id="pi-local-banner" data-testid="pi-local-banner" class="pi-local-banner">
+					<div class="pi-local-banner-info">
+						<span id="pi-local-badge" data-testid="pi-local-badge" class="pi-local-badge" data-i18n="settings.piLocalBadge">Pi Local</span>
+						<span id="pi-local-status" data-testid="pi-local-status" class="pi-local-status" data-i18n="settings.piLocalNotDetected">No local Pi config detected</span>
+					</div>
+					<button
+						id="reload-pi-config-btn"
+						data-testid="reload-pi-config-btn"
+						class="btn btn-sm btn-secondary"
+						type="button"
+						data-i18n="settings.reloadPiConfig"
+					>Reload local Pi config</button>
+				</div>
+
 				<div class="field">
 					<label for="setting-provider" data-i18n="settings.provider">Active Provider</label>
 					<select id="setting-provider" data-testid="setting-provider" class="select-input">

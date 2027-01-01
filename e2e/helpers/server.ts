@@ -23,6 +23,7 @@ export interface IsolatedServerHandle {
 export interface StartIsolatedServerOptions {
 	responses?: FauxResponseStep[];
 	defaultChunkSize?: number;
+	piAgentDir?: string;
 }
 
 const DEFAULT_FAUX_RESPONSES: FauxResponseStep[] = [
@@ -60,6 +61,7 @@ export async function startIsolatedServer(options: StartIsolatedServerOptions = 
 		host: "127.0.0.1",
 		dataDir,
 		fauxProvider,
+		...(options.piAgentDir ? { piAgentDir: options.piAgentDir } : {}),
 	});
 
 	const { url: baseUrl } = await server.start();

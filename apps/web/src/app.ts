@@ -207,9 +207,39 @@ interface UsagePayload {
 	cacheHitRate: number;
 }
 
-type ProviderKind = "faux" | "gemini" | "deepseek";
-type KeySource = "settings" | "env" | "none";
+type ProviderKind = string;
+type KeySource = "settings" | "pi-local" | "env" | "none";
 type SidebarTab = "chats" | "characters" | "assets";
+
+interface PiLocalModelPayload {
+	id: string;
+	name: string;
+	api: string;
+	promptCacheTtlSeconds?: number;
+}
+
+interface PiLocalProviderPayload {
+	id: string;
+	label: string;
+	api: string;
+	baseUrl?: string;
+	models: PiLocalModelPayload[];
+	authType?: "api_key" | "oauth";
+	source: "pi-local" | "env" | "none";
+	configured: boolean;
+	fromPiLocal: boolean;
+	maskedKey?: string;
+}
+
+interface PiLocalConfigPayload {
+	agentDir: string;
+	detected: boolean;
+	defaultProvider?: string;
+	defaultModel?: string;
+	providers: PiLocalProviderPayload[];
+	warnings: string[];
+	loadedAt: number;
+}
 
 interface ProviderSettings {
 	provider: ProviderKind;
@@ -224,13 +254,17 @@ interface ProviderSettings {
 	topP?: number;
 	maxTokens?: number;
 	activePresetId?: string;
+	activeProviderSource?: "manual" | "pi-local" | "builtin";
 	hasApiKey?: boolean;
 	keySource?: KeySource;
+	authType?: "api_key" | "oauth";
+	maskedKey?: string;
 	savedScopes?: string[];
 	envProviders?: {
 		gemini: boolean;
 		deepseek: boolean;
 	};
+	piConfig?: PiLocalConfigPayload;
 }
 
 interface OriginalTurnItem {
@@ -259,10 +293,47 @@ const DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_MAX_CONTEXT_TOKENS = 8192;
 
+function findClientPiProvider(provider: ProviderKind): PiLocalProviderPayload | undefined {
+	const list = state.settings.piConfig?.providers ?? [];
+	const lower = provider.trim().toLowerCase();
+	const exact = list.find((p) => p.id === provider || p.id.toLowerCase() === lower);
+	if (exact) return exact;
+	if (lower === "gemini") return list.find((p) => p.id.toLowerCase() === "google");
+	if (lower === "google") return list.find((p) => p.id.toLowerCase() === "gemini");
+	return undefined;
+}
+
+function getModelsForProvider(provider: ProviderKind): string[] {
+	const models: string[] = [];
+	const seen = new Set<string>();
+	const piProv = findClientPiProvider(provider);
+	if (piProv) {
+		for (const m of piProv.models) {
+			if (m.id && !seen.has(m.id)) {
+				seen.add(m.id);
+				models.push(m.id);
+			}
+		}
+	}
+	const builtin = PROVIDER_MODELS[provider];
+	if (builtin) {
+		for (const m of builtin) {
+			if (!seen.has(m)) {
+				seen.add(m);
+				models.push(m);
+			}
+		}
+	}
+	return models;
+}
+
 function normalizeClientEndpointOrigin(provider: ProviderKind, baseURL?: string): string {
 	if (provider === "faux") return "default";
-	const defaultUrl = provider === "gemini" ? DEFAULT_GEMINI_BASE_URL : DEFAULT_DEEPSEEK_BASE_URL;
-	const raw = provider === "deepseek" ? baseURL?.trim() || defaultUrl : defaultUrl;
+	const piProv = findClientPiProvider(provider);
+	const lower = provider.trim().toLowerCase();
+	const defaultUrl =
+		piProv?.baseUrl ?? (lower === "gemini" || lower === "google" ? DEFAULT_GEMINI_BASE_URL : DEFAULT_DEEPSEEK_BASE_URL);
+	const raw = baseURL?.trim() || defaultUrl;
 	try {
 		return new URL(raw).origin.toLowerCase();
 	} catch {
@@ -281,8 +352,15 @@ function resolveClientKeySource(provider: ProviderKind, baseURL?: string): KeySo
 	if (state.settings.savedScopes?.includes(scopeKey)) {
 		return "settings";
 	}
-	if (!isCustomClientEndpoint(provider, baseURL) && state.settings.envProviders?.[provider]) {
-		return "env";
+	const custom = isCustomClientEndpoint(provider, baseURL);
+	const piProv = findClientPiProvider(provider);
+	if (!custom && piProv?.fromPiLocal && piProv.configured) {
+		return "pi-local";
+	}
+	if (!custom) {
+		if (provider === "gemini" && state.settings.envProviders?.gemini) return "env";
+		if (provider === "deepseek" && state.settings.envProviders?.deepseek) return "env";
+		if (piProv?.source === "env" && piProv.configured) return "env";
 	}
 	if (
 		!state.settings.savedScopes &&
@@ -1492,20 +1570,46 @@ function syncHeaderModelSwitcher(): void {
 	const currentVal = `${state.settings.provider}::${state.settings.model}`;
 	select.innerHTML = "";
 
-	const allOptions: Array<{ provider: ProviderKind; model: string }> = [];
-	for (const prov of ["faux", "gemini", "deepseek"] as const) {
-		for (const m of PROVIDER_MODELS[prov]) {
-			allOptions.push({ provider: prov, model: m });
+	const allOptions: Array<{ provider: ProviderKind; model: string; piLocal?: boolean }> = [];
+	const seen = new Set<string>();
+	const piBadge = t("settings.piLocalBadge");
+
+	// Include auto-detected local Pi providers & models first so they are immediately selectable
+	for (const piProv of state.settings.piConfig?.providers ?? []) {
+		if (!piProv.fromPiLocal) continue;
+		for (const m of piProv.models) {
+			const key = `${piProv.id}::${m.id}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			allOptions.push({ provider: piProv.id, model: m.id, piLocal: true });
 		}
 	}
-	if (!allOptions.some((o) => `${o.provider}::${o.model}` === currentVal)) {
-		allOptions.unshift({ provider: state.settings.provider, model: state.settings.model });
+
+	for (const prov of ["faux", "gemini", "deepseek"] as const) {
+		const piProv = findClientPiProvider(prov);
+		const isPiLocal = Boolean(piProv?.fromPiLocal && piProv.configured);
+		for (const m of PROVIDER_MODELS[prov] ?? []) {
+			const key = `${prov}::${m}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			allOptions.push({ provider: prov, model: m, piLocal: isPiLocal });
+		}
+	}
+	if (!seen.has(currentVal)) {
+		const piProv = findClientPiProvider(state.settings.provider);
+		allOptions.unshift({
+			provider: state.settings.provider,
+			model: state.settings.model,
+			piLocal: Boolean(piProv?.fromPiLocal),
+		});
 	}
 
 	for (const optItem of allOptions) {
 		const opt = document.createElement("option");
 		opt.value = `${optItem.provider}::${optItem.model}`;
-		opt.textContent = `${optItem.provider} · ${optItem.model}`;
+		opt.textContent = optItem.piLocal
+			? `${optItem.provider} · ${optItem.model} [${piBadge}]`
+			: `${optItem.provider} · ${optItem.model}`;
 		if (opt.value === currentVal) {
 			opt.selected = true;
 		}
@@ -4121,11 +4225,61 @@ async function importFiles(files: FileList | File[], options: { autoSelectPreset
 
 // ---- Settings Modal Logic ----
 
+function renderPiLocalBanner(): void {
+	const banner = el<HTMLDivElement>("pi-local-banner");
+	const statusEl = el<HTMLSpanElement>("pi-local-status");
+	const piLocalProviders = (state.settings.piConfig?.providers ?? []).filter((p) => p.fromPiLocal);
+	const detected = Boolean(state.settings.piConfig?.detected && piLocalProviders.length > 0);
+	banner.classList.toggle("detected", detected);
+	statusEl.textContent = detected
+		? t("settings.piLocalDetected", { count: piLocalProviders.length })
+		: t("settings.piLocalNotDetected");
+}
+
+function renderProviderSelectOptions(selectedProvider: ProviderKind): void {
+	const select = el<HTMLSelectElement>("setting-provider");
+	select.innerHTML = "";
+	const piBadge = t("settings.piLocalBadge");
+	const added = new Set<string>();
+
+	const appendOption = (value: string, label: string) => {
+		if (added.has(value)) return;
+		added.add(value);
+		const opt = document.createElement("option");
+		opt.value = value;
+		opt.textContent = label;
+		select.appendChild(opt);
+	};
+
+	const builtIns: Array<{ id: string; label: string }> = [
+		{ id: "faux", label: t("settings.providerFaux") },
+		{ id: "gemini", label: t("settings.providerGemini") },
+		{ id: "deepseek", label: t("settings.providerDeepseek") },
+	];
+
+	for (const b of builtIns) {
+		const piProv = b.id !== "faux" ? findClientPiProvider(b.id) : undefined;
+		const suffix = piProv?.fromPiLocal && piProv.configured ? ` (${piBadge})` : "";
+		appendOption(b.id, `${b.label}${suffix}`);
+	}
+
+	for (const piProv of state.settings.piConfig?.providers ?? []) {
+		if (!piProv.fromPiLocal) continue;
+		const tag = piProv.configured ? `${piBadge}` : `${piBadge}`;
+		appendOption(piProv.id, `${piProv.label} [${tag}]`);
+	}
+
+	if (selectedProvider && !added.has(selectedProvider)) {
+		appendOption(selectedProvider, selectedProvider);
+	}
+	select.value = selectedProvider;
+}
+
 function renderModelPresets(provider: ProviderKind, currentModel: string): void {
 	const container = el<HTMLDivElement>("model-presets");
 	const modelInput = el<HTMLInputElement>("setting-model");
 	container.innerHTML = "";
-	for (const presetModel of PROVIDER_MODELS[provider]) {
+	for (const presetModel of getModelsForProvider(provider)) {
 		const chip = document.createElement("button");
 		chip.type = "button";
 		chip.className = `preset-chip${presetModel === currentModel ? " active" : ""}`;
@@ -4145,13 +4299,16 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 	const apiKeyInput = el<HTMLInputElement>("setting-api-key");
 	const baseUrlInput = el<HTMLInputElement>("setting-base-url");
 
+	const piProv = findClientPiProvider(provider);
+	const isGeminiLike = provider === "gemini" || provider === "google" || piProv?.api === "google-generative-ai";
+
 	apiKeyField.classList.toggle("hidden", provider === "faux");
-	baseUrlField.classList.toggle("hidden", provider !== "deepseek");
-	geminiExplicitField.classList.toggle("hidden", provider !== "gemini");
+	baseUrlField.classList.toggle("hidden", provider === "faux" || (provider === "gemini" && !piProv?.baseUrl));
+	geminiExplicitField.classList.toggle("hidden", !isGeminiLike);
 
 	const keyStatus = el("setting-key-status");
 	const clearKeyBtn = el("settings-clear-key-btn");
-	const currentBaseUrl = provider === "deepseek" ? baseUrlInput.value.trim() : "";
+	const currentBaseUrl = provider !== "faux" ? baseUrlInput.value.trim() : "";
 	const keySource = resolveClientKeySource(provider, currentBaseUrl);
 	const customEndpoint = isCustomClientEndpoint(provider, currentBaseUrl);
 
@@ -4161,6 +4318,11 @@ function updateSettingsFieldVisibility(provider: ProviderKind): void {
 		keyStatus.textContent = t("settings.keySaved");
 		keyStatus.className = "key-status-badge configured";
 		clearKeyBtn.classList.remove("hidden");
+	} else if (keySource === "pi-local") {
+		const isOauth = piProv?.authType === "oauth";
+		keyStatus.textContent = isOauth ? t("settings.keyPiLocalOauth") : t("settings.keyPiLocal");
+		keyStatus.className = "key-status-badge configured";
+		clearKeyBtn.classList.add("hidden");
 	} else if (keySource === "env") {
 		keyStatus.textContent = t("settings.keyEnv");
 		keyStatus.className = "key-status-badge configured";
@@ -4189,7 +4351,8 @@ function openSettingsModal(): void {
 	const langSelect = el<HTMLSelectElement>("setting-language");
 
 	langSelect.value = getLocale();
-	providerSelect.value = state.settings.provider;
+	renderPiLocalBanner();
+	renderProviderSelectOptions(state.settings.provider);
 	modelInput.value = state.settings.model;
 	el<HTMLInputElement>("setting-api-key").value = "";
 	el<HTMLInputElement>("setting-base-url").value = state.settings.baseURL ?? "";
@@ -6024,36 +6187,70 @@ function setupEvents(): void {
 	});
 
 	providerSelect.addEventListener("change", () => {
-		const nextProvider = providerSelect.value as ProviderKind;
-		const defaultModel = PROVIDER_MODELS[nextProvider][0];
+		const nextProvider = providerSelect.value;
+		const models = getModelsForProvider(nextProvider);
+		const defaultModel = models[0] ?? "";
 		modelInput.value = defaultModel;
 		el<HTMLInputElement>("setting-api-key").value = "";
-		if (nextProvider === "deepseek") {
-			baseUrlInput.value = state.settings.provider === "deepseek" ? (state.settings.baseURL ?? "") : "";
+		if (nextProvider !== "faux") {
+			const piProv = findClientPiProvider(nextProvider);
+			baseUrlInput.value =
+				state.settings.provider === nextProvider
+					? (state.settings.baseURL ?? piProv?.baseUrl ?? "")
+					: (piProv?.baseUrl ?? "");
+		} else {
+			baseUrlInput.value = "";
 		}
 		renderModelPresets(nextProvider, defaultModel);
 		updateSettingsFieldVisibility(nextProvider);
 		showTestResult(null);
 	});
 
+	el("reload-pi-config-btn").addEventListener("click", async () => {
+		const btn = el<HTMLButtonElement>("reload-pi-config-btn");
+		btn.disabled = true;
+		btn.textContent = t("settings.reloadingPiConfig");
+		try {
+			const resp = await apiJson<{ piConfig: PiLocalConfigPayload; settings: ProviderSettings }>(
+				"/api/pi-config/reload",
+				{ method: "POST" },
+			);
+			state.settings = resp.settings;
+			renderPiLocalBanner();
+			renderProviderSelectOptions(state.settings.provider);
+			modelInput.value = state.settings.model;
+			baseUrlInput.value = state.settings.baseURL ?? "";
+			renderModelPresets(state.settings.provider, state.settings.model);
+			updateSettingsFieldVisibility(state.settings.provider);
+			syncProviderIndicators();
+			const count = (resp.piConfig.providers ?? []).filter((p) => p.fromPiLocal).length;
+			showToast(t("toast.piConfigReloaded", { count }), "success");
+		} catch (error) {
+			showToast(t("toast.piConfigReloadFailed", { error: (error as Error).message }), "error");
+		} finally {
+			btn.disabled = false;
+			btn.textContent = t("settings.reloadPiConfig");
+		}
+	});
+
 	baseUrlInput.addEventListener("input", () => {
-		updateSettingsFieldVisibility(providerSelect.value as ProviderKind);
+		updateSettingsFieldVisibility(providerSelect.value);
 		showTestResult(null);
 	});
 
 	modelInput.addEventListener("input", () => {
-		renderModelPresets(providerSelect.value as ProviderKind, modelInput.value.trim());
+		renderModelPresets(providerSelect.value, modelInput.value.trim());
 	});
 
 	el("settings-clear-key-btn").addEventListener("click", async () => {
 		try {
-			const provider = providerSelect.value as ProviderKind;
+			const provider = providerSelect.value;
 			const baseURL = baseUrlInput.value.trim();
 			state.settings = await apiJson<ProviderSettings>("/api/settings", {
 				method: "PUT",
 				body: JSON.stringify({
 					provider,
-					...(provider === "deepseek" ? { baseURL } : {}),
+					...(provider !== "faux" ? { baseURL } : {}),
 					clearApiKey: true,
 					clearKeyOnly: true,
 				}),
@@ -6074,8 +6271,8 @@ function setupEvents(): void {
 		testBtn.textContent = t("settings.testing");
 		showTestResult(null);
 		try {
-			const provider = providerSelect.value as ProviderKind;
-			const model = modelInput.value.trim() || PROVIDER_MODELS[provider][0];
+			const provider = providerSelect.value;
+			const model = modelInput.value.trim() || getModelsForProvider(provider)[0] || "";
 			const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
 			const baseURL = baseUrlInput.value.trim();
 			const result = await apiJson<SettingsTestResponse>("/api/settings/test", {
@@ -6084,7 +6281,7 @@ function setupEvents(): void {
 					provider,
 					model,
 					...(apiKey ? { apiKey } : {}),
-					...(provider === "deepseek" ? { baseURL } : {}),
+					...(provider !== "faux" ? { baseURL } : {}),
 				}),
 			});
 			showTestResult({ ok: result.ok, message: result.message });
@@ -6099,8 +6296,8 @@ function setupEvents(): void {
 	el<HTMLFormElement>("settings-form").addEventListener("submit", async (ev) => {
 		ev.preventDefault();
 		const language: Locale = langSelect.value === "zh-CN" ? "zh-CN" : "en";
-		const provider = providerSelect.value as ProviderKind;
-		const model = modelInput.value.trim() || PROVIDER_MODELS[provider][0];
+		const provider = providerSelect.value;
+		const model = modelInput.value.trim() || getModelsForProvider(provider)[0] || "";
 		const apiKey = el<HTMLInputElement>("setting-api-key").value.trim();
 		const baseURL = el<HTMLInputElement>("setting-base-url").value.trim();
 		const geminiExplicitCache = el<HTMLInputElement>("setting-gemini-explicit").checked;
@@ -6124,7 +6321,7 @@ function setupEvents(): void {
 			maxTokens: maxTokensRaw === "" ? null : Number(maxTokensRaw),
 		};
 		if (apiKey) payload.apiKey = apiKey;
-		if (provider === "deepseek") {
+		if (provider !== "faux") {
 			payload.baseURL = baseURL || "";
 		}
 
@@ -6158,7 +6355,10 @@ onLocaleChange((locale) => {
 	const settingsModal = document.getElementById("settings-modal");
 	if (settingsModal && !settingsModal.classList.contains("hidden")) {
 		const providerSelect = el<HTMLSelectElement>("setting-provider");
-		updateSettingsFieldVisibility(providerSelect.value as ProviderKind);
+		const selected = providerSelect.value;
+		renderPiLocalBanner();
+		renderProviderSelectOptions(selected);
+		updateSettingsFieldVisibility(selected);
 	}
 });
 initResponsiveDrawers();

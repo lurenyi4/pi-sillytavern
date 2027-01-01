@@ -2,6 +2,7 @@
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { loadPiLocalConfig } from "@pi-sillytavern/ai-bridge";
 import { createServer } from "@pi-sillytavern/server";
 import { runBenchCache } from "./bench-cache.ts";
 import { runReplChat } from "./chat.ts";
@@ -12,8 +13,8 @@ const HELP_TEXT = `pi-st — pi-sillytavern CLI
 Usage:
   pi-st serve [--port 8080] [--host 127.0.0.1] [--data ./data]
   pi-st inspect <file>
-  pi-st bench-cache --card <file> [--preset <file>] [--turns 5] [--provider faux|gemini|deepseek]
-  pi-st chat [--card <file>] [--provider faux|gemini|deepseek] [--model <name>]
+  pi-st bench-cache --card <file> [--preset <file>] [--turns 5] [--provider faux|gemini|deepseek|<pi-provider>]
+  pi-st chat [--card <file>] [--provider faux|gemini|deepseek|<pi-provider>] [--model <name>]
   pi-st --help
 `;
 
@@ -45,15 +46,34 @@ function parseFlags(args: string[]): { positional: string[]; flags: Record<strin
 	return { positional, flags };
 }
 
-const VALID_PROVIDERS = new Set(["faux", "gemini", "deepseek"] as const);
-type CliProviderName = "faux" | "gemini" | "deepseek";
+const BUILTIN_PROVIDERS = new Set(["faux", "gemini", "deepseek"]);
 
-function parseProviderFlag(raw: string | undefined): CliProviderName | null {
-	if (raw === undefined) return "faux";
-	if (VALID_PROVIDERS.has(raw as CliProviderName)) {
-		return raw as CliProviderName;
+function validateProviderFlag(
+	raw: string | undefined,
+): { valid: true; provider?: string } | { valid: false; message: string } {
+	if (raw === undefined) return { valid: true, provider: undefined };
+	const trimmed = raw.trim();
+	if (!trimmed) {
+		return {
+			valid: false,
+			message: 'Unknown provider "". Expected one of: faux, gemini, deepseek (or a local Pi provider)',
+		};
 	}
-	return null;
+	if (BUILTIN_PROVIDERS.has(trimmed)) {
+		return { valid: true, provider: trimmed };
+	}
+	const piConfig = loadPiLocalConfig();
+	const lower = trimmed.toLowerCase();
+	const match = Object.values(piConfig.providers).find(
+		(p) => (p.id === trimmed || p.id.toLowerCase() === lower) && (p.fromPiLocal || p.configured),
+	);
+	if (match) {
+		return { valid: true, provider: match.id };
+	}
+	return {
+		valid: false,
+		message: `Unknown provider "${trimmed}". Expected one of: faux, gemini, deepseek (or a configured local Pi provider)`,
+	};
 }
 
 export async function runCli(
@@ -110,9 +130,9 @@ export async function runCli(
 			);
 			return 1;
 		}
-		const provider = parseProviderFlag(flags.provider);
-		if (!provider) {
-			io.error(`Unknown provider "${flags.provider}". Expected one of: faux, gemini, deepseek`);
+		const validated = validateProviderFlag(flags.provider);
+		if (!validated.valid) {
+			io.error(validated.message);
 			return 1;
 		}
 		const turns = flags.turns ? Number.parseInt(flags.turns, 10) : 5;
@@ -120,7 +140,7 @@ export async function runCli(
 			cardPath,
 			presetPath: flags.preset,
 			turns,
-			provider,
+			provider: validated.provider,
 			model: flags.model,
 		});
 		io.write(result.report);
@@ -128,14 +148,14 @@ export async function runCli(
 	}
 
 	if (command === "chat") {
-		const provider = parseProviderFlag(flags.provider);
-		if (!provider) {
-			io.error(`Unknown provider "${flags.provider}". Expected one of: faux, gemini, deepseek`);
+		const validated = validateProviderFlag(flags.provider);
+		if (!validated.valid) {
+			io.error(validated.message);
 			return 1;
 		}
 		await runReplChat({
 			cardPath: flags.card ?? positional[0],
-			provider,
+			provider: validated.provider,
 			model: flags.model,
 		});
 		return 0;
