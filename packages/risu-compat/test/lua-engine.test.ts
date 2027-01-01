@@ -1911,4 +1911,78 @@ describe("RisuLuaEngine (wasmoon Lua 5.4 sandbox)", () => {
 			engine.dispose();
 		}
 	});
+
+	it("fails closed in estimateJsPayloadBytes on step cap and shares sanitizeLuaValue budget across variadic callLifecycle args (CR R22 P0)", async () => {
+		const host = new InMemoryTriggerHost();
+		const engine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			await engine.loadScript(
+				`
+				listenEdit("editOutput", function(_id, data)
+					return data
+				end)
+				function onOutput(_id, first, second)
+					return first
+				end
+				`,
+				host,
+			);
+
+			const assertCleanRejection = async (runOp: () => Promise<unknown>, expectedPattern: RegExp) => {
+				let caught: unknown;
+				try {
+					await runOp();
+				} catch (err) {
+					caught = err;
+				}
+				expect(caught).toBeInstanceOf(Error);
+				expect(caught).not.toBeInstanceOf(WebAssembly.RuntimeError);
+				expect((caught as Error).message).not.toMatch(/Aborted|abort\(\)/i);
+				expect((caught as Error).message).toMatch(expectedPattern);
+			};
+
+			// 1. runEditHooks: 35 MiB string at index 0 hidden behind 99,998 trailing elements
+			//    must fail closed in estimateJsPayloadBytes instead of bypassing assertHostPayloadFits.
+			const editBypassPayload: unknown[] = ["A".repeat(35 * 1024 * 1024), ...Array(99_998).fill(1)];
+			await assertCleanRejection(
+				() => engine.runEditHooks("editOutput", editBypassPayload, host),
+				/Lua memory limit exceeded|maximum allowed complexity/i,
+			);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+
+			// 2. callLifecycle: 33 MiB string + 99,997-element trailing array must fail closed cleanly.
+			const lifecycleStr = "A".repeat(33 * 1024 * 1024);
+			await assertCleanRejection(
+				() => engine.callLifecycle("onOutput", host, lifecycleStr, new Array(99_997).fill(0)),
+				/Lua memory limit exceeded|maximum allowed complexity/i,
+			);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+
+			// 3. callLifecycle: payload within sanitizeLuaArgs budget (99,999 total entries) that still
+			//    hits estimateJsPayloadBytes step cap must fail closed with Lua memory limit exceeded.
+			await assertCleanRejection(
+				() => engine.callLifecycle("onOutput", host, lifecycleStr, new Array(99_995).fill(0)),
+				/Lua memory limit exceeded/i,
+			);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+
+			// 4. callLifecycle: multiple variadic arguments share one MAX_SANITIZE_ENTRIES budget
+			//    (60,000 + 60,000 > 100,000 must be rejected cleanly).
+			await assertCleanRejection(
+				() => engine.callLifecycle("onOutput", host, new Array(60_000).fill(1), new Array(60_000).fill(2)),
+				/maximum allowed complexity/i,
+			);
+			expect(await engine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			engine.dispose();
+		}
+
+		// 5. sharedLuaFactory remains completely unpoisoned
+		const freshEngine = new RisuLuaEngine({ timeoutMs: 2000 });
+		try {
+			expect(await freshEngine.eval("return 1 + 1", host)).toBe(2);
+		} finally {
+			freshEngine.dispose();
+		}
+	});
 });

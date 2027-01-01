@@ -173,6 +173,24 @@ function sanitizeLuaValue(
 }
 
 /**
+ * Sanitizes a variadic argument list under a single shared `seen` map and `MAX_SANITIZE_ENTRIES`
+ * budget so multi-argument calls cannot multiply the complexity budget per argument.
+ */
+function sanitizeLuaArgs(args: unknown[]): unknown[] {
+	const seen = new WeakMap<object, unknown>();
+	const budget = { entries: 0 };
+	const out: unknown[] = [];
+	for (let i = 0; i < args.length; i++) {
+		budget.entries += 1;
+		if (budget.entries > MAX_SANITIZE_ENTRIES) {
+			throw new Error(`Lua value exceeds maximum allowed complexity (${MAX_SANITIZE_ENTRIES} entries)`);
+		}
+		out.push(sanitizeLuaValue(args[i], seen, budget));
+	}
+	return out;
+}
+
+/**
  * Reads a Lua stack slot into a plain JS value using ONLY raw Lua C API calls
  * (`lua_next`, `lua_type`, `lua_tolstring`, `lua_tonumberx`, `lua_toboolean`).
  * Never calls `luaL_tolstring` / `indexToString` / `wasmoon`'s `TableTypeExtension`,
@@ -2188,12 +2206,18 @@ function estimateJsPayloadBytes(
 			seen.add(current);
 			if (Array.isArray(current)) {
 				bytes += 128 + current.length * 32;
+				if (bytes > stopAboveBytes) {
+					return bytes;
+				}
 				for (let i = 0; i < current.length; i++) {
 					stack.push(current[i]);
 				}
 			} else {
 				const keys = Object.keys(current);
 				bytes += 128 + keys.length * 64;
+				if (bytes > stopAboveBytes) {
+					return bytes;
+				}
 				const rec = current as Record<string, unknown>;
 				for (let i = 0; i < keys.length; i++) {
 					const k = keys[i];
@@ -2201,6 +2225,9 @@ function estimateJsPayloadBytes(
 						return bytes + k.length + 64;
 					}
 					bytes += utf8ByteLength(k) + 64;
+					if (bytes > stopAboveBytes) {
+						return bytes;
+					}
 					stack.push(rec[k]);
 				}
 			}
@@ -2210,6 +2237,11 @@ function estimateJsPayloadBytes(
 		if (bytes > stopAboveBytes) {
 			return bytes;
 		}
+	}
+	if (stack.length > 0) {
+		// Fail closed when the traversal hits MAX_SANITIZE_ENTRIES with unvisited nodes remaining
+		// so unmeasured subgraphs can never bypass assertHostPayloadFits.
+		return stopAboveBytes + 1;
 	}
 	return bytes;
 }
@@ -2612,7 +2644,7 @@ export class RisuLuaEngine {
 	): Promise<unknown> {
 		await this.initUnlocked(host);
 		const engine = this.engine!;
-		const safeArgs = [this.triggerId, ...extraArgs.map((arg) => sanitizeLuaValue(arg))];
+		const safeArgs = sanitizeLuaArgs([this.triggerId, ...extraArgs]);
 		const estimatedArgBytes = estimateJsPayloadBytes(
 			[fnName, safeArgs],
 			(s) => engine.global.lua.module.lengthBytesUTF8(s),
@@ -3154,7 +3186,7 @@ export class RisuLuaEngine {
 		});
 
 		g.set("log", (...args: unknown[]): void => {
-			const safeArgs = args.map((a) => sanitizeLuaValue(a));
+			const safeArgs = sanitizeLuaArgs(args);
 			const formatted = safeArgs
 				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : boundedJsonStringify(a)))
 				.join(" ");
@@ -3163,7 +3195,7 @@ export class RisuLuaEngine {
 		});
 
 		g.set("print", (...args: unknown[]): void => {
-			const safeArgs = args.map((a) => sanitizeLuaValue(a));
+			const safeArgs = sanitizeLuaArgs(args);
 			const formatted = safeArgs
 				.map((a) => (typeof a === "string" ? a : a === undefined ? "nil" : boundedJsonStringify(a)))
 				.join("\t");
