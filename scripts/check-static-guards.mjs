@@ -1,13 +1,17 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { dirname, extname, join, relative, resolve } from "node:path";
+import { spawnSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, extname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
-const repoRoot = resolve(scriptDir, "..");
+const defaultRepoRoot = resolve(scriptDir, "..");
 
 const SOURCE_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".js", ".mjs"]);
+const RUNTIME_SCAN_EXTENSIONS = new Set([".ts", ".tsx", ".mts", ".js", ".mjs", ".html", ".vue"]);
 const SCAN_ROOTS = ["apps", "packages"];
 const MAX_SOURCE_LINES = 500;
+const IGNORED_DIRS = new Set(["node_modules", "dist", "test", "tests", "__tests__"]);
+const EXCLUDED_RUNTIME_ENTRYPOINTS = new Set(["index", "main", "server", "cli"]);
 
 // Ratcheted allowlist ONLY for untouched legacy files that pre-date the <= 500 lines guard.
 // All new source files and all `packages/ai-bridge/src/**` files MUST be strictly <= 500 lines.
@@ -43,6 +47,33 @@ const LEGACY_LINE_LIMITS = {
 // while rejecting unvalidated casts like `(await res.json()) as Foo` or `res.json() as { ... }`.
 const UNVALIDATED_JSON_CAST_RE = /\.json\s*\(\s*\)\s*\)?\s*as\s+(?!unknown\b)/g;
 const REDIRECT_ERROR_RE = /\bredirect\s*:\s*["']error["']/g;
+const RAW_CTX_PAYLOAD_RE = /\bctx\.payload\b/g;
+const MODULE_SPECIFIER_RE = /(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*|src\s*=\s*)["']([^"']+)["']/g;
+const TEST_FILE_RE = /\.(?:test|spec)\.(?:ts|tsx|mts|js|mjs)$/;
+const SRC_MODULE_RE = /^(?:apps|packages)\/[^/]+\/src\/.+\.(?:ts|tsx|mts|js|mjs)$/;
+const DECLARATION_FILE_RE = /\.d\.m?ts$/;
+
+function parseCliArgs(argv) {
+	let rootDir = defaultRepoRoot;
+	let baseRef = "origin/main";
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i];
+		if (arg === "--root" && argv[i + 1]) {
+			rootDir = resolve(argv[++i]);
+		} else if (arg.startsWith("--root=")) {
+			rootDir = resolve(arg.slice("--root=".length));
+		} else if (arg === "--base" && argv[i + 1]) {
+			baseRef = argv[++i];
+		} else if (arg.startsWith("--base=")) {
+			baseRef = arg.slice("--base=".length);
+		}
+	}
+	return { rootDir, baseRef };
+}
+
+function formatViolation(relPath, line, banned, replacement, example) {
+	return `${relPath}:${line}: [banned] ${banned} | [replacement] ${replacement} | [example] ${example}`;
+}
 
 function countLines(text) {
 	if (!text) return 0;
@@ -53,84 +84,290 @@ function countLines(text) {
 	return text.endsWith("\n") ? lines - 1 : lines;
 }
 
-function collectSourceFiles(dir, out = []) {
+function toPosix(p) {
+	return p.replaceAll("\\", "/");
+}
+
+function stripModuleExt(specifier) {
+	return specifier.replace(/\.(?:[cm]?[jt]sx?)$/, "");
+}
+
+function collectFiles(dir, extensions, out = []) {
+	if (!existsSync(dir)) return out;
 	for (const entry of readdirSync(dir)) {
-		if (entry === "node_modules" || entry === "dist" || entry === "test" || entry === "tests") {
+		if (IGNORED_DIRS.has(entry)) {
 			continue;
 		}
 		const full = join(dir, entry);
 		const st = statSync(full);
 		if (st.isDirectory()) {
-			collectSourceFiles(full, out);
-		} else if (SOURCE_EXTENSIONS.has(extname(entry))) {
+			collectFiles(full, extensions, out);
+		} else if (extensions.has(extname(entry)) && !TEST_FILE_RE.test(entry)) {
 			out.push(full);
 		}
 	}
 	return out;
 }
 
-function lineNumberAt(text, index) {
-	let line = 1;
-	for (let i = 0; i < index; i++) {
-		if (text.charCodeAt(i) === 10) line++;
+function getNonCommentLines(content) {
+	const rawLines = content.split(/\r?\n/);
+	const result = [];
+	let inBlockComment = false;
+	for (let i = 0; i < rawLines.length; i++) {
+		let line = rawLines[i];
+		const trimmed = line.trim();
+		if (inBlockComment) {
+			const endIdx = line.indexOf("*/");
+			if (endIdx === -1) {
+				continue;
+			}
+			line = line.slice(endIdx + 2);
+			inBlockComment = false;
+			if (!line.trim() || line.trim().startsWith("//")) {
+				continue;
+			}
+		} else if (trimmed.startsWith("//") || trimmed.startsWith("*")) {
+			continue;
+		} else if (trimmed.startsWith("/*")) {
+			const endIdx = line.indexOf("*/", line.indexOf("/*") + 2);
+			if (endIdx === -1) {
+				inBlockComment = true;
+				continue;
+			}
+			line = line.slice(endIdx + 2);
+			if (!line.trim() || line.trim().startsWith("//")) {
+				continue;
+			}
+		}
+		result.push({ lineNum: i + 1, text: line });
 	}
-	return line;
+	return result;
 }
 
-const files = [];
-for (const rootName of SCAN_ROOTS) {
-	const rootDir = join(repoRoot, rootName);
-	for (const pkgName of readdirSync(rootDir)) {
-		const srcDir = join(rootDir, pkgName, "src");
-		try {
-			if (statSync(srcDir).isDirectory()) {
-				collectSourceFiles(srcDir, files);
-			}
-		} catch {
-			// Package has no src/ directory
+function getNewlyAddedModules(rootDir, baseRef) {
+	if (!existsSync(join(rootDir, ".git"))) {
+		return null;
+	}
+	const runGitDiff = (range) =>
+		spawnSync("git", ["diff", "--name-only", "--diff-filter=A", range], {
+			cwd: rootDir,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+
+	let res = runGitDiff(`${baseRef}...HEAD`);
+	if (res.error || res.status !== 0) {
+		res = runGitDiff("HEAD~1..HEAD");
+	}
+	if (res.error || res.status !== 0) {
+		return null;
+	}
+
+	return res.stdout
+		.split(/\r?\n/)
+		.map((line) => toPosix(line.trim()))
+		.filter((relPath) => {
+			if (!relPath || !SRC_MODULE_RE.test(relPath)) return false;
+			if (DECLARATION_FILE_RE.test(relPath) || TEST_FILE_RE.test(relPath)) return false;
+			if (/(?:^|\/)(?:test|tests|__tests__)(?:\/|$)/.test(relPath)) return false;
+			const stem = basename(relPath, extname(relPath));
+			if (EXCLUDED_RUNTIME_ENTRYPOINTS.has(stem)) return false;
+			return existsSync(join(rootDir, relPath));
+		});
+}
+
+function extractRuntimeSpecifiers(callerRelPath, content) {
+	const ext = extname(callerRelPath);
+	const textToScan =
+		ext === ".html" || ext === ".vue"
+			? content.replace(/<!--[\s\S]*?-->/g, "")
+			: getNonCommentLines(content)
+					.map((entry) => entry.text)
+					.join("\n");
+
+	const specifiers = [];
+	for (const match of textToScan.matchAll(MODULE_SPECIFIER_RE)) {
+		const rawSpec = match[1]?.trim();
+		if (rawSpec) {
+			specifiers.push(rawSpec);
 		}
 	}
+	return specifiers;
 }
 
-const violations = [];
+function isModuleReferencedByCaller(callerRelPath, specifiers, targetRelPath) {
+	const targetNoExt = stripModuleExt(targetRelPath);
+	const targetStem = basename(targetNoExt);
+	const callerDir = posix.dirname(callerRelPath);
+	const targetSrcSuffix = targetNoExt.replace(/^(?:apps|packages)\/[^/]+\/src\//, "");
 
-for (const filePath of files) {
-	const relPath = relative(repoRoot, filePath).replaceAll("\\", "/");
-	const content = readFileSync(filePath, "utf8");
-	const lineCount = countLines(content);
-	const isAiBridge = relPath.startsWith("packages/ai-bridge/src/");
-	const allowedLines = isAiBridge
-		? MAX_SOURCE_LINES
-		: Object.hasOwn(LEGACY_LINE_LIMITS, relPath)
-			? LEGACY_LINE_LIMITS[relPath]
-			: MAX_SOURCE_LINES;
-	if (lineCount > allowedLines) {
-		violations.push(
-			`${relPath}: ${lineCount} lines exceeds limit of ${allowedLines} lines (check:lines <= ${MAX_SOURCE_LINES}; split into focused modules).`,
-		);
+	for (const rawSpec of specifiers) {
+		const cleanSpec = toPosix(rawSpec.split(/[?#]/)[0] ?? "");
+		if (!cleanSpec) continue;
+		const specNoExt = stripModuleExt(cleanSpec);
+		if (cleanSpec.startsWith("./") || cleanSpec.startsWith("../")) {
+			const resolved = posix.normalize(posix.join(callerDir, specNoExt));
+			if (resolved === targetNoExt || resolved === `${targetNoExt}/index`) {
+				return true;
+			}
+		} else if (
+			specNoExt === targetNoExt ||
+			specNoExt.endsWith(`/${targetNoExt}`) ||
+			specNoExt.endsWith(`/${targetSrcSuffix}`) ||
+			specNoExt === targetStem ||
+			specNoExt.endsWith(`/${targetStem}`)
+		) {
+			return true;
+		}
 	}
-
-	for (const match of content.matchAll(UNVALIDATED_JSON_CAST_RE)) {
-		const line = lineNumberAt(content, match.index ?? 0);
-		violations.push(
-			`${relPath}:${line}: Unvalidated .json() type cast ("${match[0].trim()}"); parse as unknown and validate at runtime.`,
-		);
-	}
-
-	for (const match of content.matchAll(REDIRECT_ERROR_RE)) {
-		const line = lineNumberAt(content, match.index ?? 0);
-		violations.push(
-			`${relPath}:${line}: Forbidden \`redirect: "error"\` detected; use \`redirect: "manual"\` with explicit 3xx fail-closed handling (and createSsrfSafeFetch() for outbound requests).`,
-		);
-	}
+	return false;
 }
 
-if (violations.length > 0) {
-	console.error("[check:guards] Static guardrail violations found:");
-	for (const v of violations) {
-		console.error(`  - ${v}`);
+function collectSrcFiles(rootDir) {
+	const files = [];
+	for (const rootName of SCAN_ROOTS) {
+		const scanRootDir = join(rootDir, rootName);
+		if (!existsSync(scanRootDir)) continue;
+		for (const pkgName of readdirSync(scanRootDir)) {
+			const srcDir = join(scanRootDir, pkgName, "src");
+			try {
+				if (statSync(srcDir).isDirectory()) {
+					collectFiles(srcDir, SOURCE_EXTENSIONS, files);
+				}
+			} catch {
+				// Package has no src/ directory
+			}
+		}
 	}
-	process.exit(1);
+	return files;
 }
 
-console.log(`[check:guards] PASS: scanned ${files.length} source files with 0 violations.`);
+function collectRuntimeCallerFiles(rootDir) {
+	const files = [];
+	for (const rootName of SCAN_ROOTS) {
+		const scanRootDir = join(rootDir, rootName);
+		if (!existsSync(scanRootDir)) continue;
+		for (const pkgName of readdirSync(scanRootDir)) {
+			const pkgDir = join(scanRootDir, pkgName);
+			try {
+				if (statSync(pkgDir).isDirectory()) {
+					collectFiles(pkgDir, RUNTIME_SCAN_EXTENSIONS, files);
+				}
+			} catch {
+				// Skip unreadable entry
+			}
+		}
+	}
+	return files;
+}
+
+function main() {
+	const { rootDir, baseRef } = parseCliArgs(process.argv.slice(2));
+	const files = collectSrcFiles(rootDir);
+	const violations = [];
+
+	for (const filePath of files) {
+		const relPath = toPosix(relative(rootDir, filePath));
+		const content = readFileSync(filePath, "utf8");
+		const lineCount = countLines(content);
+		const isAiBridge = relPath.startsWith("packages/ai-bridge/src/");
+		const allowedLines = isAiBridge
+			? MAX_SOURCE_LINES
+			: Object.hasOwn(LEGACY_LINE_LIMITS, relPath)
+				? LEGACY_LINE_LIMITS[relPath]
+				: MAX_SOURCE_LINES;
+
+		if (lineCount > allowedLines) {
+			violations.push(
+				formatViolation(
+					relPath,
+					lineCount,
+					`file has ${lineCount} lines (exceeds limit of ${allowedLines})`,
+					`split into focused modules <= ${MAX_SOURCE_LINES} lines`,
+					"packages/prompt-engine/src/compiler-helpers.ts",
+				),
+			);
+		}
+
+		for (const { lineNum, text } of getNonCommentLines(content)) {
+			for (const match of text.matchAll(UNVALIDATED_JSON_CAST_RE)) {
+				violations.push(
+					formatViolation(
+						relPath,
+						lineNum,
+						`unvalidated .json() type cast ("${match[0].trim()}")`,
+						"parse as unknown and validate at runtime before narrowing",
+						"const raw: unknown = await res.json(); if (isRecord(raw)) { ... }",
+					),
+				);
+			}
+
+			for (const _match of text.matchAll(REDIRECT_ERROR_RE)) {
+				violations.push(
+					formatViolation(
+						relPath,
+						lineNum,
+						'redirect: "error" in fetch options',
+						'use redirect: "manual" with explicit 3xx fail-closed handling and createSsrfSafeFetch()',
+						'apps/server/src/url-validator.ts (redirect: "manual")',
+					),
+				);
+			}
+
+			for (const _match of text.matchAll(RAW_CTX_PAYLOAD_RE)) {
+				violations.push(
+					formatViolation(
+						relPath,
+						lineNum,
+						"raw ctx.payload pass-through",
+						"validate and normalize payload via a typed parser before use",
+						"const payload = parseRequestPayload(ctx);",
+					),
+				);
+			}
+		}
+	}
+
+	const newlyAddedModules = getNewlyAddedModules(rootDir, baseRef);
+	if (newlyAddedModules && newlyAddedModules.length > 0) {
+		const runtimeCallers = collectRuntimeCallerFiles(rootDir).map((filePath) => {
+			const relPath = toPosix(relative(rootDir, filePath));
+			const content = readFileSync(filePath, "utf8");
+			return {
+				relPath,
+				specifiers: extractRuntimeSpecifiers(relPath, content),
+			};
+		});
+
+		for (const targetRelPath of newlyAddedModules) {
+			const referenced = runtimeCallers.some(
+				(caller) =>
+					caller.relPath !== targetRelPath &&
+					isModuleReferencedByCaller(caller.relPath, caller.specifiers, targetRelPath),
+			);
+			if (!referenced) {
+				violations.push(
+					formatViolation(
+						targetRelPath,
+						1,
+						"unreferenced new runtime module (dead or unit-test-only island)",
+						"import and wire this module into a non-test runtime entrypoint or remove it",
+						'apps/server/src/orchestrator.ts (import { ... } from "./checkpoint-utils.js")',
+					),
+				);
+			}
+		}
+	}
+
+	if (violations.length > 0) {
+		console.error("[check:guards] Static guardrail violations found:");
+		for (const v of violations) {
+			console.error(`  - ${v}`);
+		}
+		process.exit(1);
+	}
+
+	console.log(`[check:guards] PASS: scanned ${files.length} source files with 0 violations.`);
+}
+
+main();

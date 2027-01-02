@@ -21,6 +21,7 @@
 		"format": "biome format --write .",
 		"check:guards": "node ./scripts/check-static-guards.mjs",
 		"check": "npm run typecheck && npm run lint && npm run check:guards",
+		"hooks:install": "node ./scripts/install-hooks.mjs",
 		"test": "vitest run",
 		"test:watch": "vitest",
 		"test:e2e": "playwright test",
