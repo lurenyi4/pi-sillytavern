@@ -1,8 +1,9 @@
 import { readFile } from "node:fs/promises";
-import { extname } from "node:path";
+import { basename, extname } from "node:path";
 import {
 	evaluateCbs,
 	isPngBuffer,
+	isPresetJsonObject,
 	isRisumBuffer,
 	isZipBuffer,
 	parseCharacterCard,
@@ -37,13 +38,25 @@ function checkCbsWarnings(label: string, text: string): string[] {
 	return [];
 }
 
-function looksLikePresetJson(obj: Record<string, unknown>): boolean {
+function looksLikeCharacterCardJson(obj: Record<string, unknown>): boolean {
 	return (
-		Array.isArray(obj.prompts) ||
-		Array.isArray(obj.prompt_order) ||
-		Array.isArray(obj.promptTemplate) ||
-		Array.isArray(obj.promptBlocks)
+		obj.spec === "chara_card_v2" ||
+		obj.spec === "chara_card_v3" ||
+		typeof obj.first_mes === "string" ||
+		typeof obj.mes_example === "string" ||
+		(typeof obj.data === "object" &&
+			obj.data !== null &&
+			!Array.isArray(obj.data) &&
+			(typeof (obj.data as Record<string, unknown>).first_mes === "string" ||
+				typeof (obj.data as Record<string, unknown>).description === "string"))
 	);
+}
+
+function looksLikePresetJson(obj: Record<string, unknown>): boolean {
+	if (looksLikeCharacterCardJson(obj) || obj.type === "risuModule" || obj.type === "risu") {
+		return false;
+	}
+	return isPresetJsonObject(obj);
 }
 
 function looksLikeLorebookJson(obj: Record<string, unknown>): boolean {
@@ -177,9 +190,11 @@ export async function inspectFile(filePath: string): Promise<InspectSummary> {
 	}
 
 	// 4. JSON (Preset vs Lorebook vs Character Card)
-	const jsonObj = JSON.parse(new TextDecoder("utf-8").decode(bytes)) as Record<string, unknown>;
+	const rawJsonText = new TextDecoder("utf-8").decode(bytes);
+	const cleanJsonText = rawJsonText.charCodeAt(0) === 0xfeff ? rawJsonText.slice(1) : rawJsonText;
+	const jsonObj = JSON.parse(cleanJsonText) as Record<string, unknown>;
 	if (looksLikePresetJson(jsonObj)) {
-		const parsed = parsePreset(bytes);
+		const parsed = parsePreset(bytes, basename(filePath));
 		const enabledBlocks = parsed.preset.promptBlocks.filter((b) => b.enabled);
 		const tier0Blocks = enabledBlocks.filter((b) => b.tier !== 2).length;
 		const tier2Blocks = enabledBlocks.filter((b) => b.tier === 2).length;

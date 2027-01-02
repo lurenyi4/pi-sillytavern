@@ -4,6 +4,7 @@ import {
 	extractTavernHelperFromExtensions,
 	hasZipEocd,
 	isPngBuffer,
+	isPresetJsonObject,
 	isRisumBuffer,
 	isZipBuffer,
 	normalizeRegexScripts,
@@ -15,6 +16,7 @@ import {
 	parseRisumOrModuleJson,
 } from "@pi-sillytavern/risu-compat";
 import { type FileDataStore, type StoredModule, sanitizeId } from "./store.ts";
+import { presetScriptOwnerId } from "./store-script-helpers.ts";
 
 export class ImportValidationError extends Error {
 	readonly statusCode = 400;
@@ -87,30 +89,7 @@ function looksLikePresetJson(obj: Record<string, unknown>): boolean {
 	if (looksLikeCharacterCardJson(obj) || looksLikeRisuModuleJson(obj)) {
 		return false;
 	}
-	if (
-		Array.isArray(obj.prompts) ||
-		Array.isArray(obj.prompt_order) ||
-		Array.isArray(obj.promptTemplate) ||
-		Array.isArray(obj.promptBlocks) ||
-		typeof obj.openai_max_tokens === "number" ||
-		typeof obj.openai_max_context === "number" ||
-		typeof obj.max_context === "number" ||
-		typeof obj.chat_completion_source === "string" ||
-		typeof obj.sysprompt === "string"
-	) {
-		return true;
-	}
-	const hasTemp = typeof obj.temp === "number" || typeof obj.temperature === "number";
-	if (
-		hasTemp &&
-		(typeof obj.top_p === "number" ||
-			typeof obj.top_k === "number" ||
-			typeof obj.system_prompt === "string" ||
-			(typeof obj.instruct === "object" && obj.instruct !== null))
-	) {
-		return true;
-	}
-	return false;
+	return isPresetJsonObject(obj);
 }
 
 function looksLikeLorebookJson(obj: Record<string, unknown>): boolean {
@@ -278,6 +257,13 @@ async function saveParsedCharacterBundle(
 	if (scopedTavernScripts.length > 0) {
 		await store.saveTavernScripts(savedCard.id, scopedTavernScripts);
 	}
+	if (bundle.tavernHelperVariables && Object.keys(bundle.tavernHelperVariables).length > 0) {
+		const existingCharVars = await store.getScopedVariables("character", savedCard.id);
+		await store.saveScopedVariables("character", savedCard.id, {
+			...existingCharVars,
+			...bundle.tavernHelperVariables,
+		});
+	}
 	if (bundle.triggerScripts.length > 0) {
 		await store.saveTriggerScripts(savedCard.id, bundle.triggerScripts);
 	}
@@ -313,6 +299,8 @@ async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): P
 		...parsed.preset,
 		id: safeId,
 	});
+	const presetOwner = presetScriptOwnerId(saved.id);
+	const presetScope = `preset:${saved.id}` as const;
 	const rawExt = asRecord(parsed.raw.extensions);
 	const rawRegex = [
 		...(Array.isArray(rawExt?.regex_scripts) ? rawExt.regex_scripts : []),
@@ -320,8 +308,8 @@ async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): P
 	];
 	let regexScriptsCount = 0;
 	if (rawRegex.length > 0) {
-		const incoming = normalizeRegexScripts(rawRegex).map((s) => ({ ...s, scope: "global" as const }));
-		const existing = await store.listRegexScripts("global");
+		const incoming = normalizeRegexScripts(rawRegex).map((s) => ({ ...s, scope: presetScope }));
+		const existing = await store.listRegexScripts(presetOwner);
 		const seen = new Set(existing.map((s) => `${s.id}\0${s.findRegex}`));
 		const merged = [...existing];
 		for (const script of incoming) {
@@ -332,23 +320,30 @@ async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): P
 			regexScriptsCount++;
 		}
 		if (regexScriptsCount > 0) {
-			await store.saveRegexScripts("global", merged);
+			await store.saveRegexScripts(presetOwner, merged);
 		}
 	}
 	const extractedTh = extractTavernHelperFromExtensions(rawExt);
+	if (Object.keys(extractedTh.variables).length > 0) {
+		const existingPresetVars = await store.getScopedVariables("preset", saved.id);
+		await store.saveScopedVariables("preset", saved.id, {
+			...existingPresetVars,
+			...extractedTh.variables,
+		});
+	}
 	let tavernScriptsCount = 0;
 	if (extractedTh.scripts.length > 0) {
-		const existingTh = await store.listTavernScripts("global");
+		const existingTh = await store.listTavernScripts(presetOwner);
 		const seenTh = new Set(existingTh.map((s) => s.id));
 		const mergedTh = [...existingTh];
 		for (const script of extractedTh.scripts) {
 			if (seenTh.has(script.id)) continue;
 			seenTh.add(script.id);
-			mergedTh.push({ ...script, scope: "global" as const });
+			mergedTh.push({ ...script, scope: presetScope });
 			tavernScriptsCount++;
 		}
 		if (tavernScriptsCount > 0) {
-			await store.saveTavernScripts("global", mergedTh);
+			await store.saveTavernScripts(presetOwner, mergedTh);
 		}
 	}
 	return {

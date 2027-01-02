@@ -46,6 +46,8 @@ export {
 	encodeRisup,
 	encryptRisuBuffer,
 	ensureNonBuiltInPresetId,
+	isPresetJsonObject,
+	isRisuPresetObject,
 	type ParsedPreset,
 	type PresetSourceFormat,
 	parsePreset,

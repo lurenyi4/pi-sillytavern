@@ -797,6 +797,10 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 			handleRemoteGlobalAvailable(data.name, data.methods, data.snapshot);
 			return;
 		}
+		if (data.kind === "global_removed" && typeof data.name === "string") {
+			handleRemoteGlobalRemoved(data.name);
+			return;
+		}
 		if (data.kind === "global_not_found" && typeof data.name === "string") {
 			handleRemoteGlobalNotFound(data.name);
 			return;
@@ -976,7 +980,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	}
 
 	// ==================== initializeGlobal / waitGlobalInitialized (cross-iframe hub) ====================
-	var initializedGlobals = new Map();
+	var initializedGlobals = new Map(), remoteGlobals = new Set();
 	var fallbackGlobals = new Map();
 	var globalWaiters = new Map();
 	var globalCallPending = new Map();
@@ -1215,10 +1219,11 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 	function handleRemoteGlobalAvailable(name, methods, snapshot) {
 		var key = String(name);
 		var proxy = createRemoteGlobalProxy(key, methods, snapshot);
-		initializedGlobals.set(key, proxy);
+		remoteGlobals.add(key); initializedGlobals.set(key, proxy);
 		try { window[key] = proxy; } catch (_e) {}
 		resolveGlobalWaiters(key, proxy);
 	}
+	function handleRemoteGlobalRemoved(name) { var key = String(name); if (!remoteGlobals.delete(key)) return; var prev = initializedGlobals.get(key); initializedGlobals.delete(key); try { if (window[key] === prev) delete window[key]; } catch (_e) {} }
 
 	function handleRemoteGlobalNotFound(name) {
 		var key = String(name);
@@ -1286,7 +1291,7 @@ export function generateIframeClientShim(options: IframeClientShimOptions = {}):
 
 	function initializeGlobal(name, value) {
 		var key = String(name);
-		initializedGlobals.set(key, value);
+		remoteGlobals.delete(key); initializedGlobals.set(key, value);
 		try { window[key] = value; } catch (_e) {}
 		resolveGlobalWaiters(key, value);
 		try {

@@ -3,7 +3,16 @@ import { deflateSync, gunzipSync, inflateRawSync, inflateSync } from "node:zlib"
 import type { MessageRole, Preset, PromptBlock, PromptBlockTierHint } from "@pi-sillytavern/core";
 import { decodeMsgpack, encodeMsgpack } from "./binary/msgpack.ts";
 import { asNumber, asRecord, asString } from "./parse-utils.ts";
+import {
+	isPresetJsonObject,
+	isRisuPresetObject,
+	isStrongSillyTavernPresetObject,
+	isWeakSamplingSillyTavernPresetObject,
+	stripUtf8Bom,
+} from "./preset-detection.ts";
 import { decodeRPack, encodeRPack } from "./rpack.ts";
+
+export { isPresetJsonObject, isRisuPresetObject };
 
 const RISU_PRESET_SECRET = "risupreset";
 const ZERO_IV_12 = new Uint8Array(12);
@@ -317,8 +326,12 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 	};
 }
 
-function mapRisuPreset(raw: Record<string, unknown>, format: PresetSourceFormat): ParsedPreset {
-	const name = asString(raw.name, "RisuAI Preset");
+function mapRisuPreset(
+	raw: Record<string, unknown>,
+	format: PresetSourceFormat,
+	fallbackName = "RisuAI Preset",
+): ParsedPreset {
+	const name = asString(raw.name, fallbackName);
 	const rawSlug =
 		name
 			.toLowerCase()
@@ -528,25 +541,8 @@ function mapNativePreset(raw: Record<string, unknown>, fallbackName = "Imported 
 	};
 }
 
-function isSillyTavernPresetObject(raw: Record<string, unknown>): boolean {
-	return (
-		Array.isArray(raw.prompts) ||
-		Array.isArray(raw.prompt_order) ||
-		raw.openai_max_context !== undefined ||
-		raw.openai_max_tokens !== undefined ||
-		typeof raw.chat_completion_source === "string" ||
-		typeof raw.sysprompt === "string" ||
-		typeof raw.temp === "number" ||
-		(typeof raw.temperature === "number" &&
-			(typeof raw.top_p === "number" ||
-				typeof raw.top_k === "number" ||
-				typeof raw.system_prompt === "string" ||
-				typeof raw.instruct === "object"))
-	);
-}
-
 function tryParseJsonPreset(text: string, filename?: string): ParsedPreset | null {
-	const trimmed = text.trim();
+	const trimmed = stripUtf8Bom(text).trim();
 	if (!trimmed.startsWith("{")) return null;
 	try {
 		const parsed = JSON.parse(trimmed) as unknown;
@@ -556,10 +552,16 @@ function tryParseJsonPreset(text: string, filename?: string): ParsedPreset | nul
 		if (Array.isArray(rec.promptBlocks)) {
 			return mapNativePreset(rec, fallbackName);
 		}
-		if (isSillyTavernPresetObject(rec)) {
+		if (isStrongSillyTavernPresetObject(rec)) {
 			return mapSillyTavernPreset(rec, fallbackName);
 		}
-		return mapRisuPreset(rec, "risu-json");
+		if (isRisuPresetObject(rec)) {
+			return mapRisuPreset(rec, "risu-json", fallbackName);
+		}
+		if (isWeakSamplingSillyTavernPresetObject(rec)) {
+			return mapSillyTavernPreset(rec, fallbackName);
+		}
+		return mapRisuPreset(rec, "risu-json", fallbackName);
 	} catch {
 		return null;
 	}

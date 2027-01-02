@@ -99,6 +99,7 @@ import {
 	type ServerSettings,
 	type StoredModule,
 } from "./store.ts";
+import { createTurnStagingController } from "./turn-staging.ts";
 import { createSsrfSafeFetch, validateProviderBaseUrl } from "./url-validator.ts";
 
 export interface RenderedIframeBlock extends ExtractedIframeBlock {
@@ -889,24 +890,15 @@ export class ChatOrchestrator {
 		const prevGlobalJson = JSON.stringify(context.variables.global);
 		const prevMessagesList = snapshotCheckpointMessages(session.messages);
 		const prevMsgs = snapshotMessages(session.messages);
-		const host = this.createTriggerHost(session, context, { disposalEpoch: effectiveEpoch });
+		const stageMutations = options?.persistVariables === false;
+		const host = this.createTriggerHost(session, context, { disposalEpoch: effectiveEpoch, stageMutations });
 		const result = await chatState.triggerEngine.runTriggers(triggerType, context.triggerScripts, host, options);
 		if (this.isChatDisposedSince(session.id, effectiveEpoch)) {
 			return result;
 		}
-		if (options?.persistVariables === false) {
-			// Stage variable mutations in memory; only sync message mutations if any
+		if (stageMutations) {
+			// Stage both variable and message mutations in memory until turn commit (or rollback on failure/abort)
 			session.variables = { ...context.variables.chat };
-			await syncTriggerMutations(
-				this.store,
-				session.id,
-				session,
-				context.variables.chat,
-				JSON.stringify(context.variables.chat),
-				prevMsgs,
-				context.variables.global,
-				JSON.stringify(context.variables.global),
-			);
 		} else {
 			await syncTriggerMutations(
 				this.store,
@@ -935,9 +927,10 @@ export class ChatOrchestrator {
 			activeUserName: string;
 			activeUserPersona: string;
 		},
-		options: { readOnly?: boolean; disposalEpoch?: number } = {},
+		options: { readOnly?: boolean; stageMutations?: boolean; disposalEpoch?: number } = {},
 	): TriggerRuntimeHost {
 		const readOnly = options.readOnly ?? false;
+		const stageMutations = options.stageMutations ?? false;
 		const hostDisposalEpoch = options.disposalEpoch ?? this.getChatDisposalEpoch(session.id);
 		const chatVars: VariableMap = readOnly ? structuredClone(context.variables.chat) : context.variables.chat;
 		const messages: ChatMessage[] = readOnly ? session.messages.map((m) => ({ ...m })) : session.messages;
@@ -1214,7 +1207,13 @@ export class ChatOrchestrator {
 				if (chatState.dynamicInjections.length > 0) {
 					host.upsertPromptInjections(chatState.dynamicInjections);
 				}
-				const snapshot = captureRuntimeSnapshot(session, host, context.character, context.lorebooks);
+				const snapshot = captureRuntimeSnapshot(
+					session,
+					host,
+					context.character,
+					context.lorebooks,
+					context.preset?.id,
+				);
 				await helper.triggerSlash(command);
 				if (
 					this.isChatDisposedSince(session.id, hostDisposalEpoch) ||
@@ -1238,15 +1237,17 @@ export class ChatOrchestrator {
 				Object.assign(context.variables.character, nextVars.character);
 				Object.assign(context.variables.preset, nextVars.preset);
 
-				await persistRuntimeMutations(
-					this.store,
-					session.id,
-					session,
-					host,
-					context.character,
-					context.preset?.id,
-					snapshot,
-				);
+				if (!stageMutations) {
+					await persistRuntimeMutations(
+						this.store,
+						session.id,
+						session,
+						host,
+						context.character,
+						context.preset?.id,
+						snapshot,
+					);
+				}
 			},
 		};
 	}
@@ -1313,7 +1314,7 @@ export class ChatOrchestrator {
 			chatId: session.id,
 		});
 		const lorebooks = resolveActiveLorebooksForCharacter(character, allStoredLorebooks, disabledLorebookIds);
-		const regexScripts = await this.store.listRegexScriptsForCharacter(character.id, disabledModuleIds);
+		const regexScripts = await this.store.listRegexScriptsForCharacter(character.id, disabledModuleIds, preset?.id);
 		const triggerScripts = this.assembleTriggerScripts(character, storedCharTriggers, modules, session.id);
 
 		const latestMsg = session.messages[session.messages.length - 1];
@@ -1583,7 +1584,7 @@ export class ChatOrchestrator {
 				: prepared;
 			renderedMessages[i] = await this.renderMessageWithPreparedContext(session.messages[i], i, perMessagePrepared);
 		}
-		const storedTavernScripts = await this.store.listTavernScriptsForCharacter(ctx.character.id);
+		const storedTavernScripts = await this.store.listTavernScriptsForCharacter(ctx.character.id, ctx.preset?.id);
 		const tavernScripts: RenderedTavernScript[] = storedTavernScripts
 			.filter((script) => script.enabled && script.content.trim().length > 0)
 			.map((script) => ({
@@ -1654,7 +1655,7 @@ export class ChatOrchestrator {
 		const [characterVars, storedCharTriggers, regexScripts] = await Promise.all([
 			this.store.getScopedVariables("character", character.id),
 			this.store.listTriggerScripts(character.id),
-			this.store.listRegexScriptsForCharacter(character.id, disabledModuleIds),
+			this.store.listRegexScriptsForCharacter(character.id, disabledModuleIds, preset?.id),
 		]);
 		const triggerScripts = this.assembleTriggerScripts(character, storedCharTriggers, modules, session.id);
 
@@ -2294,7 +2295,7 @@ export class ChatOrchestrator {
 					host,
 				} = await this.createTavernRuntime(chatId, disposalEpoch);
 				const prevRuntimeMessages = snapshotCheckpointMessages(runtimeSession.messages);
-				const snapshot = captureRuntimeSnapshot(runtimeSession, host, character, lorebooks);
+				const snapshot = captureRuntimeSnapshot(runtimeSession, host, character, lorebooks, preset?.id);
 				slashResult = await helper.triggerSlash(body.command);
 
 				if (
@@ -2378,7 +2379,7 @@ export class ChatOrchestrator {
 			}
 			const { session, character, preset, lorebooks, host, helper, rpcHost } = runtime;
 			const prevRpcMessages = snapshotCheckpointMessages(session.messages);
-			const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks);
+			const snapshot = captureRuntimeSnapshot(session, host, character, lorebooks, preset?.id);
 
 			let rpcContextMessageId: string | undefined;
 			let rpcContextIframeName: string | undefined;
@@ -3060,82 +3061,21 @@ export class ChatOrchestrator {
 
 			const cbsVars = toCbsVariables(ctx.variables.chat);
 
-			// Snapshot all 4 variable scopes and checkpoint index BEFORE Lua `editInput` hooks run
-			// so variable edits made during `editInput` are both persisted on commit and rolled back on abort.
-			let appendedUserMsgId: string | undefined;
-			const preTurnVariables = {
-				chat: structuredClone(ctx.variables.chat),
-				global: structuredClone(ctx.variables.global),
-				character: structuredClone(ctx.variables.character),
-				preset: structuredClone(ctx.variables.preset),
-				chatJson: JSON.stringify(ctx.variables.chat),
-				globalJson: JSON.stringify(ctx.variables.global),
-				characterJson: JSON.stringify(ctx.variables.character),
-				presetJson: JSON.stringify(ctx.variables.preset),
-			};
-			const preTurnCheckpointIndex = chatState.checkpointIndex;
-
-			const commitStagedVariables = async () => {
-				if (JSON.stringify(ctx.variables.chat) !== preTurnVariables.chatJson) {
-					session.variables = { ...ctx.variables.chat };
-					await this.store.chatStore.replaceVariables(chatId, ctx.variables.chat, "chat");
-				}
-				if (JSON.stringify(ctx.variables.global) !== preTurnVariables.globalJson) {
-					await this.store.saveGlobalVariables(ctx.variables.global);
-				}
-				if (JSON.stringify(ctx.variables.character) !== preTurnVariables.characterJson) {
-					await this.store.saveScopedVariables("character", ctx.character.id, ctx.variables.character);
-				}
-				if (ctx.preset?.id && JSON.stringify(ctx.variables.preset) !== preTurnVariables.presetJson) {
-					await this.store.saveScopedVariables("preset", ctx.preset.id, ctx.variables.preset);
-				}
-			};
-
+			// Snapshot pre-turn messages, all 4 variable scopes, and checkpoint index BEFORE Lua `editInput` hooks run
+			// so staged message & variable edits are atomically committed on turn success and rolled back on failure/abort.
+			const turnStaging = createTurnStagingController({
+				store: this.store,
+				chatId,
+				session,
+				characterId: ctx.character.id,
+				presetId: ctx.preset?.id,
+				variables: ctx.variables,
+				chatState,
+			});
+			const commitStagedTurnState = () => turnStaging.commit();
 			const rollbackAppendedUserMessage = async () => {
 				rollbackPending = undefined;
-				if (appendedUserMsgId) {
-					const msgId = appendedUserMsgId;
-					appendedUserMsgId = undefined;
-					try {
-						await this.store.chatStore.deleteMessage(chatId, msgId);
-					} catch (error) {
-						if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-							throw error;
-						}
-					}
-					const idx = session.messages.findIndex((m) => m.id === msgId);
-					if (idx >= 0) {
-						session.messages.splice(idx, 1);
-					}
-				}
-				// Atomically restore all 4 variable scopes (chat, global, character, preset) and checkpoint index
-				const chatMutated = JSON.stringify(ctx.variables.chat) !== preTurnVariables.chatJson;
-				const globalMutated = JSON.stringify(ctx.variables.global) !== preTurnVariables.globalJson;
-				const charMutated = JSON.stringify(ctx.variables.character) !== preTurnVariables.characterJson;
-				const presetMutated = JSON.stringify(ctx.variables.preset) !== preTurnVariables.presetJson;
-
-				ctx.variables.chat = structuredClone(preTurnVariables.chat);
-				ctx.variables.global = structuredClone(preTurnVariables.global);
-				ctx.variables.character = structuredClone(preTurnVariables.character);
-				ctx.variables.preset = structuredClone(preTurnVariables.preset);
-				session.variables = structuredClone(preTurnVariables.chat);
-				chatState.checkpointIndex = preTurnCheckpointIndex;
-
-				// Restore disk state as well in case any pre-stream trigger slash command wrote to disk
-				if (chatMutated) {
-					await this.store.chatStore.replaceVariables(chatId, preTurnVariables.chat, "chat").catch((error) => {
-						if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-					});
-				}
-				if (globalMutated) {
-					await this.store.saveGlobalVariables(preTurnVariables.global);
-				}
-				if (charMutated) {
-					await this.store.saveScopedVariables("character", ctx.character.id, preTurnVariables.character);
-				}
-				if (ctx.preset?.id && presetMutated) {
-					await this.store.saveScopedVariables("preset", ctx.preset.id, preTurnVariables.preset);
-				}
+				await turnStaging.rollback();
 			};
 			rollbackPending = rollbackAppendedUserMessage;
 
@@ -3152,7 +3092,7 @@ export class ChatOrchestrator {
 				});
 
 				if (ctx.triggerScripts.length > 0) {
-					const editInputHost = this.createTriggerHost(session, ctx, { disposalEpoch });
+					const editInputHost = this.createTriggerHost(session, ctx, { disposalEpoch, stageMutations: true });
 					const editInputRes = await chatState.triggerEngine.runEditHooks(
 						"editInput",
 						processedUserInput,
@@ -3181,10 +3121,10 @@ export class ChatOrchestrator {
 				};
 				await this.store.chatStore.appendMessage(chatId, userMsg, now);
 				session.messages.push(userMsg);
-				appendedUserMsgId = userMsg.id;
+				turnStaging.recordDiskAppend(userMsg);
 			}
 
-			// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput), staging variable mutations until turn commit
+			// 1b. Run RisuAI `input` triggers (V1 + V2/Lua onInput), staging message & variable mutations until turn commit
 			if (ctx.triggerScripts.length > 0 && !isRegenerate && !isContinue) {
 				const inputRes = await this.runTriggersWithSync(session, ctx, "input", {
 					persistVariables: false,
@@ -3205,7 +3145,7 @@ export class ChatOrchestrator {
 					});
 				}
 				if (inputRes.stopped) {
-					await commitStagedVariables();
+					await commitStagedTurnState();
 					committed = true;
 					yield {
 						event: "done",
@@ -3425,7 +3365,7 @@ export class ChatOrchestrator {
 			});
 
 			if (ctx.triggerScripts.length > 0) {
-				const editOutHost = this.createTriggerHost(session, ctx, { disposalEpoch });
+				const editOutHost = this.createTriggerHost(session, ctx, { disposalEpoch, stageMutations: true });
 				const editOutRes = await chatState.triggerEngine.runEditHooks(
 					"editOutput",
 					outputContent,
@@ -3497,6 +3437,7 @@ export class ChatOrchestrator {
 					},
 					now,
 				);
+				turnStaging.recordDiskUpdate(targetMsg);
 				assistantMsg = targetMsg;
 			} else if (isRegenerate) {
 				const targetMsg = session.messages[regenerateTargetIndex];
@@ -3533,6 +3474,7 @@ export class ChatOrchestrator {
 					},
 					now,
 				);
+				turnStaging.recordDiskUpdate(targetMsg);
 				assistantMsg = targetMsg;
 			} else {
 				assistantMsg = {
@@ -3549,10 +3491,11 @@ export class ChatOrchestrator {
 
 				await this.store.chatStore.appendMessage(chatId, assistantMsg, now);
 				session.messages.push(assistantMsg);
+				turnStaging.recordDiskAppend(assistantMsg);
 			}
 
-			// Atomically commit all staged pre-stream variable mutations across all 4 scopes
-			await commitStagedVariables();
+			// Atomically commit all staged pre-stream message & variable mutations across all 4 scopes
+			await commitStagedTurnState();
 			committed = true;
 
 			// Run RisuAI `output` triggers (V1 + V2/Lua onOutput) and persist variable/state/chat mutations

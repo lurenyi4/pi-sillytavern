@@ -11,6 +11,15 @@ import {
 	type TranslationKey,
 	t,
 } from "./i18n.js";
+import {
+	broadcastIframeGlobalRemoved,
+	collectMergedRegexPlacements,
+	hydrateRegexPlacementCheckboxes,
+	injectIframeStorageBootstrapHtml,
+	readHostStorageEntries,
+	resetIframeBindingReadiness,
+	teardownIframeBinding,
+} from "./iframe-lifecycle.js";
 import { isImeComposing } from "./ime.js";
 import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
@@ -1065,6 +1074,7 @@ function cleanupGlobalsForWindow(win: Window): void {
 	for (const [name, rec] of Array.from(registeredIframeGlobals.entries())) {
 		if (rec.ownerWin === win) {
 			registeredIframeGlobals.delete(name);
+			broadcastIframeGlobalRemoved(name, win, iframeBindings);
 		}
 	}
 	for (const [callId, rec] of Array.from(pendingGlobalCalls.entries())) {
@@ -1105,80 +1115,34 @@ function getStorageNamespaceForBinding(binding: PluginIframeBinding): string {
 	return `${charId}:${scriptId}`;
 }
 
-function readHostStorageEntries(storage: Storage, prefix: string): Record<string, string> {
-	const entries: Record<string, string> = {};
-	let count = 0;
-	for (let i = 0; i < storage.length && count < MAX_STORAGE_KEYS_PER_NAMESPACE; i++) {
-		const fullKey = storage.key(i);
-		if (fullKey?.startsWith(prefix)) {
-			const val = storage.getItem(fullKey);
-			if (val !== null && val.length <= MAX_STORAGE_VALUE_LENGTH) {
-				entries[fullKey.slice(prefix.length)] = val;
-				count++;
-			}
-		}
-	}
-	return entries;
-}
-
-function safeJsonForInlineScript(value: unknown): string {
-	return JSON.stringify(value)
-		.replace(/</g, "\\u003c")
-		.replace(/>/g, "\\u003e")
-		.replace(/\u2028/g, "\\u2028")
-		.replace(/\u2029/g, "\\u2029")
-		.replace(/<\/(script)/gi, "<\\/$1");
-}
-
 function injectIframeStorageBootstrap(html: string, namespace: string): string {
-	const origin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "";
-	const cleaned = html
-		.replace(STORAGE_BOOTSTRAP_TAG_RE, "")
-		.replace(
-			/<script\s+src="(\/vendor\/[a-zA-Z0-9._-]+\.js)"><\/script>/g,
-			(_, p: string) => `<script src="${origin}${p}"></script>`,
-		);
-	const prefix = `${SCRIPT_STORAGE_PREFIX}${namespace}:`;
-	let localEntries: Record<string, string> = {};
-	let sessionEntries: Record<string, string> = {};
-	try {
-		localEntries = readHostStorageEntries(window.localStorage, prefix);
-	} catch {
-		// Ignore host localStorage access errors
-	}
-	try {
-		sessionEntries = readHostStorageEntries(window.sessionStorage, prefix);
-	} catch {
-		// Ignore host sessionStorage access errors
-	}
-	const hasLocal = Object.keys(localEntries).length > 0;
-	const hasSession = Object.keys(sessionEntries).length > 0;
-	if (!hasLocal && !hasSession) {
-		return cleaned;
-	}
-	const payload = safeJsonForInlineScript({
-		...(hasLocal ? { local: localEntries } : {}),
-		...(hasSession ? { session: sessionEntries } : {}),
+	return injectIframeStorageBootstrapHtml(html, namespace, {
+		prefix: SCRIPT_STORAGE_PREFIX,
+		bootstrapTagRe: STORAGE_BOOTSTRAP_TAG_RE,
+		maxKeys: MAX_STORAGE_KEYS_PER_NAMESPACE,
+		maxValueLength: MAX_STORAGE_VALUE_LENGTH,
 	});
-	const bootstrapTag = `<script data-pi-st-storage-bootstrap>window.__piStInitialStorage=${payload};</script>`;
-	if (/<head\b[^>]*>/i.test(cleaned)) {
-		return cleaned.replace(/<head\b[^>]*>/i, (match) => `${match}\n${bootstrapTag}`);
-	}
-	if (/<script\b/i.test(cleaned)) {
-		return cleaned.replace(/<script\b/i, `${bootstrapTag}\n<script`);
-	}
-	return `${bootstrapTag}\n${cleaned}`;
 }
 
 function hydrateIframeStorage(win: Window, binding: PluginIframeBinding): void {
 	try {
 		const ns = getStorageNamespaceForBinding(binding);
 		const prefix = `${SCRIPT_STORAGE_PREFIX}${ns}:`;
-		const localEntries = readHostStorageEntries(window.localStorage, prefix);
+		const localEntries = readHostStorageEntries(
+			window.localStorage,
+			prefix,
+			MAX_STORAGE_KEYS_PER_NAMESPACE,
+			MAX_STORAGE_VALUE_LENGTH,
+		);
 		if (Object.keys(localEntries).length > 0) {
 			win.postMessage({ __piStRpc: true, kind: "storage_hydrate", scope: "local", entries: localEntries }, "*");
 		}
-		const sessionEntries = readHostStorageEntries(window.sessionStorage, prefix);
+		const sessionEntries = readHostStorageEntries(
+			window.sessionStorage,
+			prefix,
+			MAX_STORAGE_KEYS_PER_NAMESPACE,
+			MAX_STORAGE_VALUE_LENGTH,
+		);
 		if (Object.keys(sessionEntries).length > 0) {
 			win.postMessage({ __piStRpc: true, kind: "storage_hydrate", scope: "session", entries: sessionEntries }, "*");
 		}
@@ -1187,17 +1151,17 @@ function hydrateIframeStorage(win: Window, binding: PluginIframeBinding): void {
 	}
 }
 
+function teardownBinding(win: Window, binding: PluginIframeBinding): void {
+	teardownIframeBinding(win, binding, { iframeBindings, iframeEventSubscriptions, cleanupGlobalsForWindow });
+}
+
 function revokeIframeBindings(options: { includeScriptRunners?: boolean } = {}): void {
 	const includeScriptRunners = options.includeScriptRunners === true;
 	for (const [win, binding] of Array.from(iframeBindings.entries())) {
 		if (!includeScriptRunners && binding.isScriptRunner) {
 			continue;
 		}
-		binding.ready = true;
-		binding.resolveReady();
-		iframeBindings.delete(win);
-		iframeEventSubscriptions.delete(win);
-		cleanupGlobalsForWindow(win);
+		teardownBinding(win, binding);
 	}
 }
 
@@ -1327,11 +1291,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 	// Tear down existing script runner bindings and iframes
 	for (const [win, binding] of Array.from(iframeBindings.entries())) {
 		if (!binding.isScriptRunner) continue;
-		binding.ready = true;
-		binding.resolveReady();
-		iframeBindings.delete(win);
-		iframeEventSubscriptions.delete(win);
-		cleanupGlobalsForWindow(win);
+		teardownBinding(win, binding);
 	}
 	host.innerHTML = "";
 	state.tavernScriptStatuses = {};
@@ -1414,13 +1374,10 @@ async function waitForConnectedIframesReady(timeoutMs = 1000): Promise<void> {
 }
 
 function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSource?: Window | null): void {
-	for (const [win, binding] of iframeBindings.entries()) {
+	for (const [win, binding] of Array.from(iframeBindings.entries())) {
 		if (excludeSource && win === excludeSource) continue;
 		if (!binding.iframe.isConnected || binding.iframe.contentWindow !== win) {
-			binding.ready = true;
-			binding.resolveReady();
-			iframeBindings.delete(win);
-			iframeEventSubscriptions.delete(win);
+			teardownBinding(win, binding);
 			continue;
 		}
 		const subs = iframeEventSubscriptions.get(win);
@@ -1493,16 +1450,36 @@ async function handleBrowserOwnedIframeRpc(
 		const nextCount = Number(targetIframe.dataset.reloadCount || "0") + 1;
 		targetIframe.dataset.reloadCount = String(nextCount);
 		const targetName = requestedName ?? targetBinding.blockId;
+		// Reset readiness synchronously before returning so waiters block until the reloaded document reports ready
+		resetIframeBindingReadiness(targetBinding);
+		if (targetBinding.isScriptRunner && targetIframe.dataset.scriptId) {
+			const scriptId = targetIframe.dataset.scriptId;
+			state.tavernScriptStatuses[scriptId] = {
+				...state.tavernScriptStatuses[scriptId],
+				status: "loading",
+				error: undefined,
+			};
+		}
 		// Schedule DOM reload right after response delivery so callers receive truthful confirmation
 		setTimeout(() => {
-			if (targetIframe.isConnected) {
-				if (targetIframe.contentWindow) {
-					iframeEventSubscriptions.delete(targetIframe.contentWindow);
+			const targetWin =
+				targetIframe.contentWindow ?? Array.from(iframeBindings.entries()).find(([, b]) => b === targetBinding)?.[0];
+			if (!targetIframe.isConnected) {
+				if (targetWin) {
+					teardownBinding(targetWin, targetBinding);
+				} else {
+					targetBinding.ready = true;
+					targetBinding.resolveReady();
 				}
-				const currentSrcdoc = targetIframe.srcdoc;
-				const reloadNs = getStorageNamespaceForBinding(targetBinding);
-				targetIframe.srcdoc = injectIframeStorageBootstrap(currentSrcdoc, reloadNs);
+				return;
 			}
+			if (targetWin) {
+				iframeEventSubscriptions.delete(targetWin);
+				cleanupGlobalsForWindow(targetWin);
+			}
+			const currentSrcdoc = targetIframe.srcdoc;
+			const reloadNs = getStorageNamespaceForBinding(targetBinding);
+			targetIframe.srcdoc = injectIframeStorageBootstrap(currentSrcdoc, reloadNs);
 		}, 0);
 		broadcastIframeEvent("iframe_reload_requested", [targetName]);
 		return { result: { reloaded: true, iframeName: targetName, reloadCount: nextCount } };
@@ -5157,7 +5134,8 @@ async function openLorebookEditor(bookId: string): Promise<void> {
 // ---- Tavern Helper Script & Regex Script Editor Modals ----
 
 let editingTavernScript: { id: string; scope: string } | null = null;
-let editingRegexScript: { id: string; scope: string } | null = null;
+let editingRegexScript: { id: string; scope: string; unknownPlacements: string[] } | null = null;
+let importedUnknownRegexPlacements: string[] = [];
 
 function populateScriptScopeSelect(selectEl: HTMLSelectElement, currentScope: string, disableSwitch: boolean): void {
 	selectEl.innerHTML = "";
@@ -5207,7 +5185,10 @@ function openTavernScriptEditor(existing?: TavernScriptSummary): void {
 function openRegexScriptEditor(existing?: RegexScriptSummary): void {
 	const modal = document.getElementById("regex-script-editor-modal");
 	if (!modal) return;
-	editingRegexScript = existing ? { id: existing.id, scope: existing.scope } : null;
+	const initialPlacements = existing?.placement?.length ? existing.placement : ["ai_output"];
+	const unknownPlacements = hydrateRegexPlacementCheckboxes(modal, initialPlacements);
+	importedUnknownRegexPlacements = [];
+	editingRegexScript = existing ? { id: existing.id, scope: existing.scope, unknownPlacements } : null;
 	el("regex-script-editor-title").textContent = existing ? t("regexEdit.editTitle") : t("regexEdit.newTitle");
 	el<HTMLInputElement>("rx-script-name").value = existing?.scriptName ?? "";
 	el<HTMLInputElement>("rx-script-find").value = existing?.findRegex ?? "";
@@ -5216,10 +5197,6 @@ function openRegexScriptEditor(existing?: RegexScriptSummary): void {
 	el<HTMLInputElement>("rx-script-prompt-only").checked = existing ? Boolean(existing.promptOnly) : false;
 	el<HTMLInputElement>("rx-script-run-on-edit").checked = existing ? existing.runOnEdit !== false : true;
 	el<HTMLInputElement>("rx-script-disabled").checked = existing ? Boolean(existing.disabled) : false;
-	const placements = new Set(existing?.placement?.length ? existing.placement : ["ai_output"]);
-	for (const cb of modal.querySelectorAll<HTMLInputElement>('input[name="rx-placement"]')) {
-		cb.checked = placements.has(cb.value);
-	}
 	const defaultScope = existing?.scope ?? "global";
 	populateScriptScopeSelect(el<HTMLSelectElement>("rx-script-scope"), defaultScope, Boolean(existing));
 	modalManager.open(modal, { initialFocus: el("rx-script-name") });
@@ -5321,6 +5298,20 @@ function setupScriptEditorModals(): void {
 			if (typeof item.promptOnly === "boolean") el<HTMLInputElement>("rx-script-prompt-only").checked = item.promptOnly;
 			if (typeof item.runOnEdit === "boolean") el<HTMLInputElement>("rx-script-run-on-edit").checked = item.runOnEdit;
 			if (typeof item.disabled === "boolean") el<HTMLInputElement>("rx-script-disabled").checked = item.disabled;
+			if (Array.isArray(item.placement)) {
+				const importedPlacements = item.placement.filter(
+					(p): p is string => typeof p === "string" && p.trim().length > 0,
+				);
+				if (importedPlacements.length > 0) {
+					const modal = el("regex-script-editor-modal");
+					const unknown = hydrateRegexPlacementCheckboxes(modal, importedPlacements);
+					if (editingRegexScript) {
+						editingRegexScript.unknownPlacements = unknown;
+					} else {
+						importedUnknownRegexPlacements = unknown;
+					}
+				}
+			}
 		} catch (error) {
 			showToast(t("toast.importJsonFailed", { error: (error as Error).message }), "error");
 		}
@@ -5337,9 +5328,10 @@ function setupScriptEditorModals(): void {
 		const promptOnly = el<HTMLInputElement>("rx-script-prompt-only").checked;
 		const runOnEdit = el<HTMLInputElement>("rx-script-run-on-edit").checked;
 		const disabled = el<HTMLInputElement>("rx-script-disabled").checked;
-		const placement = Array.from(modal.querySelectorAll<HTMLInputElement>('input[name="rx-placement"]:checked')).map(
-			(cb) => cb.value,
-		);
+		const unknownPlacements = editingRegexScript
+			? editingRegexScript.unknownPlacements
+			: importedUnknownRegexPlacements;
+		const placement = collectMergedRegexPlacements(modal, unknownPlacements);
 		if (!scriptName || !findRegex.trim()) return;
 		try {
 			if (editingRegexScript) {
@@ -5351,7 +5343,7 @@ function setupScriptEditorModals(): void {
 							scriptName,
 							findRegex,
 							replaceString,
-							placement: placement.length > 0 ? placement : ["ai_output"],
+							placement,
 							markdownOnly,
 							promptOnly,
 							runOnEdit,
@@ -5367,7 +5359,7 @@ function setupScriptEditorModals(): void {
 						scriptName,
 						findRegex,
 						replaceString,
-						placement: placement.length > 0 ? placement : ["ai_output"],
+						placement,
 						markdownOnly,
 						promptOnly,
 						runOnEdit,
@@ -5735,9 +5727,7 @@ function setupIframeRpcRelay(): void {
 		const binding = iframeBindings.get(source);
 		if (!binding?.iframe.isConnected || binding.iframe.contentWindow !== source) {
 			if (binding) {
-				binding.ready = true;
-				binding.resolveReady();
-				iframeBindings.delete(source);
+				teardownBinding(source, binding);
 			}
 			source.postMessage(
 				{
