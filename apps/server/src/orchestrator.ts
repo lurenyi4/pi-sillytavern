@@ -72,6 +72,7 @@ import {
 	type TriggerRuntimeHost,
 } from "@pi-sillytavern/risu-compat";
 import {
+	applySettlementToMessage,
 	buildSettlementCompiledPrompt,
 	computeMessageRevision,
 	isSameMessageRevision,
@@ -2254,7 +2255,15 @@ export class ChatOrchestrator {
 						});
 					}
 				}
-				const swipes = existing.swipes.map((s, i) => (i === existing.swipeId ? { ...s, content: nextContent } : s));
+				const swipes = existing.swipes.map((s, i) =>
+					i === existing.swipeId
+						? {
+								...s,
+								content: nextContent,
+								...(s.metadata?.settlement ? { metadata: stripStaleSettlementMetadata(s.metadata) } : {}),
+							}
+						: s,
+				);
 				await this.store.chatStore.updateMessage(chatId, body.messageId, {
 					content: nextContent,
 					swipes,
@@ -2810,16 +2819,21 @@ export class ChatOrchestrator {
 			}
 
 			const isLatestTurn = latestIdx === latestSession.messages.length - 1;
-			const nextVariables = isLatestTurn ? { ...latestSession.variables, ...mvuUpdates } : latestSession.variables;
+			const nextVariables = isLatestTurn ? { ...latestSession.variables, ...mvuUpdates } : undefined;
 			if (isLatestTurn && Object.keys(mvuUpdates).length > 0) {
 				await this.store.chatStore.patchVariables(chatId, mvuUpdates, "chat", settledAt);
 			}
-			const nextMeta: Record<string, unknown> = {
-				...(latestTarget.metadata ?? {}),
+			const { metadata: nextMeta, swipes: nextSwipes } = applySettlementToMessage(
+				latestTarget,
 				settlement,
-				...(isLatestTurn ? { chatVariablesSnapshot: structuredClone(nextVariables) } : {}),
-			};
-			await this.store.chatStore.updateMessage(chatId, targetMsg.id, { metadata: nextMeta }, settledAt);
+				nextVariables,
+			);
+			await this.store.chatStore.updateMessage(
+				chatId,
+				targetMsg.id,
+				{ metadata: nextMeta, swipes: nextSwipes },
+				settledAt,
+			);
 			if (isLatestTurn) {
 				await this.store.chatStore.recordSettlement(chatId, settlement, settledAt);
 			}
@@ -3391,6 +3405,7 @@ export class ChatOrchestrator {
 											...sw,
 											content: continuedContent,
 											...(rawReasoning ? { reasoning: [sw.reasoning, rawReasoning].filter(Boolean).join("\n") } : {}),
+											...(sw.metadata?.settlement ? { metadata: stripStaleSettlementMetadata(sw.metadata) } : {}),
 										}
 									: sw,
 							)

@@ -119,6 +119,7 @@ export const EN_MESSAGES = {
 	"assets.scopeGlobal": "Global",
 	"assets.scopeBound": "Bound: {name}",
 	"assets.scopeCharacter": "Character",
+	"assets.scopePreset": "Preset",
 	"assets.scopeToggleTitle": "Switch scope between Global and Character",
 	"assets.boundActiveBadge": "Active Char",
 	"assets.modules": "Modules",

@@ -24,6 +24,13 @@ import {
 import { isImeComposing } from "./ime.js";
 import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
+import {
+	buildScriptListQuery,
+	buildScriptMutationUrl,
+	classifyScriptScope,
+	createScriptScopeBadge,
+	populateScriptScopeOptions,
+} from "./script-scope-helpers.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
 import { VirtualMessageList } from "./virtual-list.js";
 
@@ -1274,7 +1281,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 
 	const scripts = (chat?.tavernScripts ?? []).filter((s) => s.enabled);
 	const nextSignature = chat
-		? `${chat.id}::${chat.characterId}::${scripts
+		? `${chat.id}::${chat.characterId}::${chat.presetId ?? ""}::${scripts
 				.map((s) => `${s.id}:${s.name}:${s.isEsModule ? 1 : 0}:${s.contentHash ?? ""}:${s.enabled ? 1 : 0}`)
 				.join("|")}`
 		: "";
@@ -1824,6 +1831,10 @@ async function persistPresetSelection(presetId: string): Promise<void> {
 				state.activeChat = updated;
 			}
 		}
+		await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId, presetId);
+		if (originChatId && state.activeChat?.id === originChatId) {
+			renderTavernScriptRunners(state.activeChat);
+		}
 		const presetName = presetId ? (findPresetById(presetId)?.name ?? presetId) : t("assets.defaultPreset");
 		showToast(t("toast.activePreset", { name: presetName }), "info");
 	} catch (error) {
@@ -1889,8 +1900,24 @@ function renderBuiltInExtensions(): void {
 	}
 }
 
-async function refreshScriptsForCharacter(characterId?: string | null): Promise<void> {
-	const query = characterId ? `?characterId=${encodeURIComponent(characterId)}` : "";
+function scriptApiUrl(
+	base: "/api/tavern-scripts" | "/api/regex-scripts",
+	scope: string,
+	id: string,
+	charId?: string | null,
+): string {
+	return buildScriptMutationUrl(
+		base,
+		scope,
+		id,
+		charId ?? state.activeChat?.characterId ?? state.activeCharacterId,
+		state.activeChat?.presetId || state.activePresetId,
+	);
+}
+
+async function refreshScriptsForCharacter(characterId?: string | null, presetId?: string | null): Promise<void> {
+	const effectivePresetId = presetId !== undefined ? presetId : state.activeChat?.presetId || state.activePresetId;
+	const query = buildScriptListQuery(characterId, effectivePresetId);
 	try {
 		const [tavernRes, regexRes] = await Promise.all([
 			apiJson<{ scripts: TavernScriptSummary[] }>(`/api/tavern-scripts${query}`).catch(() => ({ scripts: [] })),
@@ -1936,11 +1963,13 @@ function renderTavernScriptsList(): void {
 		const badges = document.createElement("div");
 		badges.className = "item-badges";
 
-		const isCharScope = script.scope === "character" || script.scope.startsWith("character:");
-		const scopeBadge = document.createElement("span");
-		scopeBadge.className = `badge ${isCharScope ? "badge-scope-character" : "badge-scope-global"}`;
-		scopeBadge.textContent = isCharScope ? t("assets.scopeCharacter") : t("assets.scopeGlobal");
-		badges.appendChild(scopeBadge);
+		badges.appendChild(
+			createScriptScopeBadge(script.scope, {
+				global: t("assets.scopeGlobal"),
+				character: t("assets.scopeCharacter"),
+				preset: t("assets.scopePreset"),
+			}),
+		);
 
 		if (script.isEsModule || runtime?.isEsModule) {
 			const esmBadge = document.createElement("span");
@@ -2013,18 +2042,11 @@ function renderTavernScriptsList(): void {
 		toggleBtn.setAttribute("data-testid", `tavern-script-toggle-${script.id}`);
 		toggleBtn.addEventListener("click", async () => {
 			const nextEnabled = !script.enabled;
-			const charQuery =
-				script.scope === "character" && (script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId)
-					? `?characterId=${encodeURIComponent(script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId ?? "")}`
-					: "";
 			try {
-				await apiJson(
-					`/api/tavern-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
-					{
-						method: "PATCH",
-						body: JSON.stringify({ enabled: nextEnabled }),
-					},
-				);
+				await apiJson(scriptApiUrl("/api/tavern-scripts", script.scope, script.id, script.characterId), {
+					method: "PATCH",
+					body: JSON.stringify({ enabled: nextEnabled }),
+				});
 				showToast(
 					t("toast.scriptToggled", {
 						name: script.name,
@@ -2050,15 +2072,10 @@ function renderTavernScriptsList(): void {
 		delBtn.setAttribute("data-testid", `tavern-script-delete-${script.id}`);
 		delBtn.addEventListener("click", async () => {
 			if (!(await confirmDeleteAsset("confirm.deleteScriptTitle", "confirm.deleteScriptDesc", script.name))) return;
-			const charQuery =
-				script.scope === "character" && (script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId)
-					? `?characterId=${encodeURIComponent(script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId ?? "")}`
-					: "";
 			try {
-				await apiJson(
-					`/api/tavern-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
-					{ method: "DELETE" },
-				);
+				await apiJson(scriptApiUrl("/api/tavern-scripts", script.scope, script.id, script.characterId), {
+					method: "DELETE",
+				});
 				showToast(t("toast.scriptDeleted", { name: script.name }), "info");
 				await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
 				if (state.activeChat) {
@@ -2106,16 +2123,15 @@ function renderRegexScriptsList(): void {
 		const badges = document.createElement("div");
 		badges.className = "item-badges";
 
-		const isCharScope = script.scope === "character" || script.scope.startsWith("character:");
-		const isModuleScope = script.scope === "module" || script.scope.startsWith("module:");
-		const scopeBadge = document.createElement("span");
-		scopeBadge.className = `badge ${isCharScope ? "badge-scope-character" : "badge-scope-global"}`;
-		scopeBadge.textContent = isCharScope
-			? t("assets.scopeCharacter")
-			: isModuleScope
-				? t("assets.modules")
-				: t("assets.scopeGlobal");
-		badges.appendChild(scopeBadge);
+		const isModuleScope = classifyScriptScope(script.scope) === "module";
+		badges.appendChild(
+			createScriptScopeBadge(script.scope, {
+				global: t("assets.scopeGlobal"),
+				character: t("assets.scopeCharacter"),
+				preset: t("assets.scopePreset"),
+				module: t("assets.modules"),
+			}),
+		);
 
 		main.append(name, badges);
 
@@ -2139,16 +2155,11 @@ function renderRegexScriptsList(): void {
 			toggleBtn.addEventListener("click", async () => {
 				const nextDisabled = enabled;
 				const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? "";
-				const charQuery =
-					script.scope === "character" && activeCharId ? `?characterId=${encodeURIComponent(activeCharId)}` : "";
 				try {
-					await apiJson(
-						`/api/regex-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
-						{
-							method: "PATCH",
-							body: JSON.stringify({ disabled: nextDisabled }),
-						},
-					);
+					await apiJson(scriptApiUrl("/api/regex-scripts", script.scope, script.id, activeCharId), {
+						method: "PATCH",
+						body: JSON.stringify({ disabled: nextDisabled }),
+					});
 					showToast(
 						t("toast.regexToggled", {
 							name: script.scriptName || script.id,
@@ -2176,13 +2187,10 @@ function renderRegexScriptsList(): void {
 				const displayName = script.scriptName || script.id;
 				if (!(await confirmDeleteAsset("confirm.deleteRegexTitle", "confirm.deleteRegexDesc", displayName))) return;
 				const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? "";
-				const charQuery =
-					script.scope === "character" && activeCharId ? `?characterId=${encodeURIComponent(activeCharId)}` : "";
 				try {
-					await apiJson(
-						`/api/regex-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
-						{ method: "DELETE" },
-					);
+					await apiJson(scriptApiUrl("/api/regex-scripts", script.scope, script.id, activeCharId), {
+						method: "DELETE",
+					});
 					showToast(t("toast.regexDeleted", { name: script.scriptName || script.id }), "info");
 					await refreshScriptsForCharacter(activeCharId || null);
 					if (state.activeChat) {
@@ -3615,7 +3623,7 @@ async function openChat(
 		await Promise.all([
 			refreshDiagnostics(chatId),
 			fetchSessionOptions(chatId),
-			refreshScriptsForCharacter(detail.characterId),
+			refreshScriptsForCharacter(detail.characterId, detail.presetId || state.activePresetId),
 		]);
 	} catch (error) {
 		if (navToken === state.navigationSeq) {
@@ -3666,7 +3674,10 @@ async function refreshAll(): Promise<void> {
 
 		syncProviderIndicators();
 		renderSidebar();
-		await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
+		await refreshScriptsForCharacter(
+			state.activeChat?.characterId ?? state.activeCharacterId,
+			state.activeChat?.presetId || state.activePresetId,
+		);
 
 		if (state.activeChat) {
 			const exists = state.chats.some((c) => c.id === state.activeChat?.id);
@@ -5147,34 +5158,22 @@ let editingRegexScript: { id: string; scope: string; unknownPlacements: string[]
 let importedUnknownRegexPlacements: string[] = [];
 
 function populateScriptScopeSelect(selectEl: HTMLSelectElement, currentScope: string, disableSwitch: boolean): void {
-	selectEl.innerHTML = "";
-	const globalOpt = document.createElement("option");
-	globalOpt.value = "global";
-	globalOpt.textContent = t("loreEdit.scopeGlobal");
-	selectEl.appendChild(globalOpt);
-
 	const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId;
-	const activeChar = activeCharId ? state.characters.find((c) => c.id === activeCharId) : undefined;
-	if (activeCharId) {
-		const charOpt = document.createElement("option");
-		charOpt.value = `character:${activeCharId}`;
-		charOpt.textContent = activeChar
-			? `${t("assets.scopeCharacter")} (${activeChar.name})`
-			: `${t("assets.scopeCharacter")} (${activeCharId})`;
-		selectEl.appendChild(charOpt);
-	}
-	if (
-		currentScope &&
-		currentScope !== "global" &&
-		!Array.from(selectEl.options).some((o) => o.value === currentScope)
-	) {
-		const customOpt = document.createElement("option");
-		customOpt.value = currentScope;
-		customOpt.textContent = currentScope;
-		selectEl.appendChild(customOpt);
-	}
-	selectEl.value = currentScope || "global";
-	selectEl.disabled = disableSwitch;
+	const activePresetId = state.activeChat?.presetId || state.activePresetId;
+	populateScriptScopeOptions({
+		selectEl,
+		currentScope,
+		disableSwitch,
+		activeCharId,
+		activeCharName: activeCharId ? state.characters.find((c) => c.id === activeCharId)?.name : null,
+		activePresetId,
+		activePresetName: activePresetId ? findPresetById(activePresetId)?.name : null,
+		labels: {
+			globalOption: t("loreEdit.scopeGlobal"),
+			character: t("assets.scopeCharacter"),
+			preset: t("assets.scopePreset"),
+		},
+	});
 }
 
 function openTavernScriptEditor(existing?: TavernScriptSummary): void {
@@ -5252,13 +5251,10 @@ function setupScriptEditorModals(): void {
 		if (!name || !content.trim()) return;
 		try {
 			if (editingTavernScript) {
-				await apiJson(
-					`/api/tavern-scripts/${encodeURIComponent(editingTavernScript.scope)}/${encodeURIComponent(editingTavernScript.id)}`,
-					{
-						method: "PATCH",
-						body: JSON.stringify({ name, content, info, enabled }),
-					},
-				);
+				await apiJson(scriptApiUrl("/api/tavern-scripts", editingTavernScript.scope, editingTavernScript.id), {
+					method: "PATCH",
+					body: JSON.stringify({ name, content, info, enabled }),
+				});
 				showToast(t("toast.scriptSaved", { name }), "success");
 			} else {
 				await apiJson("/api/tavern-scripts", {
@@ -5344,22 +5340,19 @@ function setupScriptEditorModals(): void {
 		if (!scriptName || !findRegex.trim()) return;
 		try {
 			if (editingRegexScript) {
-				await apiJson(
-					`/api/regex-scripts/${encodeURIComponent(editingRegexScript.scope)}/${encodeURIComponent(editingRegexScript.id)}`,
-					{
-						method: "PATCH",
-						body: JSON.stringify({
-							scriptName,
-							findRegex,
-							replaceString,
-							placement,
-							markdownOnly,
-							promptOnly,
-							runOnEdit,
-							disabled,
-						}),
-					},
-				);
+				await apiJson(scriptApiUrl("/api/regex-scripts", editingRegexScript.scope, editingRegexScript.id), {
+					method: "PATCH",
+					body: JSON.stringify({
+						scriptName,
+						findRegex,
+						replaceString,
+						placement,
+						markdownOnly,
+						promptOnly,
+						runOnEdit,
+						disabled,
+					}),
+				});
 				showToast(t("toast.regexSaved", { name: scriptName }), "success");
 			} else {
 				await apiJson("/api/regex-scripts", {

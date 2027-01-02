@@ -2578,6 +2578,12 @@ body {
 	background: rgba(52, 211, 153, 0.14);
 }
 
+.badge-scope-preset {
+	color: var(--accent);
+	border-color: rgba(129, 140, 248, 0.45);
+	background: rgba(129, 140, 248, 0.14);
+}
+
 .badge-scope-global {
 	color: var(--text-2);
 	border-color: var(--border);

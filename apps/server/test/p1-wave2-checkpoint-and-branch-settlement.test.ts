@@ -392,4 +392,79 @@ end
 		expect(finalSession?.variables.hp).toBe(99);
 		expect(finalSession?.variables.branch).toBe("turn2-current");
 	});
+
+	it("R1 P1 #2: backgroundSettlement updates active swipe chatVariablesSnapshot so forkChat restores settled variables", async () => {
+		const card = makeCard();
+		await store.saveCharacter(card);
+
+		const usage = {
+			inputTokens: 10,
+			outputTokens: 5,
+			cacheReadTokens: 0,
+			cacheWriteTokens: 0,
+			totalTokens: 15,
+			cacheHitRate: 0,
+		};
+		let streamTurn = 0;
+		const provider: LLMProvider = {
+			name: "faux",
+			async complete(req: GenerateRequest): Promise<GenerateResult> {
+				const payload =
+					streamTurn === 1
+						? { mvuUpdates: { hp: 80 }, suggestedOptions: ["Advance"] }
+						: { mvuUpdates: { hp: 60 }, suggestedOptions: ["Retreat"] };
+				return { provider: "faux", model: req.model, content: JSON.stringify(payload), usage };
+			},
+			async *stream(): AsyncGenerator<StreamEvent> {
+				streamTurn++;
+				const text = streamTurn === 1 ? "You take a glancing blow." : "You take another hit.";
+				yield { type: "text_delta", text };
+				yield { type: "done", content: text, usage };
+			},
+		};
+
+		const aiClient = new AIBridgeClient([provider]);
+		orchestrator = new ChatOrchestrator({ store, aiClient });
+
+		const created = await orchestrator.createChat({ characterId: card.id });
+		const chatId = created.id;
+		await store.chatStore.patchVariables(chatId, { hp: 100 }, "chat");
+
+		// Turn 1 with backgroundSettlement: hp starts at 100, settles to hp=80
+		const t1Events = await collectEvents(
+			orchestrator.generateStream(chatId, {
+				userInput: "Engage guard",
+				provider: "faux",
+				model: "faux-v1",
+				backgroundSettlement: true,
+			}),
+		);
+		expect(t1Events.some((e) => e.event === "done")).toBe(true);
+		const afterTurn1 = await store.getChat(chatId);
+		const turn1Asst = afterTurn1?.messages.at(-1);
+		expect(turn1Asst?.role).toBe("assistant");
+		expect(afterTurn1?.variables.hp).toBe(80);
+		// Active swipe snapshot must match settled hp=80, not pre-settlement hp=100
+		const turn1Swipe = turn1Asst?.swipes[turn1Asst.swipeId];
+		expect((turn1Swipe?.metadata?.chatVariablesSnapshot as Record<string, unknown> | undefined)?.hp).toBe(80);
+		expect(turn1Swipe?.metadata?.settlement).toBeDefined();
+
+		// Turn 2 updates hp=60 via backgroundSettlement
+		const t2Events = await collectEvents(
+			orchestrator.generateStream(chatId, {
+				userInput: "Press attack",
+				provider: "faux",
+				model: "faux-v1",
+				backgroundSettlement: true,
+			}),
+		);
+		expect(t2Events.some((e) => e.event === "done")).toBe(true);
+		const afterTurn2 = await store.getChat(chatId);
+		expect(afterTurn2?.variables.hp).toBe(60);
+
+		// Fork at Turn 1 assistant message: MUST yield settled hp=80 (neither pre-settlement 100 nor Turn 2's 60)
+		const forkedView = await orchestrator.forkChat(chatId, turn1Asst?.id);
+		const forkedSession = await store.getChat(forkedView.id);
+		expect(forkedSession?.variables.hp).toBe(80);
+	});
 });

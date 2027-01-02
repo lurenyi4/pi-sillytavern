@@ -104,6 +104,33 @@ export function withChatVariablesSnapshot(
 }
 
 /**
+ * Applies a committed `TurnSettlement` (and optional post-settlement `chatVariablesSnapshot`
+ * when settling the latest turn) onto both message-level metadata and the active swipe's
+ * metadata in lockstep so `resolveForkVariables()` never reads a stale pre-settlement snapshot.
+ */
+export function applySettlementToMessage(
+	msg: Pick<ChatMessage, "metadata" | "swipes" | "swipeId">,
+	settlement: TurnSettlement,
+	nextVariables?: VariableMap,
+): { metadata: Record<string, unknown>; swipes: ChatSwipe[] } {
+	const applyToBag = (bag: Record<string, unknown> | undefined): Record<string, unknown> => ({
+		...(bag ? structuredClone(bag) : {}),
+		settlement,
+		...(nextVariables ? { chatVariablesSnapshot: structuredClone(nextVariables) } : {}),
+	});
+	const metadata = applyToBag(msg.metadata);
+	const swipes = msg.swipes.map((sw, idx) =>
+		idx === msg.swipeId
+			? {
+					...sw,
+					metadata: applyToBag(sw.metadata),
+				}
+			: sw,
+	);
+	return { metadata, swipes };
+}
+
+/**
  * Resolves the chat-scoped variable map to copy when forking `source` at `cutIndex`
  * (`source.messages.slice(0, cutIndex)`).
  *
