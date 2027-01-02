@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { constants as fsConstants } from "node:fs";
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { mapWithConcurrency } from "../async-utils.ts";
 import type { ChatMessage, ChatSession, TurnSettlement, VariableMap, VariableScope } from "../types.ts";
 import { assertValidVariableScope } from "../variables.ts";
+import { appendJsonlLineWithTailHeal, rebuildMessageIndexMap } from "./jsonl-tail-heal.ts";
 
 export interface ChatSessionSummary {
 	id: string;
@@ -55,6 +55,12 @@ export interface MessageDeleteRecord {
 	timestamp: number;
 }
 
+export interface MessagesReplaceRecord {
+	type: "messages_replace";
+	messages: ChatMessage[];
+	timestamp: number;
+}
+
 export interface VariablesPatchRecord {
 	type: "variables_patch";
 	scope: VariableScope;
@@ -93,6 +99,7 @@ export type JsonlSessionRecord =
 	| MessageAppendRecord
 	| MessageUpdateRecord
 	| MessageDeleteRecord
+	| MessagesReplaceRecord
 	| VariablesPatchRecord
 	| VariablesReplaceRecord
 	| SessionMetaRecord
@@ -335,6 +342,10 @@ export class JsonlChatStore {
 				summary.messageCount += 1;
 				summary.updatedAt = Math.max(summary.updatedAt, record.timestamp);
 				break;
+			case "messages_replace":
+				summary.messageCount = record.messages.length;
+				summary.updatedAt = Math.max(summary.updatedAt, record.timestamp);
+				break;
 			case "message_update":
 			case "variables_patch":
 			case "variables_replace":
@@ -449,20 +460,7 @@ export class JsonlChatStore {
 	async appendRecord(sessionId: string, record: JsonlSessionRecord): Promise<void> {
 		const filePath = this.getSessionPath(sessionId);
 		await this.enqueue(sessionId, async () => {
-			// Open strictly existing session file without O_CREAT so an in-flight write
-			// completing after deleteSession() never recreates a headerless orphan .jsonl.
-			const handle = await open(filePath, fsConstants.O_WRONLY | fsConstants.O_APPEND);
-			try {
-				const data = Buffer.from(serializeRecord(record), "utf8");
-				let offset = 0;
-				while (offset < data.length) {
-					const { bytesWritten } = await handle.write(data, offset, data.length - offset);
-					if (bytesWritten === 0) break;
-					offset += bytesWritten;
-				}
-			} finally {
-				await handle.close();
-			}
+			await appendJsonlLineWithTailHeal(filePath, Buffer.from(serializeRecord(record), "utf8"));
 			try {
 				await this.updateSummaryOnRecordLocked(sessionId, record);
 			} catch {
@@ -498,9 +496,13 @@ export class JsonlChatStore {
 	}
 
 	async deleteMessage(sessionId: string, messageId: string, timestamp = Date.now()): Promise<void> {
+		await this.appendRecord(sessionId, { type: "message_delete", messageId, timestamp });
+	}
+
+	async replaceMessages(sessionId: string, messages: readonly ChatMessage[], timestamp = Date.now()): Promise<void> {
 		await this.appendRecord(sessionId, {
-			type: "message_delete",
-			messageId,
+			type: "messages_replace",
+			messages: messages.map((m) => structuredClone(m)),
 			timestamp,
 		});
 	}
@@ -687,11 +689,14 @@ export class JsonlChatStore {
 					const idx = messageIndexById.get(record.messageId);
 					if (idx !== undefined) {
 						session.messages.splice(idx, 1);
-						messageIndexById.clear();
-						for (let m = 0; m < session.messages.length; m++) {
-							messageIndexById.set(session.messages[m].id, m);
-						}
+						rebuildMessageIndexMap(session.messages, messageIndexById);
 					}
+					session.updatedAt = Math.max(session.updatedAt, record.timestamp);
+					break;
+				}
+				case "messages_replace": {
+					session.messages = record.messages.map((m) => structuredClone(m));
+					rebuildMessageIndexMap(session.messages, messageIndexById);
 					session.updatedAt = Math.max(session.updatedAt, record.timestamp);
 					break;
 				}

@@ -21,6 +21,7 @@ export {
 	writeCharacterCardPng,
 } from "./card-parser.ts";
 export { type CbsContext, type CbsEvalResult, evaluateCbs } from "./cbs.ts";
+export { slugifyWithHashFallback } from "./id-slug.ts";
 export {
 	isRisuStandaloneLorebookJson,
 	type LorebookMatchResult,

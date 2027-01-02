@@ -8,6 +8,7 @@ import {
 	type MessageRole,
 	matchLorebookEntries,
 } from "@pi-sillytavern/core";
+import { slugifyWithHashFallback } from "./id-slug.ts";
 import { asRecord, normalizeStringArray, readNumber } from "./parse-utils.ts";
 
 export { type LorebookMatchResult, type MatchLorebookOptions, matchLorebookEntries };
@@ -261,18 +262,20 @@ export function parseLorebook(input: unknown, options: ParseLorebookOptions = {}
 
 	if (Array.isArray(parsed)) {
 		const entries = parseLorebookEntries(parsed);
+		const name = options.name ?? options.fallbackName ?? "Lorebook";
 		return {
-			id: options.id ?? "lorebook",
-			name: options.name ?? options.fallbackName ?? "Lorebook",
+			id: options.id ?? (options.name ? slugifyWithHashFallback(name, "lorebook", "lorebook") : "lorebook"),
+			name,
 			entries,
 		};
 	}
 
 	const rec = asRecord(parsed);
 	if (!rec) {
+		const name = options.name ?? options.fallbackName ?? "Lorebook";
 		return {
-			id: options.id ?? "lorebook",
-			name: options.name ?? options.fallbackName ?? "Lorebook",
+			id: options.id ?? (options.name ? slugifyWithHashFallback(name, "lorebook", "lorebook") : "lorebook"),
+			name,
 			entries: [],
 		};
 	}
@@ -287,7 +290,7 @@ export function parseLorebook(input: unknown, options: ParseLorebookOptions = {}
 		options.id ??
 		(typeof rec.id === "string" && rec.id.trim()
 			? rec.id.trim()
-			: name.toLowerCase().replace(/[^a-z0-9]+/g, "-") || "lorebook");
+			: slugifyWithHashFallback(name, "lorebook", "lorebook"));
 
 	const description = typeof rec.description === "string" ? rec.description : undefined;
 	const scanDepth = readNumber(rec.scan_depth ?? rec.scanDepth);

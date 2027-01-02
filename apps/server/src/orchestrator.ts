@@ -106,6 +106,7 @@ import {
 } from "./store.ts";
 import {
 	createTurnStagingController,
+	resolveTurnTargetId,
 	syncHostLorebooksAndRegexToContext,
 	syncScopedVariablesInPlace,
 } from "./turn-staging.ts";
@@ -2569,12 +2570,12 @@ export class ChatOrchestrator {
 		const rawLatest = session.latestSettlement;
 		const settledMsg = rawLatest ? session.messages.find((m) => m.id === rawLatest.turnMessageId) : undefined;
 		const validLatest =
-			rawLatest && (!settledMsg || isSettlementValidForMessage(rawLatest, settledMsg))
+			rawLatest && Boolean(settledMsg) && isSettlementValidForMessage(rawLatest, settledMsg)
 				? structuredClone(rawLatest)
 				: null;
 		return {
 			chatId,
-			suggestedOptions: session.suggestedOptions ? [...session.suggestedOptions] : [],
+			suggestedOptions: validLatest ? [...validLatest.suggestedOptions] : [],
 			latestSettlement: validLatest,
 		};
 	}
@@ -2922,64 +2923,22 @@ export class ChatOrchestrator {
 			// Resolve regenerate / continue target before mutating anything
 			const isContinue = Boolean(options.continue || options.continueMessageId);
 			const isRegenerate = !isContinue && Boolean(options.regenerate || options.swipeMessageId);
-			let regenerateTargetIndex = -1;
-			let continueTargetIndex = -1;
+			let regenerateTargetMessageId: string | undefined;
+			let continueTargetMessageId: string | undefined;
 			if (isContinue) {
-				if (options.continueMessageId) {
-					continueTargetIndex = session.messages.findIndex((m) => m.id === options.continueMessageId);
-					if (continueTargetIndex < 0) {
-						yield { event: "error", data: { message: `Message "${options.continueMessageId}" not found` } };
-						return;
-					}
-					if (session.messages[continueTargetIndex].role !== "assistant") {
-						yield {
-							event: "error",
-							data: {
-								message: `Cannot continue non-assistant message "${options.continueMessageId}" (role: ${session.messages[continueTargetIndex].role})`,
-							},
-						};
-						return;
-					}
-				} else {
-					for (let i = session.messages.length - 1; i >= 0; i--) {
-						if (session.messages[i].role === "assistant") {
-							continueTargetIndex = i;
-							break;
-						}
-					}
-					if (continueTargetIndex < 0) {
-						yield { event: "error", data: { message: "No assistant message available to continue" } };
-						return;
-					}
+				const resolved = resolveTurnTargetId(session.messages, options.continueMessageId, "continue");
+				if (resolved.error || !resolved.targetId) {
+					yield { event: "error", data: { message: resolved.error ?? "No assistant message available to continue" } };
+					return;
 				}
+				continueTargetMessageId = resolved.targetId;
 			} else if (isRegenerate) {
-				if (options.swipeMessageId) {
-					regenerateTargetIndex = session.messages.findIndex((m) => m.id === options.swipeMessageId);
-					if (regenerateTargetIndex < 0) {
-						yield { event: "error", data: { message: `Message "${options.swipeMessageId}" not found` } };
-						return;
-					}
-					if (session.messages[regenerateTargetIndex].role !== "assistant") {
-						yield {
-							event: "error",
-							data: {
-								message: `Cannot retry/regenerate non-assistant message "${options.swipeMessageId}" (role: ${session.messages[regenerateTargetIndex].role})`,
-							},
-						};
-						return;
-					}
-				} else {
-					for (let i = session.messages.length - 1; i >= 0; i--) {
-						if (session.messages[i].role === "assistant") {
-							regenerateTargetIndex = i;
-							break;
-						}
-					}
-					if (regenerateTargetIndex < 0) {
-						yield { event: "error", data: { message: "No assistant message available to regenerate" } };
-						return;
-					}
+				const resolved = resolveTurnTargetId(session.messages, options.swipeMessageId, "regenerate");
+				if (resolved.error || !resolved.targetId) {
+					yield { event: "error", data: { message: resolved.error ?? "No assistant message available to regenerate" } };
+					return;
 				}
+				regenerateTargetMessageId = resolved.targetId;
 				// A regenerated swipe starts with clean message-scoped variables rather than inheriting the previous swipe's variables
 				ctx.variables.message = {};
 			}
@@ -3159,18 +3118,36 @@ export class ChatOrchestrator {
 				}
 			}
 
-			// History up to before the current user turn (or before the regenerated assistant message)
+			const continueIdx = continueTargetMessageId
+				? session.messages.findIndex((m) => m.id === continueTargetMessageId)
+				: -1;
+			const regenIdx = regenerateTargetMessageId
+				? session.messages.findIndex((m) => m.id === regenerateTargetMessageId)
+				: -1;
+			if (isContinue && (continueIdx < 0 || session.messages[continueIdx].role !== "assistant")) {
+				await rollbackAppendedUserMessage();
+				yield { event: "error", data: { message: "Continue target message was deleted or altered before generation" } };
+				return;
+			}
+			if (isRegenerate && (regenIdx < 0 || session.messages[regenIdx].role !== "assistant")) {
+				await rollbackAppendedUserMessage();
+				yield {
+					event: "error",
+					data: { message: "Regenerate target message was deleted or altered before generation" },
+				};
+				return;
+			}
 			let historyForCompile: ChatMessage[];
 			let effectiveUserInput: string | undefined = processedUserInput || undefined;
 			if (isContinue) {
-				historyForCompile = session.messages.slice(0, continueTargetIndex + 1);
+				historyForCompile = session.messages.slice(0, continueIdx + 1);
 				effectiveUserInput = undefined;
 			} else if (isRegenerate) {
-				if (regenerateTargetIndex > 0 && session.messages[regenerateTargetIndex - 1]?.role === "user") {
-					historyForCompile = session.messages.slice(0, regenerateTargetIndex - 1);
-					effectiveUserInput = session.messages[regenerateTargetIndex - 1].content;
+				if (regenIdx > 0 && session.messages[regenIdx - 1]?.role === "user") {
+					historyForCompile = session.messages.slice(0, regenIdx - 1);
+					effectiveUserInput = session.messages[regenIdx - 1].content;
 				} else {
-					historyForCompile = session.messages.slice(0, regenerateTargetIndex);
+					historyForCompile = session.messages.slice(0, regenIdx);
 					effectiveUserInput = undefined;
 				}
 			} else if (appendedUserMessageId) {
@@ -3182,8 +3159,8 @@ export class ChatOrchestrator {
 			}
 
 			const isMidHistoryTurn =
-				(isContinue && continueTargetIndex < session.messages.length - 1) ||
-				(isRegenerate && regenerateTargetIndex < session.messages.length - 1);
+				(isContinue && continueIdx < session.messages.length - 1) ||
+				(isRegenerate && regenIdx < session.messages.length - 1);
 			const checkpointAfterHistoryPrefix = Boolean(
 				chatState.checkpointMessageId &&
 					!historyForCompile.some((m) => m.id === chatState.checkpointMessageId) &&
@@ -3413,7 +3390,15 @@ export class ChatOrchestrator {
 
 			let assistantMsg: ChatMessage;
 			if (isContinue) {
-				const targetMsg = session.messages[continueTargetIndex];
+				const targetMsg = session.messages.find((m) => m.id === continueTargetMessageId);
+				if (targetMsg?.role !== "assistant") {
+					await rollbackAppendedUserMessage();
+					yield {
+						event: "error",
+						data: { message: "Continue target message was deleted or altered during editOutput" },
+					};
+					return;
+				}
 				const separator =
 					targetMsg.content.length > 0 && !/\s$/.test(targetMsg.content) && !/^\s/.test(outputContent) ? "\n\n" : "";
 				const continuedContent = `${targetMsg.content}${separator}${outputContent}`;
@@ -3462,7 +3447,15 @@ export class ChatOrchestrator {
 				turnStaging.recordDiskUpdate(targetMsg);
 				assistantMsg = targetMsg;
 			} else if (isRegenerate) {
-				const targetMsg = session.messages[regenerateTargetIndex];
+				const targetMsg = session.messages.find((m) => m.id === regenerateTargetMessageId);
+				if (targetMsg?.role !== "assistant") {
+					await rollbackAppendedUserMessage();
+					yield {
+						event: "error",
+						data: { message: "Regenerate target message was deleted or altered during editOutput" },
+					};
+					return;
+				}
 				const existingSwipes: ChatSwipe[] =
 					targetMsg.swipes.length > 0
 						? [...targetMsg.swipes]

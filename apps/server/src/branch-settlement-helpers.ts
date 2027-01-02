@@ -158,7 +158,7 @@ export function resolveForkVariables(source: ChatSession, cutIndex: number): Var
 		}
 	}
 
-	return structuredClone(source.variables);
+	return {};
 }
 
 /**

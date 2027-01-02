@@ -18,7 +18,7 @@ import {
 	type VariableMap,
 	type VariableScope,
 } from "@pi-sillytavern/core";
-import { applyRegexScripts, type CbsContext, evaluateCbs } from "@pi-sillytavern/risu-compat";
+import { applyRegexScripts, type CbsContext, evaluateCbs, slugifyWithHashFallback } from "@pi-sillytavern/risu-compat";
 import { resolveBuiltInExtensionType, TAVERN_HELPER_VERSION } from "../builtin-extensions.ts";
 import { evaluateEjs } from "../prompt-template/ejs-engine.ts";
 import {
@@ -1033,7 +1033,7 @@ export class TavernHelper {
 		const existing = this.host.getLorebook(name);
 		const cloned = cloneDeep(entries);
 		this.host.setLorebook({
-			id: existing?.id ?? `wb-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+			id: existing?.id ?? `wb-${slugifyWithHashFallback(name, "book", "book")}`,
 			name: existing?.name ?? name,
 			description: existing?.description,
 			enabled: existing?.enabled ?? true,

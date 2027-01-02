@@ -17,7 +17,8 @@ import {
 	parsePreset,
 	parseRisumOrModuleJson,
 } from "@pi-sillytavern/risu-compat";
-import { type FileDataStore, type StoredModule, sanitizeId } from "./store.ts";
+import { resolveUniqueId, sanitizeId } from "./id-utils.ts";
+import type { FileDataStore, StoredModule } from "./store.ts";
 import { presetScriptOwnerId } from "./store-script-helpers.ts";
 
 export class ImportValidationError extends Error {
@@ -169,17 +170,10 @@ async function resolveUniqueAdoptedLorebookId(
 	preferredId: string,
 	ownerCharacterId: string,
 ): Promise<string> {
-	const base = sanitizeId(preferredId, "lore");
-	let candidate = base;
-	let suffix = 2;
-	while (true) {
+	return resolveUniqueId(preferredId, "lore", async (candidate) => {
 		const existing = await store.getLorebook(candidate);
-		if (!existing || existing.boundCharacterId === ownerCharacterId) {
-			return candidate;
-		}
-		candidate = sanitizeId(`${base}-${suffix}`, "lore");
-		suffix++;
-	}
+		return !existing || existing.boundCharacterId === ownerCharacterId;
+	});
 }
 
 async function saveParsedCharacterBundle(
@@ -245,9 +239,21 @@ async function saveParsedCharacterBundle(
 		});
 	}
 
-	const allRegex: RegexScript[] = [...bundle.regexScripts];
+	const allRegex: RegexScript[] = [];
+	const seenRegexKeys = new Set<string>();
+	const addCharRegex = (script: RegexScript) => {
+		const key = `${script.id}\0${script.findRegex}\0${script.replaceString}`;
+		if (seenRegexKeys.has(key)) return;
+		seenRegexKeys.add(key);
+		allRegex.push(script);
+	};
+	for (const script of bundle.regexScripts) {
+		addCharRegex(script);
+	}
 	for (const mod of bundle.modules) {
-		allRegex.push(...mod.regexScripts);
+		for (const script of mod.regexScripts) {
+			addCharRegex(script);
+		}
 	}
 	const scopedCharRegex = allRegex.map((script) => ({
 		...script,
@@ -300,10 +306,17 @@ async function saveParsedCharacterBundle(
 }
 
 async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): Promise<ImportResult> {
-	const safeId = ensureNonBuiltInPresetId(sanitizeId(parsed.preset.id || parsed.preset.name || "preset", "preset"));
+	const preferredId = ensureNonBuiltInPresetId(
+		sanitizeId(parsed.preset.id || parsed.preset.name || "preset", "preset"),
+	);
+	const safeId = await resolveUniqueId(preferredId, "preset", async (candidate) => {
+		const normalized = ensureNonBuiltInPresetId(candidate);
+		const existing = await store.getPreset(normalized);
+		return !existing || existing.name === parsed.preset.name;
+	});
 	const saved = await store.savePreset({
 		...parsed.preset,
-		id: safeId,
+		id: ensureNonBuiltInPresetId(safeId),
 	});
 	const presetOwner = presetScriptOwnerId(saved.id);
 	const presetScope = `preset:${saved.id}` as const;
@@ -312,22 +325,21 @@ async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): P
 		...(Array.isArray(rawExt?.regex_scripts) ? rawExt.regex_scripts : []),
 		...(Array.isArray(parsed.raw.regex_scripts) ? parsed.raw.regex_scripts : []),
 	];
-	let regexScriptsCount = 0;
+	const dedupedRegex: RegexScript[] = [];
 	if (rawRegex.length > 0) {
 		const incoming = normalizeRegexScripts(rawRegex).map((s) => ({ ...s, scope: presetScope }));
-		const existing = await store.listRegexScripts(presetOwner);
-		const seen = new Set(existing.map((s) => `${s.id}\0${s.findRegex}`));
-		const merged = [...existing];
+		const seen = new Set<string>();
 		for (const script of incoming) {
 			const key = `${script.id}\0${script.findRegex}`;
 			if (seen.has(key)) continue;
 			seen.add(key);
-			merged.push(script);
-			regexScriptsCount++;
+			dedupedRegex.push(script);
 		}
-		if (regexScriptsCount > 0) {
-			await store.saveRegexScripts(presetOwner, merged);
-		}
+	}
+	if (dedupedRegex.length > 0) {
+		await store.saveRegexScripts(presetOwner, dedupedRegex);
+	} else {
+		await store.deleteRegexScripts(presetOwner);
 	}
 	const extractedTh = extractTavernHelperFromExtensions(rawExt);
 	if (Object.keys(extractedTh.variables).length > 0) {
@@ -337,20 +349,19 @@ async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): P
 			...extractedTh.variables,
 		});
 	}
-	let tavernScriptsCount = 0;
+	const dedupedTh: TavernHelperScript[] = [];
 	if (extractedTh.scripts.length > 0) {
-		const existingTh = await store.listTavernScripts(presetOwner);
-		const seenTh = new Set(existingTh.map((s) => s.id));
-		const mergedTh = [...existingTh];
+		const seenTh = new Set<string>();
 		for (const script of extractedTh.scripts) {
 			if (seenTh.has(script.id)) continue;
 			seenTh.add(script.id);
-			mergedTh.push({ ...script, scope: presetScope });
-			tavernScriptsCount++;
+			dedupedTh.push({ ...script, scope: presetScope });
 		}
-		if (tavernScriptsCount > 0) {
-			await store.saveTavernScripts(presetOwner, mergedTh);
-		}
+	}
+	if (dedupedTh.length > 0) {
+		await store.saveTavernScripts(presetOwner, dedupedTh);
+	} else {
+		await store.deleteTavernScripts(presetOwner);
 	}
 	return {
 		kind: "preset",
@@ -358,8 +369,8 @@ async function saveImportedPreset(store: FileDataStore, parsed: ParsedPreset): P
 		id: saved.id,
 		name: saved.name,
 		preset: saved,
-		regexScriptsCount,
-		tavernScriptsCount,
+		regexScriptsCount: dedupedRegex.length,
+		tavernScriptsCount: dedupedTh.length,
 		triggerScriptsCount: 0,
 		assetsCount: 0,
 	};
@@ -444,7 +455,11 @@ export async function importArtifact(
 				}),
 			"Invalid lorebook JSON",
 		);
-		const saved = await store.saveLorebook(parsed);
+		const uniqueLoreId = await resolveUniqueId(parsed.id || parsed.name || "lorebook", "lore", async (candidate) => {
+			const existing = await store.getLorebook(candidate);
+			return !existing || existing.name === parsed.name;
+		});
+		const saved = await store.saveLorebook({ ...parsed, id: uniqueLoreId });
 		return {
 			kind: "lorebook",
 			format: "json-lorebook",

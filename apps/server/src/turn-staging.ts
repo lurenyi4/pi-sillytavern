@@ -88,7 +88,8 @@ function messagesEqual(a: ChatMessage, b: ChatMessage): boolean {
 		a.reasoning === b.reasoning &&
 		a.isHidden === b.isHidden &&
 		JSON.stringify(a.swipes) === JSON.stringify(b.swipes) &&
-		JSON.stringify(a.variables ?? {}) === JSON.stringify(b.variables ?? {})
+		JSON.stringify(a.variables ?? {}) === JSON.stringify(b.variables ?? {}) &&
+		JSON.stringify(a.metadata ?? null) === JSON.stringify(b.metadata ?? null)
 	);
 }
 
@@ -108,15 +109,8 @@ export async function reconcileMessagesToDisk(
 	let mutated = false;
 
 	if (!isOrderPreservedWithTailAppends(prevOrder, targetMessages)) {
-		for (const prevId of prevOrder) {
-			await store.chatStore.deleteMessage(chatId, prevId).catch(ignoreEnoent);
-			mutated = true;
-		}
-		for (const msg of targetMessages) {
-			await store.chatStore.appendMessage(chatId, msg, msg.createdAt).catch(ignoreEnoent);
-			mutated = true;
-		}
-		return mutated;
+		await store.chatStore.replaceMessages(chatId, targetMessages).catch(ignoreEnoent);
+		return true;
 	}
 
 	const nextIds = new Set(targetMessages.map((m) => m.id));
@@ -145,12 +139,37 @@ export async function reconcileMessagesToDisk(
 					variables: msg.variables ? structuredClone(msg.variables) : {},
 					reasoning: msg.reasoning,
 					isHidden: msg.isHidden,
+					metadata: msg.metadata !== undefined ? structuredClone(msg.metadata) : undefined,
 				})
 				.catch(ignoreEnoent);
 			mutated = true;
 		}
 	}
 	return mutated;
+}
+
+export function resolveTurnTargetId(
+	messages: readonly ChatMessage[],
+	explicitId: string | undefined,
+	action: "continue" | "regenerate",
+): { targetId?: string; error?: string } {
+	if (explicitId) {
+		const target = messages.find((m) => m.id === explicitId);
+		if (!target) {
+			return { error: `Message "${explicitId}" not found` };
+		}
+		if (target.role !== "assistant") {
+			const label = action === "continue" ? "continue" : "retry/regenerate";
+			return { error: `Cannot ${label} non-assistant message "${explicitId}" (role: ${target.role})` };
+		}
+		return { targetId: target.id };
+	}
+	for (let i = messages.length - 1; i >= 0; i--) {
+		if (messages[i].role === "assistant") {
+			return { targetId: messages[i].id };
+		}
+	}
+	return { error: `No assistant message available to ${action}` };
 }
 
 export interface TurnStagingController {
@@ -214,6 +233,103 @@ export function createTurnStagingController(params: {
 		presetJson: JSON.stringify(variables.preset),
 	};
 
+	const committedState: {
+		messagesTouched: boolean;
+		chatVars: boolean;
+		globalVars?: { baseline: VariableMap; applied: VariableMap };
+		characterVars?: { baseline: VariableMap; applied: VariableMap };
+		presetVars?: { baseline: VariableMap; applied: VariableMap };
+		lorebooks: boolean;
+		regexScripts: boolean;
+	} = {
+		messagesTouched: false,
+		chatVars: false,
+		lorebooks: false,
+		regexScripts: false,
+	};
+
+	const compensateCommittedWrites = async (): Promise<void> => {
+		const compensations: Array<() => Promise<void>> = [];
+		if (committedState.regexScripts) {
+			const postCommitSnap = captureLorebookAndRegexSnapshot(character, lorebooks, regexScripts, presetId);
+			committedState.regexScripts = false;
+			compensations.push(() =>
+				persistRegexScriptMutations(store, characterId, presetId, preTurnRegexScripts, postCommitSnap),
+			);
+		}
+		if (committedState.lorebooks) {
+			const postCommitSnap = captureLorebookAndRegexSnapshot(character, lorebooks, regexScripts, presetId);
+			committedState.lorebooks = false;
+			const restoredChar: CharacterCard = {
+				...character,
+				characterBook: preTurnCharacterBook ? structuredClone(preTurnCharacterBook) : undefined,
+			};
+			compensations.push(() => persistLorebookMutations(store, restoredChar, preTurnLorebooks, postCommitSnap));
+		}
+		if (committedState.presetVars && presetId) {
+			const { baseline, applied } = committedState.presetVars;
+			committedState.presetVars = undefined;
+			compensations.push(async () => {
+				await store.applySharedVariableDelta("preset", presetId, applied, baseline);
+			});
+		}
+		if (committedState.characterVars) {
+			const { baseline, applied } = committedState.characterVars;
+			committedState.characterVars = undefined;
+			compensations.push(async () => {
+				await store.applySharedVariableDelta("character", characterId, applied, baseline);
+			});
+		}
+		if (committedState.globalVars) {
+			const { baseline, applied } = committedState.globalVars;
+			committedState.globalVars = undefined;
+			compensations.push(async () => {
+				await store.applySharedVariableDelta("global", undefined, applied, baseline);
+			});
+		}
+		if (committedState.chatVars) {
+			committedState.chatVars = false;
+			compensations.push(() => store.chatStore.replaceVariables(chatId, preTurnVars.chat, "chat").catch(ignoreEnoent));
+		}
+		if (committedState.messagesTouched) {
+			committedState.messagesTouched = false;
+			compensations.push(async () => {
+				await store.chatStore.replaceMessages(chatId, preTurnMessages).catch(ignoreEnoent);
+				diskMessages = structuredClone(preTurnMessages);
+			});
+		}
+		for (const step of compensations) {
+			await step().catch(() => {});
+		}
+	};
+
+	const restoreInMemoryState = (): void => {
+		session.messages.splice(0, session.messages.length, ...structuredClone(preTurnMessages));
+		variables.chat = structuredClone(preTurnVars.chat);
+		variables.global = structuredClone(preTurnVars.global);
+		variables.character = structuredClone(preTurnVars.character);
+		variables.preset = structuredClone(preTurnVars.preset);
+		session.variables = structuredClone(preTurnVars.chat);
+		chatState.checkpointIndex = preTurnCheckpointIndex;
+		chatState.checkpointMessageId = preTurnCheckpointMessageId;
+		chatState.dynamicInjections = structuredClone(preTurnDynamicInjections);
+		lorebooks.splice(0, lorebooks.length, ...structuredClone(preTurnLorebooks));
+		character.characterBook = preTurnCharacterBook ? structuredClone(preTurnCharacterBook) : undefined;
+		regexScripts.splice(0, regexScripts.length, ...structuredClone(preTurnRegexScripts));
+
+		const liveHost = chatState.tavernRuntime?.host;
+		if (liveHost) {
+			const existingInjectionIds = liveHost.getPromptInjections().map((inj) => inj.id);
+			if (existingInjectionIds.length > 0) {
+				liveHost.removePromptInjections(existingInjectionIds);
+			}
+			if (preTurnDynamicInjections.length > 0) {
+				liveHost.upsertPromptInjections(structuredClone(preTurnDynamicInjections));
+			}
+			liveHost.syncContext({ session, character, lorebooks, variables, regexScripts });
+		}
+	};
+
 	return {
 		recordDiskAppend(msg: ChatMessage): void {
 			diskMessages.push(structuredClone(msg));
@@ -225,75 +341,62 @@ export function createTurnStagingController(params: {
 			}
 		},
 		async commit(): Promise<void> {
-			const messagesMutated = await reconcileMessagesToDisk(store, chatId, diskMessages, session.messages);
-			if (messagesMutated) {
-				diskMessages = structuredClone(session.messages);
-				session.updatedAt = Math.max(session.updatedAt, Date.now());
+			try {
+				committedState.messagesTouched = true;
+				const messagesMutated = await reconcileMessagesToDisk(store, chatId, diskMessages, session.messages);
+				if (messagesMutated) {
+					diskMessages = structuredClone(session.messages);
+					session.updatedAt = Math.max(session.updatedAt, Date.now());
+				} else {
+					committedState.messagesTouched = false;
+				}
+				if (JSON.stringify(variables.chat) !== preTurnVars.chatJson) {
+					session.variables = { ...variables.chat };
+					await store.chatStore.replaceVariables(chatId, variables.chat, "chat");
+					committedState.chatVars = true;
+				}
+				if (JSON.stringify(variables.global) !== preTurnVars.globalJson) {
+					const targetGlobal = structuredClone(variables.global);
+					variables.global = await store.applySharedVariableDelta(
+						"global",
+						undefined,
+						preTurnVars.global,
+						targetGlobal,
+					);
+					committedState.globalVars = { baseline: preTurnVars.global, applied: targetGlobal };
+				}
+				if (JSON.stringify(variables.character) !== preTurnVars.characterJson) {
+					const targetChar = structuredClone(variables.character);
+					variables.character = await store.applySharedVariableDelta(
+						"character",
+						characterId,
+						preTurnVars.character,
+						targetChar,
+					);
+					committedState.characterVars = { baseline: preTurnVars.character, applied: targetChar };
+				}
+				if (presetId && JSON.stringify(variables.preset) !== preTurnVars.presetJson) {
+					const targetPreset = structuredClone(variables.preset);
+					variables.preset = await store.applySharedVariableDelta("preset", presetId, preTurnVars.preset, targetPreset);
+					committedState.presetVars = { baseline: preTurnVars.preset, applied: targetPreset };
+				}
+				committedState.lorebooks = true;
+				await persistLorebookMutations(store, character, lorebooks, preTurnLorebookAndRegex);
+				committedState.regexScripts = true;
+				await persistRegexScriptMutations(store, characterId, presetId, regexScripts, preTurnLorebookAndRegex);
+			} catch (error) {
+				await compensateCommittedWrites();
+				restoreInMemoryState();
+				throw error;
 			}
-			if (JSON.stringify(variables.chat) !== preTurnVars.chatJson) {
-				session.variables = { ...variables.chat };
-				await store.chatStore.replaceVariables(chatId, variables.chat, "chat");
-			}
-			if (JSON.stringify(variables.global) !== preTurnVars.globalJson) {
-				variables.global = await store.applySharedVariableDelta(
-					"global",
-					undefined,
-					preTurnVars.global,
-					variables.global,
-				);
-			}
-			if (JSON.stringify(variables.character) !== preTurnVars.characterJson) {
-				variables.character = await store.applySharedVariableDelta(
-					"character",
-					characterId,
-					preTurnVars.character,
-					variables.character,
-				);
-			}
-			if (presetId && JSON.stringify(variables.preset) !== preTurnVars.presetJson) {
-				variables.preset = await store.applySharedVariableDelta(
-					"preset",
-					presetId,
-					preTurnVars.preset,
-					variables.preset,
-				);
-			}
-			await persistLorebookMutations(store, character, lorebooks, preTurnLorebookAndRegex);
-			await persistRegexScriptMutations(store, characterId, presetId, regexScripts, preTurnLorebookAndRegex);
 		},
 		async rollback(): Promise<void> {
-			// Restore in-memory messages and reconcile disk back to preTurnMessages
-			session.messages.splice(0, session.messages.length, ...structuredClone(preTurnMessages));
+			const chatMutated = committedState.chatVars || JSON.stringify(variables.chat) !== preTurnVars.chatJson;
+			await compensateCommittedWrites();
+			// Restore in-memory state and reconcile any pre-commit disk writes back to preTurnMessages
+			restoreInMemoryState();
 			await reconcileMessagesToDisk(store, chatId, diskMessages, preTurnMessages);
 			diskMessages = structuredClone(preTurnMessages);
-
-			const chatMutated = JSON.stringify(variables.chat) !== preTurnVars.chatJson;
-
-			// Discard uncommitted in-memory shared-scope deltas without writing back to disk so
-			// concurrent chats' committed updates to global/character/preset scopes are never clobbered.
-			variables.chat = structuredClone(preTurnVars.chat);
-			variables.global = structuredClone(preTurnVars.global);
-			variables.character = structuredClone(preTurnVars.character);
-			variables.preset = structuredClone(preTurnVars.preset);
-			session.variables = structuredClone(preTurnVars.chat);
-			chatState.checkpointIndex = preTurnCheckpointIndex;
-			chatState.checkpointMessageId = preTurnCheckpointMessageId;
-			chatState.dynamicInjections = structuredClone(preTurnDynamicInjections);
-			lorebooks.splice(0, lorebooks.length, ...structuredClone(preTurnLorebooks));
-			character.characterBook = preTurnCharacterBook ? structuredClone(preTurnCharacterBook) : undefined;
-			regexScripts.splice(0, regexScripts.length, ...structuredClone(preTurnRegexScripts));
-
-			const liveHost = chatState.tavernRuntime?.host;
-			if (liveHost) {
-				const existingInjectionIds = liveHost.getPromptInjections().map((inj) => inj.id);
-				if (existingInjectionIds.length > 0) {
-					liveHost.removePromptInjections(existingInjectionIds);
-				}
-				if (preTurnDynamicInjections.length > 0) {
-					liveHost.upsertPromptInjections(structuredClone(preTurnDynamicInjections));
-				}
-				liveHost.syncContext({ session, character, lorebooks, variables, regexScripts });
-			}
 
 			if (chatMutated) {
 				await store.chatStore.replaceVariables(chatId, preTurnVars.chat, "chat").catch(ignoreEnoent);

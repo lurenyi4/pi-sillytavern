@@ -86,10 +86,21 @@ export function prepareCliCompatState(input: {
 	}
 
 	const regexScripts: RegexScript[] = [];
+	const seenRegexKeys = new Set<string>();
+	const addRegexScript = (script: RegexScript) => {
+		const key = `${script.id}\0${script.findRegex}\0${script.replaceString}`;
+		if (seenRegexKeys.has(key)) return;
+		seenRegexKeys.add(key);
+		regexScripts.push(script);
+	};
 	if (input.cardBundle) {
-		regexScripts.push(...input.cardBundle.regexScripts);
+		for (const script of input.cardBundle.regexScripts) {
+			addRegexScript(script);
+		}
 		for (const mod of input.cardBundle.modules) {
-			regexScripts.push(...mod.regexScripts);
+			for (const script of mod.regexScripts) {
+				addRegexScript(script);
+			}
 		}
 	}
 	if (input.parsedPreset) {

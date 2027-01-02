@@ -2,6 +2,7 @@ import { createCipheriv, createDecipheriv, createHash } from "node:crypto";
 import { deflateSync, gunzipSync, inflateRawSync, inflateSync } from "node:zlib";
 import type { MessageRole, Preset, PromptBlock, PromptBlockTierHint } from "@pi-sillytavern/core";
 import { decodeMsgpack, encodeMsgpack } from "./binary/msgpack.ts";
+import { slugifyWithHashFallback } from "./id-slug.ts";
 import { asNumber, asRecord, asString } from "./parse-utils.ts";
 import {
 	isPresetJsonObject,
@@ -269,11 +270,7 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 	}
 
 	const name = asString(raw.name, fallbackName);
-	const rawSlug =
-		name
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, "-")
-			.replace(/^-|-$/g, "") || "sillytavern-preset";
+	const rawSlug = slugifyWithHashFallback(name, "sillytavern-preset", "sillytavern-preset");
 	const id = ensureNonBuiltInPresetId(rawSlug);
 
 	// Support Text Completion / Chat Completion single system prompt fields when `prompts` array is absent
@@ -332,11 +329,7 @@ function mapRisuPreset(
 	fallbackName = "RisuAI Preset",
 ): ParsedPreset {
 	const name = asString(raw.name, fallbackName);
-	const rawSlug =
-		name
-			.toLowerCase()
-			.replace(/[^a-z0-9]+/g, "-")
-			.replace(/^-|-$/g, "") || "risu-preset";
+	const rawSlug = slugifyWithHashFallback(name, "risu-preset", "risu-preset");
 	const id = ensureNonBuiltInPresetId(rawSlug);
 
 	const promptBlocks: PromptBlock[] = [];
@@ -492,10 +485,7 @@ function mapNativePreset(raw: Record<string, unknown>, fallbackName = "Imported 
 	const baseId =
 		rawId && !RESERVED_BUILT_IN_PRESET_ID_RE.test(rawId.trim())
 			? rawId
-			: name
-					.toLowerCase()
-					.replace(/[^a-z0-9]+/g, "-")
-					.replace(/^-|-$/g, "") || "imported-preset";
+			: slugifyWithHashFallback(name, "imported-preset", "imported-preset");
 	const id = ensureNonBuiltInPresetId(baseId);
 	const rawBlocks = Array.isArray(raw.promptBlocks) ? raw.promptBlocks : [];
 	const promptBlocks: PromptBlock[] = [];

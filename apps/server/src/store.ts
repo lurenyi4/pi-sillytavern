@@ -28,6 +28,7 @@ import {
 } from "@pi-sillytavern/core";
 import { extractTavernHelperFromExtensions, normalizeRegexScripts } from "@pi-sillytavern/risu-compat";
 import { isReservedBuiltInPresetId } from "./builtin-presets.ts";
+import { assertSafeId, ensureNonReservedOwnerId, resolveUniqueId, SAFE_ID_RE, sanitizeId } from "./id-utils.ts";
 import {
 	collectRegexOwnerFilters,
 	isModuleActiveForContext,
@@ -36,6 +37,8 @@ import {
 	resolveTavernOwnerScope,
 } from "./store-script-helpers.ts";
 import { type SharedVariableScope, SharedVariableStore } from "./variable-scope-lock.ts";
+
+export { sanitizeId };
 
 export type ModuleScope = "global" | "character" | "chat";
 
@@ -317,22 +320,6 @@ const DEFAULT_SETTINGS: ServerSettings = {
 	activePresetId: "",
 };
 
-const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
-
-export function sanitizeId(raw: string, fallbackPrefix = "item"): string {
-	const cleaned = raw.replace(/[^a-zA-Z0-9._-]+/g, "_").replace(/^_+|_+$/g, "");
-	if (!cleaned || cleaned.includes("..")) {
-		return `${fallbackPrefix}-${randomUUID().slice(0, 8)}`;
-	}
-	return cleaned.slice(0, 96);
-}
-
-function assertSafeId(id: string): void {
-	if (!id || !SAFE_ID_RE.test(id) || id.includes("..")) {
-		throw new Error(`Invalid resource id: "${id}"`);
-	}
-}
-
 async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
 	await mkdir(dirname(filePath), { recursive: true });
 	const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
@@ -507,13 +494,11 @@ export class FileDataStore {
 				}
 
 				if (!adopted) {
-					const baseId = sanitizeId(embedded.id || `${char.id}-book`, "lore");
-					let candidateId = baseId;
-					let suffix = 2;
-					while (usedIds.has(candidateId)) {
-						candidateId = sanitizeId(`${baseId}-${suffix}`, "lore");
-						suffix++;
-					}
+					const candidateId = await resolveUniqueId(
+						embedded.id || `${char.id}-book`,
+						"lore",
+						(candidate) => !usedIds.has(candidate),
+					);
 					usedIds.add(candidateId);
 					adopted = {
 						...embedded,
@@ -636,14 +621,7 @@ export class FileDataStore {
 	}
 
 	async allocateUniqueLorebookId(preferredId: string): Promise<string> {
-		const base = sanitizeId(preferredId, "lore");
-		let candidate = base;
-		let suffix = 2;
-		while (await this.getLorebook(candidate)) {
-			candidate = sanitizeId(`${base}-${suffix}`, "lore");
-			suffix++;
-		}
-		return candidate;
+		return resolveUniqueId(preferredId, "lore", async (candidate) => !(await this.getLorebook(candidate)));
 	}
 
 	// ---- Settings ----
@@ -868,7 +846,7 @@ export class FileDataStore {
 	}
 
 	async saveCharacter(card: CharacterCard): Promise<CharacterCard> {
-		const id = sanitizeId(card.id || card.name || "character", "char");
+		const id = ensureNonReservedOwnerId(sanitizeId(card.id || card.name || "character", "char"), "char");
 		const normalized: CharacterCard = { ...card, id };
 		await atomicWriteJson(join(this.charactersDir, `${id}.json`), normalized);
 		return normalized;
@@ -1130,7 +1108,7 @@ export class FileDataStore {
 	}
 
 	async saveModule(mod: StoredModule): Promise<StoredModule> {
-		const id = sanitizeId(mod.id || mod.name || "module", "mod");
+		const id = ensureNonReservedOwnerId(sanitizeId(mod.id || mod.name || "module", "mod"), "mod");
 		const normalized: StoredModule = {
 			...mod,
 			id,
@@ -1256,7 +1234,10 @@ export class FileDataStore {
 	}
 
 	async saveRegexScripts(ownerId: string, scripts: RegexScript[]): Promise<void> {
-		const safeOwner = sanitizeId(ownerId, "regex");
+		const safeOwner =
+			parsePresetScriptOwnerId(ownerId) !== null && SAFE_ID_RE.test(ownerId) && !ownerId.includes("..")
+				? ownerId
+				: sanitizeId(ownerId, "regex");
 		await atomicWriteJson(join(this.regexDir, `${safeOwner}.json`), scripts);
 	}
 
@@ -1311,7 +1292,10 @@ export class FileDataStore {
 	}
 
 	async saveTavernScripts(ownerId: string, scripts: TavernHelperScript[]): Promise<void> {
-		const safeOwner = sanitizeId(ownerId, "tavern");
+		const safeOwner =
+			parsePresetScriptOwnerId(ownerId) !== null && SAFE_ID_RE.test(ownerId) && !ownerId.includes("..")
+				? ownerId
+				: sanitizeId(ownerId, "tavern");
 		const scope = resolveTavernOwnerScope(safeOwner);
 		const tagged = scripts.map((script) => ({ ...script, scope }));
 		await atomicWriteJson(join(this.tavernScriptsDir, `${safeOwner}.json`), tagged);
