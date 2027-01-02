@@ -55,9 +55,12 @@ import {
 } from "@pi-sillytavern/plugin-compat";
 import {
 	type CacheComparisonReport,
+	type CacheMissDiagnosis,
 	type CompiledPrompt,
 	type DynamicInjection,
 	PromptCacheAnalyzer,
+	type SessionCacheDiagnosticsSummary,
+	SessionCacheDiagnosticsTracker,
 } from "@pi-sillytavern/prompt-engine";
 import {
 	applyRegexScripts,
@@ -82,6 +85,7 @@ import {
 	withChatVariablesSnapshot,
 } from "./branch-settlement-helpers.ts";
 import { getBuiltInPreset, getBuiltInPresets } from "./builtin-presets.ts";
+import { createEmptySessionCacheSummary, recordAndBuildTurnDiagnostic } from "./cache-diagnostics-helper.ts";
 import { resolveNextCheckpointAnchor, snapshotCheckpointMessages } from "./checkpoint-utils.ts";
 import { resolveEffectiveMaxContextTokens } from "./compat-prompt-helpers.ts";
 import {
@@ -199,6 +203,7 @@ export interface CacheTurnDiagnostic {
 	tier1PrefixPreserved: boolean;
 	expectedPrefixHitRatio: number;
 	warnings: string[];
+	diagnosis?: CacheMissDiagnosis;
 }
 
 export type GenerateSseEvent =
@@ -252,6 +257,7 @@ export type GenerateSseEvent =
 				usage: UsageMetrics;
 				providerUsageReported: boolean;
 				cacheReport?: CacheComparisonReport;
+				cacheDiagnosis?: CacheMissDiagnosis;
 				settlement?: TurnSettlement;
 				suggestedOptions?: string[];
 				stoppedByTrigger?: boolean;
@@ -312,6 +318,7 @@ interface ChatRuntimeState {
 	checkpointMessageId?: string;
 	dynamicInjections: SlashRunnerPromptInjection[];
 	diagnostics: CacheTurnDiagnostic[];
+	cacheTracker: SessionCacheDiagnosticsTracker;
 	triggerEngine: TriggerEngine;
 	startTriggered: boolean;
 	activeEditRequestDepth: number;
@@ -492,6 +499,7 @@ export class ChatOrchestrator {
 				checkpointIndex: 0,
 				dynamicInjections: [],
 				diagnostics: [],
+				cacheTracker: new SessionCacheDiagnosticsTracker(),
 				triggerEngine: new TriggerEngine(),
 				startTriggered: false,
 				activeEditRequestDepth: 0,
@@ -2532,12 +2540,14 @@ export class ChatOrchestrator {
 		chatId: string;
 		turns: CacheTurnDiagnostic[];
 		latest?: CacheTurnDiagnostic;
+		summary: SessionCacheDiagnosticsSummary;
 	} {
 		const state = this.chatStates.get(chatId);
 		return {
 			chatId,
 			turns: state ? [...state.diagnostics] : [],
 			latest: state ? state.diagnostics[state.diagnostics.length - 1] : undefined,
+			summary: state ? state.cacheTracker.getSummary() : createEmptySessionCacheSummary(),
 		};
 	}
 
@@ -3270,6 +3280,7 @@ export class ChatOrchestrator {
 			let rawContent = "";
 			let rawReasoning = "";
 			let providerUsageReported = false;
+			let explicitCacheUsed: boolean | undefined;
 			let sawDone = false;
 			let finalUsage: UsageMetrics = {
 				inputTokens: compiled.totalEstimatedTokens,
@@ -3278,14 +3289,18 @@ export class ChatOrchestrator {
 				totalTokens: compiled.totalEstimatedTokens,
 			};
 
+			const requestSentAtMs = Date.now();
+			const effectiveTemperature = options.temperature ?? settings.temperature ?? ctx.preset?.temperature;
+			const effectiveTopP = options.topP ?? settings.topP ?? ctx.preset?.topP;
+			const effectiveMaxTokens = options.maxTokens ?? settings.maxTokens ?? ctx.preset?.maxTokens;
 			try {
 				for await (const evt of provider.stream({
 					compiledPrompt: compiled,
 					model,
-					temperature: options.temperature ?? settings.temperature ?? ctx.preset?.temperature,
-					topP: options.topP ?? settings.topP ?? ctx.preset?.topP,
+					temperature: effectiveTemperature,
+					topP: effectiveTopP,
 					topK: ctx.preset?.topK,
-					maxTokens: options.maxTokens ?? settings.maxTokens ?? ctx.preset?.maxTokens,
+					maxTokens: effectiveMaxTokens,
 					stopSequences: ctx.preset?.stopSequences,
 					signal: controller.signal,
 					cache: {
@@ -3298,7 +3313,9 @@ export class ChatOrchestrator {
 						yield { event: "error", data: { message: "Generation aborted" } };
 						return;
 					}
-					if (evt.type === "reasoning_delta") {
+					if (evt.type === "start") {
+						explicitCacheUsed = evt.explicitCacheUsed;
+					} else if (evt.type === "reasoning_delta") {
 						rawReasoning += evt.text;
 						yield { event: "thinking", data: { text: evt.text } };
 					} else if (evt.type === "text_delta") {
@@ -3537,30 +3554,32 @@ export class ChatOrchestrator {
 
 			// 8. Record cache diagnostics for this turn (never overwrite real provider readback with theoretical estimate)
 			chatState.lastCompiled = compiled;
-			chatState.diagnostics.push({
+			const { diagnosis: cacheDiagnosis, record: diagnosticRecord } = recordAndBuildTurnDiagnostic({
+				tracker: chatState.cacheTracker,
+				provider,
+				providerName,
+				model,
+				settings,
+				piConfig: this.piConfig,
+				compiled,
+				sessionId: session.id,
+				requestSentAtMs,
+				explicitCacheUsed,
+				providerUsageReported,
+				finalUsage,
+				temperature: effectiveTemperature,
+				topP: effectiveTopP,
+				topK: ctx.preset?.topK,
+				maxTokens: effectiveMaxTokens,
 				turn: chatState.diagnostics.length + 1,
 				timestamp: now,
-				provider: providerName,
-				model,
-				prefixHash: compiled.tier0.prefixHash,
-				stablePrefixHash: compiled.stablePrefixHash,
-				tier0Tokens: compiled.tier0.estimatedTokens,
-				tier1Tokens: compiled.tier1.estimatedTokens,
-				tier2Tokens: compiled.tier2.estimatedTokens,
-				totalTokens: finalUsage.inputTokens || compiled.totalEstimatedTokens,
 				maxContextTokens: effectiveMaxContextTokens,
-				...(providerUsageReported && typeof finalUsage.cacheReadTokens === "number"
-					? {
-							cacheReadTokens: finalUsage.cacheReadTokens,
-							cacheHitRate: finalUsage.cacheHitRate ?? 0,
-						}
-					: {}),
-				providerUsageReported,
 				tier0Preserved: cacheReport?.tier0Preserved ?? true,
 				tier1PrefixPreserved: cacheReport?.tier1PrefixPreserved ?? true,
 				expectedPrefixHitRatio: cacheReport?.expectedPrefixHitRatio ?? 0,
 				warnings: combinedWarnings,
 			});
+			chatState.diagnostics.push(diagnosticRecord);
 
 			// 9. Render message for UI (hooks + editdisplay + Lua editDisplay + iframe extraction)
 			const rendered = await this.renderMessageForDisplay(
@@ -3614,6 +3633,7 @@ export class ChatOrchestrator {
 					usage: finalUsage,
 					providerUsageReported,
 					...(cacheReport ? { cacheReport } : {}),
+					cacheDiagnosis,
 					...(settlement ? { settlement, suggestedOptions: settlement.suggestedOptions } : {}),
 					...(combinedWarnings.length > 0 ? { warnings: combinedWarnings } : {}),
 				},

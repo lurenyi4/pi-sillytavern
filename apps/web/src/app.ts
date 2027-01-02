@@ -1,4 +1,10 @@
 import { wrapBackgroundHtmlWithCsp } from "./background-csp.js";
+import {
+	type CacheMissDiagnosisPayload,
+	renderCacheDiagnosticsHud,
+	resetCacheDiagnosticsHud,
+	type SessionCacheDiagnosticsSummaryPayload,
+} from "./cache-diagnostics-hud.js";
 import { formatCacheHudUsage } from "./cache-hud-format.js";
 import {
 	getLocale,
@@ -419,7 +425,9 @@ interface CacheDiagnosticsResponse {
 		expectedPrefixHitRatio?: number;
 		tier0Preserved: boolean;
 		warnings: string[];
+		diagnosis?: CacheMissDiagnosisPayload;
 	}>;
+	summary?: SessionCacheDiagnosticsSummaryPayload;
 }
 
 const PROVIDER_MODELS: Record<ProviderKind, string[]> = {
@@ -3335,6 +3343,7 @@ function resetCacheHud(): void {
 	stableEl.textContent = "--";
 	stableEl.style.color = "";
 	updateTierBudgetBar(0, 0, 0, DEFAULT_MAX_CONTEXT_TOKENS);
+	resetCacheDiagnosticsHud();
 	const warnList = el<HTMLUListElement>("hud-warnings");
 	warnList.innerHTML = `<li class="warning-ok">${escapeHtml(t("hud.noLeaks"))}</li>`;
 	el<HTMLUListElement>("hud-history").innerHTML = "";
@@ -3544,6 +3553,7 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 					providerUsageReported: latest.providerUsageReported,
 				},
 			);
+			renderCacheDiagnosticsHud(latest.diagnosis, diag.summary);
 		} else {
 			resetCacheHud();
 		}

@@ -2861,5 +2861,137 @@ body {
 	white-space: normal;
 }
 
+.hud-diag-card {
+	background: var(--bg-2);
+	border: 1px solid var(--border);
+	border-radius: var(--radius);
+	padding: 10px;
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+	font-size: 12px;
+}
+
+.hud-diag-empty {
+	color: var(--text-muted);
+	font-size: 11.5px;
+	line-height: 1.4;
+}
+
+.hud-diag-primary-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 6px;
+	flex-wrap: wrap;
+}
+
+.hud-diag-badge {
+	display: inline-flex;
+	align-items: center;
+	padding: 2px 8px;
+	border-radius: 999px;
+	font-size: 11px;
+	font-weight: 600;
+	border: 1px solid transparent;
+}
+
+.diag-badge-hit {
+	color: var(--tier0);
+	background: rgba(34, 197, 94, 0.14);
+	border-color: rgba(34, 197, 94, 0.35);
+}
+
+.diag-badge-warmup {
+	color: var(--accent);
+	background: rgba(99, 102, 241, 0.14);
+	border-color: rgba(99, 102, 241, 0.35);
+}
+
+.diag-badge-warn {
+	color: var(--tier2);
+	background: rgba(245, 158, 11, 0.14);
+	border-color: rgba(245, 158, 11, 0.35);
+}
+
+.diag-badge-miss {
+	color: var(--danger);
+	background: var(--danger-bg);
+	border-color: rgba(248, 113, 113, 0.4);
+}
+
+.hud-diag-code {
+	font-size: 10px;
+	color: var(--text-muted);
+}
+
+.hud-diag-secondary {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 4px;
+}
+
+.hud-diag-chip {
+	font-size: 10.5px;
+	padding: 1px 6px;
+	border-radius: 4px;
+	background: var(--bg-3);
+	border: 1px solid var(--border);
+	color: var(--text-soft);
+}
+
+.hud-diag-meta {
+	font-size: 11px;
+	color: var(--text-muted);
+	line-height: 1.35;
+}
+
+.hud-diag-meta-label {
+	font-size: 10.5px;
+	font-weight: 600;
+	color: var(--text-muted);
+}
+
+.hud-diag-remediation {
+	font-size: 11.5px;
+	line-height: 1.4;
+	color: var(--text-soft);
+	padding: 6px 8px;
+	border-radius: 6px;
+	background: var(--bg-3);
+	border-left: 2px solid var(--accent);
+}
+
+.hud-diag-summary {
+	font-size: 11px;
+	color: var(--text-muted);
+	padding-top: 4px;
+	border-top: 1px solid var(--border);
+}
+
+.hud-diag-top-misses {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.hud-diag-top-list {
+	list-style: none;
+	margin: 0;
+	padding: 0;
+	display: flex;
+	flex-direction: column;
+	gap: 2px;
+}
+
+.hud-diag-top-item {
+	display: flex;
+	justify-content: space-between;
+	font-size: 11px;
+	color: var(--text-soft);
+}
+
+
 
 

@@ -1,14 +1,25 @@
-import { EN_MESSAGES, type TranslationKey } from "./i18n-en.js";
+import { CACHE_DIAG_EN, CACHE_DIAG_ZH, type CacheDiagTranslationKey } from "./i18n-cache-diagnostics.js";
+import { type TranslationKey as BaseTranslationKey, EN_MESSAGES } from "./i18n-en.js";
 import { ZH_CN_MESSAGES } from "./i18n-zh.js";
 
 export type Locale = "en" | "zh-CN";
-export type { TranslationKey };
+export type TranslationKey = BaseTranslationKey | CacheDiagTranslationKey;
 
 export const LANG_STORAGE_KEY = "pi-st-lang";
 
+const ALL_EN_MESSAGES: Record<TranslationKey, string> = {
+	...EN_MESSAGES,
+	...CACHE_DIAG_EN,
+};
+
+const ALL_ZH_CN_MESSAGES: Record<TranslationKey, string> = {
+	...ZH_CN_MESSAGES,
+	...CACHE_DIAG_ZH,
+};
+
 const DICTIONARIES: Record<Locale, Record<TranslationKey, string>> = {
-	en: EN_MESSAGES,
-	"zh-CN": ZH_CN_MESSAGES,
+	en: ALL_EN_MESSAGES,
+	"zh-CN": ALL_ZH_CN_MESSAGES,
 };
 
 let currentLocale: Locale = "en";
@@ -69,7 +80,7 @@ export function getLocale(): Locale {
 }
 
 export function t(key: TranslationKey, params?: Record<string, string | number>): string {
-	const template = DICTIONARIES[currentLocale][key] ?? EN_MESSAGES[key] ?? key;
+	const template = DICTIONARIES[currentLocale][key] ?? ALL_EN_MESSAGES[key] ?? key;
 	if (!params) return template;
 	return template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_match, name: string) =>
 		params[name] !== undefined ? String(params[name]) : `{${name}}`,
@@ -82,25 +93,25 @@ export function applyStaticTranslations(root: ParentNode = document): void {
 
 	for (const node of root.querySelectorAll<HTMLElement>("[data-i18n]")) {
 		const key = node.dataset.i18n as TranslationKey | undefined;
-		if (key && key in EN_MESSAGES) {
+		if (key && key in ALL_EN_MESSAGES) {
 			node.textContent = t(key);
 		}
 	}
 	for (const node of root.querySelectorAll<HTMLElement>("[data-i18n-placeholder]")) {
 		const key = node.dataset.i18nPlaceholder as TranslationKey | undefined;
-		if (key && key in EN_MESSAGES && ("placeholder" in node || node.hasAttribute("placeholder"))) {
+		if (key && key in ALL_EN_MESSAGES && ("placeholder" in node || node.hasAttribute("placeholder"))) {
 			(node as HTMLInputElement | HTMLTextAreaElement).placeholder = t(key);
 		}
 	}
 	for (const node of root.querySelectorAll<HTMLElement>("[data-i18n-title]")) {
 		const key = node.dataset.i18nTitle as TranslationKey | undefined;
-		if (key && key in EN_MESSAGES) {
+		if (key && key in ALL_EN_MESSAGES) {
 			node.title = t(key);
 		}
 	}
 	for (const node of root.querySelectorAll<HTMLElement>("[data-i18n-aria]")) {
 		const key = node.dataset.i18nAria as TranslationKey | undefined;
-		if (key && key in EN_MESSAGES) {
+		if (key && key in ALL_EN_MESSAGES) {
 			node.setAttribute("aria-label", t(key));
 		}
 	}
