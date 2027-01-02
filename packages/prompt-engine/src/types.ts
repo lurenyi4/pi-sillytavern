@@ -23,6 +23,12 @@ export interface DynamicInjection {
 	role?: MessageRole;
 	content: string;
 	source?: string;
+	/** Placement mode: `"in_chat"` (depth-spliced into chat history), `"none"` (omitted from output, scan-only if `shouldScan`), `"before_prompt"`, or `"after_prompt"`. */
+	position?: "in_chat" | "none" | "before_prompt" | "after_prompt";
+	/** Depth from end of chat when `position === "in_chat"` (0 = tail, 1 = before last message, etc.). */
+	depth?: number;
+	/** When true, include this injection's content in lorebook keyword `scanTexts`. */
+	shouldScan?: boolean;
 }
 
 export type TokenEstimator = (text: string) => number;
@@ -50,6 +56,11 @@ export interface PromptCompileOptions {
 	transformLorebookContent?: (content: string, entry: LorebookEntry) => string;
 	/** When true, do not auto-append `character.characterBook` (caller already resolved active lorebooks). */
 	skipEmbeddedCharacterBook?: boolean;
+	/** Pre-activated lorebook entries (already matched & probability-rolled) to skip redundant re-matching/double-rolling. */
+	preActivatedLorebooks?: {
+		constantEntries: LorebookEntry[];
+		dynamicEntries: LorebookEntry[];
+	};
 }
 
 export interface PromptCompileInput {

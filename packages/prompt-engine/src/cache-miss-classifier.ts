@@ -1,5 +1,6 @@
 import {
 	buildCacheTurnSnapshot,
+	compactHistoricalSnapshot,
 	hasSameMultiset,
 	REMEDIATION_BY_CAUSE,
 	segmentForCause,
@@ -127,6 +128,7 @@ export function classifyCacheMiss(
 		estimatedWastedTokens: Math.max(0, Math.round(estimatedWastedTokens)),
 		cacheReadTokens: cacheRead,
 		cacheHitRate: current.cacheHitRate,
+		...(current.telemetrySimulated ? { telemetrySimulated: true } : {}),
 		elapsedSincePrevSendMs,
 		summary,
 		remediation: REMEDIATION_BY_CAUSE[primary],
@@ -137,6 +139,7 @@ export function classifyCacheMiss(
 			stablePrefixTokens: current.stablePrefixTokens,
 			...(profile.minPrefixTokens !== null ? { minPrefixTokens: profile.minPrefixTokens } : {}),
 			blockRoundingSlack: profile.blockRoundingSlack,
+			...(current.telemetrySimulated ? { telemetrySimulated: true } : {}),
 			...details,
 		},
 	});
@@ -370,24 +373,74 @@ export function classifyCacheMiss(
 	);
 }
 
+const NON_MISS_CAUSES = new Set<CacheMissCause>(["FIRST_TURN", "UNCLASSIFIED", "UNSUPPORTED_PROVIDER"]);
+
+export const DEFAULT_MAX_DIAGNOSTIC_HISTORY = 200;
+
 /**
  * Stateful per-session tracker that records turn snapshots, classifies consecutive turns,
- * and aggregates session-level hit rates and top cache miss causes.
+ * compacts historical snapshots (preventing O(N^2) growth), and aggregates session-level stats.
  */
 export class SessionCacheDiagnosticsTracker {
+	private readonly maxHistory: number;
 	private readonly snapshots: CacheTurnSnapshot[] = [];
 	private readonly diagnoses: CacheMissDiagnosis[] = [];
+	private totalTurns = 0;
+	private hitTurns = 0;
+	private missTurns = 0;
+	private simulatedTurns = 0;
+	private totalWastedTokens = 0;
+	private reportedInputTokens = 0;
+	private reportedCacheReadTokens = 0;
+	private hasReportedTurn = false;
+	private readonly causeBreakdown: Partial<Record<CacheMissCause, number>> = {};
+	private readonly missStats = new Map<CacheMissCause, { count: number; wastedTokens: number }>();
+
+	constructor(options?: { maxHistory?: number }) {
+		this.maxHistory = Math.max(1, Math.floor(options?.maxHistory ?? DEFAULT_MAX_DIAGNOSTIC_HISTORY));
+	}
 
 	recordTurn(input: Omit<CacheTurnSnapshotInput, "turnIndex"> & { turnIndex?: number }): {
 		snapshot: CacheTurnSnapshot;
 		diagnosis: CacheMissDiagnosis;
 	} {
-		const turnIndex = input.turnIndex ?? this.snapshots.length + 1;
+		const turnIndex = input.turnIndex ?? this.totalTurns + 1;
 		const snapshot = buildCacheTurnSnapshot({ ...input, turnIndex });
-		const previous = this.snapshots[this.snapshots.length - 1];
+		const prevIdx = this.snapshots.length - 1;
+		const previous = prevIdx >= 0 ? this.snapshots[prevIdx] : undefined;
 		const diagnosis = classifyCacheMiss(previous, snapshot);
+		if (prevIdx >= 0) {
+			this.snapshots[prevIdx] = compactHistoricalSnapshot(this.snapshots[prevIdx]);
+		}
 		this.snapshots.push(snapshot);
 		this.diagnoses.push(diagnosis);
+		if (this.snapshots.length > this.maxHistory) {
+			const excess = this.snapshots.length - this.maxHistory;
+			this.snapshots.splice(0, excess);
+			this.diagnoses.splice(0, excess);
+		}
+		this.totalTurns++;
+		if (snapshot.telemetrySimulated) this.simulatedTurns++;
+		this.causeBreakdown[diagnosis.primary] = (this.causeBreakdown[diagnosis.primary] ?? 0) + 1;
+		if (diagnosis.isHit) {
+			this.hitTurns++;
+		} else if (!NON_MISS_CAUSES.has(diagnosis.primary)) {
+			this.missTurns++;
+			this.totalWastedTokens += diagnosis.estimatedWastedTokens;
+			const prev = this.missStats.get(diagnosis.primary) ?? { count: 0, wastedTokens: 0 };
+			prev.count += 1;
+			prev.wastedTokens += diagnosis.estimatedWastedTokens;
+			this.missStats.set(diagnosis.primary, prev);
+		}
+		if (
+			snapshot.providerUsageReported &&
+			typeof snapshot.cacheReadTokens === "number" &&
+			snapshot.totalInputTokens > 0
+		) {
+			this.hasReportedTurn = true;
+			this.reportedInputTokens += snapshot.totalInputTokens;
+			this.reportedCacheReadTokens += snapshot.cacheReadTokens;
+		}
 		return { snapshot, diagnosis };
 	}
 
@@ -400,57 +453,39 @@ export class SessionCacheDiagnosticsTracker {
 	}
 
 	getSummary(): SessionCacheDiagnosticsSummary {
-		let hitTurns = 0;
-		let missTurns = 0;
-		let totalWastedTokens = 0;
-		let reportedInputTokens = 0;
-		let reportedCacheReadTokens = 0;
-		let hasReportedTurn = false;
-
-		const causeBreakdown: Partial<Record<CacheMissCause, number>> = {};
-		const missStats = new Map<CacheMissCause, { count: number; wastedTokens: number }>();
-
-		for (let i = 0; i < this.diagnoses.length; i++) {
-			const diag = this.diagnoses[i];
-			const snap = this.snapshots[i];
-			causeBreakdown[diag.primary] = (causeBreakdown[diag.primary] ?? 0) + 1;
-
-			if (diag.isHit) {
-				hitTurns++;
-			} else if (diag.primary !== "FIRST_TURN") {
-				missTurns++;
-				totalWastedTokens += diag.estimatedWastedTokens;
-				const prev = missStats.get(diag.primary) ?? { count: 0, wastedTokens: 0 };
-				prev.count += 1;
-				prev.wastedTokens += diag.estimatedWastedTokens;
-				missStats.set(diag.primary, prev);
-			}
-
-			if (snap.providerUsageReported && typeof snap.cacheReadTokens === "number" && snap.totalInputTokens > 0) {
-				hasReportedTurn = true;
-				reportedInputTokens += snap.totalInputTokens;
-				reportedCacheReadTokens += snap.cacheReadTokens;
-			}
-		}
-
-		const topMissCauses: SessionTopMissCause[] = [...missStats.entries()]
+		const topMissCauses: SessionTopMissCause[] = [...this.missStats.entries()]
 			.map(([cause, stats]) => ({ cause, count: stats.count, wastedTokens: stats.wastedTokens }))
 			.sort((a, b) => b.wastedTokens - a.wastedTokens || b.count - a.count);
 
 		return {
-			totalTurns: this.diagnoses.length,
-			hitTurns,
-			missTurns,
+			totalTurns: this.totalTurns,
+			hitTurns: this.hitTurns,
+			missTurns: this.missTurns,
 			sessionHitRate:
-				hasReportedTurn && reportedInputTokens > 0 ? Math.min(1, reportedCacheReadTokens / reportedInputTokens) : null,
-			totalWastedTokens,
-			causeBreakdown,
+				this.hasReportedTurn && this.reportedInputTokens > 0
+					? Math.min(1, this.reportedCacheReadTokens / this.reportedInputTokens)
+					: null,
+			totalWastedTokens: this.totalWastedTokens,
+			causeBreakdown: { ...this.causeBreakdown },
 			topMissCauses,
+			...(this.simulatedTurns > 0 ? { simulatedTurns: this.simulatedTurns, telemetrySimulated: true } : {}),
 		};
 	}
 
 	reset(): void {
 		this.snapshots.length = 0;
 		this.diagnoses.length = 0;
+		this.totalTurns = 0;
+		this.hitTurns = 0;
+		this.missTurns = 0;
+		this.simulatedTurns = 0;
+		this.totalWastedTokens = 0;
+		this.reportedInputTokens = 0;
+		this.reportedCacheReadTokens = 0;
+		this.hasReportedTurn = false;
+		for (const key of Object.keys(this.causeBreakdown) as CacheMissCause[]) {
+			delete this.causeBreakdown[key];
+		}
+		this.missStats.clear();
 	}
 }

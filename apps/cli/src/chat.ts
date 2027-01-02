@@ -185,7 +185,7 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 			if (!line) continue;
 			if (line === "/exit" || line === "/quit") break;
 
-			const compiled = compileCliCompatPrompt(compiler, compatState, {
+			const compiled = await compileCliCompatPrompt(compiler, compatState, {
 				history,
 				userInput: line,
 				previousCheckpointIndex,

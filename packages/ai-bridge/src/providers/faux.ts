@@ -117,6 +117,7 @@ export class FauxProvider implements LLMProvider {
 			cacheReadTokens: spec.usage?.cacheReadTokens ?? simulatedCacheRead,
 			cacheWriteTokens: spec.usage?.cacheWriteTokens ?? 0,
 			reasoningTokens,
+			simulated: true,
 		});
 
 		yield { type: "usage", usage };

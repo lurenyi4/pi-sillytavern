@@ -76,13 +76,22 @@ export class PromptCompiler {
 			}))
 			.filter((msg) => msg.content.length > 0);
 
-		// Build recent scan texts for dynamic lorebooks (history + current userInput)
+		// Build recent scan texts for dynamic lorebooks (history + current userInput + shouldScan injections)
 		const scanTexts = historyPromptMessages.map((m) => m.content);
 		if (input.userInput?.trim()) {
 			scanTexts.push(normalizeText(input.userInput));
 		}
+		if (input.dynamicInjections) {
+			for (const inj of input.dynamicInjections) {
+				if (inj.shouldScan && inj.content.trim()) {
+					scanTexts.push(normalizeText(inj.content));
+				}
+			}
+		}
 
-		const { constantEntries, dynamicEntries } = matchLorebooks(allLorebooks, scanTexts, tokenEstimator);
+		const { constantEntries, dynamicEntries } = options.preActivatedLorebooks
+			? options.preActivatedLorebooks
+			: matchLorebooks(allLorebooks, scanTexts, tokenEstimator);
 
 		const formatEntryContent = (entry: LorebookEntry): string => {
 			const raw = transformLorebookContent ? transformLorebookContent(entry.content, entry) : entry.content;
@@ -246,12 +255,26 @@ export class PromptCompiler {
 			for (let i = 0; i < input.dynamicInjections.length; i++) {
 				const inj = input.dynamicInjections[i];
 				if (!inj.content.trim()) continue;
-				tier2PreUserBlocks.push({
+				if (inj.position === "none") continue;
+				const msg: PromptMessage = {
 					role: inj.role ?? "system",
 					content: normalizeText(inj.content),
 					tier: 2,
 					source: inj.source ?? `dynamicInjection.${i}`,
-				});
+				};
+				if (inj.position === "in_chat") {
+					const depth =
+						typeof inj.depth === "number" && Number.isFinite(inj.depth) && inj.depth >= 0 ? Math.floor(inj.depth) : 0;
+					depthInjections.push({
+						depth,
+						order: depthOrderCounter++,
+						message: msg,
+					});
+				} else if (inj.position === "after_prompt") {
+					tier2PostUserBlocks.push(msg);
+				} else {
+					tier2PreUserBlocks.push(msg);
+				}
 			}
 		}
 

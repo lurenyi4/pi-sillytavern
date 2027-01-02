@@ -66,6 +66,7 @@ export {
 	type JsonlSessionRecord,
 	type MessageAppendRecord,
 	type MessageDeleteRecord,
+	type MessagesReplaceRecord,
 	type MessageUpdateRecord,
 	type SessionGuideRecord,
 	type SessionHeaderRecord,

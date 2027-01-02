@@ -40,6 +40,7 @@ export interface BenchTurnRow {
 	totalTokens: number;
 	cacheReadTokens?: number;
 	providerHitRate?: number;
+	telemetrySimulated?: boolean;
 	expectedHitRate: number;
 	tier0Preserved: boolean;
 	tier1Preserved: boolean;
@@ -52,6 +53,7 @@ export interface BenchCacheResult {
 	presetName?: string;
 	provider: string;
 	model: string;
+	telemetrySimulated: boolean;
 	turns: BenchTurnRow[];
 	averageTurn2PlusHitRate: number;
 	averageTurn2PlusExpectedHitRate: number;
@@ -157,7 +159,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 
 	for (let t = 0; t < turnCount; t++) {
 		const userInput = SAMPLE_PROMPTS[t % SAMPLE_PROMPTS.length];
-		const compiled = compileCliCompatPrompt(compiler, compatState, {
+		const compiled = await compileCliCompatPrompt(compiler, compatState, {
 			history,
 			userInput,
 			previousCheckpointIndex,
@@ -173,6 +175,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 			model,
 		});
 
+		const turnSimulated = Boolean(res.usage.simulated) || actualProviderName === "faux";
 		rows.push({
 			turn: t + 1,
 			prefixHash: compiled.tier0.prefixHash.slice(0, 12),
@@ -182,6 +185,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 			totalTokens: res.usage.inputTokens,
 			cacheReadTokens: res.usage.cacheReadTokens,
 			providerHitRate: res.usage.cacheHitRate,
+			...(turnSimulated ? { telemetrySimulated: true } : {}),
 			expectedHitRate: comparison?.expectedPrefixHitRatio ?? 0,
 			tier0Preserved: comparison?.tier0Preserved ?? true,
 			tier1Preserved: comparison?.tier1PrefixPreserved ?? true,
@@ -223,12 +227,14 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 	const averageTurn2PlusExpectedHitRate =
 		turn2Plus.length > 0 ? turn2Plus.reduce((sum, r) => sum + r.expectedHitRate, 0) / turn2Plus.length : 0;
 
+	const isSimulatedTelemetry = actualProviderName === "faux" || rows.some((r) => r.telemetrySimulated);
+	const hitColHeader = isSimulatedTelemetry ? "Sim. Hit    " : "Provider Hit";
 	const headerLines = [
 		`pi-sillytavern Cache Benchmark`,
 		`Card: ${card.name}${preset ? ` | Preset: ${preset.name}` : ""}`,
-		`Provider: ${actualProviderName} | Model: ${model} | Turns: ${turnCount}`,
+		`Provider: ${actualProviderName}${isSimulatedTelemetry ? " (simulated telemetry)" : ""} | Model: ${model} | Turns: ${turnCount}`,
 		``,
-		`Turn | Tier0 Hash   | T0   | T1   | T2   | Total | Cached | Provider Hit | Expected Hit | Stable`,
+		`Turn | Tier0 Hash   | T0   | T1   | T2   | Total | Cached | ${hitColHeader} | Expected Hit | Stable`,
 		`-----+--------------+------+------+------+-------+--------+--------------+--------------+-------`,
 	];
 
@@ -242,9 +248,10 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 		return `${String(r.turn).padStart(4)} | ${r.prefixHash} | ${String(r.tier0Tokens).padStart(4)} | ${String(r.tier1Tokens).padStart(4)} | ${String(r.tier2Tokens).padStart(4)} | ${String(r.totalTokens).padStart(5)} | ${cachedStr} | ${pHit} | ${eHit} | ${stable}`;
 	});
 
+	const hitRateSourceLabel = isSimulatedTelemetry ? "Simulated" : "Provider";
 	const footerLines = [
 		``,
-		`Avg Turn 2+ Prefix Hit Rate (Provider): ${(averageTurn2PlusHitRate * 100).toFixed(1)}% | Theoretical Prefix Est.: ${(averageTurn2PlusExpectedHitRate * 100).toFixed(1)}%`,
+		`Avg Turn 2+ Prefix Hit Rate (${hitRateSourceLabel}): ${(averageTurn2PlusHitRate * 100).toFixed(1)}% | Theoretical Prefix Est.: ${(averageTurn2PlusExpectedHitRate * 100).toFixed(1)}%`,
 	];
 
 	return {
@@ -252,6 +259,7 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 		presetName: preset?.name,
 		provider: actualProviderName,
 		model,
+		telemetrySimulated: isSimulatedTelemetry,
 		turns: rows,
 		averageTurn2PlusHitRate,
 		averageTurn2PlusExpectedHitRate,

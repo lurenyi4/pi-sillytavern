@@ -15,6 +15,8 @@ export interface UsageMetrics {
 	reasoningTokens?: number;
 	/** Normalized cache hit ratio (`cacheReadTokens / inputTokens`, clamped 0..1; `undefined` when cache-read is unreported). */
 	cacheHitRate?: number;
+	/** True when telemetry (e.g. cacheReadTokens) is synthetically simulated by FauxProvider rather than reported by a live LLM API. */
+	simulated?: boolean;
 }
 
 export interface CacheOptions {

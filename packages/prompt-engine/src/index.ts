@@ -7,12 +7,14 @@ export {
 export {
 	buildCacheTurnSnapshot,
 	classifyCacheMiss,
+	DEFAULT_MAX_DIAGNOSTIC_HISTORY,
 	SessionCacheDiagnosticsTracker,
 } from "./cache-miss-classifier.ts";
 export {
 	type ResolveProviderCacheProfileInput,
 	resolveProviderCacheProfile,
 } from "./cache-miss-profiles.ts";
+export { compactHistoricalSnapshot } from "./cache-miss-snapshot.ts";
 export {
 	ALL_CACHE_MISS_CAUSES,
 	type CacheMissCause,

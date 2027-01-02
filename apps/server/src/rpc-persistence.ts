@@ -21,6 +21,7 @@ interface MessageFullSnapshot {
 	variablesJson: string;
 	reasoning?: string;
 	isHidden?: boolean;
+	metadataJson: string;
 }
 
 export interface LorebookAndRegexSnapshot {
@@ -83,6 +84,7 @@ function snapshotMessageFull(msg: ChatMessage): MessageFullSnapshot {
 		variablesJson: JSON.stringify(msg.variables ?? {}),
 		reasoning: msg.reasoning,
 		isHidden: msg.isHidden,
+		metadataJson: JSON.stringify(msg.metadata ?? null),
 	};
 }
 
@@ -209,13 +211,8 @@ export async function persistRuntimeMutations(
 	}
 
 	if (!isOrderPreservedWithTailAppends(snapshot.messageOrder, session.messages)) {
-		// Reordered (e.g. rotateChatMessages or insert_before): rewrite sequence cleanly via delete + append
-		for (const prevId of snapshot.messageOrder) {
-			await store.chatStore.deleteMessage(chatId, prevId);
-		}
-		for (const msg of session.messages) {
-			await store.chatStore.appendMessage(chatId, msg, msg.createdAt);
-		}
+		// Reordered (e.g. rotateChatMessages or insert_before): write a single atomic messages_replace record
+		await store.chatStore.replaceMessages(chatId, session.messages);
 	} else {
 		const currentIds = new Set(session.messages.map((m) => m.id));
 		for (const prevId of snapshot.messageOrder) {
@@ -232,6 +229,7 @@ export async function persistRuntimeMutations(
 			}
 			const nextSwipesJson = JSON.stringify(msg.swipes);
 			const nextVarsJson = JSON.stringify(msg.variables ?? {});
+			const nextMetadataJson = JSON.stringify(msg.metadata ?? null);
 			if (
 				prev.content !== msg.content ||
 				prev.name !== msg.name ||
@@ -240,7 +238,8 @@ export async function persistRuntimeMutations(
 				prev.swipesJson !== nextSwipesJson ||
 				prev.variablesJson !== nextVarsJson ||
 				prev.reasoning !== msg.reasoning ||
-				prev.isHidden !== msg.isHidden
+				prev.isHidden !== msg.isHidden ||
+				prev.metadataJson !== nextMetadataJson
 			) {
 				await store.chatStore.updateMessage(chatId, msg.id, {
 					content: msg.content,
@@ -251,6 +250,7 @@ export async function persistRuntimeMutations(
 					variables: msg.variables ? structuredClone(msg.variables) : {},
 					reasoning: msg.reasoning,
 					isHidden: msg.isHidden,
+					metadata: msg.metadata !== undefined ? structuredClone(msg.metadata) : undefined,
 				});
 			}
 		}

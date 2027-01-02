@@ -17,7 +17,7 @@ export function isModuleActiveForContext(
 	return true;
 }
 
-export const PRESET_SCRIPT_OWNER_PREFIX = "preset-";
+export const PRESET_SCRIPT_OWNER_PREFIX = "preset__";
 
 /**
  * Collects character/module owner sets and excluded owner IDs (other characters,

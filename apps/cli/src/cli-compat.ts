@@ -1,4 +1,13 @@
-import type { CharacterCard, ChatMessage, Lorebook, Preset, RegexScript } from "@pi-sillytavern/core";
+import {
+	type CharacterCard,
+	type ChatMessage,
+	createScopedVariables,
+	type Lorebook,
+	type Preset,
+	type RegexScript,
+	type ScopedVariables,
+} from "@pi-sillytavern/core";
+import { PromptTemplatePlugin } from "@pi-sillytavern/plugin-compat";
 import {
 	type CompiledPrompt,
 	canonicalizeMessages,
@@ -21,6 +30,7 @@ export interface CliCompatState {
 	regexScripts: RegexScript[];
 	userName: string;
 	sessionCreatedAt: Date;
+	variables: ScopedVariables;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -86,10 +96,21 @@ export function prepareCliCompatState(input: {
 	}
 
 	const regexScripts: RegexScript[] = [];
+	const seenRegexKeys = new Set<string>();
+	const addRegexScript = (script: RegexScript) => {
+		const key = `${script.id}\0${script.findRegex}\0${script.replaceString}`;
+		if (seenRegexKeys.has(key)) return;
+		seenRegexKeys.add(key);
+		regexScripts.push(script);
+	};
 	if (input.cardBundle) {
-		regexScripts.push(...input.cardBundle.regexScripts);
+		for (const script of input.cardBundle.regexScripts) {
+			addRegexScript(script);
+		}
 		for (const mod of input.cardBundle.modules) {
-			regexScripts.push(...mod.regexScripts);
+			for (const script of mod.regexScripts) {
+				addRegexScript(script);
+			}
 		}
 	}
 	if (input.parsedPreset) {
@@ -163,15 +184,16 @@ export function prepareCliCompatState(input: {
 		regexScripts,
 		userName,
 		sessionCreatedAt,
+		variables: createScopedVariables(),
 	};
 }
 
 /**
- * Compiles a prompt in CLI chat / bench-cache with card & preset compat preprocessing
- * (Tier 0 CBS, lorebook `world_info` regex, `promptOnly` history/input regex, and Tier 2 `editprocess` regex).
+ * Compiles a prompt in CLI chat / bench-cache with full Web/Server compat parity
+ * (Tier 0 CBS, EJS PromptTemplatePlugin, lorebook `world_info` regex, `promptOnly` history/input regex, and Tier 2 `editprocess` regex).
  */
-export function compileCliCompatPrompt(
-	compiler: PromptCompiler,
+export async function compileCliCompatPrompt(
+	_compiler: PromptCompiler,
 	state: CliCompatState,
 	input: {
 		history: readonly ChatMessage[];
@@ -180,7 +202,7 @@ export function compileCliCompatPrompt(
 		previousCheckpointMessageId?: string;
 		maxContextTokens?: number;
 	},
-): CompiledPrompt {
+): Promise<CompiledPrompt> {
 	const cbsContext = {
 		char: state.cbsCharacter.name,
 		user: state.userName,
@@ -234,12 +256,20 @@ export function compileCliCompatPrompt(
 		}
 	}
 
-	const compiled = compiler.compile({
+	const templatePlugin = new PromptTemplatePlugin({
+		userName: state.userName,
+		getCharacter: () => state.cbsCharacter,
+		getPreset: () => state.preset,
+		getLorebooks: () => state.lorebooks,
+	});
+
+	const compiled = await templatePlugin.compileWithTemplates({
 		character: state.cbsCharacter,
 		preset: state.preset,
 		lorebooks: state.lorebooks,
 		history: promptHistory,
 		userInput: promptUserInput,
+		variables: state.variables,
 		options: {
 			skipEmbeddedCharacterBook: true,
 			...(input.previousCheckpointIndex !== undefined

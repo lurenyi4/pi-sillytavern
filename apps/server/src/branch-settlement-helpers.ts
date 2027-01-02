@@ -69,6 +69,25 @@ export function isSettlementValidForMessage(
 }
 
 /**
+ * Validates a session's `latestSettlement` against the live messages array and returns
+ * the validated settlement and derived `suggestedOptions` (clearing stale suggestions
+ * when the settled message was deleted, edited, or swiped away).
+ */
+export function resolveValidSessionSettlement(session: Pick<ChatSession, "messages" | "latestSettlement">): {
+	latestSettlement: TurnSettlement | null;
+	suggestedOptions: string[];
+} {
+	const rawLatest = session.latestSettlement;
+	const settledMsg = rawLatest ? session.messages.find((m) => m.id === rawLatest.turnMessageId) : undefined;
+	const validLatest =
+		rawLatest && settledMsg && isSettlementValidForMessage(rawLatest, settledMsg) ? structuredClone(rawLatest) : null;
+	return {
+		latestSettlement: validLatest,
+		suggestedOptions: validLatest ? [...validLatest.suggestedOptions] : [],
+	};
+}
+
+/**
  * Returns a cloned metadata bag with any stale `settlement` entry removed.
  * Returns `undefined` when no other metadata keys remain so JSONL `updateMessage` clears `metadata`.
  */
@@ -158,7 +177,7 @@ export function resolveForkVariables(source: ChatSession, cutIndex: number): Var
 		}
 	}
 
-	return structuredClone(source.variables);
+	return {};
 }
 
 /**

@@ -1,10 +1,20 @@
 import type { ChatMessage, Lorebook, LorebookEntry } from "@pi-sillytavern/core";
-import { matchLorebooks, normalizeText, stripReasoningTags, type TokenEstimator } from "@pi-sillytavern/prompt-engine";
+import {
+	type DynamicInjection,
+	matchLorebooks,
+	normalizeText,
+	stripReasoningTags,
+	type TokenEstimator,
+} from "@pi-sillytavern/prompt-engine";
 import { type ParsedDecorators, parseDecorators } from "./decorators.ts";
 
 export interface LorebookActivationPlan {
 	/** Original LorebookEntry references that passed constant / @@activate / keyword matching. */
 	activatedEntries: WeakSet<LorebookEntry>;
+	/** Original constant entries in deterministic matcher order. */
+	constantEntries: LorebookEntry[];
+	/** Original dynamic entries in deterministic matcher order (probability already rolled once). */
+	dynamicEntries: LorebookEntry[];
 	/** Pre-parsed decorators keyed by original LorebookEntry reference. */
 	parsedDecorators: WeakMap<LorebookEntry, ParsedDecorators>;
 }
@@ -18,6 +28,7 @@ export function buildLorebookActivationPlan(input: {
 	lorebooks: readonly Lorebook[];
 	history: readonly ChatMessage[];
 	userInput?: string;
+	dynamicInjections?: readonly DynamicInjection[];
 	stripReasoningTagsFromHistory?: boolean;
 	tokenEstimator?: TokenEstimator;
 	classifyTitle: (title: string) => { kind: string };
@@ -40,6 +51,13 @@ export function buildLorebookActivationPlan(input: {
 	}
 	if (input.userInput?.trim()) {
 		scanTexts.push(normalizeText(input.userInput));
+	}
+	if (input.dynamicInjections) {
+		for (const inj of input.dynamicInjections) {
+			if (inj.shouldScan && inj.content.trim()) {
+				scanTexts.push(normalizeText(inj.content));
+			}
+		}
 	}
 
 	const parsedDecorators = new WeakMap<LorebookEntry, ParsedDecorators>();
@@ -76,14 +94,28 @@ export function buildLorebookActivationPlan(input: {
 		candidateBooks.push({ ...book, entries: candidateEntries });
 	}
 
-	const { constantEntries, dynamicEntries } = matchLorebooks(candidateBooks, scanTexts, input.tokenEstimator);
+	const { constantEntries: matchedConstant, dynamicEntries: matchedDynamic } = matchLorebooks(
+		candidateBooks,
+		scanTexts,
+		input.tokenEstimator,
+	);
 	const activatedEntries = new WeakSet<LorebookEntry>();
-	for (const matched of [...constantEntries, ...dynamicEntries]) {
+	const constantEntries: LorebookEntry[] = [];
+	const dynamicEntries: LorebookEntry[] = [];
+	for (const matched of matchedConstant) {
 		const original = cloneToOriginal.get(matched);
 		if (original) {
 			activatedEntries.add(original);
+			constantEntries.push(original);
+		}
+	}
+	for (const matched of matchedDynamic) {
+		const original = cloneToOriginal.get(matched);
+		if (original) {
+			activatedEntries.add(original);
+			dynamicEntries.push(original);
 		}
 	}
 
-	return { activatedEntries, parsedDecorators };
+	return { activatedEntries, constantEntries, dynamicEntries, parsedDecorators };
 }
