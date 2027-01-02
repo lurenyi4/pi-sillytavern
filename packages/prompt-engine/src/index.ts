@@ -5,6 +5,7 @@ export {
 	type SerializedComparisonResult,
 } from "./analyzer.ts";
 export { PromptCompiler, stripReasoningTags } from "./compiler.ts";
+export { resolvePresetBlockDepth } from "./compiler-helpers.ts";
 export {
 	computeDeepSeekCacheStats,
 	type DeepSeekCacheStats,

@@ -46,6 +46,7 @@ import {
 	type ServerSettings,
 	sanitizeId,
 } from "./store.ts";
+import { presetScriptOwnerId, resolveScriptCreateTarget, resolveScriptRouteOwnerId } from "./store-script-helpers.ts";
 import { createSsrfSafeFetch, ProviderUrlValidationError, validateProviderBaseUrl } from "./url-validator.ts";
 
 export interface CreateServerOptions {
@@ -1576,9 +1577,15 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		if (pathname === "/api/regex-scripts") {
 			if (method === "GET") {
 				const charId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const presetId = parsedUrl.searchParams.get("presetId")?.trim() || "";
 				const scripts = charId
-					? await store.listRegexScriptsForCharacter(charId)
-					: await store.listRegexScripts("global");
+					? await store.listRegexScriptsForCharacter(charId, undefined, presetId || undefined)
+					: presetId
+						? [
+								...(await store.listRegexScripts("global")),
+								...(await store.listRegexScripts(presetScriptOwnerId(presetId))),
+							]
+						: await store.listRegexScripts("global");
 				sendJson(res, 200, { scripts });
 				return;
 			}
@@ -1587,6 +1594,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					ownerId?: string;
 					scope?: string;
 					characterId?: string;
+					presetId?: string;
 					scriptName?: string;
 					findRegex?: string;
 					replaceString?: string;
@@ -1600,15 +1608,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					minDepth?: number;
 					maxDepth?: number;
 				}>(req);
-				const resolveOwner = (rawOwner?: string, rawScope?: string, rawCharId?: string): string => {
-					if (rawOwner?.trim()) return rawOwner.trim();
-					const s = rawScope?.trim() ?? "";
-					if (!s || s === "global") return "global";
-					if (s.startsWith("character:")) return s.slice("character:".length).trim() || "global";
-					if (s === "character" && rawCharId?.trim()) return rawCharId.trim();
-					return "global";
-				};
-				const ownerId = resolveOwner(body.ownerId, body.scope, body.characterId);
+				const { ownerId, scope } = resolveScriptCreateTarget(body);
 				const existing = await store.listRegexScripts(ownerId);
 				const created = {
 					id: `regex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
@@ -1638,7 +1638,7 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					substituteRegex: typeof body.substituteRegex === "number" ? body.substituteRegex : 0,
 					...(typeof body.minDepth === "number" ? { minDepth: body.minDepth } : {}),
 					...(typeof body.maxDepth === "number" ? { maxDepth: body.maxDepth } : {}),
-					scope: ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const),
+					scope,
 				};
 				await store.saveRegexScripts(ownerId, [...existing, { ...created, placement: [...created.placement] }]);
 				sendJson(res, 201, { script: created });
@@ -1653,14 +1653,8 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			if (parts.length === 2 && parts[0] && parts[1]) {
 				const [rawScope, scriptId] = parts;
 				const queryCharId = parsedUrl.searchParams.get("characterId")?.trim() || "";
-				const ownerId =
-					rawScope === "character" && queryCharId
-						? queryCharId
-						: rawScope.startsWith("character:")
-							? rawScope.slice("character:".length)
-							: rawScope.startsWith("module:")
-								? rawScope.slice("module:".length)
-								: rawScope;
+				const queryPresetId = parsedUrl.searchParams.get("presetId")?.trim() || "";
+				const ownerId = resolveScriptRouteOwnerId(rawScope, queryCharId, queryPresetId, true);
 				const existing = await store.listRegexScripts(ownerId);
 				const idx = existing.findIndex((s) => s.id === scriptId);
 				if (idx === -1) {
@@ -1725,9 +1719,15 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 		if (pathname === "/api/tavern-scripts") {
 			if (method === "GET") {
 				const charId = parsedUrl.searchParams.get("characterId")?.trim() || "";
+				const presetId = parsedUrl.searchParams.get("presetId")?.trim() || "";
 				const scripts = charId
-					? await store.listTavernScriptsForCharacter(charId)
-					: await store.listTavernScripts("global");
+					? await store.listTavernScriptsForCharacter(charId, presetId || undefined)
+					: presetId
+						? [
+								...(await store.listTavernScripts("global")),
+								...(await store.listTavernScripts(presetScriptOwnerId(presetId))),
+							]
+						: await store.listTavernScripts("global");
 				sendJson(res, 200, {
 					scripts: scripts.map((s) => ({
 						...s,
@@ -1741,36 +1741,34 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 					ownerId?: string;
 					scope?: string;
 					characterId?: string;
+					presetId?: string;
 					id?: string;
 					name?: string;
 					content?: string;
 					info?: string;
 					enabled?: boolean;
 				}>(req);
-				const resolveOwner = (rawOwner?: string, rawScope?: string, rawCharId?: string): string => {
-					if (rawOwner?.trim()) return rawOwner.trim();
-					const s = rawScope?.trim() ?? "";
-					if (!s || s === "global") return "global";
-					if (s.startsWith("character:")) return s.slice("character:".length).trim() || "global";
-					if (s === "character" && rawCharId?.trim()) return rawCharId.trim();
-					return "global";
-				};
-				const ownerId = resolveOwner(body.ownerId, body.scope, body.characterId);
+				const { ownerId, scope: resolvedScope } = resolveScriptCreateTarget(body);
+				const isModuleScope = resolvedScope.startsWith("module:");
+				const scope: "global" | `preset:${string}` | `character:${string}` = isModuleScope
+					? "global"
+					: (resolvedScope as "global" | `preset:${string}` | `character:${string}`);
+				const effectiveOwnerId = isModuleScope ? "global" : ownerId;
 				const content = typeof body.content === "string" ? body.content : "";
 				if (!content.trim()) {
 					sendError(res, 400, "Script content is required");
 					return;
 				}
-				const existing = await store.listTavernScripts(ownerId);
+				const existing = await store.listTavernScripts(effectiveOwnerId);
 				const created = {
 					id: body.id?.trim() || `th-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
 					name: body.name?.trim() || "Tavern Helper Script",
 					content,
 					...(typeof body.info === "string" && body.info.trim() ? { info: body.info.trim() } : {}),
 					enabled: body.enabled !== false,
-					scope: ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const),
+					scope,
 				};
-				await store.saveTavernScripts(ownerId, [...existing, created]);
+				await store.saveTavernScripts(effectiveOwnerId, [...existing, created]);
 				sendJson(res, 201, {
 					script: {
 						...created,
@@ -1788,12 +1786,8 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			if (parts.length === 2 && parts[0] && parts[1]) {
 				const [rawScope, scriptId] = parts;
 				const queryCharId = parsedUrl.searchParams.get("characterId")?.trim() || "";
-				const ownerId =
-					rawScope === "character" && queryCharId
-						? queryCharId
-						: rawScope.startsWith("character:")
-							? rawScope.slice("character:".length)
-							: rawScope;
+				const queryPresetId = parsedUrl.searchParams.get("presetId")?.trim() || "";
+				const ownerId = resolveScriptRouteOwnerId(rawScope, queryCharId, queryPresetId, false);
 				const existing = await store.listTavernScripts(ownerId);
 				const idx = existing.findIndex((s) => s.id === scriptId);
 				if (idx === -1) {

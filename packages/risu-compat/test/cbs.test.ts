@@ -73,7 +73,8 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 		expect(run1.text).toBe(run2.text);
 		expect(run1.isCacheSafe).toBe(false);
 		expect(run1.usedVolatileMacros).toEqual(["isodate", "time", "random", "roll"]);
-		expect(run1.text).toContain("Date=1970-01-01 Time=00:00:00");
+		expect(run1.text).not.toContain("1970-01-01");
+		expect(run1.text).toContain("Date={{isodate}} Time={{time}}");
 	});
 
 	it("evaluates #each loops with {{slot}} and itemVar, plus #when conditionals", () => {
@@ -436,11 +437,12 @@ describe("CBS (Curly Braced Syntax) Macro Engine", () => {
 
 		// Verify normal {{roll}}, {{#when}}, and math still work accurately
 		const ok = evaluateCbs("{{roll::3d6}}|{{#when::var::hp::>::5}}ok{{/when}}|{{? hp + 2}}", {
-			deterministicMode: true,
 			seed: "test-seed",
 			variables: { hp: "10" },
 		});
 		expect(ok.text).toMatch(/^\d+\|ok\|12$/);
+		const detRoll = evaluateCbs("{{roll::3d6}}", { deterministicMode: true, seed: "test-seed" });
+		expect(detRoll.text).toMatch(/^\d+$/);
 	});
 
 	it("bounds {{roll}} deterministicMode SHA-256 input length and rejects absurdly long roll expressions", () => {

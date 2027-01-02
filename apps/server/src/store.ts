@@ -21,12 +21,21 @@ import {
 	mapWithConcurrency,
 	type Preset,
 	type RegexScript,
+	type RegexScriptScope,
 	type TavernHelperScript,
 	type TriggerScript,
 	type VariableMap,
 } from "@pi-sillytavern/core";
 import { extractTavernHelperFromExtensions, normalizeRegexScripts } from "@pi-sillytavern/risu-compat";
 import { isReservedBuiltInPresetId } from "./builtin-presets.ts";
+import {
+	collectRegexOwnerFilters,
+	isModuleActiveForContext,
+	parsePresetScriptOwnerId,
+	presetScriptOwnerId,
+	resolveTavernOwnerScope,
+} from "./store-script-helpers.ts";
+import { type SharedVariableScope, SharedVariableStore } from "./variable-scope-lock.ts";
 
 export type ModuleScope = "global" | "character" | "chat";
 
@@ -47,21 +56,7 @@ export interface StoredModule {
 	createdAt: number;
 }
 
-export function isModuleActiveForContext(
-	mod: StoredModule,
-	context?: { characterId?: string; chatId?: string },
-): boolean {
-	if (mod.enabled === false) return false;
-	const scope: ModuleScope = mod.scope ?? "global";
-	if (scope === "global") return true;
-	if (scope === "character") {
-		return Boolean(context?.characterId && mod.characterIds?.includes(context.characterId));
-	}
-	if (scope === "chat") {
-		return Boolean(context?.chatId && mod.chatIds?.includes(context.chatId));
-	}
-	return true;
-}
+export { isModuleActiveForContext };
 
 export type ProviderKeySource = "settings" | "pi-local" | "env" | "none";
 
@@ -402,6 +397,7 @@ export class FileDataStore {
 	private readonly assetsDir: string;
 	private readonly variablesDir: string;
 	private readonly settingsPath: string;
+	private readonly sharedVars: SharedVariableStore;
 	private legacyAdoptPromise: Promise<void> | null = null;
 	private legacyExtAdoptPromise: Promise<void> | null = null;
 
@@ -417,6 +413,15 @@ export class FileDataStore {
 		this.assetsDir = join(this.dataDir, "assets");
 		this.variablesDir = join(this.dataDir, "variables");
 		this.settingsPath = join(this.dataDir, "settings.json");
+		this.sharedVars = new SharedVariableStore({
+			variablesDir: this.variablesDir,
+			joinPath: join,
+			readJson: readJsonFile,
+			writeJson: atomicWriteJson,
+			unlinkFile: unlink,
+			assertSafeId,
+			sanitizeId,
+		});
 		this.chatStore = new JsonlChatStore({ directory: join(this.dataDir, "chats") });
 	}
 
@@ -597,18 +602,22 @@ export class FileDataStore {
 					}
 				}
 
-				// 2. Backfill embedded tavern_helper scripts if tavern-scripts/<char.id>.json does not exist
-				const existingTavernScripts = await readJsonFile<TavernHelperScript[]>(
-					join(this.tavernScriptsDir, `${char.id}.json`),
-				);
-				if (existingTavernScripts === null) {
+				// 2. Backfill embedded tavern_helper scripts & variables if missing on disk
+				const [existingTavernScripts, existingCharVars] = await Promise.all([
+					readJsonFile<TavernHelperScript[]>(join(this.tavernScriptsDir, `${char.id}.json`)),
+					readJsonFile<VariableMap>(join(this.variablesDir, `character-${char.id}.json`)),
+				]);
+				if (existingTavernScripts === null || existingCharVars === null) {
 					const extracted = extractTavernHelperFromExtensions(ext);
-					if (extracted.scripts.length > 0) {
+					if (existingTavernScripts === null && extracted.scripts.length > 0) {
 						const scoped = extracted.scripts.map((script) => ({
 							...script,
 							scope: `character:${char.id}` as const,
 						}));
 						await atomicWriteJson(join(this.tavernScriptsDir, `${char.id}.json`), scoped);
+					}
+					if (existingCharVars === null && Object.keys(extracted.variables).length > 0) {
+						await atomicWriteJson(join(this.variablesDir, `character-${char.id}.json`), extracted.variables);
 					}
 				}
 			}
@@ -966,7 +975,12 @@ export class FileDataStore {
 		assertSafeId(id);
 		try {
 			await unlink(join(this.presetsDir, `${id}.json`));
-			await this.deleteScopedVariables("preset", id);
+			const scriptOwner = presetScriptOwnerId(id);
+			await Promise.all([
+				this.deleteScopedVariables("preset", id),
+				this.deleteRegexScripts(scriptOwner),
+				this.deleteTavernScripts(scriptOwner),
+			]);
 			return true;
 		} catch (error) {
 			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -1167,8 +1181,10 @@ export class FileDataStore {
 		ownerId: string,
 		characterIds?: ReadonlySet<string>,
 		moduleIds?: ReadonlySet<string>,
-	): Promise<"global" | `module:${string}` | `character:${string}`> {
+	): Promise<RegexScriptScope> {
 		if (ownerId === "global") return "global";
+		const presetId = parsePresetScriptOwnerId(ownerId);
+		if (presetId) return `preset:${presetId}`;
 		if (characterIds?.has(ownerId)) return `character:${ownerId}`;
 		if (moduleIds?.has(ownerId)) return `module:${ownerId}`;
 		const [char, mod] = await Promise.all([this.getCharacter(ownerId), this.getModule(ownerId)]);
@@ -1177,44 +1193,22 @@ export class FileDataStore {
 		return "global";
 	}
 
-	/**
-	 * Lists regex scripts applicable to a specific character:
-	 * global regex scripts + enabled module regex scripts + the active character's own regex scripts.
-	 * Strictly excludes regex scripts owned by other characters or disabled modules.
-	 * Each returned script is tagged with its owning `scope` (`global`, `module:<id>`, or `character:<id>`).
-	 */
 	async listRegexScriptsForCharacter(
 		characterId: string,
 		disabledModuleIds?: ReadonlySet<string>,
+		presetId?: string,
 	): Promise<RegexScript[]> {
 		assertSafeId(characterId);
+		if (presetId) assertSafeId(presetId);
 		await this.adoptLegacyCharacterExtensions(characterId);
-		const excludeOwnerIds = new Set<string>(disabledModuleIds ?? []);
-		const characterIds = new Set<string>([characterId]);
-		try {
-			const charFiles = await readdir(this.charactersDir);
-			for (const name of charFiles) {
-				if (!name.endsWith(".json")) continue;
-				const otherId = name.slice(0, -".json".length);
-				characterIds.add(otherId);
-				if (otherId !== characterId) {
-					excludeOwnerIds.add(otherId);
-				}
-			}
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		}
-		const moduleIds = new Set<string>();
-		try {
-			const modFiles = await readdir(this.modulesDir);
-			for (const name of modFiles) {
-				if (name.endsWith(".json")) {
-					moduleIds.add(name.slice(0, -".json".length));
-				}
-			}
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-		}
+		const { excludeOwnerIds, characterIds, moduleIds } = await collectRegexOwnerFilters({
+			characterId,
+			presetId,
+			disabledModuleIds,
+			charactersDir: this.charactersDir,
+			modulesDir: this.modulesDir,
+			regexDir: this.regexDir,
+		});
 		return this.listRegexScripts(undefined, excludeOwnerIds, { characterIds, moduleIds });
 	}
 
@@ -1279,14 +1273,16 @@ export class FileDataStore {
 
 	// ---- Tavern Helper Scripts ----
 
-	async listTavernScriptsForCharacter(characterId: string): Promise<TavernHelperScript[]> {
+	async listTavernScriptsForCharacter(characterId: string, presetId?: string): Promise<TavernHelperScript[]> {
 		assertSafeId(characterId);
+		if (presetId) assertSafeId(presetId);
 		await this.adoptLegacyCharacterExtensions(characterId);
-		const [globalScripts, charScripts] = await Promise.all([
+		const [globalScripts, presetScripts, charScripts] = await Promise.all([
 			this.listTavernScripts("global"),
+			presetId ? this.listTavernScripts(presetScriptOwnerId(presetId)) : Promise.resolve([]),
 			this.listTavernScripts(characterId),
 		]);
-		return [...globalScripts, ...charScripts];
+		return [...globalScripts, ...presetScripts, ...charScripts];
 	}
 
 	async listTavernScripts(ownerId?: string): Promise<TavernHelperScript[]> {
@@ -1294,7 +1290,7 @@ export class FileDataStore {
 			assertSafeId(ownerId);
 			const saved = await readJsonFile<TavernHelperScript[]>(join(this.tavernScriptsDir, `${ownerId}.json`));
 			if (!saved) return [];
-			const scope = ownerId === "global" ? ("global" as const) : (`character:${ownerId}` as const);
+			const scope = resolveTavernOwnerScope(ownerId);
 			return saved.map((script) => ({ ...script, scope }));
 		}
 		try {
@@ -1304,7 +1300,7 @@ export class FileDataStore {
 				const fileOwnerId = name.slice(0, -".json".length);
 				const parsed = await readJsonFile<TavernHelperScript[]>(join(this.tavernScriptsDir, name));
 				if (!parsed) return [];
-				const scope = fileOwnerId === "global" ? ("global" as const) : (`character:${fileOwnerId}` as const);
+				const scope = resolveTavernOwnerScope(fileOwnerId);
 				return parsed.map((script) => ({ ...script, scope }));
 			});
 			return lists.flat();
@@ -1316,7 +1312,7 @@ export class FileDataStore {
 
 	async saveTavernScripts(ownerId: string, scripts: TavernHelperScript[]): Promise<void> {
 		const safeOwner = sanitizeId(ownerId, "tavern");
-		const scope = safeOwner === "global" ? ("global" as const) : (`character:${safeOwner}` as const);
+		const scope = resolveTavernOwnerScope(safeOwner);
 		const tagged = scripts.map((script) => ({ ...script, scope }));
 		await atomicWriteJson(join(this.tavernScriptsDir, `${safeOwner}.json`), tagged);
 	}
@@ -1430,34 +1426,32 @@ export class FileDataStore {
 	// ---- Scoped Variables (global / character / preset) ----
 
 	async getGlobalVariables(): Promise<VariableMap> {
-		const saved = await readJsonFile<VariableMap>(join(this.variablesDir, "global.json"));
-		return saved ?? {};
+		return this.sharedVars.getGlobal();
 	}
 
 	async saveGlobalVariables(variables: VariableMap): Promise<void> {
-		await atomicWriteJson(join(this.variablesDir, "global.json"), variables);
+		return this.sharedVars.saveGlobal(variables);
 	}
 
 	async getScopedVariables(scope: "character" | "preset", ownerId: string): Promise<VariableMap> {
-		assertSafeId(ownerId);
-		const saved = await readJsonFile<VariableMap>(join(this.variablesDir, `${scope}-${ownerId}.json`));
-		return saved ?? {};
+		return this.sharedVars.getScoped(scope, ownerId);
 	}
 
 	async saveScopedVariables(scope: "character" | "preset", ownerId: string, variables: VariableMap): Promise<void> {
-		const safeOwner = sanitizeId(ownerId, scope);
-		await atomicWriteJson(join(this.variablesDir, `${scope}-${safeOwner}.json`), variables);
+		return this.sharedVars.saveScoped(scope, ownerId, variables);
+	}
+
+	async applySharedVariableDelta(
+		scope: SharedVariableScope,
+		ownerId: string | undefined,
+		baseline: VariableMap,
+		current: VariableMap,
+	): Promise<VariableMap> {
+		return this.sharedVars.applyDelta(scope, ownerId, baseline, current);
 	}
 
 	async deleteScopedVariables(scope: "character" | "preset", ownerId: string): Promise<boolean> {
-		assertSafeId(ownerId);
-		try {
-			await unlink(join(this.variablesDir, `${scope}-${ownerId}.json`));
-			return true;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-			throw error;
-		}
+		return this.sharedVars.deleteScoped(scope, ownerId);
 	}
 
 	// ---- Chats (via JsonlChatStore) ----

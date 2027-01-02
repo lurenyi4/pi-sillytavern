@@ -1,4 +1,5 @@
 import { wrapBackgroundHtmlWithCsp } from "./background-csp.js";
+import { formatCacheHudUsage } from "./cache-hud-format.js";
 import {
 	getLocale,
 	getStoredLocale,
@@ -11,9 +12,25 @@ import {
 	type TranslationKey,
 	t,
 } from "./i18n.js";
+import {
+	broadcastIframeGlobalRemoved,
+	collectMergedRegexPlacements,
+	hydrateRegexPlacementCheckboxes,
+	injectIframeStorageBootstrapHtml,
+	readHostStorageEntries,
+	resetIframeBindingReadiness,
+	teardownIframeBinding,
+} from "./iframe-lifecycle.js";
 import { isImeComposing } from "./ime.js";
 import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
+import {
+	buildScriptListQuery,
+	buildScriptMutationUrl,
+	classifyScriptScope,
+	createScriptScopeBadge,
+	populateScriptScopeOptions,
+} from "./script-scope-helpers.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
 import { VirtualMessageList } from "./virtual-list.js";
 
@@ -203,11 +220,11 @@ interface CacheMetaPayload {
 interface UsagePayload {
 	inputTokens: number;
 	outputTokens: number;
-	cacheReadTokens: number;
+	cacheReadTokens?: number;
 	cacheWriteTokens: number;
 	totalTokens: number;
 	reasoningTokens?: number;
-	cacheHitRate: number;
+	cacheHitRate?: number;
 }
 
 type ProviderKind = string;
@@ -396,8 +413,8 @@ interface CacheDiagnosticsResponse {
 		tier2Tokens: number;
 		totalTokens: number;
 		maxContextTokens?: number;
-		cacheReadTokens: number;
-		cacheHitRate: number;
+		cacheReadTokens?: number;
+		cacheHitRate?: number;
 		providerUsageReported?: boolean;
 		expectedPrefixHitRatio?: number;
 		tier0Preserved: boolean;
@@ -1065,6 +1082,7 @@ function cleanupGlobalsForWindow(win: Window): void {
 	for (const [name, rec] of Array.from(registeredIframeGlobals.entries())) {
 		if (rec.ownerWin === win) {
 			registeredIframeGlobals.delete(name);
+			broadcastIframeGlobalRemoved(name, win, iframeBindings);
 		}
 	}
 	for (const [callId, rec] of Array.from(pendingGlobalCalls.entries())) {
@@ -1105,80 +1123,34 @@ function getStorageNamespaceForBinding(binding: PluginIframeBinding): string {
 	return `${charId}:${scriptId}`;
 }
 
-function readHostStorageEntries(storage: Storage, prefix: string): Record<string, string> {
-	const entries: Record<string, string> = {};
-	let count = 0;
-	for (let i = 0; i < storage.length && count < MAX_STORAGE_KEYS_PER_NAMESPACE; i++) {
-		const fullKey = storage.key(i);
-		if (fullKey?.startsWith(prefix)) {
-			const val = storage.getItem(fullKey);
-			if (val !== null && val.length <= MAX_STORAGE_VALUE_LENGTH) {
-				entries[fullKey.slice(prefix.length)] = val;
-				count++;
-			}
-		}
-	}
-	return entries;
-}
-
-function safeJsonForInlineScript(value: unknown): string {
-	return JSON.stringify(value)
-		.replace(/</g, "\\u003c")
-		.replace(/>/g, "\\u003e")
-		.replace(/\u2028/g, "\\u2028")
-		.replace(/\u2029/g, "\\u2029")
-		.replace(/<\/(script)/gi, "<\\/$1");
-}
-
 function injectIframeStorageBootstrap(html: string, namespace: string): string {
-	const origin = window.location.origin && window.location.origin !== "null" ? window.location.origin : "";
-	const cleaned = html
-		.replace(STORAGE_BOOTSTRAP_TAG_RE, "")
-		.replace(
-			/<script\s+src="(\/vendor\/[a-zA-Z0-9._-]+\.js)"><\/script>/g,
-			(_, p: string) => `<script src="${origin}${p}"></script>`,
-		);
-	const prefix = `${SCRIPT_STORAGE_PREFIX}${namespace}:`;
-	let localEntries: Record<string, string> = {};
-	let sessionEntries: Record<string, string> = {};
-	try {
-		localEntries = readHostStorageEntries(window.localStorage, prefix);
-	} catch {
-		// Ignore host localStorage access errors
-	}
-	try {
-		sessionEntries = readHostStorageEntries(window.sessionStorage, prefix);
-	} catch {
-		// Ignore host sessionStorage access errors
-	}
-	const hasLocal = Object.keys(localEntries).length > 0;
-	const hasSession = Object.keys(sessionEntries).length > 0;
-	if (!hasLocal && !hasSession) {
-		return cleaned;
-	}
-	const payload = safeJsonForInlineScript({
-		...(hasLocal ? { local: localEntries } : {}),
-		...(hasSession ? { session: sessionEntries } : {}),
+	return injectIframeStorageBootstrapHtml(html, namespace, {
+		prefix: SCRIPT_STORAGE_PREFIX,
+		bootstrapTagRe: STORAGE_BOOTSTRAP_TAG_RE,
+		maxKeys: MAX_STORAGE_KEYS_PER_NAMESPACE,
+		maxValueLength: MAX_STORAGE_VALUE_LENGTH,
 	});
-	const bootstrapTag = `<script data-pi-st-storage-bootstrap>window.__piStInitialStorage=${payload};</script>`;
-	if (/<head\b[^>]*>/i.test(cleaned)) {
-		return cleaned.replace(/<head\b[^>]*>/i, (match) => `${match}\n${bootstrapTag}`);
-	}
-	if (/<script\b/i.test(cleaned)) {
-		return cleaned.replace(/<script\b/i, `${bootstrapTag}\n<script`);
-	}
-	return `${bootstrapTag}\n${cleaned}`;
 }
 
 function hydrateIframeStorage(win: Window, binding: PluginIframeBinding): void {
 	try {
 		const ns = getStorageNamespaceForBinding(binding);
 		const prefix = `${SCRIPT_STORAGE_PREFIX}${ns}:`;
-		const localEntries = readHostStorageEntries(window.localStorage, prefix);
+		const localEntries = readHostStorageEntries(
+			window.localStorage,
+			prefix,
+			MAX_STORAGE_KEYS_PER_NAMESPACE,
+			MAX_STORAGE_VALUE_LENGTH,
+		);
 		if (Object.keys(localEntries).length > 0) {
 			win.postMessage({ __piStRpc: true, kind: "storage_hydrate", scope: "local", entries: localEntries }, "*");
 		}
-		const sessionEntries = readHostStorageEntries(window.sessionStorage, prefix);
+		const sessionEntries = readHostStorageEntries(
+			window.sessionStorage,
+			prefix,
+			MAX_STORAGE_KEYS_PER_NAMESPACE,
+			MAX_STORAGE_VALUE_LENGTH,
+		);
 		if (Object.keys(sessionEntries).length > 0) {
 			win.postMessage({ __piStRpc: true, kind: "storage_hydrate", scope: "session", entries: sessionEntries }, "*");
 		}
@@ -1187,17 +1159,17 @@ function hydrateIframeStorage(win: Window, binding: PluginIframeBinding): void {
 	}
 }
 
+function teardownBinding(win: Window, binding: PluginIframeBinding): void {
+	teardownIframeBinding(win, binding, { iframeBindings, iframeEventSubscriptions, cleanupGlobalsForWindow });
+}
+
 function revokeIframeBindings(options: { includeScriptRunners?: boolean } = {}): void {
 	const includeScriptRunners = options.includeScriptRunners === true;
 	for (const [win, binding] of Array.from(iframeBindings.entries())) {
 		if (!includeScriptRunners && binding.isScriptRunner) {
 			continue;
 		}
-		binding.ready = true;
-		binding.resolveReady();
-		iframeBindings.delete(win);
-		iframeEventSubscriptions.delete(win);
-		cleanupGlobalsForWindow(win);
+		teardownBinding(win, binding);
 	}
 }
 
@@ -1309,7 +1281,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 
 	const scripts = (chat?.tavernScripts ?? []).filter((s) => s.enabled);
 	const nextSignature = chat
-		? `${chat.id}::${chat.characterId}::${scripts
+		? `${chat.id}::${chat.characterId}::${chat.presetId ?? ""}::${scripts
 				.map((s) => `${s.id}:${s.name}:${s.isEsModule ? 1 : 0}:${s.contentHash ?? ""}:${s.enabled ? 1 : 0}`)
 				.join("|")}`
 		: "";
@@ -1327,11 +1299,7 @@ function renderTavernScriptRunners(chat: ChatDetail | null): void {
 	// Tear down existing script runner bindings and iframes
 	for (const [win, binding] of Array.from(iframeBindings.entries())) {
 		if (!binding.isScriptRunner) continue;
-		binding.ready = true;
-		binding.resolveReady();
-		iframeBindings.delete(win);
-		iframeEventSubscriptions.delete(win);
-		cleanupGlobalsForWindow(win);
+		teardownBinding(win, binding);
 	}
 	host.innerHTML = "";
 	state.tavernScriptStatuses = {};
@@ -1414,13 +1382,10 @@ async function waitForConnectedIframesReady(timeoutMs = 1000): Promise<void> {
 }
 
 function broadcastIframeEvent(eventName: string, args: unknown[] = [], excludeSource?: Window | null): void {
-	for (const [win, binding] of iframeBindings.entries()) {
+	for (const [win, binding] of Array.from(iframeBindings.entries())) {
 		if (excludeSource && win === excludeSource) continue;
 		if (!binding.iframe.isConnected || binding.iframe.contentWindow !== win) {
-			binding.ready = true;
-			binding.resolveReady();
-			iframeBindings.delete(win);
-			iframeEventSubscriptions.delete(win);
+			teardownBinding(win, binding);
 			continue;
 		}
 		const subs = iframeEventSubscriptions.get(win);
@@ -1493,16 +1458,36 @@ async function handleBrowserOwnedIframeRpc(
 		const nextCount = Number(targetIframe.dataset.reloadCount || "0") + 1;
 		targetIframe.dataset.reloadCount = String(nextCount);
 		const targetName = requestedName ?? targetBinding.blockId;
+		// Reset readiness synchronously before returning so waiters block until the reloaded document reports ready
+		resetIframeBindingReadiness(targetBinding);
+		if (targetBinding.isScriptRunner && targetIframe.dataset.scriptId) {
+			const scriptId = targetIframe.dataset.scriptId;
+			state.tavernScriptStatuses[scriptId] = {
+				...state.tavernScriptStatuses[scriptId],
+				status: "loading",
+				error: undefined,
+			};
+		}
 		// Schedule DOM reload right after response delivery so callers receive truthful confirmation
 		setTimeout(() => {
-			if (targetIframe.isConnected) {
-				if (targetIframe.contentWindow) {
-					iframeEventSubscriptions.delete(targetIframe.contentWindow);
+			const targetWin =
+				targetIframe.contentWindow ?? Array.from(iframeBindings.entries()).find(([, b]) => b === targetBinding)?.[0];
+			if (!targetIframe.isConnected) {
+				if (targetWin) {
+					teardownBinding(targetWin, targetBinding);
+				} else {
+					targetBinding.ready = true;
+					targetBinding.resolveReady();
 				}
-				const currentSrcdoc = targetIframe.srcdoc;
-				const reloadNs = getStorageNamespaceForBinding(targetBinding);
-				targetIframe.srcdoc = injectIframeStorageBootstrap(currentSrcdoc, reloadNs);
+				return;
 			}
+			if (targetWin) {
+				iframeEventSubscriptions.delete(targetWin);
+				cleanupGlobalsForWindow(targetWin);
+			}
+			const currentSrcdoc = targetIframe.srcdoc;
+			const reloadNs = getStorageNamespaceForBinding(targetBinding);
+			targetIframe.srcdoc = injectIframeStorageBootstrap(currentSrcdoc, reloadNs);
 		}, 0);
 		broadcastIframeEvent("iframe_reload_requested", [targetName]);
 		return { result: { reloaded: true, iframeName: targetName, reloadCount: nextCount } };
@@ -1846,6 +1831,10 @@ async function persistPresetSelection(presetId: string): Promise<void> {
 				state.activeChat = updated;
 			}
 		}
+		await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId, presetId);
+		if (originChatId && state.activeChat?.id === originChatId) {
+			renderTavernScriptRunners(state.activeChat);
+		}
 		const presetName = presetId ? (findPresetById(presetId)?.name ?? presetId) : t("assets.defaultPreset");
 		showToast(t("toast.activePreset", { name: presetName }), "info");
 	} catch (error) {
@@ -1911,8 +1900,24 @@ function renderBuiltInExtensions(): void {
 	}
 }
 
-async function refreshScriptsForCharacter(characterId?: string | null): Promise<void> {
-	const query = characterId ? `?characterId=${encodeURIComponent(characterId)}` : "";
+function scriptApiUrl(
+	base: "/api/tavern-scripts" | "/api/regex-scripts",
+	scope: string,
+	id: string,
+	charId?: string | null,
+): string {
+	return buildScriptMutationUrl(
+		base,
+		scope,
+		id,
+		charId ?? state.activeChat?.characterId ?? state.activeCharacterId,
+		state.activeChat?.presetId || state.activePresetId,
+	);
+}
+
+async function refreshScriptsForCharacter(characterId?: string | null, presetId?: string | null): Promise<void> {
+	const effectivePresetId = presetId !== undefined ? presetId : state.activeChat?.presetId || state.activePresetId;
+	const query = buildScriptListQuery(characterId, effectivePresetId);
 	try {
 		const [tavernRes, regexRes] = await Promise.all([
 			apiJson<{ scripts: TavernScriptSummary[] }>(`/api/tavern-scripts${query}`).catch(() => ({ scripts: [] })),
@@ -1958,11 +1963,13 @@ function renderTavernScriptsList(): void {
 		const badges = document.createElement("div");
 		badges.className = "item-badges";
 
-		const isCharScope = script.scope === "character" || script.scope.startsWith("character:");
-		const scopeBadge = document.createElement("span");
-		scopeBadge.className = `badge ${isCharScope ? "badge-scope-character" : "badge-scope-global"}`;
-		scopeBadge.textContent = isCharScope ? t("assets.scopeCharacter") : t("assets.scopeGlobal");
-		badges.appendChild(scopeBadge);
+		badges.appendChild(
+			createScriptScopeBadge(script.scope, {
+				global: t("assets.scopeGlobal"),
+				character: t("assets.scopeCharacter"),
+				preset: t("assets.scopePreset"),
+			}),
+		);
 
 		if (script.isEsModule || runtime?.isEsModule) {
 			const esmBadge = document.createElement("span");
@@ -2035,18 +2042,11 @@ function renderTavernScriptsList(): void {
 		toggleBtn.setAttribute("data-testid", `tavern-script-toggle-${script.id}`);
 		toggleBtn.addEventListener("click", async () => {
 			const nextEnabled = !script.enabled;
-			const charQuery =
-				script.scope === "character" && (script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId)
-					? `?characterId=${encodeURIComponent(script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId ?? "")}`
-					: "";
 			try {
-				await apiJson(
-					`/api/tavern-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
-					{
-						method: "PATCH",
-						body: JSON.stringify({ enabled: nextEnabled }),
-					},
-				);
+				await apiJson(scriptApiUrl("/api/tavern-scripts", script.scope, script.id, script.characterId), {
+					method: "PATCH",
+					body: JSON.stringify({ enabled: nextEnabled }),
+				});
 				showToast(
 					t("toast.scriptToggled", {
 						name: script.name,
@@ -2072,15 +2072,10 @@ function renderTavernScriptsList(): void {
 		delBtn.setAttribute("data-testid", `tavern-script-delete-${script.id}`);
 		delBtn.addEventListener("click", async () => {
 			if (!(await confirmDeleteAsset("confirm.deleteScriptTitle", "confirm.deleteScriptDesc", script.name))) return;
-			const charQuery =
-				script.scope === "character" && (script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId)
-					? `?characterId=${encodeURIComponent(script.characterId ?? state.activeChat?.characterId ?? state.activeCharacterId ?? "")}`
-					: "";
 			try {
-				await apiJson(
-					`/api/tavern-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
-					{ method: "DELETE" },
-				);
+				await apiJson(scriptApiUrl("/api/tavern-scripts", script.scope, script.id, script.characterId), {
+					method: "DELETE",
+				});
 				showToast(t("toast.scriptDeleted", { name: script.name }), "info");
 				await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
 				if (state.activeChat) {
@@ -2128,16 +2123,15 @@ function renderRegexScriptsList(): void {
 		const badges = document.createElement("div");
 		badges.className = "item-badges";
 
-		const isCharScope = script.scope === "character" || script.scope.startsWith("character:");
-		const isModuleScope = script.scope === "module" || script.scope.startsWith("module:");
-		const scopeBadge = document.createElement("span");
-		scopeBadge.className = `badge ${isCharScope ? "badge-scope-character" : "badge-scope-global"}`;
-		scopeBadge.textContent = isCharScope
-			? t("assets.scopeCharacter")
-			: isModuleScope
-				? t("assets.modules")
-				: t("assets.scopeGlobal");
-		badges.appendChild(scopeBadge);
+		const isModuleScope = classifyScriptScope(script.scope) === "module";
+		badges.appendChild(
+			createScriptScopeBadge(script.scope, {
+				global: t("assets.scopeGlobal"),
+				character: t("assets.scopeCharacter"),
+				preset: t("assets.scopePreset"),
+				module: t("assets.modules"),
+			}),
+		);
 
 		main.append(name, badges);
 
@@ -2161,16 +2155,11 @@ function renderRegexScriptsList(): void {
 			toggleBtn.addEventListener("click", async () => {
 				const nextDisabled = enabled;
 				const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? "";
-				const charQuery =
-					script.scope === "character" && activeCharId ? `?characterId=${encodeURIComponent(activeCharId)}` : "";
 				try {
-					await apiJson(
-						`/api/regex-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
-						{
-							method: "PATCH",
-							body: JSON.stringify({ disabled: nextDisabled }),
-						},
-					);
+					await apiJson(scriptApiUrl("/api/regex-scripts", script.scope, script.id, activeCharId), {
+						method: "PATCH",
+						body: JSON.stringify({ disabled: nextDisabled }),
+					});
 					showToast(
 						t("toast.regexToggled", {
 							name: script.scriptName || script.id,
@@ -2198,13 +2187,10 @@ function renderRegexScriptsList(): void {
 				const displayName = script.scriptName || script.id;
 				if (!(await confirmDeleteAsset("confirm.deleteRegexTitle", "confirm.deleteRegexDesc", displayName))) return;
 				const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId ?? "";
-				const charQuery =
-					script.scope === "character" && activeCharId ? `?characterId=${encodeURIComponent(activeCharId)}` : "";
 				try {
-					await apiJson(
-						`/api/regex-scripts/${encodeURIComponent(script.scope)}/${encodeURIComponent(script.id)}${charQuery}`,
-						{ method: "DELETE" },
-					);
+					await apiJson(scriptApiUrl("/api/regex-scripts", script.scope, script.id, activeCharId), {
+						method: "DELETE",
+					});
 					showToast(t("toast.regexDeleted", { name: script.scriptName || script.id }), "info");
 					await refreshScriptsForCharacter(activeCharId || null);
 					if (state.activeChat) {
@@ -3486,19 +3472,19 @@ function updateHudUsage(
 	usage: UsagePayload & { providerUsageReported?: boolean },
 	options: { providerUsageReported?: boolean } = {},
 ): void {
-	const reported = options.providerUsageReported ?? usage.providerUsageReported ?? true;
-	if (!reported) {
-		el("hud-hit-rate").textContent = "--%";
+	const formatted = formatCacheHudUsage(usage, options.providerUsageReported);
+	if (!formatted.known) {
+		el("hud-hit-rate").textContent = formatted.hitRateText;
 		el("hud-hit-badge").textContent = t("topbar.cacheEmpty");
 		el("hud-cached-tokens").textContent = t("hud.providerUsageUnavailable");
 		announceHudStatus(t("status.cacheUnavailable"));
 		return;
 	}
-	const pct = Math.round(usage.cacheHitRate * 100);
-	el("hud-hit-rate").textContent = `${pct}%`;
+	const pct = formatted.pct ?? 0;
+	el("hud-hit-rate").textContent = formatted.hitRateText;
 	el("hud-hit-badge").textContent = t("topbar.cacheRate", { pct });
 	el("hud-cached-tokens").textContent = t("hud.cachedTokens", {
-		cached: usage.cacheReadTokens,
+		cached: formatted.cacheReadTokens ?? 0,
 		total: usage.inputTokens,
 	});
 	announceHudStatus(t("status.cacheUpdated", { pct }));
@@ -3513,8 +3499,16 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 		for (const turn of diag.turns.slice(-8).reverse()) {
 			const li = document.createElement("li");
 			li.className = "history-item";
-			const reported = turn.providerUsageReported ?? true;
-			const providerLabel = reported ? `${Math.round(turn.cacheHitRate * 100)}%` : "--";
+			const formatted = formatCacheHudUsage(
+				{
+					inputTokens: turn.totalTokens,
+					cacheReadTokens: turn.cacheReadTokens,
+					cacheHitRate: turn.cacheHitRate,
+					providerUsageReported: turn.providerUsageReported,
+				},
+				turn.providerUsageReported,
+			);
+			const providerLabel = formatted.historyLabel;
 			const estSuffix =
 				turn.expectedPrefixHitRatio !== undefined && turn.turn > 1
 					? t("hud.turnEstSuffix", { pct: Math.round(turn.expectedPrefixHitRatio * 100) })
@@ -3629,7 +3623,7 @@ async function openChat(
 		await Promise.all([
 			refreshDiagnostics(chatId),
 			fetchSessionOptions(chatId),
-			refreshScriptsForCharacter(detail.characterId),
+			refreshScriptsForCharacter(detail.characterId, detail.presetId || state.activePresetId),
 		]);
 	} catch (error) {
 		if (navToken === state.navigationSeq) {
@@ -3680,7 +3674,10 @@ async function refreshAll(): Promise<void> {
 
 		syncProviderIndicators();
 		renderSidebar();
-		await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId);
+		await refreshScriptsForCharacter(
+			state.activeChat?.characterId ?? state.activeCharacterId,
+			state.activeChat?.presetId || state.activePresetId,
+		);
 
 		if (state.activeChat) {
 			const exists = state.chats.some((c) => c.id === state.activeChat?.id);
@@ -5157,37 +5154,26 @@ async function openLorebookEditor(bookId: string): Promise<void> {
 // ---- Tavern Helper Script & Regex Script Editor Modals ----
 
 let editingTavernScript: { id: string; scope: string } | null = null;
-let editingRegexScript: { id: string; scope: string } | null = null;
+let editingRegexScript: { id: string; scope: string; unknownPlacements: string[] } | null = null;
+let importedUnknownRegexPlacements: string[] = [];
 
 function populateScriptScopeSelect(selectEl: HTMLSelectElement, currentScope: string, disableSwitch: boolean): void {
-	selectEl.innerHTML = "";
-	const globalOpt = document.createElement("option");
-	globalOpt.value = "global";
-	globalOpt.textContent = t("loreEdit.scopeGlobal");
-	selectEl.appendChild(globalOpt);
-
 	const activeCharId = state.activeChat?.characterId ?? state.activeCharacterId;
-	const activeChar = activeCharId ? state.characters.find((c) => c.id === activeCharId) : undefined;
-	if (activeCharId) {
-		const charOpt = document.createElement("option");
-		charOpt.value = `character:${activeCharId}`;
-		charOpt.textContent = activeChar
-			? `${t("assets.scopeCharacter")} (${activeChar.name})`
-			: `${t("assets.scopeCharacter")} (${activeCharId})`;
-		selectEl.appendChild(charOpt);
-	}
-	if (
-		currentScope &&
-		currentScope !== "global" &&
-		!Array.from(selectEl.options).some((o) => o.value === currentScope)
-	) {
-		const customOpt = document.createElement("option");
-		customOpt.value = currentScope;
-		customOpt.textContent = currentScope;
-		selectEl.appendChild(customOpt);
-	}
-	selectEl.value = currentScope || "global";
-	selectEl.disabled = disableSwitch;
+	const activePresetId = state.activeChat?.presetId || state.activePresetId;
+	populateScriptScopeOptions({
+		selectEl,
+		currentScope,
+		disableSwitch,
+		activeCharId,
+		activeCharName: activeCharId ? state.characters.find((c) => c.id === activeCharId)?.name : null,
+		activePresetId,
+		activePresetName: activePresetId ? findPresetById(activePresetId)?.name : null,
+		labels: {
+			globalOption: t("loreEdit.scopeGlobal"),
+			character: t("assets.scopeCharacter"),
+			preset: t("assets.scopePreset"),
+		},
+	});
 }
 
 function openTavernScriptEditor(existing?: TavernScriptSummary): void {
@@ -5207,7 +5193,10 @@ function openTavernScriptEditor(existing?: TavernScriptSummary): void {
 function openRegexScriptEditor(existing?: RegexScriptSummary): void {
 	const modal = document.getElementById("regex-script-editor-modal");
 	if (!modal) return;
-	editingRegexScript = existing ? { id: existing.id, scope: existing.scope } : null;
+	const initialPlacements = existing?.placement?.length ? existing.placement : ["ai_output"];
+	const unknownPlacements = hydrateRegexPlacementCheckboxes(modal, initialPlacements);
+	importedUnknownRegexPlacements = [];
+	editingRegexScript = existing ? { id: existing.id, scope: existing.scope, unknownPlacements } : null;
 	el("regex-script-editor-title").textContent = existing ? t("regexEdit.editTitle") : t("regexEdit.newTitle");
 	el<HTMLInputElement>("rx-script-name").value = existing?.scriptName ?? "";
 	el<HTMLInputElement>("rx-script-find").value = existing?.findRegex ?? "";
@@ -5216,10 +5205,6 @@ function openRegexScriptEditor(existing?: RegexScriptSummary): void {
 	el<HTMLInputElement>("rx-script-prompt-only").checked = existing ? Boolean(existing.promptOnly) : false;
 	el<HTMLInputElement>("rx-script-run-on-edit").checked = existing ? existing.runOnEdit !== false : true;
 	el<HTMLInputElement>("rx-script-disabled").checked = existing ? Boolean(existing.disabled) : false;
-	const placements = new Set(existing?.placement?.length ? existing.placement : ["ai_output"]);
-	for (const cb of modal.querySelectorAll<HTMLInputElement>('input[name="rx-placement"]')) {
-		cb.checked = placements.has(cb.value);
-	}
 	const defaultScope = existing?.scope ?? "global";
 	populateScriptScopeSelect(el<HTMLSelectElement>("rx-script-scope"), defaultScope, Boolean(existing));
 	modalManager.open(modal, { initialFocus: el("rx-script-name") });
@@ -5266,13 +5251,10 @@ function setupScriptEditorModals(): void {
 		if (!name || !content.trim()) return;
 		try {
 			if (editingTavernScript) {
-				await apiJson(
-					`/api/tavern-scripts/${encodeURIComponent(editingTavernScript.scope)}/${encodeURIComponent(editingTavernScript.id)}`,
-					{
-						method: "PATCH",
-						body: JSON.stringify({ name, content, info, enabled }),
-					},
-				);
+				await apiJson(scriptApiUrl("/api/tavern-scripts", editingTavernScript.scope, editingTavernScript.id), {
+					method: "PATCH",
+					body: JSON.stringify({ name, content, info, enabled }),
+				});
 				showToast(t("toast.scriptSaved", { name }), "success");
 			} else {
 				await apiJson("/api/tavern-scripts", {
@@ -5321,6 +5303,20 @@ function setupScriptEditorModals(): void {
 			if (typeof item.promptOnly === "boolean") el<HTMLInputElement>("rx-script-prompt-only").checked = item.promptOnly;
 			if (typeof item.runOnEdit === "boolean") el<HTMLInputElement>("rx-script-run-on-edit").checked = item.runOnEdit;
 			if (typeof item.disabled === "boolean") el<HTMLInputElement>("rx-script-disabled").checked = item.disabled;
+			if (Array.isArray(item.placement)) {
+				const importedPlacements = item.placement.filter(
+					(p): p is string => typeof p === "string" && p.trim().length > 0,
+				);
+				if (importedPlacements.length > 0) {
+					const modal = el("regex-script-editor-modal");
+					const unknown = hydrateRegexPlacementCheckboxes(modal, importedPlacements);
+					if (editingRegexScript) {
+						editingRegexScript.unknownPlacements = unknown;
+					} else {
+						importedUnknownRegexPlacements = unknown;
+					}
+				}
+			}
 		} catch (error) {
 			showToast(t("toast.importJsonFailed", { error: (error as Error).message }), "error");
 		}
@@ -5337,28 +5333,26 @@ function setupScriptEditorModals(): void {
 		const promptOnly = el<HTMLInputElement>("rx-script-prompt-only").checked;
 		const runOnEdit = el<HTMLInputElement>("rx-script-run-on-edit").checked;
 		const disabled = el<HTMLInputElement>("rx-script-disabled").checked;
-		const placement = Array.from(modal.querySelectorAll<HTMLInputElement>('input[name="rx-placement"]:checked')).map(
-			(cb) => cb.value,
-		);
+		const unknownPlacements = editingRegexScript
+			? editingRegexScript.unknownPlacements
+			: importedUnknownRegexPlacements;
+		const placement = collectMergedRegexPlacements(modal, unknownPlacements);
 		if (!scriptName || !findRegex.trim()) return;
 		try {
 			if (editingRegexScript) {
-				await apiJson(
-					`/api/regex-scripts/${encodeURIComponent(editingRegexScript.scope)}/${encodeURIComponent(editingRegexScript.id)}`,
-					{
-						method: "PATCH",
-						body: JSON.stringify({
-							scriptName,
-							findRegex,
-							replaceString,
-							placement: placement.length > 0 ? placement : ["ai_output"],
-							markdownOnly,
-							promptOnly,
-							runOnEdit,
-							disabled,
-						}),
-					},
-				);
+				await apiJson(scriptApiUrl("/api/regex-scripts", editingRegexScript.scope, editingRegexScript.id), {
+					method: "PATCH",
+					body: JSON.stringify({
+						scriptName,
+						findRegex,
+						replaceString,
+						placement,
+						markdownOnly,
+						promptOnly,
+						runOnEdit,
+						disabled,
+					}),
+				});
 				showToast(t("toast.regexSaved", { name: scriptName }), "success");
 			} else {
 				await apiJson("/api/regex-scripts", {
@@ -5367,7 +5361,7 @@ function setupScriptEditorModals(): void {
 						scriptName,
 						findRegex,
 						replaceString,
-						placement: placement.length > 0 ? placement : ["ai_output"],
+						placement,
 						markdownOnly,
 						promptOnly,
 						runOnEdit,
@@ -5735,9 +5729,7 @@ function setupIframeRpcRelay(): void {
 		const binding = iframeBindings.get(source);
 		if (!binding?.iframe.isConnected || binding.iframe.contentWindow !== source) {
 			if (binding) {
-				binding.ready = true;
-				binding.resolveReady();
-				iframeBindings.delete(source);
+				teardownBinding(source, binding);
 			}
 			source.postMessage(
 				{

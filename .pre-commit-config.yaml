@@ -11,6 +11,11 @@ repos:
         entry: npm run typecheck
         language: system
         pass_filenames: false
+      - id: check-static-guards
+        name: Static guardrails check
+        entry: npm run check:guards
+        language: system
+        pass_filenames: false
       - id: unit-tests
         name: Vitest unit suite
         entry: npm test

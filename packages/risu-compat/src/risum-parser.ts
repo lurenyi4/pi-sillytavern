@@ -99,6 +99,26 @@ function isLikelyJsonBuffer(data: Uint8Array): boolean {
 }
 
 /**
+ * Returns true iff a parsed JSON object is shaped like a RisuAI module
+ * (excluding standalone RisuAI lorebook exports `{ type: "risu", data: [...] }`).
+ */
+export function isRisuModuleJsonObject(obj: Record<string, unknown>): boolean {
+	if (obj.type === "risuModule") return true;
+	if (obj.type === "risu") {
+		if (Array.isArray(obj.data)) return false;
+		return (
+			(typeof obj.module === "object" && obj.module !== null && !Array.isArray(obj.module)) ||
+			(typeof obj.data === "object" && obj.data !== null && !Array.isArray(obj.data)) ||
+			Array.isArray(obj.lorebook) ||
+			Array.isArray(obj.regex) ||
+			Array.isArray(obj.trigger) ||
+			typeof obj.name === "string"
+		);
+	}
+	return false;
+}
+
+/**
  * Parses a plaintext RisuAI module JSON string or object:
  * - `{ type: "risuModule", module: { ... } }`
  * - `{ type: "risu", module: { ... } }`
@@ -116,6 +136,11 @@ export function parseRisumModuleJson(input: string | Record<string, unknown>): P
 	if ((rec.type === "risuModule" || rec.type === "risu") && typeof rec.module === "object" && rec.module !== null) {
 		mod = rec.module as RisuModule;
 	} else if (rec.type === "risu" || rec.type === "risuModule") {
+		if (rec.type === "risu" && Array.isArray(rec.data)) {
+			throw new Error(
+				'Invalid RisuAI module JSON: payload is a standalone RisuAI lorebook ({ type: "risu", data: [...] }), not a module',
+			);
+		}
 		if (typeof rec.data === "object" && rec.data !== null && !Array.isArray(rec.data)) {
 			mod = rec.data as RisuModule;
 		} else {

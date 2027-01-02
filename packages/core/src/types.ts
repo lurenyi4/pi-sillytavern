@@ -163,6 +163,12 @@ export interface TurnSettlement {
 	rawOutput?: string;
 	provider?: string;
 	model?: string;
+	/** Active swipe index bound at settlement time. */
+	swipeId?: number;
+	/** Active swipe UUID bound at settlement time. */
+	swipeUid?: string;
+	/** SHA-256 hex digest of the settled active message/swipe content. */
+	contentHash?: string;
 }
 
 export interface OriginalTurnRecord {
@@ -222,7 +228,7 @@ export interface RegexScript {
 	scope?: RegexScriptScope;
 }
 
-export type TavernHelperScriptScope = "global" | `character:${string}`;
+export type TavernHelperScriptScope = "global" | `preset:${string}` | `character:${string}`;
 
 export interface TavernHelperScriptButton {
 	name: string;
@@ -240,7 +246,7 @@ export interface TavernHelperScript {
 		buttons: TavernHelperScriptButton[];
 	};
 	data?: Record<string, unknown>;
-	/** Owning scope tag (`global` or `character:<id>`) for partitioned persistence. */
+	/** Owning scope tag (`global`, `preset:<id>`, or `character:<id>`) for partitioned persistence. */
 	scope?: TavernHelperScriptScope;
 }
 

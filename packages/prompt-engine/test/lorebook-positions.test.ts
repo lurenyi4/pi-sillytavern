@@ -281,15 +281,17 @@ describe("PromptCompiler lorebook position, depth_prompt, and transformLorebookC
 		const idxM2 = compiled.allMessages.findIndex((m) => m.content.includes("The crystal core powers our engines."));
 		const idxM3 = compiled.allMessages.findIndex((m) => m.content.includes("Where is the crystal core hidden?"));
 		const idxUserInput = compiled.allMessages.findIndex((m) => m.source === "userInput");
+		const idxPostHistory = compiled.allMessages.findIndex((m) => m.source === "postHistoryInstructions");
 		const idxSteering = compiled.allMessages.findIndex((m) => m.source === "retry.steering");
 		const idxD0 = compiled.allMessages.findIndex((m) => m.content === "DEPTH_ZERO_ENTRY");
 		const idxD2 = compiled.allMessages.findIndex((m) => m.content === "DEPTH_TWO_ENTRY");
 
 		// Chat messages are [m1, m2, m3, userInput] (4 chat messages).
-		// depth: 0 MUST be immediately after userInput and before steeringInstruction
+		// depth: 0 MUST be immediately after userInput, followed by postHistoryInstructions and steeringInstruction
 		expect(idxUserInput).toBeGreaterThan(idxM3);
 		expect(idxD0).toBe(idxUserInput + 1);
-		expect(idxSteering).toBe(idxD0 + 1);
+		expect(idxPostHistory).toBe(idxD0 + 1);
+		expect(idxSteering).toBe(idxPostHistory + 1);
 
 		// depth: 2 MUST be 2 chat messages from the end (before m3, after m2) even with variables/authorsNote/postHistory in tier2TailBlocks
 		expect(idxD2).toBeGreaterThan(idxM1);

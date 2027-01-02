@@ -780,12 +780,8 @@ class CbsEvaluator {
 		}
 	}
 
-	private getDate(): Date {
-		if (this.ctx.now) return this.ctx.now;
-		if (this.ctx.deterministicMode) {
-			return new Date(0);
-		}
-		return new Date();
+	private getDate(): Date | undefined {
+		return this.ctx.now ?? (this.ctx.deterministicMode ? undefined : new Date());
 	}
 
 	private resolveMathVar(name: string): number {
@@ -796,12 +792,14 @@ class CbsEvaluator {
 		}
 		if (Object.hasOwn(this.variables, name)) {
 			this.markVolatile("getvar");
+			if (this.ctx.deterministicMode) return 0;
 			const val = this.variables[name];
 			this.chargeScannedChars(val.length);
 			return toNumber(val);
 		}
 		if (Object.hasOwn(this.globalVariables, name)) {
 			this.markVolatile("getglobalvar");
+			if (this.ctx.deterministicMode) return 0;
 			const val = this.globalVariables[name];
 			this.chargeScannedChars(val.length);
 			return toNumber(val);
@@ -834,6 +832,7 @@ class CbsEvaluator {
 			toNumber,
 			getVariable: (name) => {
 				this.markVolatile("getvar");
+				if (this.ctx.deterministicMode) return "";
 				const val = Object.hasOwn(this.variables, name) ? this.variables[name] : "";
 				this.chargeScannedChars(val.length);
 				return val;
@@ -1191,11 +1190,13 @@ class CbsEvaluator {
 			// Variables
 			case "getvar": {
 				this.markVolatile("getvar");
+				if (this.ctx.deterministicMode) return `{{${rawInner}}}`;
 				const key = (args[0] ?? "").trim();
 				return key && Object.hasOwn(this.variables, key) ? this.variables[key] : "";
 			}
 			case "setvar": {
 				this.markVolatile("setvar");
+				if (this.ctx.deterministicMode) return `{{${rawInner}}}`;
 				const key = (args[0] ?? "").trim();
 				const value = args[1] ?? "";
 				if (key) {
@@ -1205,6 +1206,7 @@ class CbsEvaluator {
 			}
 			case "addvar": {
 				this.markVolatile("addvar");
+				if (this.ctx.deterministicMode) return `{{${rawInner}}}`;
 				const key = (args[0] ?? "").trim();
 				const delta = toNumber(args[1] ?? "0");
 				if (key) {
@@ -1217,6 +1219,7 @@ class CbsEvaluator {
 			}
 			case "getglobalvar": {
 				this.markVolatile("getglobalvar");
+				if (this.ctx.deterministicMode) return `{{${rawInner}}}`;
 				const key = (args[0] ?? "").trim();
 				return key && Object.hasOwn(this.globalVariables, key) ? this.globalVariables[key] : "";
 			}
@@ -1282,25 +1285,21 @@ class CbsEvaluator {
 			case "br":
 			case "newline":
 				return "\n";
-			case "date": {
-				this.markVolatile("date");
+			case "date":
+			case "isodate": {
+				this.markVolatile(name);
 				const d = this.getDate();
-				return d.toISOString().slice(0, 10);
+				return d ? d.toISOString().slice(0, 10) : `{{${rawInner}}}`;
 			}
 			case "time": {
 				this.markVolatile("time");
 				const d = this.getDate();
-				return d.toISOString().slice(11, 19);
-			}
-			case "isodate": {
-				this.markVolatile("isodate");
-				const d = this.getDate();
-				return d.toISOString().slice(0, 10);
+				return d ? d.toISOString().slice(11, 19) : `{{${rawInner}}}`;
 			}
 			case "isotime": {
 				this.markVolatile("isotime");
 				const d = this.getDate();
-				return d.toISOString();
+				return d ? d.toISOString() : `{{${rawInner}}}`;
 			}
 
 			default:

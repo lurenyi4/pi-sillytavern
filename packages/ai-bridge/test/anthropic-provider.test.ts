@@ -314,15 +314,15 @@ describe("AnthropicProvider auth headers, SSE EOF flush, and negative/boundary g
 		expect(msgs1[1]?.content).toBe("It is ancient.");
 		expect(msgs1[1]?.content).not.toContain("<think>");
 
-		// After assistant turn (m2), postHistoryInstructions, depth-1 spliced lorebook, and user input appear in wire order
+		// After assistant turn (m2), depth-1 spliced lorebook, user input, and postHistoryInstructions appear in wire order
 		const tailMsg1 = msgs1[2];
 		expect(tailMsg1?.role).toBe("user");
-		const postHistIdx = tailMsg1.content.indexOf("[System Note]\nTIER2_POST_HISTORY_V1");
 		const depthIdx = tailMsg1.content.indexOf("[System Note]\nTIER2_DEPTH1_RELIC_LORE");
 		const userIdx = tailMsg1.content.indexOf("Show me the relic.");
-		expect(postHistIdx).toBeGreaterThanOrEqual(0);
-		expect(depthIdx).toBeGreaterThan(postHistIdx);
+		const postHistIdx = tailMsg1.content.indexOf("[System Note]\nTIER2_POST_HISTORY_V1");
+		expect(depthIdx).toBeGreaterThanOrEqual(0);
 		expect(userIdx).toBeGreaterThan(depthIdx);
+		expect(postHistIdx).toBeGreaterThan(userIdx);
 		expect(tailMsg1.content).toContain("hp");
 	});
 });

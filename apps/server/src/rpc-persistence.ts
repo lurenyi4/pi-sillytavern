@@ -5,9 +5,11 @@ import {
 	getCharacterWorldbookBindings,
 	type Lorebook,
 	type RegexScript,
+	type VariableMap,
 } from "@pi-sillytavern/core";
 import type { InMemoryTavernHost } from "@pi-sillytavern/plugin-compat";
 import type { FileDataStore } from "./store.ts";
+import { presetScriptOwnerId } from "./store-script-helpers.ts";
 
 interface MessageFullSnapshot {
 	id: string;
@@ -25,6 +27,9 @@ export interface RuntimeMutationSnapshot {
 	messageOrder: string[];
 	messagesById: Map<string, MessageFullSnapshot>;
 	chatVarsJson: string;
+	globalVars: VariableMap;
+	characterVars: VariableMap;
+	presetVars: VariableMap;
 	globalVarsJson: string;
 	characterVarsJson: string;
 	presetVarsJson: string;
@@ -33,25 +38,35 @@ export interface RuntimeMutationSnapshot {
 	characterBookId?: string;
 	characterBookJson?: string;
 	characterRegexScriptsJson: string;
+	presetRegexScriptsJson: string;
 	globalRegexScriptsJson: string;
 }
 
 function partitionRegexScripts(
 	scripts: readonly RegexScript[],
 	characterId: string,
-): { characterScripts: RegexScript[]; globalScripts: RegexScript[] } {
+	presetId?: string,
+): { characterScripts: RegexScript[]; presetScripts: RegexScript[]; globalScripts: RegexScript[] } {
 	const charScope = `character:${characterId}`;
+	const presetScope = presetId ? `preset:${presetId}` : undefined;
 	const characterScripts: RegexScript[] = [];
+	const presetScripts: RegexScript[] = [];
 	const globalScripts: RegexScript[] = [];
 	for (const script of scripts) {
 		if (script.scope === "global") {
 			globalScripts.push(script);
-		} else if (!script.scope?.startsWith("module:") && (!script.scope || script.scope === charScope)) {
-			// Module-owned regex scripts are owned by their module file and never copied into character files
+		} else if (presetScope && script.scope === presetScope) {
+			presetScripts.push(script);
+		} else if (
+			!script.scope?.startsWith("module:") &&
+			!script.scope?.startsWith("preset:") &&
+			(!script.scope || script.scope === charScope)
+		) {
+			// Module-owned and preset-owned regex scripts stay in their own partition files
 			characterScripts.push(script);
 		}
 	}
-	return { characterScripts, globalScripts };
+	return { characterScripts, presetScripts, globalScripts };
 }
 
 function snapshotMessageFull(msg: ChatMessage): MessageFullSnapshot {
@@ -77,6 +92,7 @@ export function captureRuntimeSnapshot(
 	host: InMemoryTavernHost,
 	character: CharacterCard,
 	externalLorebooks: readonly Lorebook[],
+	presetId?: string,
 ): RuntimeMutationSnapshot {
 	const messagesById = new Map<string, MessageFullSnapshot>();
 	const messageOrder: string[] = [];
@@ -91,15 +107,19 @@ export function captureRuntimeSnapshot(
 		externalLorebooksById.set(book.id, { name: book.name, json: JSON.stringify(book) });
 	}
 
-	const { characterScripts: initCharRegex, globalScripts: initGlobalRegex } = partitionRegexScripts(
-		host.getRegexScripts(),
-		character.id,
-	);
+	const {
+		characterScripts: initCharRegex,
+		presetScripts: initPresetRegex,
+		globalScripts: initGlobalRegex,
+	} = partitionRegexScripts(host.getRegexScripts(), character.id, presetId);
 
 	return {
 		messageOrder,
 		messagesById,
 		chatVarsJson: JSON.stringify(vars.chat),
+		globalVars: structuredClone(vars.global),
+		characterVars: structuredClone(vars.character),
+		presetVars: structuredClone(vars.preset),
 		globalVarsJson: JSON.stringify(vars.global),
 		characterVarsJson: JSON.stringify(vars.character),
 		presetVarsJson: JSON.stringify(vars.preset),
@@ -108,6 +128,7 @@ export function captureRuntimeSnapshot(
 		characterBookId: character.characterBook?.id,
 		characterBookJson: character.characterBook ? JSON.stringify(character.characterBook) : undefined,
 		characterRegexScriptsJson: JSON.stringify(initCharRegex),
+		presetRegexScriptsJson: JSON.stringify(initPresetRegex),
 		globalRegexScriptsJson: JSON.stringify(initGlobalRegex),
 	};
 }
@@ -149,13 +170,13 @@ export async function persistRuntimeMutations(
 		await store.chatStore.replaceVariables(chatId, nextVars.chat, "chat");
 	}
 	if (JSON.stringify(nextVars.global) !== snapshot.globalVarsJson) {
-		await store.saveGlobalVariables(nextVars.global);
+		await store.applySharedVariableDelta("global", undefined, snapshot.globalVars, nextVars.global);
 	}
 	if (JSON.stringify(nextVars.character) !== snapshot.characterVarsJson) {
-		await store.saveScopedVariables("character", character.id, nextVars.character);
+		await store.applySharedVariableDelta("character", character.id, snapshot.characterVars, nextVars.character);
 	}
 	if (presetId && JSON.stringify(nextVars.preset) !== snapshot.presetVarsJson) {
-		await store.saveScopedVariables("preset", presetId, nextVars.preset);
+		await store.applySharedVariableDelta("preset", presetId, snapshot.presetVars, nextVars.preset);
 	}
 
 	// 2. Messages (add, edit, delete, reorder/rotate)
@@ -274,16 +295,24 @@ export async function persistRuntimeMutations(
 
 	// 4. Regex scripts (`replaceTavernRegexes`) — strictly partitioned by owning scope
 	const nextRegexScripts = host.getRegexScripts();
-	const { characterScripts: nextCharRegex, globalScripts: nextGlobalRegex } = partitionRegexScripts(
-		nextRegexScripts,
-		character.id,
-	);
+	const {
+		characterScripts: nextCharRegex,
+		presetScripts: nextPresetRegex,
+		globalScripts: nextGlobalRegex,
+	} = partitionRegexScripts(nextRegexScripts, character.id, presetId);
 	if (JSON.stringify(nextCharRegex) !== snapshot.characterRegexScriptsJson) {
 		const taggedCharRegex: RegexScript[] = nextCharRegex.map((s) => ({
 			...s,
 			scope: `character:${character.id}` as const,
 		}));
 		await store.saveRegexScripts(character.id, taggedCharRegex);
+	}
+	if (presetId && JSON.stringify(nextPresetRegex) !== snapshot.presetRegexScriptsJson) {
+		const taggedPresetRegex: RegexScript[] = nextPresetRegex.map((s) => ({
+			...s,
+			scope: `preset:${presetId}` as const,
+		}));
+		await store.saveRegexScripts(presetScriptOwnerId(presetId), taggedPresetRegex);
 	}
 	if (JSON.stringify(nextGlobalRegex) !== snapshot.globalRegexScriptsJson) {
 		const taggedGlobalRegex: RegexScript[] = nextGlobalRegex.map((s) => ({

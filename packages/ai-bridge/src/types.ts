@@ -5,16 +5,16 @@ export interface UsageMetrics {
 	inputTokens: number;
 	/** Generated completion / output tokens. */
 	outputTokens: number;
-	/** Prompt tokens served from provider KV / explicit cache. */
-	cacheReadTokens: number;
+	/** Prompt tokens served from provider KV / explicit cache (`undefined` when provider omits cache-read reporting). */
+	cacheReadTokens?: number;
 	/** Prompt tokens written into explicit cache during this call (if any). */
 	cacheWriteTokens: number;
 	/** Total tokens (`inputTokens + outputTokens`). */
 	totalTokens: number;
 	/** Reasoning / thinking tokens (DeepSeek-R1, Gemini Thinking, etc.). */
 	reasoningTokens?: number;
-	/** Normalized cache hit ratio (`cacheReadTokens / inputTokens`, clamped 0..1). */
-	cacheHitRate: number;
+	/** Normalized cache hit ratio (`cacheReadTokens / inputTokens`, clamped 0..1; `undefined` when cache-read is unreported). */
+	cacheHitRate?: number;
 }
 
 export interface CacheOptions {

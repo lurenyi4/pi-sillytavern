@@ -184,6 +184,22 @@ async function main() {
 		mkdirSync(projectDir, { recursive: true });
 		mkdirSync(dataDir, { recursive: true });
 
+		// Validate static guardrails before packing/installing isolated artifacts
+		console.log("[verify:coldstart] Running static guardrails check...");
+		const guardResult = spawnSync(process.execPath, [join(repoRoot, "scripts", "check-static-guards.mjs")], {
+			cwd: repoRoot,
+			encoding: "utf8",
+			stdio: ["ignore", "pipe", "pipe"],
+		});
+		if (guardResult.error) {
+			throw guardResult.error;
+		}
+		if (guardResult.status !== 0) {
+			throw new Error(
+				`Static guardrails check failed (exit=${guardResult.status})\nSTDOUT:\n${guardResult.stdout}\nSTDERR:\n${guardResult.stderr}`,
+			);
+		}
+
 		// Always build workspace packages so cold-start packaging verifies the current working tree
 		// (an explicit --skip-build flag is supported for manual debugging only).
 		const skipBuild = process.argv.includes("--skip-build");

@@ -20,6 +20,7 @@ import {
 	type PromptCompileInput,
 	PromptCompiler,
 	type PromptTier,
+	resolvePresetBlockDepth,
 	sha256Hex,
 } from "@pi-sillytavern/prompt-engine";
 import { parse as parseYaml } from "yaml";
@@ -38,6 +39,7 @@ import {
 	type TemplatePromptInjection,
 } from "./ejs-engine.ts";
 import { isPlainObject, cloneDeep as sandboxCloneDeep } from "./lodash-lite.ts";
+import { buildLorebookActivationPlan } from "./lorebook-gating.ts";
 import { expandVariableMacros } from "./variable-macros.ts";
 
 /**
@@ -731,7 +733,7 @@ export class PromptTemplatePlugin {
 					continue;
 				}
 
-				const defaultTier: PromptTier = block.tier === 2 ? 2 : 0;
+				const defaultTier: PromptTier = block.tier === 2 || resolvePresetBlockDepth(block) !== undefined ? 2 : 0;
 				const res = await evaluateEntryOrBlock(
 					block.name || block.identifier,
 					block.content,
@@ -759,25 +761,24 @@ export class PromptTemplatePlugin {
 			};
 		}
 
-		// 4. Process lorebooks (strip special entries, evaluate decorators & EJS, demote dynamic constant entries to non-constant Tier 2)
+		// 4. Gate lorebooks on activation/keyword matching BEFORE evaluating decorators & EJS
+		const activationPlan = buildLorebookActivationPlan({
+			lorebooks: allLorebooks,
+			history: input.history,
+			userInput: input.userInput,
+			stripReasoningTagsFromHistory: input.options?.stripReasoningTagsFromHistory,
+			tokenEstimator: input.options?.tokenEstimator,
+			classifyTitle: classifySpecialEntryTitle,
+		});
+
 		const processLorebook = async (book: Lorebook): Promise<Lorebook> => {
 			if (book.enabled === false) {
 				return { ...book, entries: [] };
 			}
 			const processedEntries: LorebookEntry[] = [];
 			for (const entry of book.entries) {
-				const special = classifySpecialEntryTitle(entry.comment);
-				if (special.kind !== "normal") continue;
-				const decorators = parseDecorators(entry.content);
-				if (
-					decorators.generateBefore ||
-					decorators.generateAfter ||
-					decorators.renderBefore ||
-					decorators.renderAfter
-				) {
-					continue;
-				}
-				if (!entry.enabled && !decorators.alwaysEnabled && !decorators.activate) continue;
+				if (!activationPlan.activatedEntries.has(entry)) continue;
+				const decorators = activationPlan.parsedDecorators.get(entry) ?? parseDecorators(entry.content);
 
 				const defaultTier: PromptTier = entry.constant ? 0 : 2;
 				const res = await evaluateEntryOrBlock(

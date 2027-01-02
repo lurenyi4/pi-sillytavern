@@ -121,6 +121,7 @@ export const ZH_CN_MESSAGES: Record<TranslationKey, string> = {
 	"assets.scopeGlobal": "全局",
 	"assets.scopeBound": "绑定: {name}",
 	"assets.scopeCharacter": "角色绑定",
+	"assets.scopePreset": "预设",
 	"assets.scopeToggleTitle": "切换全局或角色绑定作用域",
 	"assets.boundActiveBadge": "当前角色",
 	"assets.modules": "扩展模块",

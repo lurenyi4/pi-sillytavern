@@ -10,9 +10,15 @@ import {
 	type LLMProvider,
 	loadPiLocalConfig,
 } from "@pi-sillytavern/ai-bridge";
-import type { CharacterCard, ChatMessage, Lorebook, Preset } from "@pi-sillytavern/core";
+import type { ChatMessage } from "@pi-sillytavern/core";
 import { type CompiledPrompt, PromptCacheAnalyzer, PromptCompiler } from "@pi-sillytavern/prompt-engine";
-import { parseCharacterCard, parsePreset } from "@pi-sillytavern/risu-compat";
+import {
+	type ParsedCharacterBundle,
+	type ParsedPreset,
+	parseCharacterCard,
+	parsePreset,
+} from "@pi-sillytavern/risu-compat";
+import { compileCliCompatPrompt, prepareCliCompatState } from "./cli-compat.ts";
 
 export interface BenchCacheOptions {
 	cardPath: string;
@@ -32,8 +38,8 @@ export interface BenchTurnRow {
 	tier1Tokens: number;
 	tier2Tokens: number;
 	totalTokens: number;
-	cacheReadTokens: number;
-	providerHitRate: number;
+	cacheReadTokens?: number;
+	providerHitRate?: number;
 	expectedHitRate: number;
 	tier0Preserved: boolean;
 	tier1Preserved: boolean;
@@ -61,17 +67,16 @@ const SAMPLE_PROMPTS = [
 	"Let's check our inventory and prepare for the journey ahead.",
 ];
 
-async function loadCardFromFile(cardPath: string): Promise<{ card: CharacterCard; lorebooks: Lorebook[] }> {
+async function loadCardFromFile(cardPath: string): Promise<ParsedCharacterBundle> {
 	const raw = await readFile(cardPath);
 	const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-	const bundle = parseCharacterCard(bytes);
-	return { card: bundle.card, lorebooks: bundle.lorebooks };
+	return parseCharacterCard(bytes);
 }
 
-async function loadPresetFromFile(presetPath: string): Promise<Preset> {
+async function loadPresetFromFile(presetPath: string): Promise<ParsedPreset> {
 	const raw = await readFile(presetPath);
 	const bytes = new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
-	return parsePreset(bytes).preset;
+	return parsePreset(bytes, presetPath);
 }
 
 /**
@@ -80,8 +85,15 @@ async function loadPresetFromFile(presetPath: string): Promise<Preset> {
  * a turn-by-turn prefix cache hit-rate report.
  */
 export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCacheResult> {
-	const { card, lorebooks } = await loadCardFromFile(options.cardPath);
-	const preset = options.presetPath ? await loadPresetFromFile(options.presetPath) : undefined;
+	const cardBundle = await loadCardFromFile(options.cardPath);
+	const parsedPreset = options.presetPath ? await loadPresetFromFile(options.presetPath) : undefined;
+	const compatState = prepareCliCompatState({
+		character: cardBundle.card,
+		cardBundle,
+		parsedPreset,
+	});
+	const card = compatState.cbsCharacter;
+	const preset = compatState.preset;
 	const turnCount = Math.max(1, options.turns ?? 5);
 	const requestedProvider = options.provider ?? "faux";
 
@@ -141,21 +153,19 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 	const rows: BenchTurnRow[] = [];
 	let prevCompiled: CompiledPrompt | undefined;
 	let previousCheckpointIndex = 0;
+	let previousCheckpointMessageId: string | undefined;
 
 	for (let t = 0; t < turnCount; t++) {
 		const userInput = SAMPLE_PROMPTS[t % SAMPLE_PROMPTS.length];
-		const compiled = compiler.compile({
-			character: card,
-			preset,
-			lorebooks,
+		const compiled = compileCliCompatPrompt(compiler, compatState, {
 			history,
 			userInput,
-			options: {
-				previousCheckpointIndex,
-				...(options.maxContextTokens !== undefined ? { maxContextTokens: options.maxContextTokens } : {}),
-			},
+			previousCheckpointIndex,
+			previousCheckpointMessageId,
+			maxContextTokens: options.maxContextTokens,
 		});
 		previousCheckpointIndex = compiled.tier1.checkpointIndex;
+		previousCheckpointMessageId = compiled.tier1.checkpointMessageId;
 
 		const comparison = prevCompiled ? analyzer.compare(prevCompiled, compiled) : undefined;
 		const res = await llmProvider.complete({
@@ -205,8 +215,11 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 	}
 
 	const turn2Plus = rows.slice(1);
+	const knownTurn2Plus = turn2Plus.filter((r) => typeof r.providerHitRate === "number");
 	const averageTurn2PlusHitRate =
-		turn2Plus.length > 0 ? turn2Plus.reduce((sum, r) => sum + r.providerHitRate, 0) / turn2Plus.length : 0;
+		knownTurn2Plus.length > 0
+			? knownTurn2Plus.reduce((sum, r) => sum + (r.providerHitRate ?? 0), 0) / knownTurn2Plus.length
+			: 0;
 	const averageTurn2PlusExpectedHitRate =
 		turn2Plus.length > 0 ? turn2Plus.reduce((sum, r) => sum + r.expectedHitRate, 0) / turn2Plus.length : 0;
 
@@ -220,10 +233,13 @@ export async function runBenchCache(options: BenchCacheOptions): Promise<BenchCa
 	];
 
 	const rowLines = rows.map((r) => {
-		const pHit = `${(r.providerHitRate * 100).toFixed(1)}%`.padStart(12);
+		const pHit = (typeof r.providerHitRate === "number" ? `${(r.providerHitRate * 100).toFixed(1)}%` : "--").padStart(
+			12,
+		);
+		const cachedStr = (typeof r.cacheReadTokens === "number" ? String(r.cacheReadTokens) : "--").padStart(6);
 		const eHit = `${(r.expectedHitRate * 100).toFixed(1)}%`.padStart(12);
 		const stable = r.turn === 1 ? "base" : r.tier0Preserved && r.tier1Preserved ? "YES" : "NO";
-		return `${String(r.turn).padStart(4)} | ${r.prefixHash} | ${String(r.tier0Tokens).padStart(4)} | ${String(r.tier1Tokens).padStart(4)} | ${String(r.tier2Tokens).padStart(4)} | ${String(r.totalTokens).padStart(5)} | ${String(r.cacheReadTokens).padStart(6)} | ${pHit} | ${eHit} | ${stable}`;
+		return `${String(r.turn).padStart(4)} | ${r.prefixHash} | ${String(r.tier0Tokens).padStart(4)} | ${String(r.tier1Tokens).padStart(4)} | ${String(r.tier2Tokens).padStart(4)} | ${String(r.totalTokens).padStart(5)} | ${cachedStr} | ${pHit} | ${eHit} | ${stable}`;
 	});
 
 	const footerLines = [

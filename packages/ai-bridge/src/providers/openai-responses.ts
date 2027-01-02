@@ -278,7 +278,8 @@ export class OpenAIResponsesProvider implements LLMProvider {
 						const outputTokens = typeof usageRec.output_tokens === "number" ? usageRec.output_tokens : 0;
 						const inputDetails = asRecord(usageRec.input_tokens_details);
 						const outputDetails = asRecord(usageRec.output_tokens_details);
-						const cacheReadTokens = typeof inputDetails?.cached_tokens === "number" ? inputDetails.cached_tokens : 0;
+						const cacheReadTokens =
+							typeof inputDetails?.cached_tokens === "number" ? inputDetails.cached_tokens : undefined;
 						const reasoningTokens =
 							typeof outputDetails?.reasoning_tokens === "number" ? outputDetails.reasoning_tokens : 0;
 						latestUsage = normalizeUsage({

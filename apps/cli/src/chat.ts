@@ -12,9 +12,15 @@ import {
 	type LLMProvider,
 	loadPiLocalConfig,
 } from "@pi-sillytavern/ai-bridge";
-import type { CharacterCard, ChatMessage, Lorebook, Preset } from "@pi-sillytavern/core";
+import type { CharacterCard, ChatMessage, Preset } from "@pi-sillytavern/core";
 import { type CompiledPrompt, PromptCacheAnalyzer, PromptCompiler } from "@pi-sillytavern/prompt-engine";
-import { parseCharacterCard, parsePreset } from "@pi-sillytavern/risu-compat";
+import {
+	type ParsedCharacterBundle,
+	type ParsedPreset,
+	parseCharacterCard,
+	parsePreset,
+} from "@pi-sillytavern/risu-compat";
+import { compileCliCompatPrompt, prepareCliCompatState } from "./cli-compat.ts";
 
 export interface ReplChatOptions {
 	cardPath?: string;
@@ -64,20 +70,25 @@ function createDefaultReplCharacter(): CharacterCard {
  */
 export async function runReplChat(options: ReplChatOptions = {}): Promise<void> {
 	let card: CharacterCard = createDefaultReplCharacter();
-	let lorebooks: Lorebook[] = [];
-	let preset: Preset | undefined;
+	let cardBundle: ParsedCharacterBundle | undefined;
+	let parsedPreset: ParsedPreset | undefined;
 
 	if (options.cardPath) {
 		const raw = await readFile(options.cardPath);
-		const bundle = parseCharacterCard(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-		card = bundle.card;
-		lorebooks = bundle.lorebooks;
+		cardBundle = parseCharacterCard(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+		card = cardBundle.card;
 	}
 	if (options.presetPath) {
 		const raw = await readFile(options.presetPath);
-		const parsed = parsePreset(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), options.presetPath);
-		preset = parsed.preset;
+		parsedPreset = parsePreset(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), options.presetPath);
 	}
+	const compatState = prepareCliCompatState({
+		character: card,
+		cardBundle,
+		parsedPreset,
+	});
+	const preset = compatState.preset;
+	card = compatState.cbsCharacter;
 
 	const input = options.input ?? defaultStdin;
 	const output = options.output ?? defaultStdout;
@@ -139,10 +150,22 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 	const analyzer = new PromptCacheAnalyzer();
 	const history: ChatMessage[] = [];
 	let prevCompiled: CompiledPrompt | undefined;
+	let previousCheckpointIndex = 0;
+	let previousCheckpointMessageId: string | undefined;
 
 	output.write(`\npi-sillytavern CLI Chat — ${card.name} (${providerName}/${model})\n`);
 	output.write(`Type /exit or /quit to leave.\n\n`);
-	if (card.firstMes) {
+	if (card.firstMes.trim()) {
+		const greetingNow = Date.now();
+		history.push({
+			id: randomUUID(),
+			role: "assistant",
+			name: card.name,
+			content: card.firstMes,
+			swipes: [{ id: randomUUID(), content: card.firstMes, createdAt: greetingNow }],
+			swipeId: 0,
+			createdAt: greetingNow,
+		});
 		output.write(`${card.name}: ${card.firstMes}\n\n`);
 	}
 
@@ -162,20 +185,19 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 			if (!line) continue;
 			if (line === "/exit" || line === "/quit") break;
 
-			const compiled = compiler.compile({
-				character: card,
-				preset,
-				lorebooks,
+			const compiled = compileCliCompatPrompt(compiler, compatState, {
 				history,
 				userInput: line,
-				...(maxContextTokens ? { options: { maxContextTokens } } : {}),
+				previousCheckpointIndex,
+				previousCheckpointMessageId,
+				maxContextTokens,
 			});
 			const report = prevCompiled ? analyzer.compare(prevCompiled, compiled) : undefined;
 
 			output.write(`${card.name}> `);
 			let assistantText = "";
-			let cacheHitRate = 0;
-			let cacheReadTokens = 0;
+			let cacheHitRate: number | undefined;
+			let cacheReadTokens: number | undefined;
 			let inputTokens = compiled.totalEstimatedTokens;
 			let sawDone = false;
 			let streamError: Error | undefined;
@@ -220,9 +242,11 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 			}
 
 			const expectedPct = report ? Math.round(report.expectedPrefixHitRatio * 100) : 0;
-			const actualPct = Math.round(cacheHitRate * 100);
+			const hasCacheStats = typeof cacheHitRate === "number" && typeof cacheReadTokens === "number";
+			const actualLabel = hasCacheStats ? `${Math.round((cacheHitRate as number) * 100)}%` : "--%";
+			const cachedLabel = hasCacheStats ? String(cacheReadTokens) : "--";
 			output.write(
-				`\n  [cache: ${actualPct}% (${cacheReadTokens}/${inputTokens} tok) | expected: ${expectedPct}% | T0: ${compiled.tier0.prefixHash.slice(0, 10)}]\n\n`,
+				`\n  [cache: ${actualLabel} (${cachedLabel}/${inputTokens} tok) | expected: ${expectedPct}% | T0: ${compiled.tier0.prefixHash.slice(0, 10)}]\n\n`,
 			);
 
 			const now = Date.now();
@@ -247,6 +271,8 @@ export async function runReplChat(options: ReplChatOptions = {}): Promise<void> 
 				},
 			);
 			prevCompiled = compiled;
+			previousCheckpointIndex = compiled.tier1.checkpointIndex;
+			previousCheckpointMessageId = compiled.tier1.checkpointMessageId;
 		}
 	} finally {
 		rl.close();
