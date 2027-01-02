@@ -268,7 +268,7 @@ export class AnthropicProvider implements LLMProvider {
 		let finishReason: string | undefined;
 		let inputTokens = 0;
 		let outputTokens = 0;
-		let cacheReadTokens = 0;
+		let cacheReadTokens: number | undefined;
 		let cacheWriteTokens = 0;
 		let latestUsage: UsageMetrics = createEmptyUsage();
 
@@ -343,10 +343,10 @@ export class AnthropicProvider implements LLMProvider {
 					if (usageObj) {
 						const baseInput = typeof usageObj.input_tokens === "number" ? usageObj.input_tokens : 0;
 						cacheReadTokens =
-							typeof usageObj.cache_read_input_tokens === "number" ? usageObj.cache_read_input_tokens : 0;
+							typeof usageObj.cache_read_input_tokens === "number" ? usageObj.cache_read_input_tokens : undefined;
 						cacheWriteTokens =
 							typeof usageObj.cache_creation_input_tokens === "number" ? usageObj.cache_creation_input_tokens : 0;
-						inputTokens = baseInput + cacheReadTokens + cacheWriteTokens;
+						inputTokens = baseInput + (cacheReadTokens ?? 0) + cacheWriteTokens;
 						if (typeof usageObj.output_tokens === "number") {
 							outputTokens = usageObj.output_tokens;
 						}

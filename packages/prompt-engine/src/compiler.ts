@@ -9,7 +9,7 @@ import {
 	insertAtDepthMessages,
 	parseCharacterDepthPrompt,
 	partitionLorebookEntries,
-	resolvePresetBlockDepth,
+	partitionPresetPromptBlocks,
 	resolvePreviousCheckpointIndex,
 	stripReasoningTags,
 } from "./compiler-helpers.ts";
@@ -121,38 +121,10 @@ export class PromptCompiler {
 			});
 		}
 
-		// Partition preset blocks: Tier 0 static vs Tier 2 (depth-injected, post-history, assistant prefill)
-		const presetDepthBlocks: Array<{ message: PromptMessage; depth: number }> = [];
-		const postHistoryPresetBlocks: PromptMessage[] = [];
-		const assistantPrefillBlocks: PromptMessage[] = [];
-		if (input.preset?.promptBlocks) {
-			for (const block of input.preset.promptBlocks) {
-				if (!block.enabled || !block.content.trim()) continue;
-				if (block.tier === 2) {
-					const promptMsg: PromptMessage = {
-						role: block.role,
-						content: normalizeText(block.content),
-						tier: 2,
-						source: `preset.block.${block.identifier}`,
-					};
-					const resolvedDepth = resolvePresetBlockDepth(block);
-					if (resolvedDepth !== undefined) {
-						presetDepthBlocks.push({ message: promptMsg, depth: resolvedDepth });
-					} else if (block.role === "assistant") {
-						assistantPrefillBlocks.push(promptMsg);
-					} else {
-						postHistoryPresetBlocks.push(promptMsg);
-					}
-				} else {
-					tier0Blocks.push({
-						role: block.role,
-						content: normalizeText(block.content),
-						tier: 0,
-						source: `preset.block.${block.identifier}`,
-					});
-				}
-			}
-		}
+		// Partition preset blocks: depth-injected (before default tier), Tier 0 static, post-history, trailing assistant prefill
+		const { tier0PresetBlocks, presetDepthBlocks, postHistoryPresetBlocks, assistantPrefillBlocks } =
+			partitionPresetPromptBlocks(input.preset?.promptBlocks);
+		tier0Blocks.push(...tier0PresetBlocks);
 
 		// Constant lorebook entries positioned before character definition
 		for (const entry of constantBeforeChar) {

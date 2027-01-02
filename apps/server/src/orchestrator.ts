@@ -82,6 +82,7 @@ import {
 } from "./branch-settlement-helpers.ts";
 import { getBuiltInPreset, getBuiltInPresets } from "./builtin-presets.ts";
 import { resolveNextCheckpointAnchor, snapshotCheckpointMessages } from "./checkpoint-utils.ts";
+import { resolveEffectiveMaxContextTokens } from "./compat-prompt-helpers.ts";
 import {
 	type CompatPromptSessionContext,
 	compileCompatPrompt,
@@ -140,16 +141,6 @@ function extractMessageVariables(message: ChatMessage | undefined): VariableMap 
 	return {};
 }
 
-function resolvePresetMaxContextTokens(preset?: Preset): number | undefined {
-	const ps = preset?.providerSettings;
-	if (!ps || typeof ps !== "object") return undefined;
-	const raw = ps.maxContext ?? ps.max_context ?? ps.maxContextTokens;
-	if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
-		return Math.floor(raw);
-	}
-	return undefined;
-}
-
 function defaultModelForProvider(provider: string, piConfig?: PiLocalConfigSnapshot): string {
 	const piProv = findPiProviderConfig(piConfig, provider);
 	if (piProv?.models[0]?.id) return piProv.models[0].id;
@@ -200,8 +191,8 @@ export interface CacheTurnDiagnostic {
 	tier2Tokens: number;
 	totalTokens: number;
 	maxContextTokens?: number;
-	cacheReadTokens: number;
-	cacheHitRate: number;
+	cacheReadTokens?: number;
+	cacheHitRate?: number;
 	providerUsageReported: boolean;
 	tier0Preserved: boolean;
 	tier1PrefixPreserved: boolean;
@@ -2143,7 +2134,7 @@ export class ChatOrchestrator {
 				});
 				compiled = rawRes.compiled;
 			} else {
-				const maxContextTokens = resolvePresetMaxContextTokens(context.preset);
+				const maxContextTokens = resolveEffectiveMaxContextTokens(undefined, context.preset);
 				let historyForGen = session.messages;
 				const normalCfg = config as GenerateConfig;
 				if (typeof normalCfg.max_chat_history === "number" && normalCfg.max_chat_history >= 0) {
@@ -2913,10 +2904,8 @@ export class ChatOrchestrator {
 			const emptyUsage: UsageMetrics = {
 				inputTokens: 0,
 				outputTokens: 0,
-				cacheReadTokens: 0,
 				cacheWriteTokens: 0,
 				totalTokens: 0,
-				cacheHitRate: 0,
 			};
 
 			// Resolve regenerate / continue target before mutating anything
@@ -3194,11 +3183,7 @@ export class ChatOrchestrator {
 				});
 			}
 
-			const configuredMaxContextTokens =
-				(typeof options.maxContextTokens === "number" && options.maxContextTokens > 0
-					? Math.floor(options.maxContextTokens)
-					: undefined) ?? resolvePresetMaxContextTokens(ctx.preset);
-			const hudMaxContextTokens = configuredMaxContextTokens ?? 8192;
+			const effectiveMaxContextTokens = resolveEffectiveMaxContextTokens(options.maxContextTokens, ctx.preset);
 			const steeringInstruction = isRegenerate ? options.steeringInstruction?.trim() || undefined : undefined;
 
 			// 2–4. Seed variables, evaluate Tier 0 CBS, compile 3-tier prompt via PromptTemplatePlugin,
@@ -3215,7 +3200,7 @@ export class ChatOrchestrator {
 				steeringInstruction,
 				previousCheckpointIndex: chatState.checkpointIndex,
 				previousCheckpointMessageId: chatState.checkpointMessageId,
-				maxContextTokens: configuredMaxContextTokens,
+				maxContextTokens: effectiveMaxContextTokens,
 				triggerEngine: chatState.triggerEngine,
 				createReadOnlyTriggerHost: () => this.createTriggerHost(session, ctx, { readOnly: true, disposalEpoch }),
 				skipEditRequestHooks: chatState.activeEditRequestDepth > 0,
@@ -3253,7 +3238,7 @@ export class ChatOrchestrator {
 					tier1Tokens: compiled.tier1.estimatedTokens,
 					tier2Tokens: compiled.tier2.estimatedTokens,
 					totalEstimatedTokens: compiled.totalEstimatedTokens,
-					maxContextTokens: hudMaxContextTokens,
+					maxContextTokens: effectiveMaxContextTokens,
 					prefixHash: compiled.tier0.prefixHash,
 					stablePrefixHash: compiled.stablePrefixHash,
 					...(cacheReport
@@ -3275,10 +3260,8 @@ export class ChatOrchestrator {
 			let finalUsage: UsageMetrics = {
 				inputTokens: compiled.totalEstimatedTokens,
 				outputTokens: 0,
-				cacheReadTokens: 0,
 				cacheWriteTokens: 0,
 				totalTokens: compiled.totalEstimatedTokens,
-				cacheHitRate: 0,
 			};
 
 			try {
@@ -3320,7 +3303,7 @@ export class ChatOrchestrator {
 								evt.usage.inputTokens > 0 ||
 								evt.usage.outputTokens > 0 ||
 								evt.usage.totalTokens > 0 ||
-								evt.usage.cacheReadTokens > 0;
+								(evt.usage.cacheReadTokens ?? 0) > 0;
 							if (providerUsageReported || hasNonZeroUsage) {
 								providerUsageReported = true;
 								finalUsage = evt.usage;
@@ -3550,9 +3533,13 @@ export class ChatOrchestrator {
 				tier1Tokens: compiled.tier1.estimatedTokens,
 				tier2Tokens: compiled.tier2.estimatedTokens,
 				totalTokens: finalUsage.inputTokens || compiled.totalEstimatedTokens,
-				maxContextTokens: hudMaxContextTokens,
-				cacheReadTokens: finalUsage.cacheReadTokens,
-				cacheHitRate: finalUsage.cacheHitRate,
+				maxContextTokens: effectiveMaxContextTokens,
+				...(providerUsageReported && typeof finalUsage.cacheReadTokens === "number"
+					? {
+							cacheReadTokens: finalUsage.cacheReadTokens,
+							cacheHitRate: finalUsage.cacheHitRate ?? 0,
+						}
+					: {}),
 				providerUsageReported,
 				tier0Preserved: cacheReport?.tier0Preserved ?? true,
 				tier1PrefixPreserved: cacheReport?.tier1PrefixPreserved ?? true,

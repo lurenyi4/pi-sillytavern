@@ -5,7 +5,9 @@ import {
 	hasZipEocd,
 	isPngBuffer,
 	isPresetJsonObject,
+	isRisuModuleJsonObject,
 	isRisumBuffer,
+	isRisuStandaloneLorebookJson,
 	isZipBuffer,
 	normalizeRegexScripts,
 	type ParsedPreset,
@@ -68,7 +70,7 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 }
 
 function looksLikeRisuModuleJson(obj: Record<string, unknown>): boolean {
-	return obj.type === "risuModule" || obj.type === "risu";
+	return isRisuModuleJsonObject(obj);
 }
 
 function looksLikeCharacterCardJson(obj: Record<string, unknown>): boolean {
@@ -86,7 +88,7 @@ function looksLikeCharacterCardJson(obj: Record<string, unknown>): boolean {
 }
 
 function looksLikePresetJson(obj: Record<string, unknown>): boolean {
-	if (looksLikeCharacterCardJson(obj) || looksLikeRisuModuleJson(obj)) {
+	if (looksLikeCharacterCardJson(obj) || looksLikeRisuModuleJson(obj) || isRisuStandaloneLorebookJson(obj)) {
 		return false;
 	}
 	return isPresetJsonObject(obj);
@@ -94,7 +96,11 @@ function looksLikePresetJson(obj: Record<string, unknown>): boolean {
 
 function looksLikeLorebookJson(obj: Record<string, unknown>): boolean {
 	if (obj.spec === "chara_card_v2" || obj.spec === "chara_card_v3") return false;
-	return (typeof obj.entries === "object" && obj.entries !== null) || Array.isArray(obj.lorebook);
+	return (
+		isRisuStandaloneLorebookJson(obj) ||
+		(typeof obj.entries === "object" && obj.entries !== null) ||
+		Array.isArray(obj.lorebook)
+	);
 }
 
 async function saveParsedRisumModule(

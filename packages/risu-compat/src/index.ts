@@ -22,6 +22,7 @@ export {
 } from "./card-parser.ts";
 export { type CbsContext, type CbsEvalResult, evaluateCbs } from "./cbs.ts";
 export {
+	isRisuStandaloneLorebookJson,
 	type LorebookMatchResult,
 	type MatchLorebookOptions,
 	matchLorebookEntries,
@@ -74,6 +75,7 @@ export {
 } from "./regex-engine.ts";
 export {
 	encodeRisum,
+	isRisuModuleJsonObject,
 	isRisumBuffer,
 	type ParsedRisumModule,
 	parseRisum,

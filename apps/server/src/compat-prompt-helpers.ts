@@ -1,7 +1,107 @@
-import type { ChatMessage, RegexScript, ScopedVariables, TriggerScript } from "@pi-sillytavern/core";
-import type { PromptMessage } from "@pi-sillytavern/prompt-engine";
+import type { ChatMessage, Preset, RegexScript, ScopedVariables, TriggerScript } from "@pi-sillytavern/core";
+import {
+	type CompiledPrompt,
+	canonicalizeMessages,
+	estimateMessagesTokens,
+	type PromptMessage,
+	sha256Hex,
+} from "@pi-sillytavern/prompt-engine";
 import { applyRegexScripts, type TriggerEngine, type TriggerRuntimeHost } from "@pi-sillytavern/risu-compat";
 import { toCbsVariables } from "./risu-helpers.ts";
+
+export const DEFAULT_MAX_CONTEXT_TOKENS = 8192;
+
+/**
+ * Resolves the single effective context token budget shared by both `PromptCompiler`
+ * and the Cache HUD so compiler compaction and HUD display never disagree.
+ */
+export function resolveEffectiveMaxContextTokens(optionMaxContext?: number, preset?: Preset): number {
+	if (typeof optionMaxContext === "number" && Number.isFinite(optionMaxContext) && optionMaxContext > 0) {
+		return Math.floor(optionMaxContext);
+	}
+	const ps = preset?.providerSettings;
+	if (ps && typeof ps === "object") {
+		const raw = ps.maxContext ?? ps.max_context ?? ps.maxContextTokens;
+		if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
+			return Math.floor(raw);
+		}
+	}
+	return DEFAULT_MAX_CONTEXT_TOKENS;
+}
+
+/**
+ * Recomputes `fullCanonical`, `tier2.estimatedTokens`, `totalEstimatedTokens`, and (if Tier 2
+ * growth pushed total tokens over `maxContextTokens`) Tier 1 checkpoint compaction AFTER
+ * Tier 2 post-processing (`editprocess` regex / Lua `editRequest`), while leaving Tier 0
+ * and (when within budget) Tier 1 byte-identical.
+ */
+export function reconcileCompiledAfterTier2PostProcessing(compiled: CompiledPrompt, maxContextTokens?: number): void {
+	const tier2Tokens = estimateMessagesTokens(compiled.tier2.blocks);
+	compiled.tier2.estimatedTokens = tier2Tokens;
+	compiled.fullCanonical = canonicalizeMessages(compiled.allMessages);
+	compiled.totalEstimatedTokens = compiled.tier0.estimatedTokens + compiled.tier1.estimatedTokens + tier2Tokens;
+
+	if (
+		maxContextTokens !== undefined &&
+		maxContextTokens > 0 &&
+		compiled.totalEstimatedTokens > maxContextTokens &&
+		compiled.tier1.messages.length > 0
+	) {
+		const targetTotal = Math.floor(maxContextTokens * 0.75);
+		const minPreservedTurns = 4;
+		const availableForHistory = Math.max(0, targetTotal - compiled.tier0.estimatedTokens - tier2Tokens);
+
+		let keptTokens = 0;
+		let keepFrom = compiled.tier1.messages.length;
+		for (let i = compiled.tier1.messages.length - 1; i >= 0; i--) {
+			const msgTokens = estimateMessagesTokens([compiled.tier1.messages[i]]);
+			const preservedCount = compiled.tier1.messages.length - i;
+			if (keptTokens + msgTokens > availableForHistory && preservedCount > minPreservedTurns) {
+				break;
+			}
+			keptTokens += msgTokens;
+			keepFrom = i;
+		}
+
+		if (keepFrom > 0) {
+			const droppedSet = new Set(compiled.tier1.messages.slice(0, keepFrom));
+			const nextTier1 = compiled.tier1.messages.slice(keepFrom);
+			const nextAll = compiled.allMessages.filter((m) => !droppedSet.has(m));
+			const tier1Canonical = canonicalizeMessages(nextTier1);
+			const tier1Hash = sha256Hex(tier1Canonical);
+			const tier1Tokens = estimateMessagesTokens(nextTier1);
+			const firstTier2Index = nextAll.findIndex((m) => m.tier === 2);
+			const stablePrefixEndIndex = firstTier2Index === -1 ? nextAll.length : firstTier2Index;
+			const stablePrefixMessages = nextAll.slice(0, stablePrefixEndIndex);
+			const stablePrefixCanonical = canonicalizeMessages(stablePrefixMessages);
+			const stablePrefixHash = sha256Hex(stablePrefixCanonical);
+			const cacheablePrefixTokens = estimateMessagesTokens(stablePrefixMessages);
+			const nextCheckpointIndex = compiled.tier1.checkpointIndex + keepFrom;
+			const nextCheckpointMessageId = nextTier1[0]?.messageId;
+
+			compiled.tier1 = {
+				messages: nextTier1,
+				canonicalText: tier1Canonical,
+				historyHash: tier1Hash,
+				combinedPrefixHash: stablePrefixHash,
+				checkpointIndex: nextCheckpointIndex,
+				...(nextCheckpointMessageId ? { checkpointMessageId: nextCheckpointMessageId } : {}),
+				compacted: true,
+				estimatedTokens: tier1Tokens,
+			};
+			compiled.allMessages = nextAll;
+			compiled.stablePrefixEndIndex = stablePrefixEndIndex;
+			compiled.stablePrefixCanonical = stablePrefixCanonical;
+			compiled.stablePrefixHash = stablePrefixHash;
+			compiled.cacheablePrefixTokens = cacheablePrefixTokens;
+			compiled.fullCanonical = canonicalizeMessages(nextAll);
+			compiled.totalEstimatedTokens = compiled.tier0.estimatedTokens + tier1Tokens + tier2Tokens;
+			compiled.warnings.push(
+				`Tier 1 history compacted at checkpoint index ${nextCheckpointIndex} to stay within maxContextTokens (${maxContextTokens}).`,
+			);
+		}
+	}
+}
 
 export interface Tier2PostProcessOptions {
 	blocks: PromptMessage[];

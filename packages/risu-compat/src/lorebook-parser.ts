@@ -246,6 +246,13 @@ export function parseLorebookEntries(input: unknown): LorebookEntry[] {
 }
 
 /**
+ * Returns true for RisuAI standalone lorebook JSON exports (`{ type: "risu", data: [...] }`).
+ */
+export function isRisuStandaloneLorebookJson(obj: Record<string, unknown>): boolean {
+	return obj.type === "risu" && Array.isArray(obj.data);
+}
+
+/**
  * Parses a RisuAI `loreBook[]`, Character Card V2/V3 `character_book`, or SillyTavern World Info JSON
  * into a normalized `@pi-sillytavern/core` `Lorebook`.
  */

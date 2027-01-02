@@ -198,6 +198,73 @@ export function resolvePresetBlockDepth(block: PromptBlock): number | undefined 
 	return undefined;
 }
 
+export interface PartitionedPresetBlocks {
+	tier0PresetBlocks: PromptMessage[];
+	presetDepthBlocks: Array<{ message: PromptMessage; depth: number }>;
+	postHistoryPresetBlocks: PromptMessage[];
+	assistantPrefillBlocks: PromptMessage[];
+}
+
+/**
+ * Partitions enabled preset prompt blocks into:
+ * - `presetDepthBlocks` (any block with an explicit depth injection, resolved BEFORE default tier)
+ * - `postHistoryPresetBlocks` (depthless Tier 2 blocks up to and including the last non-assistant block)
+ * - `assistantPrefillBlocks` (ONLY trailing contiguous depthless Tier 2 `assistant` blocks)
+ * - `tier0PresetBlocks` (all remaining static blocks)
+ */
+export function partitionPresetPromptBlocks(promptBlocks?: readonly PromptBlock[]): PartitionedPresetBlocks {
+	const tier0PresetBlocks: PromptMessage[] = [];
+	const presetDepthBlocks: Array<{ message: PromptMessage; depth: number }> = [];
+	const depthlessTier2Blocks: PromptMessage[] = [];
+
+	if (promptBlocks) {
+		for (const block of promptBlocks) {
+			if (!block.enabled || !block.content.trim()) continue;
+			const resolvedDepth = resolvePresetBlockDepth(block);
+			if (resolvedDepth !== undefined) {
+				presetDepthBlocks.push({
+					message: {
+						role: block.role,
+						content: normalizeText(block.content),
+						tier: 2,
+						source: `preset.block.${block.identifier}`,
+					},
+					depth: resolvedDepth,
+				});
+			} else if (block.tier === 2) {
+				depthlessTier2Blocks.push({
+					role: block.role,
+					content: normalizeText(block.content),
+					tier: 2,
+					source: `preset.block.${block.identifier}`,
+				});
+			} else {
+				tier0PresetBlocks.push({
+					role: block.role,
+					content: normalizeText(block.content),
+					tier: 0,
+					source: `preset.block.${block.identifier}`,
+				});
+			}
+		}
+	}
+
+	let lastNonAssistantIdx = -1;
+	for (let i = depthlessTier2Blocks.length - 1; i >= 0; i--) {
+		if (depthlessTier2Blocks[i].role !== "assistant") {
+			lastNonAssistantIdx = i;
+			break;
+		}
+	}
+
+	return {
+		tier0PresetBlocks,
+		presetDepthBlocks,
+		postHistoryPresetBlocks: depthlessTier2Blocks.slice(0, lastNonAssistantIdx + 1),
+		assistantPrefillBlocks: depthlessTier2Blocks.slice(lastNonAssistantIdx + 1),
+	};
+}
+
 export function parseCharacterDepthPrompt(
 	character: CharacterCard,
 ): { prompt: string; depth: number; role: MessageRole } | null {

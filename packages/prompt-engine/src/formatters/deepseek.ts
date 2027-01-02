@@ -45,9 +45,9 @@ export interface DeepSeekUsageLike {
 
 export interface DeepSeekCacheStats {
 	promptTokens: number;
-	cacheHitTokens: number;
-	cacheMissTokens: number;
-	hitRate: number;
+	cacheHitTokens: number | undefined;
+	cacheMissTokens: number | undefined;
+	hitRate: number | undefined;
 }
 
 function resolveStablePrefixEndIndex(compiled: CompiledPrompt): number {
@@ -146,10 +146,32 @@ export function formatForDeepSeek(
 /**
  * Parses DeepSeek's `prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`
  * (or OpenAI's `prompt_tokens_details.cached_tokens`) into normalized cache statistics.
+ * Preserves `undefined` when the provider omits cache-read fields (distinct from explicit `0`).
  */
 export function computeDeepSeekCacheStats(usage?: DeepSeekUsageLike): DeepSeekCacheStats {
-	const hitTokens = Math.max(0, usage?.prompt_cache_hit_tokens ?? usage?.prompt_tokens_details?.cached_tokens ?? 0);
+	const rawHit =
+		typeof usage?.prompt_cache_hit_tokens === "number" && Number.isFinite(usage.prompt_cache_hit_tokens)
+			? usage.prompt_cache_hit_tokens
+			: typeof usage?.prompt_tokens_details?.cached_tokens === "number" &&
+					Number.isFinite(usage.prompt_tokens_details.cached_tokens)
+				? usage.prompt_tokens_details.cached_tokens
+				: undefined;
 	const rawPromptTokens = Math.max(0, usage?.prompt_tokens ?? 0);
+
+	if (rawHit === undefined) {
+		const missTokens =
+			typeof usage?.prompt_cache_miss_tokens === "number" && Number.isFinite(usage.prompt_cache_miss_tokens)
+				? Math.max(0, usage.prompt_cache_miss_tokens)
+				: undefined;
+		return {
+			promptTokens: rawPromptTokens,
+			cacheHitTokens: undefined,
+			cacheMissTokens: missTokens,
+			hitRate: undefined,
+		};
+	}
+
+	const hitTokens = Math.max(0, rawHit);
 	const missTokens = Math.max(0, usage?.prompt_cache_miss_tokens ?? Math.max(0, rawPromptTokens - hitTokens));
 	const totalPrompt = rawPromptTokens > 0 ? rawPromptTokens : hitTokens + missTokens;
 	const hitRate = totalPrompt > 0 ? Math.min(1, hitTokens / totalPrompt) : 0;

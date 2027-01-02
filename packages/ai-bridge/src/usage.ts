@@ -9,10 +9,8 @@ export function createEmptyUsage(): UsageMetrics {
 	return {
 		inputTokens: 0,
 		outputTokens: 0,
-		cacheReadTokens: 0,
 		cacheWriteTokens: 0,
 		totalTokens: 0,
-		cacheHitRate: 0,
 	};
 }
 
@@ -28,19 +26,20 @@ export interface NormalizeUsageInput {
 export function normalizeUsage(input: NormalizeUsageInput): UsageMetrics {
 	const inputTokens = Math.max(0, input.inputTokens ?? 0);
 	const outputTokens = Math.max(0, input.outputTokens ?? 0);
-	const cacheReadTokens = Math.max(0, input.cacheReadTokens ?? 0);
+	const hasCacheRead = typeof input.cacheReadTokens === "number" && Number.isFinite(input.cacheReadTokens);
+	const cacheReadTokens = hasCacheRead ? Math.max(0, input.cacheReadTokens as number) : undefined;
 	const cacheWriteTokens = Math.max(0, input.cacheWriteTokens ?? 0);
 	const totalTokens = Math.max(0, input.totalTokens ?? inputTokens + outputTokens);
-	const cacheHitRate = computeCacheHitRate(cacheReadTokens, inputTokens);
+	const cacheHitRate = cacheReadTokens !== undefined ? computeCacheHitRate(cacheReadTokens, inputTokens) : undefined;
 
 	return {
 		inputTokens,
 		outputTokens,
-		cacheReadTokens,
+		...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
 		cacheWriteTokens,
 		totalTokens,
 		...(input.reasoningTokens !== undefined ? { reasoningTokens: Math.max(0, input.reasoningTokens) } : {}),
-		cacheHitRate,
+		...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
 	};
 }
 

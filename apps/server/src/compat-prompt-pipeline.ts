@@ -37,6 +37,7 @@ import {
 	applyPromptOnlyHistoryRegex,
 	applyTier2PostProcessing,
 	getActiveChatMessageText,
+	reconcileCompiledAfterTier2PostProcessing,
 	type Tier2PostProcessOptions,
 } from "./compat-prompt-helpers.ts";
 import { seedRisuDefaultVariables, toCbsVariables } from "./risu-helpers.ts";
@@ -109,8 +110,10 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 		session.variables = { ...variables.chat };
 	}
 
-	// 2. Evaluate CBS macros on Tier 0 character fields in deterministicMode
+	// 2. Evaluate CBS macros on Tier 0 character fields in deterministicMode without reading live mutable chat vars
 	const cbsWarnings: string[] = [];
+	const frozenSessionDate =
+		Number.isFinite(session.createdAt) && session.createdAt > 0 ? new Date(session.createdAt) : undefined;
 	const evalTier0Field = (label: string, text: string): string => {
 		if (!text?.includes("{{")) return text;
 		const res = evaluateCbs(text, {
@@ -119,7 +122,7 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 			description: character.description,
 			personality: character.personality,
 			scenario: character.scenario,
-			variables: toCbsVariables(variables.chat),
+			...(frozenSessionDate ? { now: frozenSessionDate } : {}),
 			deterministicMode: true,
 		});
 		if (!res.isCacheSafe && res.usedVolatileMacros.length > 0) {
@@ -273,7 +276,8 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 
 	session.variables = { ...variables.chat };
 
-	// 5. Apply editprocess regex scripts and Lua editRequest hooks to Tier 2 blocks only
+	// 5. Apply editprocess regex scripts and Lua editRequest hooks to Tier 2 blocks only,
+	// then recompute fullCanonical / Tier 2 tokens / compaction telemetry while keeping Tier 0 + Tier 1 intact.
 	const triggerWarnings = await applyTier2PostProcessing({
 		blocks: compiled.tier2.blocks,
 		characterName: cbsCharacter.name,
@@ -287,6 +291,7 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 		onEnterEditRequest: input.onEnterEditRequest,
 		onExitEditRequest: input.onExitEditRequest,
 	});
+	reconcileCompiledAfterTier2PostProcessing(compiled, input.maxContextTokens);
 
 	return {
 		compiled,

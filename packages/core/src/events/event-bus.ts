@@ -41,9 +41,9 @@ export interface GenerationEndedPayload {
 	usage?: {
 		inputTokens: number;
 		outputTokens: number;
-		cacheReadTokens: number;
+		cacheReadTokens?: number;
 		cacheWriteTokens: number;
-		cacheHitRate: number;
+		cacheHitRate?: number;
 	};
 }
 

@@ -222,7 +222,8 @@ describe("P1 Packaging & External Readback Truthfulness Counterexamples", () => 
 		const diag = (await diagRes.json()) as { turns: CacheTurnDiagnostic[] };
 		expect(diag.turns).toHaveLength(1);
 		expect(diag.turns[0].providerUsageReported).toBe(false);
-		expect(diag.turns[0].cacheHitRate).toBe(0);
+		expect(diag.turns[0].cacheReadTokens).toBeUndefined();
+		expect(diag.turns[0].cacheHitRate).toBeUndefined();
 	});
 
 	it("fails closed in settleTurn on empty, unparseable, or schema-invalid LLM output, preserving existing suggestedOptions and returning HTTP 422", async () => {

@@ -1,4 +1,5 @@
 import { wrapBackgroundHtmlWithCsp } from "./background-csp.js";
+import { formatCacheHudUsage } from "./cache-hud-format.js";
 import {
 	getLocale,
 	getStoredLocale,
@@ -212,11 +213,11 @@ interface CacheMetaPayload {
 interface UsagePayload {
 	inputTokens: number;
 	outputTokens: number;
-	cacheReadTokens: number;
+	cacheReadTokens?: number;
 	cacheWriteTokens: number;
 	totalTokens: number;
 	reasoningTokens?: number;
-	cacheHitRate: number;
+	cacheHitRate?: number;
 }
 
 type ProviderKind = string;
@@ -405,8 +406,8 @@ interface CacheDiagnosticsResponse {
 		tier2Tokens: number;
 		totalTokens: number;
 		maxContextTokens?: number;
-		cacheReadTokens: number;
-		cacheHitRate: number;
+		cacheReadTokens?: number;
+		cacheHitRate?: number;
 		providerUsageReported?: boolean;
 		expectedPrefixHitRatio?: number;
 		tier0Preserved: boolean;
@@ -3463,19 +3464,19 @@ function updateHudUsage(
 	usage: UsagePayload & { providerUsageReported?: boolean },
 	options: { providerUsageReported?: boolean } = {},
 ): void {
-	const reported = options.providerUsageReported ?? usage.providerUsageReported ?? true;
-	if (!reported) {
-		el("hud-hit-rate").textContent = "--%";
+	const formatted = formatCacheHudUsage(usage, options.providerUsageReported);
+	if (!formatted.known) {
+		el("hud-hit-rate").textContent = formatted.hitRateText;
 		el("hud-hit-badge").textContent = t("topbar.cacheEmpty");
 		el("hud-cached-tokens").textContent = t("hud.providerUsageUnavailable");
 		announceHudStatus(t("status.cacheUnavailable"));
 		return;
 	}
-	const pct = Math.round(usage.cacheHitRate * 100);
-	el("hud-hit-rate").textContent = `${pct}%`;
+	const pct = formatted.pct ?? 0;
+	el("hud-hit-rate").textContent = formatted.hitRateText;
 	el("hud-hit-badge").textContent = t("topbar.cacheRate", { pct });
 	el("hud-cached-tokens").textContent = t("hud.cachedTokens", {
-		cached: usage.cacheReadTokens,
+		cached: formatted.cacheReadTokens ?? 0,
 		total: usage.inputTokens,
 	});
 	announceHudStatus(t("status.cacheUpdated", { pct }));
@@ -3490,8 +3491,16 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 		for (const turn of diag.turns.slice(-8).reverse()) {
 			const li = document.createElement("li");
 			li.className = "history-item";
-			const reported = turn.providerUsageReported ?? true;
-			const providerLabel = reported ? `${Math.round(turn.cacheHitRate * 100)}%` : "--";
+			const formatted = formatCacheHudUsage(
+				{
+					inputTokens: turn.totalTokens,
+					cacheReadTokens: turn.cacheReadTokens,
+					cacheHitRate: turn.cacheHitRate,
+					providerUsageReported: turn.providerUsageReported,
+				},
+				turn.providerUsageReported,
+			);
+			const providerLabel = formatted.historyLabel;
 			const estSuffix =
 				turn.expectedPrefixHitRatio !== undefined && turn.turn > 1
 					? t("hud.turnEstSuffix", { pct: Math.round(turn.expectedPrefixHitRatio * 100) })

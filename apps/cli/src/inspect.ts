@@ -4,12 +4,15 @@ import {
 	evaluateCbs,
 	isPngBuffer,
 	isPresetJsonObject,
+	isRisuModuleJsonObject,
 	isRisumBuffer,
+	isRisuStandaloneLorebookJson,
 	isZipBuffer,
 	parseCharacterCard,
 	parseLorebook,
 	parsePreset,
 	parseRisum,
+	parseRisumModuleJson,
 } from "@pi-sillytavern/risu-compat";
 
 export interface InspectSummary {
@@ -53,7 +56,7 @@ function looksLikeCharacterCardJson(obj: Record<string, unknown>): boolean {
 }
 
 function looksLikePresetJson(obj: Record<string, unknown>): boolean {
-	if (looksLikeCharacterCardJson(obj) || obj.type === "risuModule" || obj.type === "risu") {
+	if (looksLikeCharacterCardJson(obj) || isRisuModuleJsonObject(obj) || isRisuStandaloneLorebookJson(obj)) {
 		return false;
 	}
 	return isPresetJsonObject(obj);
@@ -61,7 +64,11 @@ function looksLikePresetJson(obj: Record<string, unknown>): boolean {
 
 function looksLikeLorebookJson(obj: Record<string, unknown>): boolean {
 	if (obj.spec === "chara_card_v2" || obj.spec === "chara_card_v3") return false;
-	return (typeof obj.entries === "object" && obj.entries !== null) || Array.isArray(obj.lorebook);
+	return (
+		isRisuStandaloneLorebookJson(obj) ||
+		(typeof obj.entries === "object" && obj.entries !== null) ||
+		Array.isArray(obj.lorebook)
+	);
 }
 
 /**
@@ -189,10 +196,43 @@ export async function inspectFile(filePath: string): Promise<InspectSummary> {
 		};
 	}
 
-	// 4. JSON (Preset vs Lorebook vs Character Card)
+	// 4. JSON (RisuM Module vs Preset vs Lorebook vs Character Card)
 	const rawJsonText = new TextDecoder("utf-8").decode(bytes);
 	const cleanJsonText = rawJsonText.charCodeAt(0) === 0xfeff ? rawJsonText.slice(1) : rawJsonText;
 	const jsonObj = JSON.parse(cleanJsonText) as Record<string, unknown>;
+	if (isRisuModuleJsonObject(jsonObj)) {
+		const mod = parseRisumModuleJson(jsonObj);
+		const constantEntries = mod.lorebookEntries.filter((e) => e.constant).length;
+		const dynamicEntries = mod.lorebookEntries.length - constantEntries;
+		for (const entry of mod.lorebookEntries) {
+			if (entry.constant) {
+				warnings.push(...checkCbsWarnings(`constant lorebook "${entry.comment || entry.uid}"`, entry.content));
+			}
+		}
+		const lines = [
+			`File: ${filePath}`,
+			`Kind: RisuAI Module (json)`,
+			`Name: ${mod.name}`,
+			`Lorebook Entries: ${mod.lorebookEntries.length} (Tier 0 constant: ${constantEntries}, Tier 2 dynamic: ${dynamicEntries})`,
+			`Regex Scripts: ${mod.regexScripts.length}`,
+			`Assets: ${mod.assets.size}`,
+			`Cache-Safety Warnings: ${warnings.length === 0 ? "None" : ""}`,
+			...warnings.map((w) => `  - ${w}`),
+		];
+		return {
+			kind: "module",
+			format: "risum-json",
+			name: mod.name,
+			lorebookCount: mod.lorebookEntries.length > 0 ? 1 : 0,
+			lorebookEntries: mod.lorebookEntries.length,
+			constantLorebookEntries: constantEntries,
+			dynamicLorebookEntries: dynamicEntries,
+			regexScriptsCount: mod.regexScripts.length,
+			assetsCount: mod.assets.size,
+			warnings,
+			report: lines.join("\n"),
+		};
+	}
 	if (looksLikePresetJson(jsonObj)) {
 		const parsed = parsePreset(bytes, basename(filePath));
 		const enabledBlocks = parsed.preset.promptBlocks.filter((b) => b.enabled);
