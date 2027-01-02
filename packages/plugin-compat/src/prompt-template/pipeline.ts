@@ -766,77 +766,63 @@ export class PromptTemplatePlugin {
 			lorebooks: allLorebooks,
 			history: input.history,
 			userInput: input.userInput,
+			dynamicInjections: hookDynamicInjections,
 			stripReasoningTagsFromHistory: input.options?.stripReasoningTagsFromHistory,
 			tokenEstimator: input.options?.tokenEstimator,
 			classifyTitle: classifySpecialEntryTitle,
 		});
 
-		const processLorebook = async (book: Lorebook): Promise<Lorebook> => {
-			if (book.enabled === false) {
-				return { ...book, entries: [] };
-			}
-			const processedEntries: LorebookEntry[] = [];
-			for (const entry of book.entries) {
-				if (!activationPlan.activatedEntries.has(entry)) continue;
-				const decorators = activationPlan.parsedDecorators.get(entry) ?? parseDecorators(entry.content);
+		const preActivatedConstant: LorebookEntry[] = [];
+		const preActivatedDynamic: LorebookEntry[] = [];
+		const evaluateActivatedEntry = async (entry: LorebookEntry, isConstant: boolean): Promise<void> => {
+			const decorators = activationPlan.parsedDecorators.get(entry) ?? parseDecorators(entry.content);
+			const defaultTier: PromptTier = isConstant || entry.constant ? 0 : 2;
+			const res = await evaluateEntryOrBlock(
+				entry.comment || entry.uid,
+				entry.content,
+				defaultTier,
+				sandbox,
+				variables,
+				decorators,
+			);
+			if (!res.active || !res.evaluated) return;
 
-				const defaultTier: PromptTier = entry.constant ? 0 : 2;
-				const res = await evaluateEntryOrBlock(
-					entry.comment || entry.uid,
-					entry.content,
-					defaultTier,
-					sandbox,
-					variables,
-					decorators,
-				);
-				if (!res.active || !res.evaluated) continue;
+			pluginWarnings.push(...res.evaluated.warnings);
+			allDirectives.push(...res.evaluated.directives);
 
-				pluginWarnings.push(...res.evaluated.warnings);
-				allDirectives.push(...res.evaluated.directives);
-
-				// If a constant entry used dynamic EJS (and wasn't forced to Tier 0), route it to Tier 2
-				// via dynamicInjections so Tier 0 prefix hash stays 100% immutable!
-				if (res.evaluated.tier === 2 && (entry.constant || decorators.activate)) {
-					if (res.evaluated.content.trim()) {
-						hookDynamicInjections.push({
-							role: entry.role ?? "system",
-							content: res.evaluated.content,
-							source: `lorebook.dynamic-ejs.${entry.uid}`,
-						});
-					}
-					continue;
-				}
-
+			// If a constant entry used dynamic EJS (and wasn't forced to Tier 0), route it to Tier 2
+			// via dynamicInjections so Tier 0 prefix hash stays 100% immutable!
+			if (res.evaluated.tier === 2 && (isConstant || entry.constant || decorators.activate)) {
 				if (res.evaluated.content.trim()) {
-					processedEntries.push({
-						...entry,
-						enabled: true,
-						constant: res.evaluated.tier === 0 ? true : entry.constant,
+					hookDynamicInjections.push({
+						role: entry.role ?? "system",
 						content: res.evaluated.content,
+						source: `lorebook.dynamic-ejs.${entry.uid}`,
 					});
 				}
+				return;
 			}
-			return { ...book, entries: processedEntries };
+
+			if (res.evaluated.content.trim()) {
+				const evaluatedEntry: LorebookEntry = {
+					...entry,
+					enabled: true,
+					constant: res.evaluated.tier === 0 ? true : isConstant || entry.constant,
+					content: res.evaluated.content,
+				};
+				if (evaluatedEntry.constant) {
+					preActivatedConstant.push(evaluatedEntry);
+				} else {
+					preActivatedDynamic.push(evaluatedEntry);
+				}
+			}
 		};
 
-		const processedCharacter: CharacterCard =
-			!skipEmbedded && input.character.characterBook
-				? {
-						...input.character,
-						characterBook:
-							input.character.characterBook.enabled === false
-								? input.character.characterBook
-								: await processLorebook(input.character.characterBook),
-					}
-				: input.character;
-
-		let processedLorebooks: Lorebook[] | undefined;
-		if (input.lorebooks) {
-			processedLorebooks = [];
-			for (const book of input.lorebooks) {
-				if (book.enabled === false) continue;
-				processedLorebooks.push(await processLorebook(book));
-			}
+		for (const entry of activationPlan.constantEntries) {
+			await evaluateActivatedEntry(entry, true);
+		}
+		for (const entry of activationPlan.dynamicEntries) {
+			await evaluateActivatedEntry(entry, false);
 		}
 
 		// 5. Run [GENERATE:<index>], [GENERATE:AFTER], [GENERATE:REGEX] hooks
@@ -893,14 +879,19 @@ export class PromptTemplatePlugin {
 			});
 		}
 
-		// 7. Compile via PromptCompiler
+		// 7. Compile via PromptCompiler (passing pre-activated entries to prevent probability double-roll)
 		const compiled = this.compiler.compile({
 			...input,
-			character: processedCharacter,
 			preset: processedPreset,
-			lorebooks: processedLorebooks,
 			variables,
 			dynamicInjections: hookDynamicInjections,
+			options: {
+				...input.options,
+				preActivatedLorebooks: {
+					constantEntries: preActivatedConstant,
+					dynamicEntries: preActivatedDynamic,
+				},
+			},
 		});
 
 		// 8. Apply @INJECT directives (post-compile), preserve wire-faithful allMessages order,

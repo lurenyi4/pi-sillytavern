@@ -21,6 +21,7 @@ export interface NormalizeUsageInput {
 	cacheWriteTokens?: number;
 	totalTokens?: number;
 	reasoningTokens?: number;
+	simulated?: boolean;
 }
 
 export function normalizeUsage(input: NormalizeUsageInput): UsageMetrics {
@@ -40,6 +41,7 @@ export function normalizeUsage(input: NormalizeUsageInput): UsageMetrics {
 		totalTokens,
 		...(input.reasoningTokens !== undefined ? { reasoningTokens: Math.max(0, input.reasoningTokens) } : {}),
 		...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
+		...(input.simulated ? { simulated: true } : {}),
 	};
 }
 

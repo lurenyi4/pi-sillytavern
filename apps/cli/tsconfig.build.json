@@ -10,6 +10,7 @@
 		{ "path": "../../packages/prompt-engine/tsconfig.build.json" },
 		{ "path": "../../packages/ai-bridge/tsconfig.build.json" },
 		{ "path": "../../packages/risu-compat/tsconfig.build.json" },
+		{ "path": "../../packages/plugin-compat/tsconfig.build.json" },
 		{ "path": "../server/tsconfig.build.json" }
 	],
 	"include": ["src/**/*.ts"]

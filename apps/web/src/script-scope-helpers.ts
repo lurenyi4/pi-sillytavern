@@ -173,6 +173,19 @@ export interface PresetSelectionMutableState<TSettings, TChat extends { id: stri
 	activeCharacterId: string | null;
 	settings: TSettings;
 	chats: Array<{ id: string; presetId?: string }>;
+	chatPresetPersistSeq?: Map<string, number>;
+}
+
+const fallbackChatPresetSeqMap = new WeakMap<object, Map<string, number>>();
+
+function getChatPresetSeqMap(state: object & { chatPresetPersistSeq?: Map<string, number> }): Map<string, number> {
+	if (state.chatPresetPersistSeq) return state.chatPresetPersistSeq;
+	let map = fallbackChatPresetSeqMap.get(state);
+	if (!map) {
+		map = new Map<string, number>();
+		fallbackChatPresetSeqMap.set(state, map);
+	}
+	return map;
 }
 
 export interface GuardedPresetSelectionActions<TSettings, TChat extends { id: string; characterId?: string | null }> {
@@ -187,8 +200,9 @@ export interface GuardedPresetSelectionActions<TSettings, TChat extends { id: st
 }
 
 /**
- * Persists a preset selection with monotonic sequence and active-chat guards so stale
- * in-flight responses from rapid preset switches or chat switches cannot corrupt UI state.
+ * Persists a preset selection with monotonic global + per-chatId sequence guards so:
+ * - rapid preset switches on the same chat drop stale writes, while
+ * - switching to another chat does NOT cancel an in-flight `patchChatPreset` for the earlier chat.
  */
 export async function runGuardedPresetSelection<TSettings, TChat extends { id: string; characterId?: string | null }>(
 	state: PresetSelectionMutableState<TSettings, TChat>,
@@ -198,6 +212,11 @@ export async function runGuardedPresetSelection<TSettings, TChat extends { id: s
 	const seq = ++state.presetSelectionSeq;
 	state.scriptsRefreshSeq++;
 	const originChatId = state.activeChat?.id ?? null;
+	const chatSeqMap = getChatPresetSeqMap(state);
+	const chatSeq = originChatId !== null ? (chatSeqMap.get(originChatId) ?? 0) + 1 : 0;
+	if (originChatId !== null) {
+		chatSeqMap.set(originChatId, chatSeq);
+	}
 	state.activePresetId = presetId;
 	actions.renderSidebar();
 
@@ -207,19 +226,22 @@ export async function runGuardedPresetSelection<TSettings, TChat extends { id: s
 			activePresetId: state.activePresetId,
 			activeChatId: state.activeChat?.id ?? null,
 		});
+	const isChatPersistCurrent = () => originChatId !== null && chatSeq === chatSeqMap.get(originChatId);
 
 	try {
 		const nextSettings = await actions.saveSettings(presetId);
-		if (seq !== state.presetSelectionSeq) return;
-		state.settings = nextSettings;
+		if (seq === state.presetSelectionSeq) {
+			state.settings = nextSettings;
+		}
 
-		if (originChatId) {
+		if (originChatId && isChatPersistCurrent()) {
 			const updatedChat = await actions.patchChatPreset(originChatId, presetId);
-			if (seq !== state.presetSelectionSeq) return;
-			const summary = state.chats.find((c) => c.id === updatedChat.id);
-			if (summary) summary.presetId = presetId;
-			if (isCurrent()) {
-				state.activeChat = updatedChat;
+			if (isChatPersistCurrent()) {
+				const summary = state.chats.find((c) => c.id === updatedChat.id);
+				if (summary) summary.presetId = presetId;
+				if (isCurrent()) {
+					state.activeChat = updatedChat;
+				}
 			}
 		}
 

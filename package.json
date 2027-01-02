@@ -26,7 +26,8 @@
 		"test:watch": "vitest",
 		"test:e2e": "playwright test",
 		"test:e2e:ui": "playwright test --ui",
-		"verify:coldstart": "node ./scripts/verify-coldstart.mjs"
+		"verify:coldstart": "node ./scripts/verify-coldstart.mjs",
+		"verify:all": "node ./scripts/verify-all.mjs"
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.3.5",

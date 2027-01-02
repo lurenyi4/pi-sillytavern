@@ -17,7 +17,7 @@ import {
 	parsePreset,
 	parseRisumOrModuleJson,
 } from "@pi-sillytavern/risu-compat";
-import { resolveUniqueId, sanitizeId } from "./id-utils.ts";
+import { ensureNonReservedOwnerId, resolveUniqueId, sanitizeId } from "./id-utils.ts";
 import type { FileDataStore, StoredModule } from "./store.ts";
 import { presetScriptOwnerId } from "./store-script-helpers.ts";
 
@@ -109,7 +109,7 @@ async function saveParsedRisumModule(
 	parsed: ParsedRisumModule,
 	format: string,
 ): Promise<ImportResult> {
-	const modId = sanitizeId(parsed.id || parsed.name || "risum-module", "mod");
+	const modId = ensureNonReservedOwnerId(sanitizeId(parsed.id || parsed.name || "risum-module", "mod"), "mod");
 
 	let lorebook: Lorebook | undefined;
 	if (parsed.lorebookEntries.length > 0) {

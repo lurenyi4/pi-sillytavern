@@ -57,6 +57,7 @@ import {
 	type CacheComparisonReport,
 	type CacheMissDiagnosis,
 	type CompiledPrompt,
+	DEFAULT_MAX_DIAGNOSTIC_HISTORY,
 	type DynamicInjection,
 	PromptCacheAnalyzer,
 	type SessionCacheDiagnosticsSummary,
@@ -79,8 +80,8 @@ import {
 	buildSettlementCompiledPrompt,
 	computeMessageRevision,
 	isSameMessageRevision,
-	isSettlementValidForMessage,
 	resolveForkVariables,
+	resolveValidSessionSettlement,
 	stripStaleSettlementMetadata,
 	withChatVariablesSnapshot,
 } from "./branch-settlement-helpers.ts";
@@ -204,6 +205,7 @@ export interface CacheTurnDiagnostic {
 	cacheReadTokens?: number;
 	cacheHitRate?: number;
 	providerUsageReported: boolean;
+	telemetrySimulated?: boolean;
 	tier0Preserved: boolean;
 	tier1PrefixPreserved: boolean;
 	expectedPrefixHitRatio: number;
@@ -323,6 +325,7 @@ interface ChatRuntimeState {
 	checkpointMessageId?: string;
 	dynamicInjections: SlashRunnerPromptInjection[];
 	diagnostics: CacheTurnDiagnostic[];
+	diagnosticTurnCount: number;
 	cacheTracker: SessionCacheDiagnosticsTracker;
 	triggerEngine: TriggerEngine;
 	startTriggered: boolean;
@@ -504,6 +507,7 @@ export class ChatOrchestrator {
 				checkpointIndex: 0,
 				dynamicInjections: [],
 				diagnostics: [],
+				diagnosticTurnCount: 0,
 				cacheTracker: new SessionCacheDiagnosticsTracker(),
 				triggerEngine: new TriggerEngine(),
 				startTriggered: false,
@@ -1604,8 +1608,11 @@ export class ChatOrchestrator {
 					contextSnapshot: prepared.contextSnapshot,
 				}),
 			}));
+		const { latestSettlement, suggestedOptions } = resolveValidSessionSettlement(session);
 		return {
 			...session,
+			latestSettlement: latestSettlement ?? undefined,
+			suggestedOptions,
 			messages: renderedMessages,
 			...(ctx.backgroundHtml ? { backgroundHtml: ctx.backgroundHtml } : {}),
 			...(tavernScripts.length > 0 ? { tavernScripts } : {}),
@@ -2567,16 +2574,11 @@ export class ChatOrchestrator {
 		if (!session) {
 			throw new Error(`Chat "${chatId}" not found`);
 		}
-		const rawLatest = session.latestSettlement;
-		const settledMsg = rawLatest ? session.messages.find((m) => m.id === rawLatest.turnMessageId) : undefined;
-		const validLatest =
-			rawLatest && Boolean(settledMsg) && isSettlementValidForMessage(rawLatest, settledMsg)
-				? structuredClone(rawLatest)
-				: null;
+		const { latestSettlement, suggestedOptions } = resolveValidSessionSettlement(session);
 		return {
 			chatId,
-			suggestedOptions: validLatest ? [...validLatest.suggestedOptions] : [],
-			latestSettlement: validLatest,
+			suggestedOptions,
+			latestSettlement,
 		};
 	}
 
@@ -2782,7 +2784,7 @@ export class ChatOrchestrator {
 				}
 				suggestedOptions = rawOptions.map((item) => item.trim());
 			} else {
-				suggestedOptions = [...(session.suggestedOptions ?? [])];
+				suggestedOptions = resolveValidSessionSettlement(session).suggestedOptions;
 			}
 
 			const settledAt = Date.now();
@@ -3567,7 +3569,7 @@ export class ChatOrchestrator {
 				topP: effectiveTopP,
 				topK: ctx.preset?.topK,
 				maxTokens: effectiveMaxTokens,
-				turn: chatState.diagnostics.length + 1,
+				turn: ++chatState.diagnosticTurnCount,
 				timestamp: now,
 				maxContextTokens: effectiveMaxContextTokens,
 				tier0Preserved: cacheReport?.tier0Preserved ?? true,
@@ -3576,6 +3578,9 @@ export class ChatOrchestrator {
 				warnings: combinedWarnings,
 			});
 			chatState.diagnostics.push(diagnosticRecord);
+			if (chatState.diagnostics.length > DEFAULT_MAX_DIAGNOSTIC_HISTORY) {
+				chatState.diagnostics.splice(0, chatState.diagnostics.length - DEFAULT_MAX_DIAGNOSTIC_HISTORY);
+			}
 
 			// 9. Render message for UI (hooks + editdisplay + Lua editDisplay + iframe extraction)
 			const rendered = await this.renderMessageForDisplay(

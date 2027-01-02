@@ -195,23 +195,28 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 	}
 
 	// Resolve prompt_order: SillyTavern uses character_id 100001 for default global order (or last entry)
+	let hasPromptOrder = false;
 	if (Array.isArray(raw.prompt_order) && raw.prompt_order.length > 0) {
 		const entries = raw.prompt_order.map(asRecord).filter((r): r is Record<string, unknown> => r !== undefined);
 		const selected = entries.find((e) => e.character_id === 100001) ?? entries[entries.length - 1];
-		const orderList = selected && Array.isArray(selected.order) ? selected.order : [];
-		for (const item of orderList) {
-			const rec = asRecord(item);
-			if (!rec) continue;
-			const identifier = asString(rec.identifier);
-			if (!identifier) continue;
-			orderedIds.push({
-				identifier,
-				...(typeof rec.enabled === "boolean" ? { enabled: rec.enabled } : {}),
-			});
+		const orderList = selected && Array.isArray(selected.order) ? selected.order : undefined;
+		if (orderList) {
+			hasPromptOrder = true;
+			for (const item of orderList) {
+				const rec = asRecord(item);
+				if (!rec) continue;
+				const identifier = asString(rec.identifier);
+				if (!identifier) continue;
+				orderedIds.push({
+					identifier,
+					...(typeof rec.enabled === "boolean" ? { enabled: rec.enabled } : {}),
+				});
+			}
 		}
 	}
 
-	// Append any prompts not referenced in prompt_order
+	// Append any prompts not referenced in prompt_order.
+	// In SillyTavern, when `prompt_order` is present, prompts absent from `prompt_order` are inactive (disabled).
 	const seenIds = new Set(orderedIds.map((o) => o.identifier));
 	for (const item of rawPrompts) {
 		const rec = asRecord(item);
@@ -221,7 +226,7 @@ function mapSillyTavernPreset(raw: Record<string, unknown>, fallbackName = "Sill
 			seenIds.add(identifier);
 			orderedIds.push({
 				identifier,
-				...(typeof rec.enabled === "boolean" ? { enabled: rec.enabled } : {}),
+				enabled: hasPromptOrder ? false : typeof rec.enabled === "boolean" ? rec.enabled : true,
 			});
 		}
 	}

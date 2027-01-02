@@ -109,9 +109,13 @@ export interface CacheTurnSnapshotInput {
 	/** Explicit cache breakpoint validation status (e.g. Anthropic `cache_control` placement). */
 	breakpointValid?: boolean;
 	breakpointIssue?: string;
+	/** True when message-level cache breakpoints (beyond Tier 0 system) are emitted for explicit-breakpoint providers like Anthropic. */
+	hasMessageBreakpoints?: boolean;
 	/** Cache-affecting request parameters (thinking/reasoning config, cache retention, etc.). */
 	cacheParams?: Record<string, unknown>;
 	providerUsageReported: boolean;
+	/** True when telemetry is synthetically simulated (e.g. FauxProvider) rather than reported by a real LLM provider. */
+	telemetrySimulated?: boolean;
 	cacheReadTokens?: number;
 	cacheWriteTokens?: number;
 	totalInputTokens?: number;
@@ -154,6 +158,7 @@ export interface CacheTurnSnapshot {
 	breakpointIssue?: string;
 	cacheParamsHash?: string;
 	providerUsageReported: boolean;
+	telemetrySimulated?: boolean;
 	cacheReadTokens?: number;
 	cacheWriteTokens?: number;
 	cacheHitRate?: number;
@@ -169,6 +174,7 @@ export interface CacheMissDiagnosis {
 	estimatedWastedTokens: number;
 	cacheReadTokens?: number;
 	cacheHitRate?: number;
+	telemetrySimulated?: boolean;
 	elapsedSincePrevSendMs?: number;
 	summary: string;
 	remediation: string;
@@ -190,4 +196,8 @@ export interface SessionCacheDiagnosticsSummary {
 	totalWastedTokens: number;
 	causeBreakdown: Partial<Record<CacheMissCause, number>>;
 	topMissCauses: SessionTopMissCause[];
+	/** Number of turns whose telemetry was synthetically simulated (e.g. FauxProvider). */
+	simulatedTurns?: number;
+	/** True when any recorded turn used simulated telemetry. */
+	telemetrySimulated?: boolean;
 }

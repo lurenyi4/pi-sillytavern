@@ -178,16 +178,17 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 
 	// 3. Assemble dynamic injections (persisted injections, caller/trigger injections, userPersona)
 	const dynamicInjections: DynamicInjection[] = [];
-	if (input.persistedDynamicInjections) {
-		for (const inj of input.persistedDynamicInjections) {
-			if (inj.content.trim().length > 0) {
-				dynamicInjections.push({
-					role: inj.role,
-					content: inj.content,
-					source: `tavern-helper.inject.${inj.id}`,
-				});
-			}
-		}
+	const validPositions = new Set(["in_chat", "none", "before_prompt", "after_prompt"]);
+	for (const inj of input.persistedDynamicInjections ?? []) {
+		if (inj.content.trim().length === 0) continue;
+		dynamicInjections.push({
+			role: inj.role,
+			content: inj.content,
+			source: `tavern-helper.inject.${inj.id}`,
+			...(validPositions.has(inj.position) ? { position: inj.position as DynamicInjection["position"] } : {}),
+			...(typeof inj.depth === "number" ? { depth: inj.depth } : {}),
+			...(inj.should_scan ? { shouldScan: true } : {}),
+		});
 	}
 	if (input.extraDynamicInjections) {
 		dynamicInjections.push(...input.extraDynamicInjections);

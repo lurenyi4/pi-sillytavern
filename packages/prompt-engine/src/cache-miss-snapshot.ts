@@ -1,6 +1,6 @@
 import { resolveProviderCacheProfile } from "./cache-miss-profiles.ts";
 import type { CacheMissCause, CacheTurnSnapshot, CacheTurnSnapshotInput, PrefixSegment } from "./cache-miss-types.ts";
-import { defaultTokenEstimator, sha256Hex } from "./hash.ts";
+import { defaultTokenEstimator, estimateMessagesTokens, sha256Hex } from "./hash.ts";
 
 const VOLATILE_PATTERNS: ReadonlyArray<{ label: string; regex: RegExp }> = [
 	{ label: "iso-timestamp", regex: /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b/ },
@@ -153,6 +153,7 @@ export function buildCacheTurnSnapshot(input: CacheTurnSnapshotInput): CacheTurn
 		toolsWhitespaceNormalizedHash = sha256Hex(normalizeWhitespace(rawToolsJson));
 	}
 
+	const useCompiledTier0 = !input.systemSections && input.rawSystemText === undefined && Boolean(compiled);
 	const systemSections: string[] = input.systemSections
 		? [...input.systemSections]
 		: input.rawSystemText !== undefined
@@ -162,9 +163,19 @@ export function buildCacheTurnSnapshot(input: CacheTurnSnapshotInput): CacheTurn
 				: [];
 	const systemBlockSources: string[] = compiled ? compiled.tier0.blocks.map((b) => b.source ?? "system") : [];
 	const systemCombined = input.rawSystemText ?? systemSections.join("\n\n");
-	const systemRawHash = sha256Hex(systemCombined);
-	const systemWhitespaceNormalizedHash = sha256Hex(normalizeWhitespace(systemCombined));
-	const systemSectionHashes = systemSections.map((sec) => sha256Hex(sec));
+	// Include role + name in Tier 0 hashes when derived from compiled blocks so role flips cannot silently collide.
+	const systemCombinedForHash =
+		useCompiledTier0 && compiled
+			? compiled.tier0.blocks.map((b) => `${b.role}:${b.name ?? ""}:${b.content}`).join("\n\n")
+			: systemCombined;
+	const systemRawHash = sha256Hex(systemCombinedForHash);
+	const systemWhitespaceNormalizedHash = sha256Hex(normalizeWhitespace(systemCombinedForHash));
+	const systemSectionHashes =
+		useCompiledTier0 && compiled
+			? compiled.tier0.blocks.map((b) =>
+					sha256Hex(JSON.stringify({ role: b.role, name: b.name ?? "", content: b.content })),
+				)
+			: systemSections.map((sec) => sha256Hex(sec));
 	const systemVolatilePatterns = detectVolatilePatterns(systemCombined);
 
 	const prefixEnd = compiled ? compiled.stablePrefixEndIndex : 0;
@@ -181,9 +192,17 @@ export function buildCacheTurnSnapshot(input: CacheTurnSnapshotInput): CacheTurn
 	const historyPrefixHash = sha256Hex(historyRawText);
 	const historyWhitespaceNormalizedHash = sha256Hex(normalizeWhitespace(historyRawText));
 
-	const stablePrefixTokens = compiled
-		? compiled.cacheablePrefixTokens
-		: defaultTokenEstimator(systemCombined) + defaultTokenEstimator(historyRawText);
+	// Scope stablePrefixTokens strictly to provider-cached segments:
+	// AnthropicProvider only attaches cache_control to Tier 0 system blocks unless message breakpoints are emitted.
+	const isSystemOnlyAnthropic = profile.family === "anthropic" && input.hasMessageBreakpoints !== true;
+	const stablePrefixTokens = isSystemOnlyAnthropic
+		? compiled
+			? estimateMessagesTokens(compiled.tier0.blocks.filter((b) => b.role === "system"))
+			: defaultTokenEstimator(systemCombined)
+		: compiled
+			? compiled.cacheablePrefixTokens
+			: defaultTokenEstimator(systemCombined) + defaultTokenEstimator(historyRawText);
+	const telemetrySimulated = input.telemetrySimulated ?? profile.family === "faux";
 	const totalInputTokens = input.totalInputTokens ?? compiled?.totalEstimatedTokens ?? stablePrefixTokens;
 	const cacheParamsHash =
 		input.cacheParams && Object.keys(input.cacheParams).length > 0
@@ -224,9 +243,25 @@ export function buildCacheTurnSnapshot(input: CacheTurnSnapshotInput): CacheTurn
 		breakpointIssue: input.breakpointIssue,
 		cacheParamsHash,
 		providerUsageReported: input.providerUsageReported,
+		...(telemetrySimulated ? { telemetrySimulated: true } : {}),
 		cacheReadTokens: input.cacheReadTokens,
 		cacheWriteTokens: input.cacheWriteTokens,
 		cacheHitRate: input.cacheHitRate,
 		profile,
+	};
+}
+
+/**
+ * Strips per-message hash/ID arrays from a historical snapshot so diagnostic memory/storage
+ * grows O(N) rather than O(N^2) over long chats while preserving scalar hashes for summary inspection.
+ */
+export function compactHistoricalSnapshot(snapshot: CacheTurnSnapshot): CacheTurnSnapshot {
+	if (snapshot.historyMessageHashes.length === 0 && snapshot.historyMessageIds.length === 0) {
+		return snapshot;
+	}
+	return {
+		...snapshot,
+		historyMessageHashes: [],
+		historyMessageIds: [],
 	};
 }

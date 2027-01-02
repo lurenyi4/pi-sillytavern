@@ -75,6 +75,7 @@ export function recordServerTurnCacheDiagnosis(input: RecordServerTurnCacheDiagn
 		maxTokens: input.maxTokens,
 	});
 
+	const telemetrySimulated = Boolean(input.finalUsage.simulated) || input.providerName === "faux";
 	const { diagnosis } = input.tracker.recordTurn({
 		requestSentAtMs: input.requestSentAtMs,
 		provider: bridgeCtx.provider,
@@ -90,6 +91,7 @@ export function recordServerTurnCacheDiagnosis(input: RecordServerTurnCacheDiagn
 		breakpointIssue: bridgeCtx.breakpointIssue,
 		cacheParams: bridgeCtx.cacheParams,
 		providerUsageReported: input.providerUsageReported,
+		telemetrySimulated,
 		cacheReadTokens: input.providerUsageReported ? input.finalUsage.cacheReadTokens : undefined,
 		cacheWriteTokens: input.finalUsage.cacheWriteTokens,
 		totalInputTokens: input.finalUsage.inputTokens || input.compiled.totalEstimatedTokens,
@@ -115,6 +117,7 @@ export function buildTurnDiagnosticRecord(params: {
 	warnings: string[];
 	diagnosis: CacheMissDiagnosis;
 }) {
+	const telemetrySimulated = Boolean(params.finalUsage.simulated) || params.providerName === "faux";
 	return {
 		turn: params.turn,
 		timestamp: params.timestamp,
@@ -134,6 +137,7 @@ export function buildTurnDiagnosticRecord(params: {
 				}
 			: {}),
 		providerUsageReported: params.providerUsageReported,
+		...(telemetrySimulated ? { telemetrySimulated: true } : {}),
 		tier0Preserved: params.tier0Preserved,
 		tier1PrefixPreserved: params.tier1PrefixPreserved,
 		expectedPrefixHitRatio: params.expectedPrefixHitRatio,
