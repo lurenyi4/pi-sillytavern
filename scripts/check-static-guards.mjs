@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, posix, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { EXTERNAL_URL_RE, extractRuntimeSpecifiers, lexJsTs } from "./static-guards-lexer.mjs";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const defaultRepoRoot = resolve(scriptDir, "..");
@@ -44,11 +45,12 @@ const LEGACY_LINE_LIMITS = {
 };
 
 // Allow explicit `as unknown` (which forces callers to validate before property access),
-// while rejecting unvalidated casts like `(await res.json()) as Foo` or `res.json() as { ... }`.
-const UNVALIDATED_JSON_CAST_RE = /\.json\s*\(\s*\)\s*\)?\s*as\s+(?!unknown\b)/g;
+// while rejecting unvalidated casts like `(await res.json()) as Foo`, multiline casts,
+// or double-cast bypasses like `(await res.json()) as unknown as Foo`.
+const UNVALIDATED_JSON_CAST_RE =
+	/\.\s*json\s*\(\s*\)(?:\s*\))*\s*as\s+(?:unknown(?:\s*\))*\s+as\s+\S+|(?!unknown\b)\S+)/g;
 const REDIRECT_ERROR_RE = /\bredirect\s*:\s*["']error["']/g;
-const RAW_CTX_PAYLOAD_RE = /\bctx\.payload\b/g;
-const MODULE_SPECIFIER_RE = /(?:from\s+|import\s*\(\s*|import\s+|require\s*\(\s*|src\s*=\s*)["']([^"']+)["']/g;
+const RAW_CTX_PAYLOAD_RE = /\bctx\s*\.\s*payload\b/g;
 const TEST_FILE_RE = /\.(?:test|spec)\.(?:ts|tsx|mts|js|mjs)$/;
 const SRC_MODULE_RE = /^(?:apps|packages)\/[^/]+\/src\/.+\.(?:ts|tsx|mts|js|mjs)$/;
 const DECLARATION_FILE_RE = /\.d\.m?ts$/;
@@ -71,6 +73,11 @@ function parseCliArgs(argv) {
 	return { rootDir, baseRef };
 }
 
+function isCiEnv() {
+	const ci = process.env.CI;
+	return Boolean(ci) && ci !== "false" && ci !== "0";
+}
+
 function formatViolation(relPath, line, banned, replacement, example) {
 	return `${relPath}:${line}: [banned] ${banned} | [replacement] ${replacement} | [example] ${example}`;
 }
@@ -82,6 +89,14 @@ function countLines(text) {
 		if (text.charCodeAt(i) === 10) lines++;
 	}
 	return text.endsWith("\n") ? lines - 1 : lines;
+}
+
+function offsetToLine(text, offset) {
+	let line = 1;
+	for (let i = 0; i < offset; i++) {
+		if (text.charCodeAt(i) === 10) line++;
+	}
+	return line;
 }
 
 function toPosix(p) {
@@ -109,44 +124,9 @@ function collectFiles(dir, extensions, out = []) {
 	return out;
 }
 
-function getNonCommentLines(content) {
-	const rawLines = content.split(/\r?\n/);
-	const result = [];
-	let inBlockComment = false;
-	for (let i = 0; i < rawLines.length; i++) {
-		let line = rawLines[i];
-		const trimmed = line.trim();
-		if (inBlockComment) {
-			const endIdx = line.indexOf("*/");
-			if (endIdx === -1) {
-				continue;
-			}
-			line = line.slice(endIdx + 2);
-			inBlockComment = false;
-			if (!line.trim() || line.trim().startsWith("//")) {
-				continue;
-			}
-		} else if (trimmed.startsWith("//") || trimmed.startsWith("*")) {
-			continue;
-		} else if (trimmed.startsWith("/*")) {
-			const endIdx = line.indexOf("*/", line.indexOf("/*") + 2);
-			if (endIdx === -1) {
-				inBlockComment = true;
-				continue;
-			}
-			line = line.slice(endIdx + 2);
-			if (!line.trim() || line.trim().startsWith("//")) {
-				continue;
-			}
-		}
-		result.push({ lineNum: i + 1, text: line });
-	}
-	return result;
-}
-
 function getNewlyAddedModules(rootDir, baseRef) {
 	if (!existsSync(join(rootDir, ".git"))) {
-		return null;
+		return { modules: null, error: null };
 	}
 	const runGitDiff = (range) =>
 		spawnSync("git", ["diff", "--name-only", "--diff-filter=A", range], {
@@ -160,10 +140,22 @@ function getNewlyAddedModules(rootDir, baseRef) {
 		res = runGitDiff("HEAD~1..HEAD");
 	}
 	if (res.error || res.status !== 0) {
-		return null;
+		if (isCiEnv()) {
+			return {
+				modules: [],
+				error: formatViolation(
+					".git",
+					1,
+					`unable to resolve git diff against "${baseRef}" or "HEAD~1" in CI (shallow checkout)`,
+					"configure actions/checkout with fetch-depth: 0 so runtime-wiring diff can resolve",
+					".github/workflows/ci.yml (fetch-depth: 0)",
+				),
+			};
+		}
+		return { modules: null, error: null };
 	}
 
-	return res.stdout
+	const modules = res.stdout
 		.split(/\r?\n/)
 		.map((line) => toPosix(line.trim()))
 		.filter((relPath) => {
@@ -174,50 +166,75 @@ function getNewlyAddedModules(rootDir, baseRef) {
 			if (EXCLUDED_RUNTIME_ENTRYPOINTS.has(stem)) return false;
 			return existsSync(join(rootDir, relPath));
 		});
+	return { modules, error: null };
 }
 
-function extractRuntimeSpecifiers(callerRelPath, content) {
-	const ext = extname(callerRelPath);
-	const textToScan =
-		ext === ".html" || ext === ".vue"
-			? content.replace(/<!--[\s\S]*?-->/g, "")
-			: getNonCommentLines(content)
-					.map((entry) => entry.text)
-					.join("\n");
-
-	const specifiers = [];
-	for (const match of textToScan.matchAll(MODULE_SPECIFIER_RE)) {
-		const rawSpec = match[1]?.trim();
-		if (rawSpec) {
-			specifiers.push(rawSpec);
+function buildWorkspacePackageMap(rootDir) {
+	const map = new Map();
+	for (const rootName of SCAN_ROOTS) {
+		const scanRootDir = join(rootDir, rootName);
+		if (!existsSync(scanRootDir)) continue;
+		for (const pkgDirName of readdirSync(scanRootDir)) {
+			const pkgRoot = `${rootName}/${pkgDirName}`;
+			const pkgJsonPath = join(scanRootDir, pkgDirName, "package.json");
+			let pkgName = `@pi-sillytavern/${pkgDirName}`;
+			if (existsSync(pkgJsonPath)) {
+				try {
+					const parsed = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+					if (typeof parsed.name === "string" && parsed.name.trim()) {
+						pkgName = parsed.name.trim();
+					}
+				} catch {
+					// Keep default workspace package alias
+				}
+			}
+			map.set(pkgRoot, pkgName);
 		}
 	}
-	return specifiers;
+	return map;
 }
 
-function isModuleReferencedByCaller(callerRelPath, specifiers, targetRelPath) {
+function getPackageRoot(relPath) {
+	const match = relPath.match(/^((?:apps|packages)\/[^/]+)\//);
+	return match ? match[1] : null;
+}
+
+function isModuleReferencedByCaller(callerRelPath, specifiers, targetRelPath, workspacePackages) {
 	const targetNoExt = stripModuleExt(targetRelPath);
-	const targetStem = basename(targetNoExt);
 	const callerDir = posix.dirname(callerRelPath);
+	const callerExt = extname(callerRelPath);
+	const callerPkgRoot = getPackageRoot(callerRelPath);
+	const targetPkgRoot = getPackageRoot(targetRelPath);
+	const targetPkgName = targetPkgRoot ? workspacePackages.get(targetPkgRoot) : null;
 	const targetSrcSuffix = targetNoExt.replace(/^(?:apps|packages)\/[^/]+\/src\//, "");
 
 	for (const rawSpec of specifiers) {
 		const cleanSpec = toPosix(rawSpec.split(/[?#]/)[0] ?? "");
-		if (!cleanSpec) continue;
+		if (!cleanSpec || EXTERNAL_URL_RE.test(cleanSpec)) continue;
 		const specNoExt = stripModuleExt(cleanSpec);
+
 		if (cleanSpec.startsWith("./") || cleanSpec.startsWith("../")) {
 			const resolved = posix.normalize(posix.join(callerDir, specNoExt));
-			if (resolved === targetNoExt || resolved === `${targetNoExt}/index`) {
+			if (resolved === targetNoExt || `${resolved}/index` === targetNoExt) {
 				return true;
 			}
-		} else if (
-			specNoExt === targetNoExt ||
-			specNoExt.endsWith(`/${targetNoExt}`) ||
-			specNoExt.endsWith(`/${targetSrcSuffix}`) ||
-			specNoExt === targetStem ||
-			specNoExt.endsWith(`/${targetStem}`)
-		) {
-			return true;
+		} else if (cleanSpec.startsWith("/") && (callerExt === ".html" || callerExt === ".vue")) {
+			if (callerPkgRoot) {
+				const resolved = posix.normalize(posix.join(callerPkgRoot, specNoExt.slice(1)));
+				if (resolved === targetNoExt || `${resolved}/index` === targetNoExt) {
+					return true;
+				}
+			}
+		} else if (targetPkgName && specNoExt.startsWith(`${targetPkgName}/`)) {
+			const subpath = specNoExt.slice(targetPkgName.length + 1);
+			if (
+				subpath === targetSrcSuffix ||
+				subpath === `src/${targetSrcSuffix}` ||
+				subpath === `dist/${targetSrcSuffix}` ||
+				`${subpath}/index` === targetSrcSuffix
+			) {
+				return true;
+			}
 		}
 	}
 	return false;
@@ -289,47 +306,59 @@ function main() {
 			);
 		}
 
-		for (const { lineNum, text } of getNonCommentLines(content)) {
-			for (const match of text.matchAll(UNVALIDATED_JSON_CAST_RE)) {
-				violations.push(
-					formatViolation(
-						relPath,
-						lineNum,
-						`unvalidated .json() type cast ("${match[0].trim()}")`,
-						"parse as unknown and validate at runtime before narrowing",
-						"const raw: unknown = await res.json(); if (isRecord(raw)) { ... }",
-					),
-				);
-			}
+		const { commentStripped, codeMask } = lexJsTs(content);
 
-			for (const _match of text.matchAll(REDIRECT_ERROR_RE)) {
-				violations.push(
-					formatViolation(
-						relPath,
-						lineNum,
-						'redirect: "error" in fetch options',
-						'use redirect: "manual" with explicit 3xx fail-closed handling and createSsrfSafeFetch()',
-						'apps/server/src/url-validator.ts (redirect: "manual")',
-					),
-				);
-			}
+		for (const match of codeMask.matchAll(UNVALIDATED_JSON_CAST_RE)) {
+			const matchIndex = match.index ?? 0;
+			const snippet = commentStripped
+				.slice(matchIndex, matchIndex + match[0].length)
+				.replace(/\s+/g, " ")
+				.trim();
+			violations.push(
+				formatViolation(
+					relPath,
+					offsetToLine(content, matchIndex),
+					`unvalidated .json() type cast ("${snippet}")`,
+					"parse as unknown and validate at runtime before narrowing",
+					"const raw: unknown = await res.json(); if (isRecord(raw)) { ... }",
+				),
+			);
+		}
 
-			for (const _match of text.matchAll(RAW_CTX_PAYLOAD_RE)) {
-				violations.push(
-					formatViolation(
-						relPath,
-						lineNum,
-						"raw ctx.payload pass-through",
-						"validate and normalize payload via a typed parser before use",
-						"const payload = parseRequestPayload(ctx);",
-					),
-				);
-			}
+		for (const match of commentStripped.matchAll(REDIRECT_ERROR_RE)) {
+			const matchIndex = match.index ?? 0;
+			if (codeMask[matchIndex] !== "r") continue;
+			violations.push(
+				formatViolation(
+					relPath,
+					offsetToLine(content, matchIndex),
+					'redirect: "error" in fetch options',
+					'use redirect: "manual" with explicit 3xx fail-closed handling and createSsrfSafeFetch()',
+					'apps/server/src/url-validator.ts (redirect: "manual")',
+				),
+			);
+		}
+
+		for (const match of codeMask.matchAll(RAW_CTX_PAYLOAD_RE)) {
+			const matchIndex = match.index ?? 0;
+			violations.push(
+				formatViolation(
+					relPath,
+					offsetToLine(content, matchIndex),
+					"raw ctx.payload pass-through",
+					"validate and normalize payload via a typed parser before use",
+					"const payload = parseRequestPayload(ctx);",
+				),
+			);
 		}
 	}
 
-	const newlyAddedModules = getNewlyAddedModules(rootDir, baseRef);
+	const { modules: newlyAddedModules, error: gitDiffError } = getNewlyAddedModules(rootDir, baseRef);
+	if (gitDiffError) {
+		violations.push(gitDiffError);
+	}
 	if (newlyAddedModules && newlyAddedModules.length > 0) {
+		const workspacePackages = buildWorkspacePackageMap(rootDir);
 		const runtimeCallers = collectRuntimeCallerFiles(rootDir).map((filePath) => {
 			const relPath = toPosix(relative(rootDir, filePath));
 			const content = readFileSync(filePath, "utf8");
@@ -343,7 +372,7 @@ function main() {
 			const referenced = runtimeCallers.some(
 				(caller) =>
 					caller.relPath !== targetRelPath &&
-					isModuleReferencedByCaller(caller.relPath, caller.specifiers, targetRelPath),
+					isModuleReferencedByCaller(caller.relPath, caller.specifiers, targetRelPath, workspacePackages),
 			);
 			if (!referenced) {
 				violations.push(

@@ -46,9 +46,12 @@ function initGitRepo(rootDir: string): void {
 function runGuards(
 	rootDir: string,
 	extraArgs: string[] = [],
+	envOverrides?: Record<string, string | undefined>,
 ): { status: number | null; stdout: string; stderr: string } {
+	const env = envOverrides ? { ...process.env, ...envOverrides } : process.env;
 	const res = spawnSync(process.execPath, [guardScriptPath, "--root", rootDir, ...extraArgs], {
 		cwd: repoRoot,
+		env,
 		encoding: "utf8",
 		stdio: ["ignore", "pipe", "pipe"],
 	});
@@ -222,12 +225,149 @@ describe("scripts/check-static-guards.mjs", () => {
 		expect(passRes.stdout).toContain("[check:guards] PASS");
 	});
 
-	it("skips runtime-wiring check cleanly when .git is unavailable", () => {
+	it("skips runtime-wiring check cleanly when .git is unavailable (even in CI)", () => {
 		const root = createFixtureDir();
 		writeFixtureFile(root, "packages/demo/src/standalone.ts", "export const ok = true;\n");
+
+		const res = runGuards(root, [], { CI: "true" });
+		expect(res.status).toBe(0);
+		expect(res.stdout).toContain("[check:guards] PASS");
+	});
+
+	it("fails closed in CI when .git exists but neither baseRef nor HEAD~1 is resolvable", () => {
+		const root = createFixtureDir();
+		writeFixtureFile(root, "packages/demo/src/index.ts", "export const ok = true;\n");
+		initGitRepo(root);
+
+		const ciRes = runGuards(root, ["--base", "origin/main"], { CI: "true" });
+		expect(ciRes.status).not.toBe(0);
+		expectUnifiedViolation(ciRes.stderr, ".git:1:");
+		expect(ciRes.stderr).toContain("fetch-depth: 0");
+
+		const localRes = runGuards(root, ["--base", "origin/main"], { CI: "" });
+		expect(localRes.status).toBe(0);
+	});
+
+	it("catches multiline redirect: error, multiline .json() cast, double-cast as unknown as Foo, and multiline ctx.payload", () => {
+		const root = createFixtureDir();
+		writeFixtureFile(
+			root,
+			"apps/demo/src/multiline-bad.ts",
+			[
+				"interface Payload { ok: boolean }",
+				"export async function run(url: string, ctx: { payload: unknown }) {",
+				"  const res = await fetch(url, {",
+				"    redirect:",
+				'      "error",',
+				"  });",
+				"  const a = (",
+				"    await res.json()",
+				"  ) as Payload;",
+				"  const b = (await res.json()) as unknown as Payload;",
+				"  const c = ctx",
+				"    .payload;",
+				"  return { a, b, c };",
+				"}",
+				"",
+			].join("\n"),
+		);
+
+		const res = runGuards(root);
+		expect(res.status).not.toBe(0);
+		expectUnifiedViolation(res.stderr, "apps/demo/src/multiline-bad.ts:4:");
+		expect(res.stderr).toContain('redirect: "error"');
+		expectUnifiedViolation(res.stderr, "apps/demo/src/multiline-bad.ts:8:");
+		expectUnifiedViolation(res.stderr, "apps/demo/src/multiline-bad.ts:10:");
+		expect(res.stderr).toContain("as unknown as Payload");
+		expectUnifiedViolation(res.stderr, "apps/demo/src/multiline-bad.ts:11:");
+		expect(res.stderr).toContain("ctx.payload");
+	});
+
+	it("does not false-positive on inline trailing comments, mid-line block comments, or URLs inside strings", () => {
+		const root = createFixtureDir();
+		writeFixtureFile(
+			root,
+			"apps/demo/src/inline-comments.ts",
+			[
+				'export const url = "https://example.com/api"; // avoid redirect: "error"',
+				"export const x = 1; /* multi-line",
+				'  redirect: "error"',
+				"  (await res.json()) as Payload",
+				"  ctx.payload",
+				"*/",
+				"export function safe(ctx: { body: unknown }) {",
+				"  return ctx.body; // never use ctx.payload or (await res.json()) as unknown as Foo",
+				"}",
+				"export const doc = 'never pass redirect: \"error\" or ctx.payload';",
+				"",
+			].join("\n"),
+		);
 
 		const res = runGuards(root);
 		expect(res.status).toBe(0);
 		expect(res.stdout).toContain("[check:guards] PASS");
+	});
+
+	it("rejects unwired modules even when spoofed by strings, <img>, external <script>, or bare npm imports", () => {
+		const root = createFixtureDir();
+		writeFixtureFile(root, "packages/demo/package.json", JSON.stringify({ name: "@pi-sillytavern/demo" }));
+		writeFixtureFile(root, "packages/demo/src/index.ts", "export const init = true;\n");
+		initGitRepo(root);
+
+		runGit(root, ["checkout", "-b", "feature-spoof"]);
+		writeFixtureFile(root, "packages/demo/src/orphan-helper.ts", "export const a = 1;\n");
+		writeFixtureFile(root, "packages/demo/src/dead-util.ts", "export const b = 2;\n");
+		writeFixtureFile(root, "packages/demo/src/lodash.ts", "export const c = 3;\n");
+		writeFixtureFile(
+			root,
+			"packages/demo/src/index.ts",
+			[
+				'import "lodash";',
+				"export const note1 = \"loaded from 'orphan-helper'\";",
+				'export const note2 = `loaded from "orphan-helper"`;',
+				'// import { a } from "./orphan-helper.js";',
+				"",
+			].join("\n"),
+		);
+		writeFixtureFile(
+			root,
+			"apps/web/index.html",
+			[
+				"<!doctype html>",
+				"<html><body>",
+				'  <img src="/api/orphan-helper">',
+				'  <script src="https://cdn.example.com/vendor/dead-util.js"></script>',
+				'  <!-- <script src="./orphan-helper.js"></script> -->',
+				"</body></html>",
+				"",
+			].join("\n"),
+		);
+		runGit(root, ["add", "."]);
+		runGit(root, ["commit", "-m", "add unwired modules with spoofs"]);
+
+		const failRes = runGuards(root, ["--base", "main"]);
+		expect(failRes.status).not.toBe(0);
+		expectUnifiedViolation(failRes.stderr, "packages/demo/src/orphan-helper.ts:1:");
+		expectUnifiedViolation(failRes.stderr, "packages/demo/src/dead-util.ts:1:");
+		expectUnifiedViolation(failRes.stderr, "packages/demo/src/lodash.ts:1:");
+
+		// Wiring via workspace package alias & relative imports satisfies the guard
+		writeFixtureFile(
+			root,
+			"apps/server/src/index.ts",
+			[
+				'import { a } from "@pi-sillytavern/demo/orphan-helper";',
+				'import { b } from "@pi-sillytavern/demo/dead-util.js";',
+				'import { c } from "@pi-sillytavern/demo/lodash";',
+				"export const total = a + b + c;",
+				"",
+			].join("\n"),
+		);
+		runGit(root, ["add", "."]);
+		runGit(root, ["commit", "-m", "wire modules via workspace package imports"]);
+
+		const passRes = runGuards(root, ["--base", "main"]);
+		expect(passRes.status).toBe(0);
+		expect(passRes.stdout).toContain("[check:guards] PASS");
 	});
 });
