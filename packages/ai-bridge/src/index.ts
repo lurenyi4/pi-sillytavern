@@ -1,3 +1,8 @@
+export {
+	type BridgeCacheDiagnosticsContext,
+	type ResolveBridgeCacheContextInput,
+	resolveBridgeCacheContext,
+} from "./cache-diagnostics.ts";
 export { AIBridgeClient } from "./client.ts";
 export {
 	createProviderFromPiConfig,

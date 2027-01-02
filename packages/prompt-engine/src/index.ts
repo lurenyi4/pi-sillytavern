@@ -4,6 +4,29 @@ export {
 	PromptCacheAnalyzer,
 	type SerializedComparisonResult,
 } from "./analyzer.ts";
+export {
+	buildCacheTurnSnapshot,
+	classifyCacheMiss,
+	SessionCacheDiagnosticsTracker,
+} from "./cache-miss-classifier.ts";
+export {
+	type ResolveProviderCacheProfileInput,
+	resolveProviderCacheProfile,
+} from "./cache-miss-profiles.ts";
+export {
+	ALL_CACHE_MISS_CAUSES,
+	type CacheMissCause,
+	type CacheMissDiagnosis,
+	type CacheTurnSnapshot,
+	type CacheTurnSnapshotInput,
+	type PrefixOrderElement,
+	type PrefixSegment,
+	type ProviderCacheFamily,
+	type ProviderCacheProfile,
+	type ProviderPrefixOrder,
+	type SessionCacheDiagnosticsSummary,
+	type SessionTopMissCause,
+} from "./cache-miss-types.ts";
 export { PromptCompiler, stripReasoningTags } from "./compiler.ts";
 export { resolvePresetBlockDepth } from "./compiler-helpers.ts";
 export {

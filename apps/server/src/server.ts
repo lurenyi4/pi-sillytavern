@@ -1578,8 +1578,11 @@ export function createServer(options: CreateServerOptions = {}): PiSillyTavernSe
 			if (method === "GET") {
 				const charId = parsedUrl.searchParams.get("characterId")?.trim() || "";
 				const presetId = parsedUrl.searchParams.get("presetId")?.trim() || "";
+				const disabledModuleIds = charId
+					? new Set((await store.listModules()).filter((m) => m.enabled === false).map((m) => m.id))
+					: undefined;
 				const scripts = charId
-					? await store.listRegexScriptsForCharacter(charId, undefined, presetId || undefined)
+					? await store.listRegexScriptsForCharacter(charId, disabledModuleIds, presetId || undefined)
 					: presetId
 						? [
 								...(await store.listRegexScripts("global")),

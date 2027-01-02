@@ -279,7 +279,14 @@ function parseRegexLiteral(raw: string): RegExp | null {
 	if (trimmed.startsWith("/") && trimmed.lastIndexOf("/") > 0) {
 		const last = trimmed.lastIndexOf("/");
 		const pattern = trimmed.slice(1, last);
-		const flags = trimmed.slice(last + 1).replace(/[^gimsuyd]/g, "");
+		const flags = Array.from(
+			new Set(
+				trimmed
+					.slice(last + 1)
+					.replace(/<[^>]*>/g, "")
+					.replace(/[^gimsuyd]/g, ""),
+			),
+		).join("");
 		try {
 			return createSafeRegExp(pattern, flags);
 		} catch {

@@ -1,5 +1,65 @@
-import type { ChatMessage, ChatSession, ScopedVariables, VariableMap } from "@pi-sillytavern/core";
+import type {
+	CharacterCard,
+	ChatMessage,
+	ChatSession,
+	Lorebook,
+	RegexScript,
+	ScopedVariables,
+	VariableMap,
+} from "@pi-sillytavern/core";
+import type { InMemoryTavernHost, SlashRunnerPromptInjection } from "@pi-sillytavern/plugin-compat";
+import {
+	captureLorebookAndRegexSnapshot,
+	persistLorebookMutations,
+	persistRegexScriptMutations,
+} from "./rpc-persistence.ts";
 import type { FileDataStore } from "./store.ts";
+
+/**
+ * Synchronizes all 5 variable scopes in place, removing deleted keys before assigning updated ones.
+ */
+export function syncScopedVariablesInPlace(
+	target: ScopedVariables,
+	next: ScopedVariables,
+	session?: ChatSession,
+): void {
+	for (const scope of ["chat", "global", "character", "preset", "message"] as const) {
+		const dst = target[scope];
+		const src = next[scope];
+		if (dst === src) continue;
+		for (const key of Object.keys(dst)) {
+			if (!(key in src)) delete dst[key];
+		}
+		Object.assign(dst, src);
+	}
+	if (session) {
+		session.variables = target.chat;
+	}
+}
+
+/**
+ * Copies mutated lorebooks and regex scripts from a live `InMemoryTavernHost` back into
+ * the active turn context so subsequent prompt compilation and staged commit see them.
+ */
+export function syncHostLorebooksAndRegexToContext(
+	host: InMemoryTavernHost,
+	context: { character: CharacterCard; lorebooks: Lorebook[]; regexScripts?: RegexScript[] },
+): void {
+	const nextLorebooks = host.getLorebooks();
+	context.lorebooks.splice(0, context.lorebooks.length, ...nextLorebooks);
+	if (context.character.characterBook) {
+		const charBookId = context.character.characterBook.id;
+		const charBookName = context.character.characterBook.name;
+		const updatedCharBook = nextLorebooks.find((b) => b.id === charBookId || b.name === charBookName);
+		if (updatedCharBook) {
+			context.character.characterBook = updatedCharBook;
+		}
+	}
+	if (context.regexScripts) {
+		const nextRegex = host.getRegexScripts();
+		context.regexScripts.splice(0, context.regexScripts.length, ...nextRegex);
+	}
+}
 
 function ignoreEnoent(error: unknown): void {
 	if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") {
@@ -101,25 +161,39 @@ export interface TurnStagingController {
 }
 
 /**
- * Captures pre-turn messages, all 4 variable scopes, and checkpoint index so that
- * staged `editInput` / `input` / `editOutput` mutations are atomically committed on
- * turn success (or `stopped: true`) and completely rolled back on error or abort.
+ * Captures pre-turn messages, all 4 variable scopes, dynamic injections, lorebooks,
+ * regex scripts, and checkpoint index so that staged `editInput` / `input` / `editOutput`
+ * mutations are atomically committed on turn success (or `stopped: true`) and completely
+ * rolled back on error or abort.
  */
 export function createTurnStagingController(params: {
 	store: FileDataStore;
 	chatId: string;
 	session: ChatSession;
-	characterId: string;
+	character: CharacterCard;
 	presetId?: string;
+	lorebooks: Lorebook[];
+	regexScripts: RegexScript[];
 	variables: ScopedVariables;
-	chatState: { checkpointIndex: number; checkpointMessageId?: string };
+	chatState: {
+		checkpointIndex: number;
+		checkpointMessageId?: string;
+		dynamicInjections: SlashRunnerPromptInjection[];
+		tavernRuntime?: { host: InMemoryTavernHost };
+	};
 }): TurnStagingController {
-	const { store, chatId, session, characterId, presetId, variables, chatState } = params;
+	const { store, chatId, session, character, presetId, lorebooks, regexScripts, variables, chatState } = params;
+	const characterId = character.id;
 
 	const preTurnMessages: ChatMessage[] = structuredClone(session.messages);
 	let diskMessages: ChatMessage[] = structuredClone(session.messages);
 	const preTurnCheckpointIndex = chatState.checkpointIndex;
 	const preTurnCheckpointMessageId = chatState.checkpointMessageId;
+	const preTurnDynamicInjections = structuredClone(chatState.dynamicInjections);
+	const preTurnLorebooks = structuredClone(lorebooks);
+	const preTurnCharacterBook = character.characterBook ? structuredClone(character.characterBook) : undefined;
+	const preTurnRegexScripts = structuredClone(regexScripts);
+	const preTurnLorebookAndRegex = captureLorebookAndRegexSnapshot(character, lorebooks, regexScripts, presetId);
 	const preTurnVars: {
 		chat: VariableMap;
 		global: VariableMap;
@@ -184,6 +258,8 @@ export function createTurnStagingController(params: {
 					variables.preset,
 				);
 			}
+			await persistLorebookMutations(store, character, lorebooks, preTurnLorebookAndRegex);
+			await persistRegexScriptMutations(store, characterId, presetId, regexScripts, preTurnLorebookAndRegex);
 		},
 		async rollback(): Promise<void> {
 			// Restore in-memory messages and reconcile disk back to preTurnMessages
@@ -202,6 +278,22 @@ export function createTurnStagingController(params: {
 			session.variables = structuredClone(preTurnVars.chat);
 			chatState.checkpointIndex = preTurnCheckpointIndex;
 			chatState.checkpointMessageId = preTurnCheckpointMessageId;
+			chatState.dynamicInjections = structuredClone(preTurnDynamicInjections);
+			lorebooks.splice(0, lorebooks.length, ...structuredClone(preTurnLorebooks));
+			character.characterBook = preTurnCharacterBook ? structuredClone(preTurnCharacterBook) : undefined;
+			regexScripts.splice(0, regexScripts.length, ...structuredClone(preTurnRegexScripts));
+
+			const liveHost = chatState.tavernRuntime?.host;
+			if (liveHost) {
+				const existingInjectionIds = liveHost.getPromptInjections().map((inj) => inj.id);
+				if (existingInjectionIds.length > 0) {
+					liveHost.removePromptInjections(existingInjectionIds);
+				}
+				if (preTurnDynamicInjections.length > 0) {
+					liveHost.upsertPromptInjections(structuredClone(preTurnDynamicInjections));
+				}
+				liveHost.syncContext({ session, character, lorebooks, variables, regexScripts });
+			}
 
 			if (chatMutated) {
 				await store.chatStore.replaceVariables(chatId, preTurnVars.chat, "chat").catch(ignoreEnoent);

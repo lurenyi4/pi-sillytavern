@@ -23,7 +23,17 @@ interface MessageFullSnapshot {
 	isHidden?: boolean;
 }
 
-export interface RuntimeMutationSnapshot {
+export interface LorebookAndRegexSnapshot {
+	externalLorebooksById: Map<string, { name: string; json: string }>;
+	characterBookName?: string;
+	characterBookId?: string;
+	characterBookJson?: string;
+	characterRegexScriptsJson: string;
+	presetRegexScriptsJson: string;
+	globalRegexScriptsJson: string;
+}
+
+export interface RuntimeMutationSnapshot extends LorebookAndRegexSnapshot {
 	messageOrder: string[];
 	messagesById: Map<string, MessageFullSnapshot>;
 	chatVarsJson: string;
@@ -33,13 +43,6 @@ export interface RuntimeMutationSnapshot {
 	globalVarsJson: string;
 	characterVarsJson: string;
 	presetVarsJson: string;
-	externalLorebooksById: Map<string, { name: string; json: string }>;
-	characterBookName?: string;
-	characterBookId?: string;
-	characterBookJson?: string;
-	characterRegexScriptsJson: string;
-	presetRegexScriptsJson: string;
-	globalRegexScriptsJson: string;
 }
 
 function partitionRegexScripts(
@@ -83,6 +86,32 @@ function snapshotMessageFull(msg: ChatMessage): MessageFullSnapshot {
 	};
 }
 
+export function captureLorebookAndRegexSnapshot(
+	character: CharacterCard,
+	externalLorebooks: readonly Lorebook[],
+	regexScripts: readonly RegexScript[],
+	presetId?: string,
+): LorebookAndRegexSnapshot {
+	const externalLorebooksById = new Map<string, { name: string; json: string }>();
+	for (const book of externalLorebooks) {
+		externalLorebooksById.set(book.id, { name: book.name, json: JSON.stringify(book) });
+	}
+	const {
+		characterScripts: initCharRegex,
+		presetScripts: initPresetRegex,
+		globalScripts: initGlobalRegex,
+	} = partitionRegexScripts(regexScripts, character.id, presetId);
+	return {
+		externalLorebooksById,
+		characterBookName: character.characterBook?.name,
+		characterBookId: character.characterBook?.id,
+		characterBookJson: character.characterBook ? JSON.stringify(character.characterBook) : undefined,
+		characterRegexScriptsJson: JSON.stringify(initCharRegex),
+		presetRegexScriptsJson: JSON.stringify(initPresetRegex),
+		globalRegexScriptsJson: JSON.stringify(initGlobalRegex),
+	};
+}
+
 /**
  * Captures a complete pre-execution snapshot of messages, variables, lorebooks,
  * and regex scripts before running an iframe RPC or slash command.
@@ -102,16 +131,12 @@ export function captureRuntimeSnapshot(
 	}
 
 	const vars = host.getVariables();
-	const externalLorebooksById = new Map<string, { name: string; json: string }>();
-	for (const book of externalLorebooks) {
-		externalLorebooksById.set(book.id, { name: book.name, json: JSON.stringify(book) });
-	}
-
-	const {
-		characterScripts: initCharRegex,
-		presetScripts: initPresetRegex,
-		globalScripts: initGlobalRegex,
-	} = partitionRegexScripts(host.getRegexScripts(), character.id, presetId);
+	const lorebookAndRegex = captureLorebookAndRegexSnapshot(
+		character,
+		externalLorebooks,
+		host.getRegexScripts(),
+		presetId,
+	);
 
 	return {
 		messageOrder,
@@ -123,13 +148,7 @@ export function captureRuntimeSnapshot(
 		globalVarsJson: JSON.stringify(vars.global),
 		characterVarsJson: JSON.stringify(vars.character),
 		presetVarsJson: JSON.stringify(vars.preset),
-		externalLorebooksById,
-		characterBookName: character.characterBook?.name,
-		characterBookId: character.characterBook?.id,
-		characterBookJson: character.characterBook ? JSON.stringify(character.characterBook) : undefined,
-		characterRegexScriptsJson: JSON.stringify(initCharRegex),
-		presetRegexScriptsJson: JSON.stringify(initPresetRegex),
-		globalRegexScriptsJson: JSON.stringify(initGlobalRegex),
+		...lorebookAndRegex,
 	};
 }
 
@@ -238,7 +257,18 @@ export async function persistRuntimeMutations(
 	}
 
 	// 3. Lorebooks / Worldbooks (create, update, delete)
-	const currentLorebooks = host.getLorebooks();
+	await persistLorebookMutations(store, character, host.getLorebooks(), snapshot);
+
+	// 4. Regex scripts (`replaceTavernRegexes`) — strictly partitioned by owning scope
+	await persistRegexScriptMutations(store, character.id, presetId, host.getRegexScripts(), snapshot);
+}
+
+export async function persistLorebookMutations(
+	store: FileDataStore,
+	character: CharacterCard,
+	currentLorebooks: readonly Lorebook[],
+	snapshot: LorebookAndRegexSnapshot,
+): Promise<void> {
 	const currentById = new Map<string, Lorebook>();
 	const currentByName = new Map<string, Lorebook>();
 	for (const book of currentLorebooks) {
@@ -292,20 +322,26 @@ export async function persistRuntimeMutations(
 			await store.deleteLorebook(prevId);
 		}
 	}
+}
 
-	// 4. Regex scripts (`replaceTavernRegexes`) — strictly partitioned by owning scope
-	const nextRegexScripts = host.getRegexScripts();
+export async function persistRegexScriptMutations(
+	store: FileDataStore,
+	characterId: string,
+	presetId: string | undefined,
+	nextRegexScripts: readonly RegexScript[],
+	snapshot: LorebookAndRegexSnapshot,
+): Promise<void> {
 	const {
 		characterScripts: nextCharRegex,
 		presetScripts: nextPresetRegex,
 		globalScripts: nextGlobalRegex,
-	} = partitionRegexScripts(nextRegexScripts, character.id, presetId);
+	} = partitionRegexScripts(nextRegexScripts, characterId, presetId);
 	if (JSON.stringify(nextCharRegex) !== snapshot.characterRegexScriptsJson) {
 		const taggedCharRegex: RegexScript[] = nextCharRegex.map((s) => ({
 			...s,
-			scope: `character:${character.id}` as const,
+			scope: `character:${characterId}` as const,
 		}));
-		await store.saveRegexScripts(character.id, taggedCharRegex);
+		await store.saveRegexScripts(characterId, taggedCharRegex);
 	}
 	if (presetId && JSON.stringify(nextPresetRegex) !== snapshot.presetRegexScriptsJson) {
 		const taggedPresetRegex: RegexScript[] = nextPresetRegex.map((s) => ({

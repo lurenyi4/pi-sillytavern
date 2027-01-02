@@ -892,7 +892,8 @@ export function matchKeys(text: string, keys: string | readonly string[]): boole
 			if (key.startsWith("/") && key.lastIndexOf("/") > 0) {
 				const lastSlash = key.lastIndexOf("/");
 				const pattern = key.slice(1, lastSlash);
-				const flags = key.slice(lastSlash + 1).replace(/[^gimsuyd]/g, "");
+				const rawFlags = key.slice(lastSlash + 1).replace(/<[^>]*>/g, "");
+				const flags = Array.from(new Set(rawFlags.replace(/[^gimsuyd]/g, ""))).join("");
 				assertSafeRegexInputLength(haystack.length, "matchKeys");
 				let rx: RegExp | null = null;
 				try {

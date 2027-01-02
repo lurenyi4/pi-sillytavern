@@ -370,5 +370,8 @@ export function resolvePreviousCheckpointIndex(
 		return 0;
 	}
 
-	return fallbackIndex;
+	// `previousCheckpointMessageId` is not present in `inputHistory` (e.g. mid-history retry/continue
+	// where `inputHistory` is truncated before the checkpoint). Preserve all pre-retry history instead
+	// of clamping `previousCheckpointIndex` to `historyPromptMessages.length` and dropping everything.
+	return 0;
 }

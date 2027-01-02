@@ -1,4 +1,10 @@
 import { wrapBackgroundHtmlWithCsp } from "./background-csp.js";
+import {
+	type CacheMissDiagnosisPayload,
+	renderCacheDiagnosticsHud,
+	resetCacheDiagnosticsHud,
+	type SessionCacheDiagnosticsSummaryPayload,
+} from "./cache-diagnostics-hud.js";
 import { formatCacheHudUsage } from "./cache-hud-format.js";
 import {
 	getLocale,
@@ -25,11 +31,12 @@ import { isImeComposing } from "./ime.js";
 import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
 import {
-	buildScriptListQuery,
 	buildScriptMutationUrl,
 	classifyScriptScope,
 	createScriptScopeBadge,
 	populateScriptScopeOptions,
+	runGuardedPresetSelection,
+	runGuardedScriptsRefresh,
 } from "./script-scope-helpers.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
 import { VirtualMessageList } from "./virtual-list.js";
@@ -419,7 +426,9 @@ interface CacheDiagnosticsResponse {
 		expectedPrefixHitRatio?: number;
 		tier0Preserved: boolean;
 		warnings: string[];
+		diagnosis?: CacheMissDiagnosisPayload;
 	}>;
+	summary?: SessionCacheDiagnosticsSummaryPayload;
 }
 
 const PROVIDER_MODELS: Record<ProviderKind, string[]> = {
@@ -452,6 +461,8 @@ const state: {
 	forkingChat: boolean;
 	importingFiles: boolean;
 	navigationSeq: number;
+	presetSelectionSeq: number;
+	scriptsRefreshSeq: number;
 	editingMessageId: string | null;
 	steeringMessageId: string | null;
 	autoScrollPaused: boolean;
@@ -496,6 +507,8 @@ const state: {
 	forkingChat: false,
 	importingFiles: false,
 	navigationSeq: 0,
+	presetSelectionSeq: 0,
+	scriptsRefreshSeq: 0,
 	editingMessageId: null,
 	steeringMessageId: null,
 	autoScrollPaused: false,
@@ -1812,34 +1825,24 @@ function createToggleSwitch(
 }
 
 async function persistPresetSelection(presetId: string): Promise<void> {
-	const originChatId = state.activeChat?.id ?? null;
-	state.activePresetId = presetId;
-	renderSidebar();
-	try {
-		state.settings = await apiJson<ProviderSettings>("/api/settings", {
-			method: "PUT",
-			body: JSON.stringify({ activePresetId: presetId }),
-		});
-		if (originChatId) {
-			const updated = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(originChatId)}`, {
+	await runGuardedPresetSelection(state, presetId, {
+		renderSidebar,
+		saveSettings: (id) =>
+			apiJson<ProviderSettings>("/api/settings", { method: "PUT", body: JSON.stringify({ activePresetId: id }) }),
+		patchChatPreset: (chatId, id) =>
+			apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
 				method: "PATCH",
-				body: JSON.stringify({ presetId }),
-			});
-			const summary = state.chats.find((c) => c.id === updated.id);
-			if (summary) summary.presetId = presetId;
-			if (state.activeChat?.id === originChatId) {
-				state.activeChat = updated;
-			}
-		}
-		await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId, presetId);
-		if (originChatId && state.activeChat?.id === originChatId) {
-			renderTavernScriptRunners(state.activeChat);
-		}
-		const presetName = presetId ? (findPresetById(presetId)?.name ?? presetId) : t("assets.defaultPreset");
-		showToast(t("toast.activePreset", { name: presetName }), "info");
-	} catch (error) {
-		showToast(t("toast.presetPersistFailed", { error: (error as Error).message }), "error");
-	}
+				body: JSON.stringify({ presetId: id }),
+			}),
+		refreshScripts: refreshScriptsForCharacter,
+		renderChat: () => renderChat({ preserveScroll: true }),
+		refreshDiagnostics,
+		onSuccess: (id) => {
+			const presetName = id ? (findPresetById(id)?.name ?? id) : t("assets.defaultPreset");
+			showToast(t("toast.activePreset", { name: presetName }), "info");
+		},
+		onError: (error) => showToast(t("toast.presetPersistFailed", { error: error.message }), "error"),
+	});
 }
 
 async function exportPresetAsJson(preset: PresetSummary): Promise<void> {
@@ -1916,20 +1919,22 @@ function scriptApiUrl(
 }
 
 async function refreshScriptsForCharacter(characterId?: string | null, presetId?: string | null): Promise<void> {
-	const effectivePresetId = presetId !== undefined ? presetId : state.activeChat?.presetId || state.activePresetId;
-	const query = buildScriptListQuery(characterId, effectivePresetId);
-	try {
-		const [tavernRes, regexRes] = await Promise.all([
-			apiJson<{ scripts: TavernScriptSummary[] }>(`/api/tavern-scripts${query}`).catch(() => ({ scripts: [] })),
-			apiJson<{ scripts: RegexScriptSummary[] }>(`/api/regex-scripts${query}`).catch(() => ({ scripts: [] })),
-		]);
-		state.tavernScripts = tavernRes.scripts ?? [];
-		state.regexScripts = regexRes.scripts ?? [];
-		renderTavernScriptsList();
-		renderRegexScriptsList();
-	} catch {
-		// Non-fatal: keep previous script lists
-	}
+	await runGuardedScriptsRefresh(
+		state,
+		characterId,
+		presetId,
+		async (query) => {
+			const [tavernRes, regexRes] = await Promise.all([
+				apiJson<{ scripts: TavernScriptSummary[] }>(`/api/tavern-scripts${query}`).catch(() => ({ scripts: [] })),
+				apiJson<{ scripts: RegexScriptSummary[] }>(`/api/regex-scripts${query}`).catch(() => ({ scripts: [] })),
+			]);
+			return { tavernScripts: tavernRes.scripts ?? [], regexScripts: regexRes.scripts ?? [] };
+		},
+		() => {
+			renderTavernScriptsList();
+			renderRegexScriptsList();
+		},
+	);
 }
 
 function renderTavernScriptsList(): void {
@@ -2778,13 +2783,10 @@ function renderSidebar(): void {
 						});
 						mod.enabled = nextEnabled;
 						renderSidebar();
-						showToast(
-							t("toast.moduleToggled", {
-								name: mod.name,
-								state: nextEnabled ? t("toast.enabled") : t("toast.disabled"),
-							}),
-							"info",
-						);
+						if (state.activeChat) await openChat(state.activeChat.id, { preserveScroll: true });
+						else await refreshScriptsForCharacter(state.activeCharacterId, state.activePresetId);
+						const stateLabel = nextEnabled ? t("toast.enabled") : t("toast.disabled");
+						showToast(t("toast.moduleToggled", { name: mod.name, state: stateLabel }), "info");
 					} catch (error) {
 						showToast(t("toast.moduleUpdateFailed", { error: (error as Error).message }), "error");
 						await refreshAll();
@@ -3335,6 +3337,7 @@ function resetCacheHud(): void {
 	stableEl.textContent = "--";
 	stableEl.style.color = "";
 	updateTierBudgetBar(0, 0, 0, DEFAULT_MAX_CONTEXT_TOKENS);
+	resetCacheDiagnosticsHud();
 	const warnList = el<HTMLUListElement>("hud-warnings");
 	warnList.innerHTML = `<li class="warning-ok">${escapeHtml(t("hud.noLeaks"))}</li>`;
 	el<HTMLUListElement>("hud-history").innerHTML = "";
@@ -3544,6 +3547,7 @@ async function refreshDiagnostics(chatId: string): Promise<void> {
 					providerUsageReported: latest.providerUsageReported,
 				},
 			);
+			renderCacheDiagnosticsHud(latest.diagnosis, diag.summary);
 		} else {
 			resetCacheHud();
 		}
@@ -3682,7 +3686,7 @@ async function refreshAll(): Promise<void> {
 		if (state.activeChat) {
 			const exists = state.chats.some((c) => c.id === state.activeChat?.id);
 			if (exists) {
-				await openChat(state.activeChat.id);
+				await openChat(state.activeChat.id, { preserveScroll: true });
 			} else {
 				state.activeChat = null;
 				renderChat();

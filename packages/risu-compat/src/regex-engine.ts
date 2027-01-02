@@ -184,13 +184,13 @@ function mapSillyTavernPlacementCode(value: number | string): RegexPlacement | n
 function formatFindRegex(pattern: string, flag?: string, ableFlag?: boolean): string {
 	if (!pattern) return "";
 	if (ableFlag && flag !== undefined) {
-		const cleanedFlags = flag.replace(/[^gimsuyd]/g, "");
+		const cleanedFlags = Array.from(new Set(flag.replace(/<[^>]*>/g, "").replace(/[^gimsuyd]/g, ""))).join("");
 		return `/${pattern}/${cleanedFlags}`;
 	}
 	// If pattern already looks like /.../flags, keep as-is
 	if (pattern.startsWith("/") && pattern.lastIndexOf("/") > 0) {
 		const tail = pattern.slice(pattern.lastIndexOf("/") + 1);
-		if (/^[gimsuyd]*$/.test(tail)) {
+		if (!tail || VALID_JS_REGEX_FLAGS_RE.test(tail)) {
 			return pattern;
 		}
 	}
