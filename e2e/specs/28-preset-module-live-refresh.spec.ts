@@ -166,4 +166,119 @@ test.describe("P1 #1 (2a660588): Preset and module changes refresh active chat, 
 		await expect(page.locator("#regex-script-list")).toContainText("Preset Display B Display Regex");
 		await expect.poll(() => diagRequestsAfterModToggle.length).toBeGreaterThan(diagCountBeforePresetB);
 	});
+
+	test("rapid preset switch and cross-chat switch during in-flight save/fetch never leave stale preset scripts active", async ({
+		page,
+		appServer,
+		chatPage,
+		workspace,
+	}) => {
+		const { baseUrl } = appServer;
+
+		// Create Chat 1 and Chat 2
+		await chatPage.startChatFromWelcome();
+		await chatPage.sendAndWait("Message in chat one.", "enter");
+		const chatListRes1 = await page.request.get(`${baseUrl}/api/chats`);
+		expect(chatListRes1.ok()).toBe(true);
+		const chats1 = ((await chatListRes1.json()) as { chats: Array<{ id: string; characterId: string }> }).chats;
+		const chatA = chats1[0];
+		expect(chatA?.id).toBeTruthy();
+
+		const createChatBRes = await page.request.post(`${baseUrl}/api/chats`, {
+			data: { characterId: chatA.characterId, title: "Chat B Target" },
+		});
+		expect(createChatBRes.ok()).toBe(true);
+		const chatB = (await createChatBRes.json()) as { id: string };
+		expect(chatB?.id).toBeTruthy();
+
+		// Import Preset A and Preset B with distinct regex scripts
+		const presetARes = await page.request.post(`${baseUrl}/api/import`, {
+			headers: { "Content-Type": "application/json", "X-Filename": "race-preset-a.json" },
+			data: JSON.stringify(buildDisplayRegexPreset("Race Preset A", "/Archival response #1/g", "RACE_PRESET_A_OUT")),
+		});
+		const presetAId = ((await presetARes.json()) as { id?: string }).id;
+		const presetBRes = await page.request.post(`${baseUrl}/api/import`, {
+			headers: { "Content-Type": "application/json", "X-Filename": "race-preset-b.json" },
+			data: JSON.stringify(buildDisplayRegexPreset("Race Preset B", "/Archival response #1/g", "RACE_PRESET_B_OUT")),
+		});
+		const presetBId = ((await presetBRes.json()) as { id?: string }).id;
+		if (!presetAId || !presetBId) throw new Error("Expected imported race preset IDs");
+
+		// Bind Chat B to Preset B on server so switching to Chat B expects Preset B's scripts
+		const bindBRes = await page.request.patch(`${baseUrl}/api/chats/${encodeURIComponent(chatB.id)}`, {
+			data: { presetId: presetBId },
+		});
+		expect(bindBRes.ok()).toBe(true);
+
+		// Reload so sidebar has both chats and both presets, then open Chat A
+		await page.reload();
+		await page.getByTestId(`chat-item-${chatA.id}`).click();
+		await workspace.switchTab("assets");
+
+		// Delay Preset A's PUT /api/settings and GET /api/regex-scripts so Preset B resolves first
+		let releasePresetASettings!: () => void;
+		const presetASettingsGate = new Promise<void>((resolve) => {
+			releasePresetASettings = resolve;
+		});
+		let delayedPresetAOnce = false;
+
+		await page.route("**/api/settings", async (route) => {
+			const req = route.request();
+			if (req.method() === "PUT" && !delayedPresetAOnce && (req.postData() ?? "").includes(presetAId)) {
+				delayedPresetAOnce = true;
+				await presetASettingsGate;
+			}
+			await route.continue();
+		});
+
+		// 1. Rapidly select Preset A then Preset B on Chat A while Preset A's PUT /api/settings is delayed
+		await page.locator("#preset-select").selectOption(presetAId);
+		await page.locator("#preset-select").selectOption(presetBId);
+
+		// Preset B completes first and displays its scripts
+		await expect(page.locator("#regex-script-list")).toContainText("Race Preset B Display Regex");
+		await expect(page.locator("#messages-container")).toContainText("RACE_PRESET_B_OUT");
+
+		// Now release stale Preset A's in-flight PUT /api/settings
+		releasePresetASettings();
+		await page.waitForTimeout(300);
+
+		// Active chat MUST still show Preset B's scripts and display, never overwritten by stale Preset A
+		await expect(page.locator("#regex-script-list")).toContainText("Race Preset B Display Regex");
+		await expect(page.locator("#regex-script-list")).not.toContainText("Race Preset A Display Regex");
+		await expect(page.locator("#messages-container")).toContainText("RACE_PRESET_B_OUT");
+		await expect(page.locator("#messages-container")).not.toContainText("RACE_PRESET_A_OUT");
+
+		// 2. Cross-chat switch race: select Preset A on Chat A, then switch to Chat B while Preset A's PATCH is in flight
+		await page.unroute("**/api/settings");
+		let releaseChatAPatch!: () => void;
+		const chatAPatchGate = new Promise<void>((resolve) => {
+			releaseChatAPatch = resolve;
+		});
+		let delayedChatAPatchOnce = false;
+
+		await page.route(`**/api/chats/${encodeURIComponent(chatA.id)}`, async (route) => {
+			const req = route.request();
+			if (req.method() === "PATCH" && !delayedChatAPatchOnce && (req.postData() ?? "").includes(presetAId)) {
+				delayedChatAPatchOnce = true;
+				await chatAPatchGate;
+			}
+			await route.continue();
+		});
+
+		await page.locator("#preset-select").selectOption(presetAId);
+		await workspace.switchTab("chats");
+		await page.getByTestId(`chat-item-${chatB.id}`).click();
+		await workspace.switchTab("assets");
+
+		// Chat B is now active with Preset B's scripts
+		await expect(page.locator("#regex-script-list")).toContainText("Race Preset B Display Regex");
+
+		// Release Chat A's stale PATCH response — must NOT overwrite Chat B's scripts!
+		releaseChatAPatch();
+		await page.waitForTimeout(300);
+
+		await expect(page.locator("#regex-script-list")).toContainText("Race Preset B Display Regex");
+		await expect(page.locator("#regex-script-list")).not.toContainText("Race Preset A Display Regex");
+	});
 });

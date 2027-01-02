@@ -31,11 +31,12 @@ import { isImeComposing } from "./ime.js";
 import { escapeHtml, renderRichMarkdown, renderStreamingMarkdown } from "./markdown.js";
 import { ModalFocusManager } from "./modal.js";
 import {
-	buildScriptListQuery,
 	buildScriptMutationUrl,
 	classifyScriptScope,
 	createScriptScopeBadge,
 	populateScriptScopeOptions,
+	runGuardedPresetSelection,
+	runGuardedScriptsRefresh,
 } from "./script-scope-helpers.js";
 import { SlashAutocompleteController } from "./slash-commands.js";
 import { VirtualMessageList } from "./virtual-list.js";
@@ -460,6 +461,8 @@ const state: {
 	forkingChat: boolean;
 	importingFiles: boolean;
 	navigationSeq: number;
+	presetSelectionSeq: number;
+	scriptsRefreshSeq: number;
 	editingMessageId: string | null;
 	steeringMessageId: string | null;
 	autoScrollPaused: boolean;
@@ -504,6 +507,8 @@ const state: {
 	forkingChat: false,
 	importingFiles: false,
 	navigationSeq: 0,
+	presetSelectionSeq: 0,
+	scriptsRefreshSeq: 0,
 	editingMessageId: null,
 	steeringMessageId: null,
 	autoScrollPaused: false,
@@ -1820,35 +1825,24 @@ function createToggleSwitch(
 }
 
 async function persistPresetSelection(presetId: string): Promise<void> {
-	const originChatId = state.activeChat?.id ?? null;
-	state.activePresetId = presetId;
-	renderSidebar();
-	try {
-		state.settings = await apiJson<ProviderSettings>("/api/settings", {
-			method: "PUT",
-			body: JSON.stringify({ activePresetId: presetId }),
-		});
-		if (originChatId) {
-			const updated = await apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(originChatId)}`, {
+	await runGuardedPresetSelection(state, presetId, {
+		renderSidebar,
+		saveSettings: (id) =>
+			apiJson<ProviderSettings>("/api/settings", { method: "PUT", body: JSON.stringify({ activePresetId: id }) }),
+		patchChatPreset: (chatId, id) =>
+			apiJson<ChatDetail>(`/api/chats/${encodeURIComponent(chatId)}`, {
 				method: "PATCH",
-				body: JSON.stringify({ presetId }),
-			});
-			const summary = state.chats.find((c) => c.id === updated.id);
-			if (summary) summary.presetId = presetId;
-			if (state.activeChat?.id === originChatId) {
-				state.activeChat = updated;
-			}
-		}
-		await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId, presetId);
-		if (originChatId && state.activeChat?.id === originChatId) {
-			renderChat({ preserveScroll: true });
-			await refreshDiagnostics(originChatId);
-		}
-		const presetName = presetId ? (findPresetById(presetId)?.name ?? presetId) : t("assets.defaultPreset");
-		showToast(t("toast.activePreset", { name: presetName }), "info");
-	} catch (error) {
-		showToast(t("toast.presetPersistFailed", { error: (error as Error).message }), "error");
-	}
+				body: JSON.stringify({ presetId: id }),
+			}),
+		refreshScripts: refreshScriptsForCharacter,
+		renderChat: () => renderChat({ preserveScroll: true }),
+		refreshDiagnostics,
+		onSuccess: (id) => {
+			const presetName = id ? (findPresetById(id)?.name ?? id) : t("assets.defaultPreset");
+			showToast(t("toast.activePreset", { name: presetName }), "info");
+		},
+		onError: (error) => showToast(t("toast.presetPersistFailed", { error: error.message }), "error"),
+	});
 }
 
 async function exportPresetAsJson(preset: PresetSummary): Promise<void> {
@@ -1925,20 +1919,22 @@ function scriptApiUrl(
 }
 
 async function refreshScriptsForCharacter(characterId?: string | null, presetId?: string | null): Promise<void> {
-	const effectivePresetId = presetId !== undefined ? presetId : state.activeChat?.presetId || state.activePresetId;
-	const query = buildScriptListQuery(characterId, effectivePresetId);
-	try {
-		const [tavernRes, regexRes] = await Promise.all([
-			apiJson<{ scripts: TavernScriptSummary[] }>(`/api/tavern-scripts${query}`).catch(() => ({ scripts: [] })),
-			apiJson<{ scripts: RegexScriptSummary[] }>(`/api/regex-scripts${query}`).catch(() => ({ scripts: [] })),
-		]);
-		state.tavernScripts = tavernRes.scripts ?? [];
-		state.regexScripts = regexRes.scripts ?? [];
-		renderTavernScriptsList();
-		renderRegexScriptsList();
-	} catch {
-		// Non-fatal: keep previous script lists
-	}
+	await runGuardedScriptsRefresh(
+		state,
+		characterId,
+		presetId,
+		async (query) => {
+			const [tavernRes, regexRes] = await Promise.all([
+				apiJson<{ scripts: TavernScriptSummary[] }>(`/api/tavern-scripts${query}`).catch(() => ({ scripts: [] })),
+				apiJson<{ scripts: RegexScriptSummary[] }>(`/api/regex-scripts${query}`).catch(() => ({ scripts: [] })),
+			]);
+			return { tavernScripts: tavernRes.scripts ?? [], regexScripts: regexRes.scripts ?? [] };
+		},
+		() => {
+			renderTavernScriptsList();
+			renderRegexScriptsList();
+		},
+	);
 }
 
 function renderTavernScriptsList(): void {
