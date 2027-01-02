@@ -1,6 +1,5 @@
 import {
 	GeminiProvider,
-	getModelPromptCacheTtlSeconds,
 	type LLMProvider,
 	type PiLocalConfigSnapshot,
 	resolveBridgeCacheContext,
@@ -25,6 +24,7 @@ export interface RecordServerTurnCacheDiagnosisInput {
 	sessionId: string;
 	requestSentAtMs: number;
 	explicitCacheUsed?: boolean;
+	cacheRetention?: "short" | "long";
 	providerUsageReported: boolean;
 	finalUsage: UsageMetrics;
 	temperature?: number;
@@ -51,13 +51,10 @@ export function recordServerTurnCacheDiagnosis(input: RecordServerTurnCacheDiagn
 					input.piConfig,
 					input.model,
 				);
-	const cacheEnabled = input.provider instanceof GeminiProvider ? input.settings.geminiExplicitCache : true;
-	const promptCacheTtlSeconds = getModelPromptCacheTtlSeconds(
-		input.providerName,
-		input.model,
-		cred?.api,
-		cred?.effectiveBaseURL,
-	);
+	const isGemini = input.provider instanceof GeminiProvider;
+	// Turning off `geminiExplicitCache` only disables explicit `cachedContents`; Gemini implicit
+	// caching remains active, so keep `cacheEnabled: true` and mark `explicitCacheUsed: false`.
+	const explicitCacheUsed = isGemini && !input.settings.geminiExplicitCache ? false : input.explicitCacheUsed;
 
 	const bridgeCtx = resolveBridgeCacheContext({
 		provider: input.provider,
@@ -67,15 +64,15 @@ export function recordServerTurnCacheDiagnosis(input: RecordServerTurnCacheDiagn
 		baseURL: cred?.effectiveBaseURL,
 		compiledPrompt: input.compiled,
 		cacheOptions: {
-			enabled: cacheEnabled,
+			enabled: true,
 			sessionId: input.sessionId,
+			...(input.cacheRetention ? { cacheRetention: input.cacheRetention } : {}),
 		},
-		explicitCacheUsed: input.explicitCacheUsed,
+		explicitCacheUsed,
 		temperature: input.temperature,
 		topP: input.topP,
 		topK: input.topK,
 		maxTokens: input.maxTokens,
-		promptCacheTtlSeconds,
 	});
 
 	const { diagnosis } = input.tracker.recordTurn({

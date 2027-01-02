@@ -160,7 +160,9 @@ describe("19-cause prefix cache miss classifier", () => {
 		expect(geminiProfile.requiresExplicitBreakpoints).toBe(false);
 		expect(geminiProfile.supportsImplicitFallback).toBe(true);
 
-		// When explicit cachedContent is disabled (cacheEnabled: false), an implicit cache hit STILL classifies as CACHE_HIT!
+		// When explicit cachedContent is disabled (cacheEnabled: false), Turn 1 is FIRST_TURN (NOT CACHING_DISABLED),
+		// an implicit cache hit STILL classifies as CACHE_HIT, a system edit classifies as SYSTEM_EDIT, and a partial
+		// hit with a prefix regression classifies as the regression cause (not CACHE_HIT).
 		const prev = buildCacheTurnSnapshot(
 			makeBaseInput({
 				provider: "gemini",
@@ -170,6 +172,8 @@ describe("19-cause prefix cache miss classifier", () => {
 				cacheReadTokens: 0,
 			}),
 		);
+		expect(classifyCacheMiss(undefined, prev).primary).toBe("FIRST_TURN");
+
 		const curr = buildCacheTurnSnapshot(
 			makeBaseInput({
 				turnIndex: 2,
@@ -185,9 +189,49 @@ describe("19-cause prefix cache miss classifier", () => {
 		const diag = classifyCacheMiss(prev, curr);
 		expect(diag.primary).toBe("CACHE_HIT");
 		expect(diag.isHit).toBe(true);
+
+		const editedZeroHit = buildCacheTurnSnapshot(
+			makeBaseInput({
+				turnIndex: 2,
+				requestSentAtMs: prev.requestSentAtMs + 10_000,
+				provider: "gemini",
+				model: "gemini-2.5-flash",
+				rawSystemText: `${LARGE_SYSTEM}\nChanged system rule.`,
+				cacheEnabled: false,
+				explicitCacheUsed: false,
+				cacheReadTokens: 0,
+			}),
+		);
+		expect(classifyCacheMiss(prev, editedZeroHit).primary).toBe("SYSTEM_EDIT");
+
+		const editedPartialHit = buildCacheTurnSnapshot(
+			makeBaseInput({
+				turnIndex: 2,
+				requestSentAtMs: prev.requestSentAtMs + 10_000,
+				provider: "gemini",
+				model: "gemini-2.5-flash",
+				rawSystemText: `${LARGE_SYSTEM}\nChanged system rule.`,
+				cacheEnabled: false,
+				explicitCacheUsed: false,
+				cacheReadTokens: 400,
+				cacheHitRate: 400 / 1500,
+			}),
+		);
+		expect(classifyCacheMiss(prev, editedPartialHit).primary).toBe("SYSTEM_EDIT");
+		expect(classifyCacheMiss(prev, editedPartialHit).isHit).toBe(false);
 	});
 
-	it("classifies generic OpenAI-compatible endpoints as UNKNOWN_MINIMUM instead of guessing thresholds", () => {
+	it("classifies generic OpenAI-compatible endpoints (including provider='deepseek' with custom non-DeepSeek URL) as UNKNOWN_MINIMUM", () => {
+		const customDeepSeekProfile = resolveProviderCacheProfile({
+			provider: "deepseek",
+			endpoint: "https://openrouter.ai/api/v1",
+			model: "deepseek-chat",
+		});
+		expect(customDeepSeekProfile.family).toBe("openai-compatible");
+		expect(customDeepSeekProfile.knownThresholds).toBe(false);
+		expect(customDeepSeekProfile.minPrefixTokens).toBeNull();
+		expect(customDeepSeekProfile.defaultTtlSeconds).toBeNull();
+
 		const prev = buildCacheTurnSnapshot(
 			makeBaseInput({
 				provider: "my-vllm-proxy",

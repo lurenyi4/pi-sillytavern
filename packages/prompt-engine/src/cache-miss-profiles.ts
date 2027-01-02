@@ -87,6 +87,7 @@ function resolveGeminiImplicitMinPrefixTokens(model?: string): number {
 export function resolveProviderCacheProfile(input: ResolveProviderCacheProfileInput): ProviderCacheProfile {
 	const provider = input.provider.trim().toLowerCase();
 	const api = (input.api ?? "").trim().toLowerCase();
+	const hasEndpoint = Boolean(input.endpoint?.trim());
 	const host = extractHostname(input.endpoint);
 
 	if (provider === "faux") {
@@ -111,6 +112,7 @@ export function resolveProviderCacheProfile(input: ResolveProviderCacheProfileIn
 		api === "google-gemini-cli" ||
 		isOfficialGeminiHost(host)
 	) {
+		const isCustomGeminiProxy = Boolean(hasEndpoint && !isOfficialGeminiHost(host));
 		const explicitMin = input.explicitCacheMinTokens ?? 4096;
 		const implicitMin = resolveGeminiImplicitMinPrefixTokens(input.model);
 		const isExplicit = input.explicitCacheUsed === true;
@@ -119,17 +121,17 @@ export function resolveProviderCacheProfile(input: ResolveProviderCacheProfileIn
 			prefixOrder: ["system", "tools", "messages"],
 			supportsCaching: true,
 			requiresExplicitBreakpoints: false,
-			minPrefixTokens: isExplicit ? explicitMin : implicitMin,
+			minPrefixTokens: isCustomGeminiProxy ? null : isExplicit ? explicitMin : implicitMin,
 			blockRoundingSlack: 64,
-			defaultTtlSeconds: input.ttlSeconds ?? (isExplicit ? 3600 : null),
-			knownThresholds: true,
+			defaultTtlSeconds: input.ttlSeconds ?? (isCustomGeminiProxy ? null : isExplicit ? 3600 : null),
+			knownThresholds: !isCustomGeminiProxy,
 			supportsImplicitFallback: true,
 			explicitCacheMinTokens: explicitMin,
 		};
 	}
 
 	if (provider === "anthropic" || api === "anthropic-messages" || isOfficialAnthropicHost(host)) {
-		const isCustomAnthropicProxy = Boolean(host && !isOfficialAnthropicHost(host));
+		const isCustomAnthropicProxy = Boolean(hasEndpoint && !isOfficialAnthropicHost(host));
 		return {
 			family: "anthropic",
 			prefixOrder: ["tools", "system", "messages"],
@@ -142,7 +144,7 @@ export function resolveProviderCacheProfile(input: ResolveProviderCacheProfileIn
 		};
 	}
 
-	if (provider === "deepseek" || isDeepSeekHost(host)) {
+	if (isDeepSeekHost(host) || (provider === "deepseek" && !hasEndpoint)) {
 		return {
 			family: "deepseek",
 			prefixOrder: ["system", "tools", "messages"],
@@ -160,7 +162,7 @@ export function resolveProviderCacheProfile(input: ResolveProviderCacheProfileIn
 			provider === "openai-codex" ||
 			api === "openai-responses" ||
 			api === "openai-codex-responses") &&
-		(!host || isOfficialOpenAIHost(host))
+		(!hasEndpoint || isOfficialOpenAIHost(host))
 	) {
 		return {
 			family: "openai",

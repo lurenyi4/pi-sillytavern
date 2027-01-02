@@ -109,4 +109,56 @@ describe("ai-bridge resolveBridgeCacheContext guardrails", () => {
 		expect(fauxCtx.profile.family).toBe("faux");
 		expect(fauxCtx.profile.knownThresholds).toBe(true);
 	});
+
+	it("prevents promptCacheTtlSeconds from bypassing provider/mode/host TTL guardrails", () => {
+		const gemini = new GeminiProvider({ apiKey: "test-key" });
+		const implicitGemini = resolveBridgeCacheContext({
+			provider: gemini,
+			providerName: "gemini",
+			model: "gemini-2.5-flash",
+			explicitCacheUsed: false,
+			cacheOptions: { enabled: false },
+			promptCacheTtlSeconds: 3600,
+		});
+		expect(implicitGemini.ttlSeconds).toBeUndefined();
+		expect(implicitGemini.profile.defaultTtlSeconds).toBeNull();
+		expect(implicitGemini.cacheEnabled).toBe(true);
+
+		const cca = new GoogleCloudCodeAssistProvider({ apiKey: "oauth-token" });
+		const ccaCtx = resolveBridgeCacheContext({
+			provider: cca,
+			providerName: "google-gemini-cli",
+			model: "gemini-2.5-pro",
+			promptCacheTtlSeconds: 3600,
+		});
+		expect(ccaCtx.ttlSeconds).toBeUndefined();
+		expect(ccaCtx.profile.defaultTtlSeconds).toBeNull();
+
+		const oai = new OpenAIResponsesProvider({ apiKey: "k", providerName: "openai" });
+		const oaiLongCtx = resolveBridgeCacheContext({
+			provider: oai,
+			providerName: "openai",
+			model: "gpt-4o",
+			cacheOptions: { enabled: true, cacheRetention: "long" },
+			promptCacheTtlSeconds: 300,
+		});
+		expect(oaiLongCtx.ttlSeconds).toBe(86400);
+
+		const dsCustomProxy = new DeepSeekProvider({
+			apiKey: "k",
+			providerName: "deepseek",
+			baseURL: "https://openrouter.ai/api/v1",
+		});
+		const dsCustomCtx = resolveBridgeCacheContext({
+			provider: dsCustomProxy,
+			providerName: "deepseek",
+			model: "deepseek-chat",
+			baseURL: "https://openrouter.ai/api/v1",
+			promptCacheTtlSeconds: 300,
+		});
+		expect(dsCustomCtx.profile.family).toBe("openai-compatible");
+		expect(dsCustomCtx.profile.knownThresholds).toBe(false);
+		expect(dsCustomCtx.ttlSeconds).toBeUndefined();
+		expect(dsCustomCtx.profile.defaultTtlSeconds).toBeNull();
+	});
 });

@@ -173,18 +173,7 @@ export function classifyCacheMiss(
 		);
 	}
 
-	if (!current.cacheEnabled) {
-		if (hasHit && profile.supportsImplicitFallback) {
-			return makeDiagnosis(
-				"CACHE_HIT",
-				[],
-				true,
-				"none",
-				0,
-				`Gemini implicit cache hit (${cacheRead} tokens) while explicit cachedContent is disabled.`,
-				{ explicitCacheUsed: false },
-			);
-		}
+	if (!current.cacheEnabled && !profile.supportsImplicitFallback) {
 		const secondary: CacheMissCause[] = previous === undefined ? ["FIRST_TURN"] : [];
 		return makeDiagnosis(
 			"CACHING_DISABLED",

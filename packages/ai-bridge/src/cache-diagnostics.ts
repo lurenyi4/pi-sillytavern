@@ -5,12 +5,7 @@ import {
 } from "@pi-sillytavern/prompt-engine";
 import type { PiApiType } from "./pi-config-types.ts";
 import { AnthropicProvider, DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS } from "./providers/anthropic.ts";
-import {
-	DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS,
-	DeepSeekProvider,
-	isDeepSeekEndpoint,
-	supportsOpenAIPromptCacheRetention,
-} from "./providers/deepseek.ts";
+import { DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS, DeepSeekProvider } from "./providers/deepseek.ts";
 import { FauxProvider } from "./providers/faux.ts";
 import { DEFAULT_GEMINI_PROMPT_CACHE_TTL_SECONDS, GeminiProvider } from "./providers/gemini.ts";
 import { GoogleCloudCodeAssistProvider } from "./providers/google-cloud-code-assist.ts";
@@ -49,37 +44,97 @@ export interface BridgeCacheDiagnosticsContext {
 	profile: ProviderCacheProfile;
 }
 
+function extractHostname(endpoint?: string): string | undefined {
+	const trimmed = endpoint?.trim();
+	if (!trimmed) return undefined;
+	try {
+		return new URL(trimmed).hostname.toLowerCase();
+	} catch {
+		return undefined;
+	}
+}
+
+function isDeepSeekHost(host?: string): boolean {
+	if (!host) return false;
+	return host === "api.deepseek.com" || host === "deepseek.com" || host.endsWith(".deepseek.com");
+}
+
+function isOfficialOpenAIHost(host?: string): boolean {
+	if (!host) return false;
+	return host === "api.openai.com" || host === "chatgpt.com" || host.endsWith(".openai.com");
+}
+
+function isOfficialAnthropicHost(host?: string): boolean {
+	if (!host) return false;
+	return host === "api.anthropic.com" || host.endsWith(".anthropic.com");
+}
+
+function isOfficialGeminiHost(host?: string): boolean {
+	if (!host) return false;
+	return (
+		host === "generativelanguage.googleapis.com" ||
+		host === "cloudcode-pa.googleapis.com" ||
+		host.endsWith(".googleapis.com")
+	);
+}
+
 function resolveProviderTtlSeconds(provider: LLMProvider, input: ResolveBridgeCacheContextInput): number | undefined {
-	if (typeof input.cacheOptions?.ttlSeconds === "number" && Number.isFinite(input.cacheOptions.ttlSeconds)) {
-		return input.cacheOptions.ttlSeconds;
-	}
-	if (typeof input.promptCacheTtlSeconds === "number" && Number.isFinite(input.promptCacheTtlSeconds)) {
-		return input.promptCacheTtlSeconds;
-	}
-	if (provider instanceof GeminiProvider) {
-		return input.explicitCacheUsed === true ? provider.promptCacheTtlSeconds : undefined;
-	}
+	const explicitOverride =
+		typeof input.cacheOptions?.ttlSeconds === "number" && Number.isFinite(input.cacheOptions.ttlSeconds)
+			? input.cacheOptions.ttlSeconds
+			: undefined;
+	const metadataTtl =
+		typeof input.promptCacheTtlSeconds === "number" && Number.isFinite(input.promptCacheTtlSeconds)
+			? input.promptCacheTtlSeconds
+			: undefined;
+	const hasBaseUrl = Boolean(input.baseURL?.trim());
+	const host = extractHostname(input.baseURL);
+	const normalizedName = input.providerName.trim().toLowerCase();
+
 	if (provider instanceof GoogleCloudCodeAssistProvider) {
 		// Cloud Code Assist uses Gemini implicit caching only (no explicit cachedContents API).
 		return undefined;
 	}
+	if (provider instanceof GeminiProvider) {
+		if (hasBaseUrl && !isOfficialGeminiHost(host)) {
+			return undefined;
+		}
+		return input.explicitCacheUsed === true
+			? (explicitOverride ?? metadataTtl ?? provider.promptCacheTtlSeconds)
+			: undefined;
+	}
 	if (provider instanceof AnthropicProvider) {
-		return DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS;
+		if (hasBaseUrl && !isOfficialAnthropicHost(host)) {
+			return undefined;
+		}
+		return explicitOverride ?? metadataTtl ?? DEFAULT_ANTHROPIC_PROMPT_CACHE_TTL_SECONDS;
 	}
 	if (provider instanceof OpenAIResponsesProvider) {
-		return input.cacheOptions?.cacheRetention === "long" ? 86400 : provider.promptCacheTtlSeconds;
+		if (hasBaseUrl && !isOfficialOpenAIHost(host)) {
+			return undefined;
+		}
+		if (input.cacheOptions?.cacheRetention === "long") {
+			return explicitOverride ?? 86400;
+		}
+		return explicitOverride ?? metadataTtl ?? provider.promptCacheTtlSeconds;
 	}
 	if (provider instanceof DeepSeekProvider) {
-		if (isDeepSeekEndpoint(input.providerName, input.baseURL)) {
-			return DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS;
+		if (isDeepSeekHost(host) || (normalizedName === "deepseek" && !hasBaseUrl)) {
+			return explicitOverride ?? metadataTtl ?? DEFAULT_DEEPSEEK_PROMPT_CACHE_TTL_SECONDS;
 		}
-		if (supportsOpenAIPromptCacheRetention(input.providerName, input.baseURL)) {
-			return input.cacheOptions?.cacheRetention === "long" ? 86400 : 300;
+		if (isOfficialOpenAIHost(host) || (normalizedName === "openai" && !hasBaseUrl)) {
+			if (input.cacheOptions?.cacheRetention === "long") {
+				return explicitOverride ?? 86400;
+			}
+			return explicitOverride ?? metadataTtl ?? 300;
 		}
 		// Generic custom OpenAI-compatible endpoint: TTL is unknown.
 		return undefined;
 	}
-	return undefined;
+	if (provider instanceof FauxProvider) {
+		return explicitOverride;
+	}
+	return explicitOverride ?? metadataTtl;
 }
 
 /**
@@ -96,10 +151,10 @@ function resolveProviderTtlSeconds(provider: LLMProvider, input: ResolveBridgeCa
  */
 export function resolveBridgeCacheContext(input: ResolveBridgeCacheContextInput): BridgeCacheDiagnosticsContext {
 	const { provider, providerName, model, api, baseURL, compiledPrompt, cacheOptions } = input;
-	const cacheEnabled = cacheOptions?.enabled !== false;
+	const rawCacheEnabled = cacheOptions?.enabled !== false;
 	const explicitCacheMinTokens =
 		cacheOptions?.explicitCacheMinTokens ?? (provider instanceof GeminiProvider ? 4096 : undefined);
-	const ttlSeconds = resolveProviderTtlSeconds(provider, input);
+	const rawTtlSeconds = resolveProviderTtlSeconds(provider, input);
 
 	let effectiveApi: string | undefined = api;
 	if (!effectiveApi) {
@@ -110,15 +165,29 @@ export function resolveBridgeCacheContext(input: ResolveBridgeCacheContextInput)
 		else if (provider instanceof DeepSeekProvider) effectiveApi = "openai-completions";
 	}
 
-	const profile = resolveProviderCacheProfile({
+	const initialProfile = resolveProviderCacheProfile({
 		provider: provider instanceof FauxProvider ? "faux" : providerName,
 		model,
 		api: effectiveApi,
 		endpoint: baseURL,
 		explicitCacheUsed: input.explicitCacheUsed,
 		explicitCacheMinTokens,
-		ttlSeconds,
+		ttlSeconds: rawTtlSeconds,
 	});
+	const ttlSeconds = initialProfile.knownThresholds ? rawTtlSeconds : undefined;
+	const profile =
+		ttlSeconds === rawTtlSeconds
+			? initialProfile
+			: resolveProviderCacheProfile({
+					provider: provider instanceof FauxProvider ? "faux" : providerName,
+					model,
+					api: effectiveApi,
+					endpoint: baseURL,
+					explicitCacheUsed: input.explicitCacheUsed,
+					explicitCacheMinTokens,
+					ttlSeconds: undefined,
+				});
+	const cacheEnabled = profile.supportsImplicitFallback ? true : rawCacheEnabled;
 
 	// Anthropic breakpoint check: AnthropicProvider places `cache_control: { type: "ephemeral" }`
 	// on Tier 0 system blocks only when `usePromptCache` is true and Tier 0 system text exists.
