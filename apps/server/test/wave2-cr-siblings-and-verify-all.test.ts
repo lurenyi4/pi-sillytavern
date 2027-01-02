@@ -88,6 +88,162 @@ describe("Wave 2 Part A: CR-W1-1 & CR-W1-2 sibling regressions", () => {
 		expect(stalePresetRegex).toHaveLength(0);
 	});
 
+	it('[CR-W2-1] character and module imports/deletions with "global", "Global", and "PRESET__foo" preserve global script partitions', async () => {
+		const dir = await makeTempDir();
+		const store = new FileDataStore(dir);
+		await store.init();
+
+		const sentinelGlobalRegex = {
+			id: "global-sentinel-rx",
+			scriptName: "Global Sentinel Regex",
+			findRegex: "foo",
+			replaceString: "bar",
+			trimStrings: [] as string[],
+			placement: ["ai_output" as const],
+			disabled: false,
+			markdownOnly: false,
+			promptOnly: false,
+			runOnEdit: false,
+			substituteRegex: 0 as const,
+			scope: "global" as const,
+		};
+		const sentinelGlobalTavern = {
+			id: "global-sentinel-th",
+			name: "Global Sentinel TavernHelper",
+			content: "console.log('global sentinel');",
+			enabled: true,
+			scope: "global" as const,
+		};
+		await store.saveRegexScripts("global", [sentinelGlobalRegex]);
+		await store.saveTavernScripts("global", [sentinelGlobalTavern]);
+
+		const reservedInputs = ["global", "Global", "PRESET__foo"];
+
+		for (const rawName of reservedInputs) {
+			const charCardJson = {
+				spec: "chara_card_v2",
+				spec_version: "2.0",
+				data: {
+					id: rawName,
+					name: rawName,
+					description: `Card named ${rawName}`,
+					personality: "",
+					scenario: "",
+					first_mes: "Hello",
+					mes_example: "",
+					extensions: {
+						regex_scripts: [
+							{
+								id: `char-rx-${rawName}`,
+								scriptName: `Char Regex ${rawName}`,
+								findRegex: "alpha",
+								replaceString: "beta",
+								placement: [2],
+								disabled: false,
+							},
+						],
+						tavern_helper: [
+							[
+								"scripts",
+								[
+									{
+										id: `char-th-${rawName}`,
+										name: `Char TH ${rawName}`,
+										content: `// ${rawName}`,
+										enabled: true,
+									},
+								],
+							],
+						],
+					},
+				},
+			};
+
+			const importedChar = await importArtifact(
+				store,
+				new TextEncoder().encode(JSON.stringify(charCardJson)),
+				`${rawName}.json`,
+			);
+			expect(importedChar.kind).toBe("character");
+			expect(importedChar.id).toBe(`char-${rawName}`);
+			expect(importedChar.id.toLowerCase()).not.toBe("global");
+			expect(importedChar.id.toLowerCase().startsWith("preset__")).toBe(false);
+
+			// Global partitions must remain intact after character import
+			const globalRegexAfterCharImport = await store.listRegexScripts("global");
+			expect(globalRegexAfterCharImport.map((s) => s.id)).toEqual(["global-sentinel-rx"]);
+			const globalTavernAfterCharImport = await store.listTavernScripts("global");
+			expect(globalTavernAfterCharImport.map((s) => s.id)).toEqual(["global-sentinel-th"]);
+
+			// Deleting the character must NOT delete or corrupt global partitions
+			expect(await store.deleteCharacter(importedChar.id)).toBe(true);
+			expect(existsSync(join(dir, "regex", "global.json"))).toBe(true);
+			expect(existsSync(join(dir, "tavern-scripts", "global.json"))).toBe(true);
+			expect((await store.listRegexScripts("global")).map((s) => s.id)).toEqual(["global-sentinel-rx"]);
+			expect((await store.listTavernScripts("global")).map((s) => s.id)).toEqual(["global-sentinel-th"]);
+
+			const moduleJson = {
+				type: "risuModule",
+				id: rawName,
+				name: rawName,
+				description: `Module named ${rawName}`,
+				regex: [
+					{
+						comment: `mod-rx-${rawName}`,
+						in: "hello",
+						out: "world",
+						type: "editdisplay",
+					},
+				],
+			};
+
+			const importedMod = await importArtifact(
+				store,
+				new TextEncoder().encode(JSON.stringify(moduleJson)),
+				`${rawName}-module.json`,
+			);
+			expect(importedMod.kind).toBe("module");
+			expect(importedMod.id).toBe(`mod-${rawName}`);
+			expect(importedMod.id.toLowerCase()).not.toBe("global");
+			expect(importedMod.id.toLowerCase().startsWith("preset__")).toBe(false);
+
+			// Global partitions must remain intact after module import
+			expect((await store.listRegexScripts("global")).map((s) => s.id)).toEqual(["global-sentinel-rx"]);
+			expect((await store.listTavernScripts("global")).map((s) => s.id)).toEqual(["global-sentinel-th"]);
+
+			// Deleting the module must NOT delete or corrupt global partitions
+			expect(await store.deleteModule(importedMod.id)).toBe(true);
+			expect(existsSync(join(dir, "regex", "global.json"))).toBe(true);
+			expect(existsSync(join(dir, "tavern-scripts", "global.json"))).toBe(true);
+			expect((await store.listRegexScripts("global")).map((s) => s.id)).toEqual(["global-sentinel-rx"]);
+			expect((await store.listTavernScripts("global")).map((s) => s.id)).toEqual(["global-sentinel-th"]);
+		}
+
+		// Also verify name-only Character Card ("Global" without explicit id) normalizes safely
+		const nameOnlyGlobalCard = {
+			spec: "chara_card_v2",
+			spec_version: "2.0",
+			data: {
+				name: "Global",
+				description: "Name-only global card",
+				personality: "",
+				scenario: "",
+				first_mes: "Hi",
+				mes_example: "",
+			},
+		};
+		const importedNameOnly = await importArtifact(
+			store,
+			new TextEncoder().encode(JSON.stringify(nameOnlyGlobalCard)),
+			"Global-name-only.json",
+		);
+		expect(importedNameOnly.kind).toBe("character");
+		expect(importedNameOnly.id).toBe("char-global");
+		expect(await store.deleteCharacter(importedNameOnly.id)).toBe(true);
+		expect((await store.listRegexScripts("global")).map((s) => s.id)).toEqual(["global-sentinel-rx"]);
+		expect((await store.listTavernScripts("global")).map((s) => s.id)).toEqual(["global-sentinel-th"]);
+	});
+
 	it("[CR-W1-2] getChatView and settleTurn clear/ignore stale suggestedOptions & latestSettlement after message edit/delete", async () => {
 		const dir = await makeTempDir();
 		const store = new FileDataStore(dir);

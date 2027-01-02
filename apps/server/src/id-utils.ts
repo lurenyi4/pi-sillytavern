@@ -63,10 +63,12 @@ export async function resolveUniqueId(
 
 /**
  * Prevents non-preset resource IDs (characters, modules) from colliding with
- * the reserved preset script owner partition prefix (`PRESET_SCRIPT_OWNER_PREFIX`).
+ * reserved script owner partitions (`"global"` and `PRESET_SCRIPT_OWNER_PREFIX`),
+ * matched case-insensitively to remain safe on case-insensitive filesystems.
  */
 export function ensureNonReservedOwnerId(id: string, fallbackPrefix: string): string {
-	if (id.startsWith(PRESET_SCRIPT_OWNER_PREFIX)) {
+	const lower = id.toLowerCase();
+	if (lower === "global" || lower.startsWith(PRESET_SCRIPT_OWNER_PREFIX.toLowerCase())) {
 		return sanitizeId(`${fallbackPrefix}-${id}`, fallbackPrefix);
 	}
 	return id;
