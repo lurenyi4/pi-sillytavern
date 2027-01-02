@@ -419,4 +419,50 @@ describe("Regex / Edit Script Engine", () => {
 			expect(diag.reason.toLowerCase()).toContain("nested quantifiers");
 		}
 	});
+
+	it("P1 #2 (58be026f): strips <...> RisuAI directives BEFORE extracting and deduplicating JS regex flags", () => {
+		const scripts = normalizeRegexScripts([
+			{
+				comment: "Move bottom directive must not leak duplicate 'm' flags",
+				in: "foo",
+				out: "BAR",
+				type: "editoutput",
+				flag: "g<move_bottom>",
+				ableFlag: true,
+			},
+			{
+				comment: "CBS directive must not leak dotAll 's' flag",
+				in: "a.b",
+				out: "X",
+				type: "editoutput",
+				flag: "g<cbs>",
+				ableFlag: true,
+			},
+			{
+				comment: "Multiple directives and duplicate flags are stripped and deduplicated",
+				in: "hello",
+				out: "HI",
+				type: "editoutput",
+				flag: "ggi<order 5><no_end_nl><move_top>",
+				ableFlag: true,
+			},
+		]);
+
+		expect(scripts[0].findRegex).toBe("/foo/g");
+		expect(scripts[1].findRegex).toBe("/a.b/g");
+		expect(scripts[2].findRegex).toBe("/hello/gi");
+
+		const res0 = applyRegexScriptsWithMetadata("foo and foo", [scripts[0]], { stage: "editoutput" });
+		expect(res0.diagnostics).toEqual([]);
+		expect(res0.text).toBe("BAR and BAR");
+
+		// Without leaked 's' flag, '.' must NOT match newline
+		const res1 = applyRegexScriptsWithMetadata("a\nb aXb", [scripts[1]], { stage: "editoutput" });
+		expect(res1.diagnostics).toEqual([]);
+		expect(res1.text).toBe("a\nb X");
+
+		const res2 = applyRegexScriptsWithMetadata("Hello HELLO", [scripts[2]], { stage: "editoutput" });
+		expect(res2.diagnostics).toEqual([]);
+		expect(res2.text).toBe("HI HI");
+	});
 });

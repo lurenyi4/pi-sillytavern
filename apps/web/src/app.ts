@@ -1841,7 +1841,8 @@ async function persistPresetSelection(presetId: string): Promise<void> {
 		}
 		await refreshScriptsForCharacter(state.activeChat?.characterId ?? state.activeCharacterId, presetId);
 		if (originChatId && state.activeChat?.id === originChatId) {
-			renderTavernScriptRunners(state.activeChat);
+			renderChat({ preserveScroll: true });
+			await refreshDiagnostics(originChatId);
 		}
 		const presetName = presetId ? (findPresetById(presetId)?.name ?? presetId) : t("assets.defaultPreset");
 		showToast(t("toast.activePreset", { name: presetName }), "info");
@@ -2786,13 +2787,10 @@ function renderSidebar(): void {
 						});
 						mod.enabled = nextEnabled;
 						renderSidebar();
-						showToast(
-							t("toast.moduleToggled", {
-								name: mod.name,
-								state: nextEnabled ? t("toast.enabled") : t("toast.disabled"),
-							}),
-							"info",
-						);
+						if (state.activeChat) await openChat(state.activeChat.id, { preserveScroll: true });
+						else await refreshScriptsForCharacter(state.activeCharacterId, state.activePresetId);
+						const stateLabel = nextEnabled ? t("toast.enabled") : t("toast.disabled");
+						showToast(t("toast.moduleToggled", { name: mod.name, state: stateLabel }), "info");
 					} catch (error) {
 						showToast(t("toast.moduleUpdateFailed", { error: (error as Error).message }), "error");
 						await refreshAll();
@@ -3692,7 +3690,7 @@ async function refreshAll(): Promise<void> {
 		if (state.activeChat) {
 			const exists = state.chats.some((c) => c.id === state.activeChat?.id);
 			if (exists) {
-				await openChat(state.activeChat.id);
+				await openChat(state.activeChat.id, { preserveScroll: true });
 			} else {
 				state.activeChat = null;
 				renderChat();

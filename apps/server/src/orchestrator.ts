@@ -104,7 +104,11 @@ import {
 	type ServerSettings,
 	type StoredModule,
 } from "./store.ts";
-import { createTurnStagingController } from "./turn-staging.ts";
+import {
+	createTurnStagingController,
+	syncHostLorebooksAndRegexToContext,
+	syncScopedVariablesInPlace,
+} from "./turn-staging.ts";
 import { createSsrfSafeFetch, validateProviderBaseUrl } from "./url-validator.ts";
 
 export interface RenderedIframeBlock extends ExtractedIframeBlock {
@@ -1232,21 +1236,12 @@ export class ChatOrchestrator {
 				}
 				chatState.dynamicInjections = host.getPromptInjections();
 
-				// Sync updated variables back into the active trigger context
-				const nextVars = host.getVariables();
-				for (const key of Object.keys(chatVars)) {
-					if (!(key in nextVars.chat)) delete chatVars[key];
-				}
-				Object.assign(chatVars, nextVars.chat);
-				session.variables = chatVars;
-				for (const key of Object.keys(globalVars)) {
-					if (!(key in nextVars.global)) delete globalVars[key];
-				}
-				Object.assign(globalVars, nextVars.global);
-				Object.assign(context.variables.character, nextVars.character);
-				Object.assign(context.variables.preset, nextVars.preset);
+				// Sync updated variables across all scopes (including deletions) back into the active trigger context
+				syncScopedVariablesInPlace(context.variables, host.getVariables(), session);
 
-				if (!stageMutations) {
+				if (stageMutations) {
+					syncHostLorebooksAndRegexToContext(host, context);
+				} else {
 					await persistRuntimeMutations(
 						this.store,
 						session.id,
@@ -2173,15 +2168,7 @@ export class ChatOrchestrator {
 			}
 
 			// Keep session.variables and context.variables synchronized with any template mutations
-			session.variables = liveVariables.chat;
-			if (liveVariables !== context.variables) {
-				for (const scope of ["global", "preset", "character", "chat", "message"] as const) {
-					for (const key of Object.keys(context.variables[scope])) {
-						if (!(key in liveVariables[scope])) delete context.variables[scope][key];
-					}
-					Object.assign(context.variables[scope], liveVariables[scope]);
-				}
-			}
+			syncScopedVariablesInPlace(context.variables, liveVariables, session);
 
 			if (this.isChatDisposedSince(session.id, disposalEpoch)) {
 				throw this.createHostDisposedError();
@@ -3072,8 +3059,10 @@ export class ChatOrchestrator {
 				store: this.store,
 				chatId,
 				session,
-				characterId: ctx.character.id,
+				character: ctx.character,
 				presetId: ctx.preset?.id,
+				lorebooks: ctx.lorebooks,
+				regexScripts: ctx.regexScripts,
 				variables: ctx.variables,
 				chatState,
 			});
@@ -3192,8 +3181,20 @@ export class ChatOrchestrator {
 				historyForCompile = session.messages;
 			}
 
+			const isMidHistoryTurn =
+				(isContinue && continueTargetIndex < session.messages.length - 1) ||
+				(isRegenerate && regenerateTargetIndex < session.messages.length - 1);
+			const checkpointAfterHistoryPrefix = Boolean(
+				chatState.checkpointMessageId &&
+					!historyForCompile.some((m) => m.id === chatState.checkpointMessageId) &&
+					session.messages.some((m) => m.id === chatState.checkpointMessageId),
+			);
 			const visibleHistoryCount = historyForCompile.filter((m) => !m.isHidden).length;
-			if (!chatState.checkpointMessageId && visibleHistoryCount < chatState.checkpointIndex) {
+			const effectivePreviousCheckpointIndex =
+				!chatState.checkpointMessageId && visibleHistoryCount < chatState.checkpointIndex
+					? 0
+					: chatState.checkpointIndex;
+			if (!isMidHistoryTurn && !chatState.checkpointMessageId && visibleHistoryCount < chatState.checkpointIndex) {
 				chatState.checkpointIndex = 0;
 			}
 
@@ -3222,7 +3223,7 @@ export class ChatOrchestrator {
 				persistedDynamicInjections: chatState.dynamicInjections,
 				extraDynamicInjections: extraTurnInjections,
 				steeringInstruction,
-				previousCheckpointIndex: chatState.checkpointIndex,
+				previousCheckpointIndex: effectivePreviousCheckpointIndex,
 				previousCheckpointMessageId: chatState.checkpointMessageId,
 				maxContextTokens: effectiveMaxContextTokens,
 				triggerEngine: chatState.triggerEngine,
@@ -3244,8 +3245,10 @@ export class ChatOrchestrator {
 
 			const { compiled, cbsCharacter, cbsWarnings } = compatResult;
 			triggerWarnings.push(...compatResult.triggerWarnings);
-			chatState.checkpointIndex = compiled.tier1.checkpointIndex;
-			chatState.checkpointMessageId = compiled.tier1.checkpointMessageId;
+			if (!isMidHistoryTurn && !checkpointAfterHistoryPrefix) {
+				chatState.checkpointIndex = compiled.tier1.checkpointIndex;
+				chatState.checkpointMessageId = compiled.tier1.checkpointMessageId;
+			}
 			session.variables = { ...ctx.variables.chat };
 			compiled.warnings.push(...cbsWarnings, ...triggerWarnings);
 
