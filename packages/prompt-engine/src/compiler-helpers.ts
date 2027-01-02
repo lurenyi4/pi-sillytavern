@@ -254,3 +254,54 @@ export function insertAtDepthMessages(
 	}
 	return result;
 }
+
+/**
+ * Resolves the starting index into `historyPromptMessages` (the compiled non-empty visible
+ * history projection) for a sticky compaction checkpoint.
+ *
+ * When `previousCheckpointMessageId` is provided, anchors directly on that message ID in
+ * `historyPromptMessages` (or the first subsequent message in `inputHistory` that survives
+ * visibility + non-empty content filtering if the anchor message itself was emptied/hidden).
+ * Falls back cleanly to `previousCheckpointIndex` for legacy callers without an anchor ID.
+ */
+export function resolvePreviousCheckpointIndex(
+	inputHistory: readonly { id: string }[],
+	historyPromptMessages: readonly PromptMessage[],
+	previousCheckpointIndex?: number,
+	previousCheckpointMessageId?: string,
+): number {
+	const rawIndex = previousCheckpointIndex ?? 0;
+	const fallbackIndex = Number.isFinite(rawIndex)
+		? Math.max(0, Math.min(historyPromptMessages.length, Math.floor(rawIndex)))
+		: 0;
+
+	if (!previousCheckpointMessageId) {
+		return fallbackIndex;
+	}
+
+	const indexById = new Map<string, number>();
+	for (let i = 0; i < historyPromptMessages.length; i++) {
+		const id = historyPromptMessages[i].messageId;
+		if (id) {
+			indexById.set(id, i);
+		}
+	}
+
+	const directIdx = indexById.get(previousCheckpointMessageId);
+	if (directIdx !== undefined) {
+		return directIdx;
+	}
+
+	const rawPos = inputHistory.findIndex((msg) => msg.id === previousCheckpointMessageId);
+	if (rawPos >= 0) {
+		for (let i = rawPos + 1; i < inputHistory.length; i++) {
+			const nextIdx = indexById.get(inputHistory[i].id);
+			if (nextIdx !== undefined) {
+				return nextIdx;
+			}
+		}
+		return 0;
+	}
+
+	return fallbackIndex;
+}

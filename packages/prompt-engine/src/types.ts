@@ -36,6 +36,8 @@ export interface PromptCompileOptions {
 	minPreservedTurns?: number;
 	/** Previous sticky compaction checkpoint index to preserve across turns until the active window exceeds maxContextTokens again. */
 	previousCheckpointIndex?: number;
+	/** First kept message ID anchored at the previous compaction checkpoint (authoritative over `previousCheckpointIndex` when present). */
+	previousCheckpointMessageId?: string;
 	/** Custom deterministic token estimator. Defaults to a fast char/CJK heuristic. */
 	tokenEstimator?: TokenEstimator;
 	/** Include character example dialogue (`mesExample`) in Tier 0 (default: true). */
@@ -82,6 +84,8 @@ export interface Tier1StableHistory {
 	combinedPrefixHash: string;
 	/** Number of leading history messages dropped by checkpoint compaction (0 if uncompacted). */
 	checkpointIndex: number;
+	/** Message ID of the first kept Tier 1 message when `checkpointIndex > 0` (undefined when uncompacted). */
+	checkpointMessageId?: string;
 	compacted: boolean;
 	estimatedTokens: number;
 }

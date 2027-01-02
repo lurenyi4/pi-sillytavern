@@ -7,6 +7,7 @@ import type {
 	VariableMap,
 } from "@pi-sillytavern/core";
 import type { FileDataStore } from "./store.ts";
+import { reconcileMessagesToDisk } from "./turn-staging.ts";
 
 export function toCbsVariables(vars: Record<string, unknown>): Record<string, string | number | boolean> {
 	const out: Record<string, string | number | boolean> = {};
@@ -132,8 +133,9 @@ export async function syncTriggerMutations(
 	session: ChatSession,
 	chatVars: VariableMap,
 	prevVarsJson: string,
-	prevMessages: Map<string, MessageSnapshotEntry>,
+	prevDiskMessages: readonly ChatMessage[],
 	globalVars?: VariableMap,
+	prevGlobalVars?: VariableMap,
 	prevGlobalVarsJson?: string,
 ): Promise<void> {
 	if (JSON.stringify(chatVars) !== prevVarsJson) {
@@ -144,36 +146,15 @@ export async function syncTriggerMutations(
 	}
 
 	if (globalVars && prevGlobalVarsJson !== undefined && JSON.stringify(globalVars) !== prevGlobalVarsJson) {
-		await store.saveGlobalVariables(globalVars);
+		const merged = await store.applySharedVariableDelta("global", undefined, prevGlobalVars ?? {}, globalVars);
+		Object.keys(globalVars).forEach((k) => {
+			if (!Object.hasOwn(merged, k)) delete globalVars[k];
+		});
+		Object.assign(globalVars, merged);
 	}
 
-	const currentIds = new Set(session.messages.map((m) => m.id));
-	for (const prevId of prevMessages.keys()) {
-		if (!currentIds.has(prevId)) {
-			const now = Date.now();
-			await store.chatStore.deleteMessage(chatId, prevId, now);
-			session.updatedAt = Math.max(session.updatedAt, now);
-		}
-	}
-
-	for (const msg of session.messages) {
-		const prev = prevMessages.get(msg.id);
-		if (!prev) {
-			await store.chatStore.appendMessage(chatId, msg, msg.createdAt);
-			session.updatedAt = Math.max(session.updatedAt, msg.createdAt);
-		} else if (prev.content !== msg.content || prev.role !== msg.role) {
-			const now = Date.now();
-			await store.chatStore.updateMessage(
-				chatId,
-				msg.id,
-				{
-					content: msg.content,
-					role: msg.role,
-					swipes: msg.swipes,
-				},
-				now,
-			);
-			session.updatedAt = Math.max(session.updatedAt, now);
-		}
+	const messagesMutated = await reconcileMessagesToDisk(store, chatId, prevDiskMessages, session.messages);
+	if (messagesMutated) {
+		session.updatedAt = Math.max(session.updatedAt, Date.now());
 	}
 }

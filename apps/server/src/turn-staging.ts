@@ -112,13 +112,14 @@ export function createTurnStagingController(params: {
 	characterId: string;
 	presetId?: string;
 	variables: ScopedVariables;
-	chatState: { checkpointIndex: number };
+	chatState: { checkpointIndex: number; checkpointMessageId?: string };
 }): TurnStagingController {
 	const { store, chatId, session, characterId, presetId, variables, chatState } = params;
 
 	const preTurnMessages: ChatMessage[] = structuredClone(session.messages);
 	let diskMessages: ChatMessage[] = structuredClone(session.messages);
 	const preTurnCheckpointIndex = chatState.checkpointIndex;
+	const preTurnCheckpointMessageId = chatState.checkpointMessageId;
 	const preTurnVars: {
 		chat: VariableMap;
 		global: VariableMap;
@@ -160,13 +161,28 @@ export function createTurnStagingController(params: {
 				await store.chatStore.replaceVariables(chatId, variables.chat, "chat");
 			}
 			if (JSON.stringify(variables.global) !== preTurnVars.globalJson) {
-				await store.saveGlobalVariables(variables.global);
+				variables.global = await store.applySharedVariableDelta(
+					"global",
+					undefined,
+					preTurnVars.global,
+					variables.global,
+				);
 			}
 			if (JSON.stringify(variables.character) !== preTurnVars.characterJson) {
-				await store.saveScopedVariables("character", characterId, variables.character);
+				variables.character = await store.applySharedVariableDelta(
+					"character",
+					characterId,
+					preTurnVars.character,
+					variables.character,
+				);
 			}
 			if (presetId && JSON.stringify(variables.preset) !== preTurnVars.presetJson) {
-				await store.saveScopedVariables("preset", presetId, variables.preset);
+				variables.preset = await store.applySharedVariableDelta(
+					"preset",
+					presetId,
+					preTurnVars.preset,
+					variables.preset,
+				);
 			}
 		},
 		async rollback(): Promise<void> {
@@ -176,28 +192,19 @@ export function createTurnStagingController(params: {
 			diskMessages = structuredClone(preTurnMessages);
 
 			const chatMutated = JSON.stringify(variables.chat) !== preTurnVars.chatJson;
-			const globalMutated = JSON.stringify(variables.global) !== preTurnVars.globalJson;
-			const charMutated = JSON.stringify(variables.character) !== preTurnVars.characterJson;
-			const presetMutated = JSON.stringify(variables.preset) !== preTurnVars.presetJson;
 
+			// Discard uncommitted in-memory shared-scope deltas without writing back to disk so
+			// concurrent chats' committed updates to global/character/preset scopes are never clobbered.
 			variables.chat = structuredClone(preTurnVars.chat);
 			variables.global = structuredClone(preTurnVars.global);
 			variables.character = structuredClone(preTurnVars.character);
 			variables.preset = structuredClone(preTurnVars.preset);
 			session.variables = structuredClone(preTurnVars.chat);
 			chatState.checkpointIndex = preTurnCheckpointIndex;
+			chatState.checkpointMessageId = preTurnCheckpointMessageId;
 
 			if (chatMutated) {
 				await store.chatStore.replaceVariables(chatId, preTurnVars.chat, "chat").catch(ignoreEnoent);
-			}
-			if (globalMutated) {
-				await store.saveGlobalVariables(preTurnVars.global);
-			}
-			if (charMutated) {
-				await store.saveScopedVariables("character", characterId, preTurnVars.character);
-			}
-			if (presetId && presetMutated) {
-				await store.saveScopedVariables("preset", presetId, preTurnVars.preset);
 			}
 		},
 	};

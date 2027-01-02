@@ -30,10 +30,12 @@ import { extractTavernHelperFromExtensions, normalizeRegexScripts } from "@pi-si
 import { isReservedBuiltInPresetId } from "./builtin-presets.ts";
 import {
 	collectRegexOwnerFilters,
+	isModuleActiveForContext,
 	parsePresetScriptOwnerId,
 	presetScriptOwnerId,
 	resolveTavernOwnerScope,
 } from "./store-script-helpers.ts";
+import { type SharedVariableScope, SharedVariableStore } from "./variable-scope-lock.ts";
 
 export type ModuleScope = "global" | "character" | "chat";
 
@@ -54,21 +56,7 @@ export interface StoredModule {
 	createdAt: number;
 }
 
-export function isModuleActiveForContext(
-	mod: StoredModule,
-	context?: { characterId?: string; chatId?: string },
-): boolean {
-	if (mod.enabled === false) return false;
-	const scope: ModuleScope = mod.scope ?? "global";
-	if (scope === "global") return true;
-	if (scope === "character") {
-		return Boolean(context?.characterId && mod.characterIds?.includes(context.characterId));
-	}
-	if (scope === "chat") {
-		return Boolean(context?.chatId && mod.chatIds?.includes(context.chatId));
-	}
-	return true;
-}
+export { isModuleActiveForContext };
 
 export type ProviderKeySource = "settings" | "pi-local" | "env" | "none";
 
@@ -409,6 +397,7 @@ export class FileDataStore {
 	private readonly assetsDir: string;
 	private readonly variablesDir: string;
 	private readonly settingsPath: string;
+	private readonly sharedVars: SharedVariableStore;
 	private legacyAdoptPromise: Promise<void> | null = null;
 	private legacyExtAdoptPromise: Promise<void> | null = null;
 
@@ -424,6 +413,15 @@ export class FileDataStore {
 		this.assetsDir = join(this.dataDir, "assets");
 		this.variablesDir = join(this.dataDir, "variables");
 		this.settingsPath = join(this.dataDir, "settings.json");
+		this.sharedVars = new SharedVariableStore({
+			variablesDir: this.variablesDir,
+			joinPath: join,
+			readJson: readJsonFile,
+			writeJson: atomicWriteJson,
+			unlinkFile: unlink,
+			assertSafeId,
+			sanitizeId,
+		});
 		this.chatStore = new JsonlChatStore({ directory: join(this.dataDir, "chats") });
 	}
 
@@ -1428,34 +1426,32 @@ export class FileDataStore {
 	// ---- Scoped Variables (global / character / preset) ----
 
 	async getGlobalVariables(): Promise<VariableMap> {
-		const saved = await readJsonFile<VariableMap>(join(this.variablesDir, "global.json"));
-		return saved ?? {};
+		return this.sharedVars.getGlobal();
 	}
 
 	async saveGlobalVariables(variables: VariableMap): Promise<void> {
-		await atomicWriteJson(join(this.variablesDir, "global.json"), variables);
+		return this.sharedVars.saveGlobal(variables);
 	}
 
 	async getScopedVariables(scope: "character" | "preset", ownerId: string): Promise<VariableMap> {
-		assertSafeId(ownerId);
-		const saved = await readJsonFile<VariableMap>(join(this.variablesDir, `${scope}-${ownerId}.json`));
-		return saved ?? {};
+		return this.sharedVars.getScoped(scope, ownerId);
 	}
 
 	async saveScopedVariables(scope: "character" | "preset", ownerId: string, variables: VariableMap): Promise<void> {
-		const safeOwner = sanitizeId(ownerId, scope);
-		await atomicWriteJson(join(this.variablesDir, `${scope}-${safeOwner}.json`), variables);
+		return this.sharedVars.saveScoped(scope, ownerId, variables);
+	}
+
+	async applySharedVariableDelta(
+		scope: SharedVariableScope,
+		ownerId: string | undefined,
+		baseline: VariableMap,
+		current: VariableMap,
+	): Promise<VariableMap> {
+		return this.sharedVars.applyDelta(scope, ownerId, baseline, current);
 	}
 
 	async deleteScopedVariables(scope: "character" | "preset", ownerId: string): Promise<boolean> {
-		assertSafeId(ownerId);
-		try {
-			await unlink(join(this.variablesDir, `${scope}-${ownerId}.json`));
-			return true;
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-			throw error;
-		}
+		return this.sharedVars.deleteScoped(scope, ownerId);
 	}
 
 	// ---- Chats (via JsonlChatStore) ----

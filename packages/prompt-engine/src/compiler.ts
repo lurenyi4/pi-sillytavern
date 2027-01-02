@@ -10,6 +10,7 @@ import {
 	parseCharacterDepthPrompt,
 	partitionLorebookEntries,
 	resolvePresetBlockDepth,
+	resolvePreviousCheckpointIndex,
 	stripReasoningTags,
 } from "./compiler-helpers.ts";
 import {
@@ -377,10 +378,12 @@ export class PromptCompiler {
 		};
 
 		// ==================== TIER 1: APPEND-ONLY STABLE HISTORY ====================
-		const rawPreviousCheckpoint = options.previousCheckpointIndex ?? 0;
-		const clampedPreviousCheckpoint = Number.isFinite(rawPreviousCheckpoint)
-			? Math.max(0, Math.min(historyPromptMessages.length, Math.floor(rawPreviousCheckpoint)))
-			: 0;
+		const clampedPreviousCheckpoint = resolvePreviousCheckpointIndex(
+			input.history,
+			historyPromptMessages,
+			options.previousCheckpointIndex,
+			options.previousCheckpointMessageId,
+		);
 
 		let checkpointIndex = clampedPreviousCheckpoint;
 		let tier1Messages = checkpointIndex > 0 ? historyPromptMessages.slice(checkpointIndex) : historyPromptMessages;
@@ -457,12 +460,14 @@ export class PromptCompiler {
 		const stablePrefixHash = sha256Hex(stablePrefixCanonical);
 		const cacheablePrefixTokens = estimateMessagesTokens(stablePrefixMessages, tokenEstimator);
 
+		const checkpointMessageId = checkpointIndex > 0 ? tier1Messages[0]?.messageId : undefined;
 		const tier1: Tier1StableHistory = {
 			messages: tier1Messages,
 			canonicalText: tier1Canonical,
 			historyHash: tier1Hash,
 			combinedPrefixHash: stablePrefixHash,
 			checkpointIndex,
+			...(checkpointMessageId ? { checkpointMessageId } : {}),
 			compacted,
 			estimatedTokens: tier1Tokens,
 		};

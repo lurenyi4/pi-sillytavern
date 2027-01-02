@@ -65,6 +65,7 @@ export interface CompileCompatPromptInput {
 	extraDynamicInjections?: readonly DynamicInjection[];
 	steeringInstruction?: string;
 	previousCheckpointIndex?: number;
+	previousCheckpointMessageId?: string;
 	maxContextTokens?: number;
 	triggerEngine?: TriggerEngine;
 	createReadOnlyTriggerHost?: () => TriggerRuntimeHost;
@@ -225,6 +226,7 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 
 	const compileOptions: {
 		previousCheckpointIndex?: number;
+		previousCheckpointMessageId?: string;
 		maxContextTokens?: number;
 		skipEmbeddedCharacterBook: boolean;
 		transformLorebookContent?: (content: string) => string;
@@ -233,6 +235,9 @@ export async function compileCompatPrompt(input: CompileCompatPromptInput): Prom
 	};
 	if (input.previousCheckpointIndex !== undefined) {
 		compileOptions.previousCheckpointIndex = input.previousCheckpointIndex;
+	}
+	if (input.previousCheckpointMessageId !== undefined) {
+		compileOptions.previousCheckpointMessageId = input.previousCheckpointMessageId;
 	}
 	if (input.maxContextTokens !== undefined) {
 		compileOptions.maxContextTokens = input.maxContextTokens;

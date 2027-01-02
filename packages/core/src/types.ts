@@ -163,6 +163,12 @@ export interface TurnSettlement {
 	rawOutput?: string;
 	provider?: string;
 	model?: string;
+	/** Active swipe index bound at settlement time. */
+	swipeId?: number;
+	/** Active swipe UUID bound at settlement time. */
+	swipeUid?: string;
+	/** SHA-256 hex digest of the settled active message/swipe content. */
+	contentHash?: string;
 }
 
 export interface OriginalTurnRecord {

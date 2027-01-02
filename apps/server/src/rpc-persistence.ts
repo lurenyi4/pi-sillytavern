@@ -5,6 +5,7 @@ import {
 	getCharacterWorldbookBindings,
 	type Lorebook,
 	type RegexScript,
+	type VariableMap,
 } from "@pi-sillytavern/core";
 import type { InMemoryTavernHost } from "@pi-sillytavern/plugin-compat";
 import type { FileDataStore } from "./store.ts";
@@ -26,6 +27,9 @@ export interface RuntimeMutationSnapshot {
 	messageOrder: string[];
 	messagesById: Map<string, MessageFullSnapshot>;
 	chatVarsJson: string;
+	globalVars: VariableMap;
+	characterVars: VariableMap;
+	presetVars: VariableMap;
 	globalVarsJson: string;
 	characterVarsJson: string;
 	presetVarsJson: string;
@@ -113,6 +117,9 @@ export function captureRuntimeSnapshot(
 		messageOrder,
 		messagesById,
 		chatVarsJson: JSON.stringify(vars.chat),
+		globalVars: structuredClone(vars.global),
+		characterVars: structuredClone(vars.character),
+		presetVars: structuredClone(vars.preset),
 		globalVarsJson: JSON.stringify(vars.global),
 		characterVarsJson: JSON.stringify(vars.character),
 		presetVarsJson: JSON.stringify(vars.preset),
@@ -163,13 +170,13 @@ export async function persistRuntimeMutations(
 		await store.chatStore.replaceVariables(chatId, nextVars.chat, "chat");
 	}
 	if (JSON.stringify(nextVars.global) !== snapshot.globalVarsJson) {
-		await store.saveGlobalVariables(nextVars.global);
+		await store.applySharedVariableDelta("global", undefined, snapshot.globalVars, nextVars.global);
 	}
 	if (JSON.stringify(nextVars.character) !== snapshot.characterVarsJson) {
-		await store.saveScopedVariables("character", character.id, nextVars.character);
+		await store.applySharedVariableDelta("character", character.id, snapshot.characterVars, nextVars.character);
 	}
 	if (presetId && JSON.stringify(nextVars.preset) !== snapshot.presetVarsJson) {
-		await store.saveScopedVariables("preset", presetId, nextVars.preset);
+		await store.applySharedVariableDelta("preset", presetId, snapshot.presetVars, nextVars.preset);
 	}
 
 	// 2. Messages (add, edit, delete, reorder/rotate)

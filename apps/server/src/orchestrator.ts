@@ -56,12 +56,8 @@ import {
 import {
 	type CacheComparisonReport,
 	type CompiledPrompt,
-	canonicalizeMessages,
 	type DynamicInjection,
-	estimateMessagesTokens,
 	PromptCacheAnalyzer,
-	type PromptMessage,
-	sha256Hex,
 } from "@pi-sillytavern/prompt-engine";
 import {
 	applyRegexScripts,
@@ -75,20 +71,23 @@ import {
 	type TriggerRunResult,
 	type TriggerRuntimeHost,
 } from "@pi-sillytavern/risu-compat";
+import {
+	buildSettlementCompiledPrompt,
+	computeMessageRevision,
+	isSameMessageRevision,
+	isSettlementValidForMessage,
+	resolveForkVariables,
+	stripStaleSettlementMetadata,
+	withChatVariablesSnapshot,
+} from "./branch-settlement-helpers.ts";
 import { getBuiltInPreset, getBuiltInPresets } from "./builtin-presets.ts";
-import { adjustCheckpointIndex, snapshotCheckpointMessages } from "./checkpoint-utils.ts";
+import { resolveNextCheckpointAnchor, snapshotCheckpointMessages } from "./checkpoint-utils.ts";
 import {
 	type CompatPromptSessionContext,
 	compileCompatPrompt,
 	compileCompatRawPrompt,
 } from "./compat-prompt-pipeline.ts";
-import {
-	createAssetResolver,
-	seedRisuDefaultVariables,
-	snapshotMessages,
-	syncTriggerMutations,
-	toCbsVariables,
-} from "./risu-helpers.ts";
+import { createAssetResolver, seedRisuDefaultVariables, syncTriggerMutations, toCbsVariables } from "./risu-helpers.ts";
 import { captureRuntimeSnapshot, persistRuntimeMutations } from "./rpc-persistence.ts";
 import {
 	type FileDataStore,
@@ -318,6 +317,7 @@ export interface ChatOrchestratorOptions {
 interface ChatRuntimeState {
 	lastCompiled?: CompiledPrompt;
 	checkpointIndex: number;
+	checkpointMessageId?: string;
 	dynamicInjections: SlashRunnerPromptInjection[];
 	diagnostics: CacheTurnDiagnostic[];
 	triggerEngine: TriggerEngine;
@@ -887,9 +887,10 @@ export class ChatOrchestrator {
 		}
 		const chatState = this.getChatState(session.id);
 		const prevVarsJson = JSON.stringify(context.variables.chat);
+		const prevGlobalVars = structuredClone(context.variables.global);
 		const prevGlobalJson = JSON.stringify(context.variables.global);
 		const prevMessagesList = snapshotCheckpointMessages(session.messages);
-		const prevMsgs = snapshotMessages(session.messages);
+		const prevDiskMessages = structuredClone(session.messages);
 		const stageMutations = options?.persistVariables === false;
 		const host = this.createTriggerHost(session, context, { disposalEpoch: effectiveEpoch, stageMutations });
 		const result = await chatState.triggerEngine.runTriggers(triggerType, context.triggerScripts, host, options);
@@ -906,12 +907,20 @@ export class ChatOrchestrator {
 				session,
 				context.variables.chat,
 				prevVarsJson,
-				prevMsgs,
+				prevDiskMessages,
 				context.variables.global,
+				prevGlobalVars,
 				prevGlobalJson,
 			);
 		}
-		chatState.checkpointIndex = adjustCheckpointIndex(prevMessagesList, session.messages, chatState.checkpointIndex);
+		const nextAnchor = resolveNextCheckpointAnchor(
+			prevMessagesList,
+			session.messages,
+			chatState.checkpointIndex,
+			chatState.checkpointMessageId,
+		);
+		chatState.checkpointIndex = nextAnchor.checkpointIndex;
+		chatState.checkpointMessageId = nextAnchor.checkpointMessageId;
 		return result;
 	}
 
@@ -1730,6 +1739,7 @@ export class ChatOrchestrator {
 				content: swipes[0].content,
 				swipes,
 				swipeId: 0,
+				metadata: withChatVariablesSnapshot(undefined, variables.chat),
 				createdAt: now,
 			};
 			await this.store.chatStore.appendMessage(session.id, firstMessage, now);
@@ -1805,61 +1815,64 @@ export class ChatOrchestrator {
 	}
 
 	async forkChat(chatId: string, upToMessageId?: string): Promise<RenderedChatView> {
-		const source = await this.store.getChat(chatId);
-		if (!source) {
-			throw new Error(`Chat "${chatId}" not found`);
-		}
-		let cutIndex = source.messages.length;
-		if (upToMessageId) {
-			const idx = source.messages.findIndex((m) => m.id === upToMessageId);
-			if (idx < 0) {
-				throw new Error(`Message "${upToMessageId}" not found in chat "${chatId}"`);
+		return this.withChatLock(chatId, async () => {
+			const source = await this.store.getChat(chatId);
+			if (!source) {
+				throw new Error(`Chat "${chatId}" not found`);
 			}
-			cutIndex = idx + 1;
-		}
-		if (this.disposed) {
-			throw this.createHostDisposedError();
-		}
-		const baseTitle = source.title || `Chat ${source.id.slice(0, 8)}`;
-		const forked = await this.store.chatStore.createSession({
-			characterId: source.characterId,
-			presetId: source.presetId,
-			title: `${baseTitle} (Fork)`,
+			let cutIndex = source.messages.length;
+			if (upToMessageId) {
+				const idx = source.messages.findIndex((m) => m.id === upToMessageId);
+				if (idx < 0) {
+					throw new Error(`Message "${upToMessageId}" not found in chat "${chatId}"`);
+				}
+				cutIndex = idx + 1;
+			}
+			if (this.disposed) {
+				throw this.createHostDisposedError();
+			}
+			const baseTitle = source.title || `Chat ${source.id.slice(0, 8)}`;
+			const forked = await this.store.chatStore.createSession({
+				characterId: source.characterId,
+				presetId: source.presetId,
+				title: `${baseTitle} (Fork)`,
+			});
+			const forkedEpoch = this.getChatDisposalEpoch(forked.id);
+			if (source.guide?.trim()) {
+				if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+					throw this.createHostDisposedError();
+				}
+				await this.store.chatStore.setGuide(forked.id, source.guide);
+			}
+			const forkVariables = resolveForkVariables(source, cutIndex);
+			if (Object.keys(forkVariables).length > 0) {
+				if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+					throw this.createHostDisposedError();
+				}
+				await this.store.chatStore.replaceVariables(forked.id, forkVariables, "chat");
+			}
+			for (const msg of source.messages.slice(0, cutIndex)) {
+				if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+					throw this.createHostDisposedError();
+				}
+				const clonedMsg: ChatMessage = {
+					...structuredClone(msg),
+					id: randomUUID(),
+				};
+				await this.store.chatStore.appendMessage(forked.id, clonedMsg, msg.createdAt);
+			}
+			if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+				throw this.createHostDisposedError();
+			}
+			const view = await this.getChatView(forked.id, forkedEpoch);
+			if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
+				throw this.createHostDisposedError();
+			}
+			if (!view) {
+				throw new Error("Failed to load forked chat");
+			}
+			return view;
 		});
-		const forkedEpoch = this.getChatDisposalEpoch(forked.id);
-		if (source.guide?.trim()) {
-			if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
-				throw this.createHostDisposedError();
-			}
-			await this.store.chatStore.setGuide(forked.id, source.guide);
-		}
-		if (Object.keys(source.variables).length > 0) {
-			if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
-				throw this.createHostDisposedError();
-			}
-			await this.store.chatStore.replaceVariables(forked.id, structuredClone(source.variables), "chat");
-		}
-		for (const msg of source.messages.slice(0, cutIndex)) {
-			if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
-				throw this.createHostDisposedError();
-			}
-			const clonedMsg: ChatMessage = {
-				...structuredClone(msg),
-				id: randomUUID(),
-			};
-			await this.store.chatStore.appendMessage(forked.id, clonedMsg, msg.createdAt);
-		}
-		if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
-			throw this.createHostDisposedError();
-		}
-		const view = await this.getChatView(forked.id, forkedEpoch);
-		if (this.isChatDisposedSince(forked.id, forkedEpoch)) {
-			throw this.createHostDisposedError();
-		}
-		if (!view) {
-			throw new Error("Failed to load forked chat");
-		}
-		return view;
 	}
 
 	async searchChats(query: string): Promise<
@@ -2254,6 +2267,7 @@ export class ChatOrchestrator {
 				await this.store.chatStore.updateMessage(chatId, body.messageId, {
 					content: nextContent,
 					swipes,
+					...(existing.metadata?.settlement ? { metadata: stripStaleSettlementMetadata(existing.metadata) } : {}),
 				});
 			} else if (body.action === "delete") {
 				if (!body.messageId) throw new Error("delete action requires messageId");
@@ -2261,11 +2275,14 @@ export class ChatOrchestrator {
 				const chatState = this.chatStates.get(chatId);
 				if (chatState) {
 					const remainingMessages = session.messages.filter((m) => m.id !== body.messageId);
-					chatState.checkpointIndex = adjustCheckpointIndex(
+					const nextAnchor = resolveNextCheckpointAnchor(
 						session.messages,
 						remainingMessages,
 						chatState.checkpointIndex,
+						chatState.checkpointMessageId,
 					);
+					chatState.checkpointIndex = nextAnchor.checkpointIndex;
+					chatState.checkpointMessageId = nextAnchor.checkpointMessageId;
 				}
 			} else if (body.action === "swipe") {
 				if (!body.messageId) throw new Error("swipe action requires messageId");
@@ -2283,6 +2300,7 @@ export class ChatOrchestrator {
 					content: activeSwipe.content,
 					reasoning: activeSwipe.reasoning,
 					variables: activeSwipe.variables ? structuredClone(activeSwipe.variables) : {},
+					...(existing.metadata?.settlement ? { metadata: stripStaleSettlementMetadata(existing.metadata) } : {}),
 				});
 			} else if (body.action === "slash") {
 				if (!body.command) throw new Error("slash action requires command");
@@ -2309,11 +2327,14 @@ export class ChatOrchestrator {
 				chatState.dynamicInjections = host.getPromptInjections();
 				await persistRuntimeMutations(this.store, chatId, runtimeSession, host, character, preset?.id, snapshot);
 
-				chatState.checkpointIndex = adjustCheckpointIndex(
+				const nextAnchor = resolveNextCheckpointAnchor(
 					prevRuntimeMessages,
 					runtimeSession.messages,
 					chatState.checkpointIndex,
+					chatState.checkpointMessageId,
 				);
+				chatState.checkpointIndex = nextAnchor.checkpointIndex;
+				chatState.checkpointMessageId = nextAnchor.checkpointMessageId;
 
 				if (slashResult.trim() && !this.isChatDisposedSince(chatId, disposalEpoch)) {
 					const now = Date.now();
@@ -2491,7 +2512,14 @@ export class ChatOrchestrator {
 			chatState.dynamicInjections = host.getPromptInjections();
 			await persistRuntimeMutations(this.store, chatId, session, host, character, preset?.id, snapshot);
 
-			chatState.checkpointIndex = adjustCheckpointIndex(prevRpcMessages, session.messages, chatState.checkpointIndex);
+			const nextAnchor = resolveNextCheckpointAnchor(
+				prevRpcMessages,
+				session.messages,
+				chatState.checkpointIndex,
+				chatState.checkpointMessageId,
+			);
+			chatState.checkpointIndex = nextAnchor.checkpointIndex;
+			chatState.checkpointMessageId = nextAnchor.checkpointMessageId;
 
 			if (propagatedEvents.length > 0 && !finalResponse.error) {
 				return { ...finalResponse, events: propagatedEvents };
@@ -2541,10 +2569,16 @@ export class ChatOrchestrator {
 		if (!session) {
 			throw new Error(`Chat "${chatId}" not found`);
 		}
+		const rawLatest = session.latestSettlement;
+		const settledMsg = rawLatest ? session.messages.find((m) => m.id === rawLatest.turnMessageId) : undefined;
+		const validLatest =
+			rawLatest && (!settledMsg || isSettlementValidForMessage(rawLatest, settledMsg))
+				? structuredClone(rawLatest)
+				: null;
 		return {
 			chatId,
 			suggestedOptions: session.suggestedOptions ? [...session.suggestedOptions] : [],
-			latestSettlement: session.latestSettlement ? structuredClone(session.latestSettlement) : null,
+			latestSettlement: validLatest,
 		};
 	}
 
@@ -2690,66 +2724,9 @@ export class ChatOrchestrator {
 			}
 			const provider = this.resolveProvider(providerName, settings, model);
 
+			const targetRevision = computeMessageRevision(targetMsg);
 			const targetIdx = session.messages.findIndex((m) => m.id === targetMsg.id);
-			const recentTurns = session.messages.slice(Math.max(0, targetIdx - 3), targetIdx + 1);
-			const transcript = recentTurns
-				.map((m, offset) => `[Turn ${Math.max(0, targetIdx - 3) + offset + 1} · ${m.role}]\n${m.content}`)
-				.join("\n\n");
-
-			const settlementBlocks: PromptMessage[] = [
-				{
-					role: "system",
-					content:
-						"You are a background roleplay state settlement engine. Analyze the latest turn and current state variables, then return ONLY a valid JSON object with keys `mvuUpdates` (an object of updated state variables) and `suggestedOptions` (an array of 2-4 concise suggested next player actions). Do not include prose outside JSON.",
-					tier: 2,
-					source: "settlement.system",
-				},
-				{
-					role: "user",
-					content: [
-						`Current Chat Variables:\n${JSON.stringify(session.variables)}`,
-						...(session.guide?.trim() ? [`Session Guide:\n${session.guide.trim()}`] : []),
-						`Recent Verbatim Turns:\n${transcript}`,
-					].join("\n\n"),
-					tier: 2,
-					source: "settlement.input",
-				},
-			];
-
-			const emptyCanonical = canonicalizeMessages([]);
-			const emptyHash = sha256Hex(emptyCanonical);
-			const fullCanonical = canonicalizeMessages(settlementBlocks);
-			const tier2Tokens = estimateMessagesTokens(settlementBlocks);
-			const compiledSettlement: CompiledPrompt = {
-				tier0: {
-					blocks: [],
-					canonicalText: emptyCanonical,
-					prefixHash: emptyHash,
-					estimatedTokens: 0,
-				},
-				tier1: {
-					messages: [],
-					canonicalText: emptyCanonical,
-					historyHash: emptyHash,
-					combinedPrefixHash: emptyHash,
-					checkpointIndex: 0,
-					compacted: false,
-					estimatedTokens: 0,
-				},
-				tier2: {
-					blocks: settlementBlocks,
-					triggeredLorebookIds: [],
-					estimatedTokens: tier2Tokens,
-				},
-				allMessages: settlementBlocks,
-				stablePrefixEndIndex: 0,
-				stablePrefixCanonical: emptyCanonical,
-				stablePrefixHash: emptyHash,
-				fullCanonical,
-				cacheablePrefixTokens: 0,
-				totalEstimatedTokens: tier2Tokens,
-				warnings: [],
-			};
+			const compiledSettlement = buildSettlementCompiledPrompt(session, targetIdx);
 
 			const completion = await provider.complete({
 				compiledPrompt: compiledSettlement,
@@ -2819,27 +2796,42 @@ export class ChatOrchestrator {
 				rawOutput: completion.content,
 				provider: providerName,
 				model,
+				swipeId: targetRevision.swipeId,
+				...(targetRevision.swipeUid ? { swipeUid: targetRevision.swipeUid } : {}),
+				contentHash: targetRevision.contentHash,
 			};
 
 			if (controller.signal.aborted || this.isChatDisposedSince(chatId, effectiveEpoch)) {
 				throw createAbortError("Settlement aborted");
 			}
 
-			if (Object.keys(mvuUpdates).length > 0) {
+			const latestSession = await this.store.getChat(chatId);
+			const latestIdx = latestSession ? latestSession.messages.findIndex((m) => m.id === targetMsg.id) : -1;
+			const latestTarget = latestSession && latestIdx >= 0 ? latestSession.messages[latestIdx] : undefined;
+			if (
+				!latestSession ||
+				!latestTarget ||
+				!isSameMessageRevision(targetRevision, computeMessageRevision(latestTarget))
+			) {
+				throw new SettlementValidationError(
+					"Target message revision changed during settlement; discarding stale patch",
+				);
+			}
+
+			const isLatestTurn = latestIdx === latestSession.messages.length - 1;
+			const nextVariables = isLatestTurn ? { ...latestSession.variables, ...mvuUpdates } : latestSession.variables;
+			if (isLatestTurn && Object.keys(mvuUpdates).length > 0) {
 				await this.store.chatStore.patchVariables(chatId, mvuUpdates, "chat", settledAt);
 			}
-			await this.store.chatStore.updateMessage(
-				chatId,
-				targetMsg.id,
-				{
-					metadata: {
-						...(targetMsg.metadata ?? {}),
-						settlement,
-					},
-				},
-				settledAt,
-			);
-			await this.store.chatStore.recordSettlement(chatId, settlement, settledAt);
+			const nextMeta: Record<string, unknown> = {
+				...(latestTarget.metadata ?? {}),
+				settlement,
+				...(isLatestTurn ? { chatVariablesSnapshot: structuredClone(nextVariables) } : {}),
+			};
+			await this.store.chatStore.updateMessage(chatId, targetMsg.id, { metadata: nextMeta }, settledAt);
+			if (isLatestTurn) {
+				await this.store.chatStore.recordSettlement(chatId, settlement, settledAt);
+			}
 
 			return settlement;
 		} finally {
@@ -3081,6 +3073,7 @@ export class ChatOrchestrator {
 
 			// 1. Apply editinput regex + Lua editInput hooks, then append user message if provided (skipped on regenerate/continue)
 			let processedUserInput = isRegenerate || isContinue ? "" : (options.userInput?.trim() ?? "");
+			let appendedUserMessageId: string | undefined;
 			if (processedUserInput) {
 				processedUserInput = applyRegexScripts(processedUserInput, ctx.regexScripts, {
 					stage: "editinput",
@@ -3117,8 +3110,10 @@ export class ChatOrchestrator {
 					content: processedUserInput,
 					swipes: [{ id: randomUUID(), content: processedUserInput, createdAt: now }],
 					swipeId: 0,
+					metadata: withChatVariablesSnapshot(undefined, ctx.variables.chat),
 					createdAt: now,
 				};
+				appendedUserMessageId = userMsg.id;
 				await this.store.chatStore.appendMessage(chatId, userMsg, now);
 				session.messages.push(userMsg);
 				turnStaging.recordDiskAppend(userMsg);
@@ -3176,13 +3171,16 @@ export class ChatOrchestrator {
 					historyForCompile = session.messages.slice(0, regenerateTargetIndex);
 					effectiveUserInput = undefined;
 				}
+			} else if (appendedUserMessageId) {
+				const currentUserMsg = session.messages.find((m) => m.id === appendedUserMessageId);
+				historyForCompile = session.messages.filter((m) => m.id !== appendedUserMessageId);
+				effectiveUserInput = currentUserMsg ? currentUserMsg.content || undefined : undefined;
 			} else {
-				historyForCompile =
-					processedUserInput && session.messages.length > 0 ? session.messages.slice(0, -1) : session.messages;
+				historyForCompile = session.messages;
 			}
 
 			const visibleHistoryCount = historyForCompile.filter((m) => !m.isHidden).length;
-			if (visibleHistoryCount < chatState.checkpointIndex) {
+			if (!chatState.checkpointMessageId && visibleHistoryCount < chatState.checkpointIndex) {
 				chatState.checkpointIndex = 0;
 			}
 
@@ -3216,6 +3214,7 @@ export class ChatOrchestrator {
 				extraDynamicInjections: extraTurnInjections,
 				steeringInstruction,
 				previousCheckpointIndex: chatState.checkpointIndex,
+				previousCheckpointMessageId: chatState.checkpointMessageId,
 				maxContextTokens: configuredMaxContextTokens,
 				triggerEngine: chatState.triggerEngine,
 				createReadOnlyTriggerHost: () => this.createTriggerHost(session, ctx, { readOnly: true, disposalEpoch }),
@@ -3237,6 +3236,7 @@ export class ChatOrchestrator {
 			const { compiled, cbsCharacter, cbsWarnings } = compatResult;
 			triggerWarnings.push(...compatResult.triggerWarnings);
 			chatState.checkpointIndex = compiled.tier1.checkpointIndex;
+			chatState.checkpointMessageId = compiled.tier1.checkpointMessageId;
 			session.variables = { ...ctx.variables.chat };
 			compiled.warnings.push(...cbsWarnings, ...triggerWarnings);
 
@@ -3425,6 +3425,9 @@ export class ChatOrchestrator {
 				}
 				targetMsg.swipes = updatedSwipes;
 				targetMsg.updatedAt = now;
+				if (targetMsg.metadata?.settlement) {
+					targetMsg.metadata = stripStaleSettlementMetadata(targetMsg.metadata);
+				}
 
 				await this.store.chatStore.updateMessage(
 					chatId,
@@ -3434,6 +3437,7 @@ export class ChatOrchestrator {
 						...(targetMsg.reasoning ? { reasoning: targetMsg.reasoning } : {}),
 						swipes: updatedSwipes,
 						swipeId: targetMsg.swipeId,
+						...(targetMsg.metadata !== undefined ? { metadata: targetMsg.metadata } : { metadata: undefined }),
 					},
 					now,
 				);
@@ -3461,6 +3465,9 @@ export class ChatOrchestrator {
 				targetMsg.swipes = updatedSwipes;
 				targetMsg.swipeId = nextSwipeId;
 				targetMsg.updatedAt = now;
+				if (targetMsg.metadata?.settlement) {
+					targetMsg.metadata = stripStaleSettlementMetadata(targetMsg.metadata);
+				}
 
 				await this.store.chatStore.updateMessage(
 					chatId,
@@ -3471,6 +3478,7 @@ export class ChatOrchestrator {
 						variables: swipeVariables ? structuredClone(swipeVariables) : {},
 						swipes: updatedSwipes,
 						swipeId: nextSwipeId,
+						...(targetMsg.metadata !== undefined ? { metadata: targetMsg.metadata } : { metadata: undefined }),
 					},
 					now,
 				);
@@ -3508,6 +3516,25 @@ export class ChatOrchestrator {
 					disposalEpoch,
 					signal: controller.signal,
 				});
+			}
+
+			// Record fork-point chat variable snapshot onto the committed assistant message & active swipe
+			if (!controller.signal.aborted && !this.isChatDisposedSince(chatId, disposalEpoch)) {
+				const liveAssistant = session.messages.find((m) => m.id === assistantMsg.id);
+				if (liveAssistant) {
+					liveAssistant.metadata = withChatVariablesSnapshot(liveAssistant.metadata, ctx.variables.chat);
+					liveAssistant.swipes = liveAssistant.swipes.map((sw, idx) =>
+						idx === liveAssistant.swipeId
+							? { ...sw, metadata: withChatVariablesSnapshot(sw.metadata, ctx.variables.chat) }
+							: sw,
+					);
+					await this.store.chatStore.updateMessage(
+						chatId,
+						liveAssistant.id,
+						{ metadata: liveAssistant.metadata, swipes: liveAssistant.swipes },
+						Date.now(),
+					);
+				}
 			}
 
 			// 8. Record cache diagnostics for this turn (never overwrite real provider readback with theoretical estimate)

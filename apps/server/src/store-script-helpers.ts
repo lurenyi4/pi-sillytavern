@@ -1,6 +1,22 @@
 import { readdir } from "node:fs/promises";
 import type { RegexScriptScope, TavernHelperScriptScope } from "@pi-sillytavern/core";
 
+export function isModuleActiveForContext(
+	mod: { enabled?: boolean; scope?: "global" | "character" | "chat"; characterIds?: string[]; chatIds?: string[] },
+	context?: { characterId?: string; chatId?: string },
+): boolean {
+	if (mod.enabled === false) return false;
+	const scope = mod.scope ?? "global";
+	if (scope === "global") return true;
+	if (scope === "character") {
+		return Boolean(context?.characterId && mod.characterIds?.includes(context.characterId));
+	}
+	if (scope === "chat") {
+		return Boolean(context?.chatId && mod.chatIds?.includes(context.chatId));
+	}
+	return true;
+}
+
 export const PRESET_SCRIPT_OWNER_PREFIX = "preset-";
 
 /**
